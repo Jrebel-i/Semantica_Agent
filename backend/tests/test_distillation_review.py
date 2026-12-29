@@ -74,7 +74,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
             },
         )
         assert r_kb_align.status_code == 422
-        assert r_kb_align.json()["code"] == "PROJECT_NO_WAREHOUSE_ZONE"
+        assert r_kb_align.json()["code"] == "INVALID_PROPOSAL_SOURCE"
 
         # 3. Hook S06 ZoneCDraft -> auto-registers S11 manual proposal in same transaction
         s06_doc = yaml.safe_load(kb_ont_yaml)
@@ -197,6 +197,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                     "action": "approve",
                     "expected_revision": 1,
                     "expected_manifest_sha256": "0" * 64,
+                    "expected_evidence_sha256": cross_data["evidence_sha256"],
                 },
             ).json()["code"]
             == "MANIFEST_HASH_MISMATCH"
@@ -210,6 +211,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                 "action": "approve",
                 "expected_revision": 1,
                 "expected_manifest_sha256": rev1_manifest,
+                "expected_evidence_sha256": cross_data["evidence_sha256"],
                 "comment": "rev1 LGTM",
             },
         )
@@ -297,7 +299,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
         assert [d["action"] for d in reopened["decisions"]] == ["approve", "reject", "reopen"]
 
         # 7. BASE_COMMIT_STALE guard when ZoneCFile advances after proposal creation
-        from native_air import reviewed
+        from test_zone_c_git_commit import reviewed
 
         client.headers.update(admin_h)
         reviewed(client, "proj_dw", {"ontology/shop.ontology.yaml": yaml.safe_dump(ont_doc)})
@@ -309,6 +311,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                 "action": "approve",
                 "expected_revision": 3,
                 "expected_manifest_sha256": reopened["manifest_sha256"],
+                "expected_evidence_sha256": reopened["evidence_sha256"],
             },
         )
         assert r_stale_base.status_code == 409
@@ -345,8 +348,25 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                 ],
             },
         )
-        assert r_align.status_code == 200
-        align_d = r_align.json()["data"]
+        assert r_align.status_code == 422
+        assert r_align.json()["code"] == "INVALID_PROPOSAL_SOURCE"
+
+        from semantica_agent.modules.distillation.usecases import (
+            CreateProposalRequest,
+            create_distillation_proposal,
+        )
+        from semantica_agent.modules.iam.usecases import resolve_job_actor
+
+        with create_session_factory(client.app.state.engine)() as session:
+            actor = resolve_job_actor(session, user_id=admin_res.user_id, job_id="alignment")
+        align_d = create_distillation_proposal(
+            client.app.state.engine,
+            project_id="proj_dw",
+            actor=actor,
+            payload=CreateProposalRequest.model_validate_json(r_align.request.content),
+            request_id="alignment",
+            allow_internal_source=True,
+        ).model_dump()
         align_id = align_d["proposal_id"]
         assert align_d["unresolved_ambiguities_count"] == 1
 
@@ -358,6 +378,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                 "action": "approve",
                 "expected_revision": 1,
                 "expected_manifest_sha256": align_d["manifest_sha256"],
+                "expected_evidence_sha256": align_d["evidence_sha256"],
             },
         )
         assert r_block_amb.status_code == 409
@@ -384,6 +405,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                 "action": "approve",
                 "expected_revision": 2,
                 "expected_manifest_sha256": clarified["manifest_sha256"],
+                "expected_evidence_sha256": clarified["evidence_sha256"],
                 "comment": "Clarified to net_amt",
             },
         )

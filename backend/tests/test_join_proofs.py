@@ -99,7 +99,10 @@ def approve(client, item):
     return client.post(
         QUEUE + "/items/" + item["proposal_id"] + "/decide",
         json=dict(
-            action="approve", expected_revision=1, expected_manifest_sha256=item["manifest_sha256"]
+            action="approve",
+            expected_revision=1,
+            expected_manifest_sha256=item["manifest_sha256"],
+            expected_evidence_sha256=item["evidence_sha256"],
         ),
     )
 

@@ -350,7 +350,7 @@ class DecideProposalRequest(BaseModel):
 
     disclosure: Literal["confirmed", "cannot_redact"] | None = None
     action: Literal["approve", "reject"]
-    expected_revision: int = Field(ge=1)
+    expected_revision: int = Field(strict=True, ge=1)
     expected_manifest_sha256: str | None = None
     expected_evidence_sha256: str | None = None
     comment: str = ""
@@ -682,11 +682,12 @@ def reviewed_files(rev: DistillationRevision):
             and isinstance(bases, dict)
             and len(files) == len(bases)
             and bases == {f["file_path"]: f["base_commit"] for f in files}
+            and all(require_writable_zone_c_path(f["file_path"]) for f in files)
             and manifest_version(files) == rev.manifest_version
             and frozen_manifest_matches(files, rev.manifest_sha256)
         ):
             return files, bases
-    except (ValueError, TypeError, KeyError, AttributeError):
+    except (ValueError, TypeError, KeyError, AttributeError, AppError):
         pass
     raise AppError.conflict("MANIFEST_HASH_MISMATCH", "文件或路径基准无法核验，请重新审校")
 
@@ -2269,6 +2270,7 @@ def list_distillation_items(
     require_permission(actor, "distill:manage", project_id=project_id)
     _ = _utc_now(now)
     with read_snapshot(engine) as session:
+        clustering.authorize(session, project_id, actor.user.user_id)
         p, r = DistillationProposal, DistillationRevision
         stmt = select(p).where(p.project_id == project_id)
         if source is not None:
@@ -2277,12 +2279,17 @@ def list_distillation_items(
                 raise AppError.invalid(
                     "DISTILL_INVALID_SOURCE", f"Unsupported proposal source '{source}'"
                 )
+            origin = EvolutionRevisionSource
             stmt = stmt.where(
                 (p.source == source)
-                | (
-                    r.impact_summary_json.contains('"merged_sources":')
-                    & r.impact_summary_json.contains(f'"source": "{source}"')
+                | select(origin.id)
+                .where(
+                    origin.project_id == project_id,
+                    origin.proposal_id == p.proposal_id,
+                    origin.revision_id == r.revision_id,
+                    origin.source_type == source,
                 )
+                .exists()
             )
         if status is not None:
             stmt = stmt.where(p.status == status)
@@ -2333,7 +2340,6 @@ def list_distillation_items(
                 return [], total
             stmt = stmt.offset(offset).limit(page_size)
         rows = [(p, r, _review_fields(r, p, card=True)) for p, r in session.execute(stmt)]
-        clustering.authorize(session, project_id, actor.user.user_id)
         attribution = _page_sources(session, project_id, rows)
         deliveries = _page_delivery(session, project_id, actor, rows)
         return [
@@ -2441,6 +2447,7 @@ def _create_frozen_proposal_record(
             session, project, prepared_files
         )
     ctx = _resolve_frozen_project_context(session, project, source=source)
+    match = None
     if (
         not previous
         and source in ("migration", "manual", "gaps", "correction")
@@ -2463,9 +2470,10 @@ def _create_frozen_proposal_record(
             manifest_sha256,
             impact_summary,
             evidence_refs,
+            evidence_items,
         )
         if match:
-            previous, prior = match
+            previous, prior, runs = match
             impact_summary["merged_sources"] = [
                 dict(
                     source=previous.source,
@@ -2484,6 +2492,16 @@ def _create_frozen_proposal_record(
             ]
             evidence_refs = distinct(json.loads(prior.evidence_refs_json) + evidence_refs)
             evidence_items = distinct(json.loads(prior.evidence_items_json) + evidence_items)
+            other_source = previous.source if source == "migration" else source
+            if other_source == "manual":
+                manual = impact_summary["merged_sources"][0 if previous.source == "manual" else 1]
+                anchor = EvidenceAnchorInput(
+                    source_type="manual",
+                    version_id=str(manual["revision"]),
+                    excerpt=manual["summary"] or manual["title"],
+                )
+                manual["source_id"] = anchor.evidence_id
+                evidence_items.append(anchor.model_dump())
             pending_items = distinct(json.loads(prior.pending_items_json) + pending_items)
             field_pairs = distinct(json.loads(prior.field_pairs_json) + field_pairs)
             summary_note = "跨来源合并相同变更，保留双方证据，待人工审校"
@@ -2576,6 +2594,12 @@ def _create_frozen_proposal_record(
     session.add(proposal)
     session.flush()
     session.add(revision)
+    if match:
+        from .proposal_merge import merged_revision_sources
+
+        sources = merged_revision_sources(
+            session, actor.user.user_id, prior, runs, sources, other_source, ts
+        )
     if sources:
         session.flush()
         for case in cases:
@@ -2641,9 +2665,14 @@ def create_distillation_proposal(
     payload: CreateProposalRequest,
     request_id: str,
     client_request_id: str | None = None,
+    allow_internal_source: bool = False,
     now: datetime | None = None,
 ) -> DistillationProposalDetail:
     """Create a multi-file review proposal with frozen snapshots and evidence."""
+    if payload.source == "b_zone_alignment" and not allow_internal_source:
+        raise AppError.invalid(
+            "INVALID_PROPOSAL_SOURCE", "手工提案请使用 source='manual'，B-C 对齐请发起对齐扫描"
+        )
     receipt_id = None
     digest = ""
     if client_request_id is not None:
@@ -3254,6 +3283,10 @@ def _saved_file_inputs(files):
     ]
 
 
+def _manual_source_ids(merged):
+    return {s["source_id"] for s in merged if s["source"] == "manual" and s.get("source_id")}
+
+
 def patch_distillation_draft(
     engine: Engine,
     *,
@@ -3477,6 +3510,17 @@ def patch_distillation_draft(
             if payload.evidence_items is not None
             else old_items
         )
+        if merged and payload.evidence_items is not None:
+            manual_ids = _manual_source_ids(merged)
+            preserved = {
+                item["evidence_id"]
+                for item in ev_items
+                if item["evidence_id"] in manual_ids
+                and item["source_type"] == "manual"
+                and item in old_items
+            }
+            if not manual_ids.issubset(preserved):
+                raise AppError.conflict("INVALID_SOURCE", "合并修订必须保留手工提案来源")
         pending_items = (
             [pi.model_dump() for pi in payload.pending_items]
             if payload.pending_items is not None
@@ -3995,6 +4039,12 @@ def _decide_in_session(
 
     current_rev = _current_revision(session, proposal)
 
+    if payload.action == "reject" and not payload.comment.strip():
+        raise AppError.invalid("REJECTION_REASON_REQUIRED", "请填写驳回理由")
+    if payload.action == "approve" and not payload.expected_manifest_sha256:
+        raise AppError.invalid(
+            "DISTILL_MANIFEST_REQUIRED", "Approval requires expected_manifest_sha256"
+        )
     if (
         payload.expected_manifest_sha256 is not None
         and payload.expected_manifest_sha256 != current_rev.manifest_sha256
@@ -4004,8 +4054,11 @@ def _decide_in_session(
             "Manifest hash mismatch: draft files or format differ from current rev",
         )
     if (
-        payload.expected_evidence_sha256 is not None
-        and payload.expected_evidence_sha256 != current_rev.evidence_sha256
+        (payload.action == "approve" and not payload.expected_evidence_sha256)
+        or (
+            payload.expected_evidence_sha256 is not None
+            and payload.expected_evidence_sha256 != current_rev.evidence_sha256
+        )
     ):
         raise AppError.conflict(
             "EVIDENCE_HASH_MISMATCH",
@@ -4089,10 +4142,6 @@ def _decide_in_session(
             )
 
         check_origin(session, project, proposal, actor)
-        if payload.expected_manifest_sha256 is None:
-            raise AppError.invalid(
-                "DISTILL_MANIFEST_REQUIRED", "Approval requires expected_manifest_sha256"
-            )
         _recheck_dependencies(session, project, proposal, actor, current_rev, reviewed, raw_files)
         proposal.status = "approved"
         proposal.approved_revision = proposal.current_revision
@@ -4111,8 +4160,6 @@ def _decide_in_session(
         ts,
     )
     if payload.action == "approve" and reviewed.get("evidence_only"):
-        if not payload.expected_evidence_sha256:
-            raise approved_evidence.stale()
         approved_evidence.enqueue(session, proposal, current_rev, ts)
         audit_action = "distillation_proposal_approved"
     elif payload.action == "approve":
@@ -4152,10 +4199,7 @@ def _decide_in_session(
             job_id = existing_job.job_id
 
         existing_run = _commit_run(session, project_id, proposal_id, proposal.current_revision)
-        file_paths_json = json.dumps(
-            [str(f.get("file_path", "")) for f in raw_files if isinstance(f, dict)],
-            ensure_ascii=False,
-        )
+        file_paths_json = json.dumps([f["file_path"] for f in raw_files], ensure_ascii=False)
         commit_msg = (payload.comment.strip() or proposal.title)[:240]
         if existing_run is None:
             session.add(
@@ -4188,8 +4232,6 @@ def _decide_in_session(
         proposal.commit_conflict_json = None
         audit_action = "distillation_proposal_approved"
     else:
-        if proposal.source == "b_zone_alignment" and not payload.comment.strip():
-            raise AppError.invalid("REJECTION_REASON_REQUIRED", "请填写对齐驳回理由")
         proposal.status = "rejected"
         proposal.rejected_revision = proposal.current_revision
         proposal.rejected_by_user_id = actor.user.user_id
@@ -4230,13 +4272,42 @@ def _decide_in_session(
     return proposal, current_rev
 
 
+def strict_revision_paths(
+    raw: DistillationRevision | str | None, *, commit_run: bool = False
+) -> set[str]:
+    """Only a verified revision may have an empty path set."""
+    try:
+        if not commit_run:
+            if not isinstance(raw, DistillationRevision):
+                raise ValueError("Missing revision")
+            files, _ = reviewed_files(raw)
+            return {file["file_path"] for file in files}
+        entries = json.loads(raw) if isinstance(raw, str) else None
+        if not isinstance(entries, list) or not entries:
+            raise ValueError("Missing path list")
+        return {require_writable_zone_c_path(entry) for entry in entries}
+    except (ValueError, TypeError, KeyError, AppError, RecursionError) as exc:
+        raise AppError.conflict("OVERLAP_CHECK_UNAVAILABLE", "无法核验待提交文件路径") from exc
+
+
 def _has_uncommitted_path_overlap(session, *, project_id, exclude_proposal_id, candidate_paths):
-    revisions = session.execute(
-        select(DistillationRevision.files_json)
-        .join(
-            DistillationProposal,
+    revisions = session.scalars(
+        select(DistillationRevision)
+        .options(
+            load_only(
+                DistillationRevision.files_json,
+                DistillationRevision.base_commits_json,
+                DistillationRevision.manifest_version,
+                DistillationRevision.manifest_sha256,
+            )
+        )
+        .execution_options(populate_existing=True)
+        .select_from(DistillationProposal)
+        .outerjoin(
+            DistillationRevision,
             (DistillationProposal.proposal_id == DistillationRevision.proposal_id)
-            & (DistillationProposal.project_id == DistillationRevision.project_id),
+            & (DistillationProposal.project_id == DistillationRevision.project_id)
+            & (DistillationRevision.revision == DistillationProposal.current_revision),
         )
         .where(
             DistillationProposal.project_id == project_id,
@@ -4250,16 +4321,11 @@ def _has_uncommitted_path_overlap(session, *, project_id, exclude_proposal_id, c
                 DistillationProposal.committed_sha.is_(None)
                 | DistillationProposal.commit_status.in_(("queued", "running", "needs_reconcile"))
             ),
-            DistillationRevision.revision == DistillationProposal.current_revision,
         )
     )
     paths = set()
-    for (files_json,) in revisions:
-        paths.update(
-            str(file.get("file_path", ""))
-            for file in _parse_json_list(files_json)
-            if isinstance(file, dict) and file.get("file_path")
-        )
+    for revision in revisions:
+        paths.update(strict_revision_paths(revision))
     runs = session.scalars(
         select(ZoneCCommitRun).where(
             ZoneCCommitRun.project_id == project_id,
@@ -4268,7 +4334,7 @@ def _has_uncommitted_path_overlap(session, *, project_id, exclude_proposal_id, c
         )
     )
     for run in runs:
-        paths.update(str(path) for path in _parse_json_list(run.file_paths_json) if path)
+        paths.update(strict_revision_paths(run.file_paths_json, commit_run=True))
     return bool(paths & candidate_paths)
 
 
@@ -4336,6 +4402,12 @@ def _maybe_auto_approve_in_session(
                 or reviewed.get("source_kind") in ("mcp_correction", "mcp_supplement")
                 or evolution_policy.requires_manual_review(session, current_rev)
                 or not evolution_policy.verified_migration(session, current_rev, changes)
+                or _has_uncommitted_path_overlap(
+                    session,
+                    project_id=project.project_id,
+                    exclude_proposal_id=proposal_id,
+                    candidate_paths={file["file_path"] for file in raw_files},
+                )
             ):
                 return False
     except Exception:
@@ -4358,18 +4430,6 @@ def _maybe_auto_approve_in_session(
         or current_rev.decision_rationale
         or pending_items
         or total != 0
-    ):
-        return False
-    candidate_paths = {
-        str(file.get("file_path", ""))
-        for file in raw_files
-        if isinstance(file, dict) and file.get("file_path")
-    }
-    if not candidate_paths or _has_uncommitted_path_overlap(
-        session,
-        project_id=project.project_id,
-        exclude_proposal_id=proposal_id,
-        candidate_paths=candidate_paths,
     ):
         return False
     try:

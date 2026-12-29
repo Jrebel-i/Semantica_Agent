@@ -23,6 +23,35 @@ def decision(item):
     )
 
 
+def test_single_decision_binds_approval_to_evidence_and_requires_rejection_reason(manual_revision):
+    client, _, draft = manual_revision
+    item = detail(client, draft)
+    url = f"{ITEMS}/{item['proposal_id']}/decide"
+    payload = decision(item)
+    del payload["expected_evidence_sha256"]
+    for fields in ({}, {"expected_evidence_sha256": "0" * 64}):
+        response = client.post(url, json=payload | fields)
+        assert response.status_code == 409
+        assert response.json()["code"] == "EVIDENCE_HASH_MISMATCH"
+    reject = dict(action="reject", expected_revision=item["current_revision"], comment=" ")
+    assert client.post(url, json=reject).status_code == 422
+    assert detail(client, draft)["decisions"] == []
+    reject["comment"] = "证据不足"
+    assert data(client.post(url, json=reject))["status"] == "rejected"
+
+
+def test_missing_rejection_without_digests_is_blocked_in_preview(manual_revision):
+    client, _, _ = manual_revision
+    item = dict(proposal_id="missing", action="reject", expected_revision=1, comment="证据不足")
+    body = dict(delivery_mode="none", items=[item])
+    result = data(client.post(ROOT + "/batch-decision/preview", json=body))
+    assert result["reject_items"] == []
+    (blocked,) = result["blocked_items"]
+    assert blocked["proposal_id"] == "missing"
+    assert blocked["code"] == "DISTILL_PROPOSAL_NOT_FOUND"
+    assert blocked["manifest_sha256"] is blocked["evidence_sha256"] is None
+
+
 def test_batch_rechecks_each_saved_revision_and_dispatches_once(manual_revision, monkeypatch):
     from sqlalchemy.orm import Session
 
@@ -105,8 +134,12 @@ def test_filters_reset_and_rejection_require_explicit_new_review(manual_revision
         and restored["decision_rationale"] == original["decision_rationale"]
     )
     assert restored["manifest_sha256"] == original["manifest_sha256"]
-    row = decision(restored)
-    row.update(action="reject", comment="证据不足")
+    row = dict(
+        proposal_id=restored["proposal_id"],
+        expected_revision=3,
+        action="reject",
+        comment="证据不足",
+    )
     assert data(client.post(ROOT + "/batch-decision", json=dict(items=[row])))["items"][0]["ok"]
     assert client.post(path + "/reset-draft", json=dict(expected_revision=3)).status_code == 409
     reopened = data(
