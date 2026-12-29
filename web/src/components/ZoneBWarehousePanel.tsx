@@ -54,12 +54,18 @@ interface LineageStep {
 const defaultControls: LineageControls = { direction: 'both', hops: 2 };
 
 
-function coverageSummary(table: TableAlignment) {
-  function label(value: unknown) {
-    if (typeof value === 'number') return String(value);
-    return typeof value === 'string' && value.trim() ? value.trim() : '未知';
-  }
-  return `C 区覆盖 · ${label(table.c_coverage)}　实时风险 · ${label(table.live_risk ?? table.realtime_risk)}`;
+const riskLabels = new Map([
+  ['b1_missing_column', 'B1 缺列'],
+  ['b1_type_drift', 'B1 类型漂移'],
+  ['grain_proof', 'D2 粒度失效'],
+  ['join_proof', 'JOIN 证明失效'],
+]);
+
+function coverageSummary({ declared_coverage, live_risk_codes }: TableAlignment) {
+  const coverage = declared_coverage === true ? '已沉淀' : declared_coverage === false ? '未沉淀' : '未知';
+  const risk = live_risk_codes == null ? '未知' : live_risk_codes.length === 0 ? '无风险'
+    : live_risk_codes.map(code => riskLabels.get(code) ?? code).join('、');
+  return `C 区覆盖 · ${coverage}　实时风险 · ${risk}`;
 }
 
 interface ZoneBWarehousePanelProps {

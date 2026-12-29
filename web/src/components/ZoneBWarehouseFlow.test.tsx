@@ -51,8 +51,8 @@ const treePayload = {
               partition_count: 1,
               unknown_seq_count: 1,
               grain_status: '已确认',
-              c_coverage: '覆盖 2 个指标',
-              live_risk: '缺列',
+              declared_coverage: true,
+              live_risk_codes: ['b1_missing_column'],
               diagnostic_count: 1,
               b1_sha256: 'abc123',
             },
@@ -71,6 +71,8 @@ const treePayload = {
           tables: [
             {
               table_fqn: 'doris.air_dw.orders',
+              declared_coverage: null,
+              live_risk_codes: null,
               catalog_name: 'doris',
               database_name: 'air_dw',
               table_name: 'orders',
@@ -134,8 +136,8 @@ const detailsByFqn: Record<string, Record<string, unknown>> = {
     partition_columns: ['dt'],
     unknown_seq_columns: ['unmapped_col'],
     grain_candidates: ['order_id'],
-    c_coverage: '覆盖 2 个指标',
-    live_risk: '缺列',
+    declared_coverage: true,
+    live_risk_codes: ['b1_missing_column'],
     diagnostics: [
       {
         code: 'PARTITION_UNKNOWN_FROM_SEQ',
@@ -163,6 +165,8 @@ const detailsByFqn: Record<string, Record<string, unknown>> = {
     table_fqn: 'doris.air_dw.orders',
     table_layer: 'ADS',
     grain_status: '待复核',
+    declared_coverage: null,
+    live_risk_codes: null,
     table_comment: 'Doris 仅血缘订单表',
     output_task_id: null,
     query_policy: 'lineage_only',
@@ -231,6 +235,23 @@ describe('ZoneBWarehouseFlow', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([
+    { codes: [], label: '无风险' },
+    { codes: ['b1_type_drift', 'grain_proof', 'join_proof', 'other'], label: 'B1 类型漂移、D2 粒度失效、JOIN 证明失效、other' },
+  ])('shows uncovered tables and risk codes in both views ($label)', async ({ codes, label }) => {
+    const tree = structuredClone(treePayload);
+    const alignment = { declared_coverage: false, live_risk_codes: codes };
+    Object.assign(tree.catalogs[0].databases[0].tables[0], alignment);
+    const fetch = warehouseFetch();
+    fetch.mockResolvedValueOnce(okResponse('r1', tree))
+      .mockResolvedValueOnce(okResponse('r2', { ...detailsByFqn['hive.air_dw.orders'], ...alignment }));
+    vi.stubGlobal('fetch', fetch);
+    render(<ZoneBWarehousePanel project={WAREHOUSE_PROJECT} />);
+    for (const id of ['zone-b-detail-coverage', 'zone-b-table-hive.air_dw.orders']) {
+      expect(await screen.findByTestId(id)).toHaveTextContent(`C 区覆盖 · 未沉淀 实时风险 · ${label}`);
+    }
+  });
+
   it(
     'browses multi-catalog tables, copies FQN, inspects unknown partitions/coverage/risk/policy, and resets on knowledge_only switch',
     async () => {
@@ -256,8 +277,8 @@ describe('ZoneBWarehouseFlow', () => {
       expect(schema).toHaveFocus();
       const entry = screen.getByTestId('zone-b-table-hive.air_dw.orders');
       expect(entry).toHaveTextContent(/DWD.*queryable.*粒度.*已确认/);
-      expect(entry).toHaveTextContent(/C 区覆盖.*覆盖 2 个指标.*实时风险.*缺列/);
-      expect(screen.getByTestId('zone-b-detail-coverage')).toHaveTextContent(/C 区覆盖.*覆盖 2 个指标.*实时风险.*缺列/);
+      expect(entry).toHaveTextContent(/C 区覆盖.*已沉淀.*实时风险.*B1 缺列/);
+      expect(screen.getByTestId('zone-b-detail-coverage')).toHaveTextContent(/C 区覆盖.*已沉淀.*实时风险.*B1 缺列/);
       expect(screen.getByText(/B1 原生粒度/)).toHaveTextContent('order_id');
       expect(screen.getByTestId('zone-b-diagnostics')).toHaveTextContent('PARTITION_UNKNOWN_FROM_SEQ');
       expect(screen.getByTestId('zone-b-b1-yaml')).toHaveTextContent('layer: zone_b_b1');
@@ -273,7 +294,7 @@ describe('ZoneBWarehouseFlow', () => {
       });
       expect(screen.getByText('粒度状态 · 待复核')).toBeVisible();
       expect(screen.getByTestId('zone-b-detail-policy')).toHaveTextContent('lineage_only');
-      expect(screen.getByTestId('zone-b-table-doris.air_dw.orders')).toHaveTextContent(/ADS.*lineage_only.*粒度.*待核对/);
+      expect(screen.getByTestId('zone-b-table-doris.air_dw.orders')).toHaveTextContent(/ADS.*lineage_only.*粒度.*待核对.*C 区覆盖.*未知.*实时风险.*未知/);
       expect(screen.getByTestId('zone-b-detail-coverage')).toHaveTextContent(/C 区覆盖.*未知.*实时风险.*未知/);
 
       await user.click(screen.getByTestId('tab-zone-b-sample'));
