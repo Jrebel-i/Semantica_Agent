@@ -126,6 +126,7 @@ def test_native_publication(warehouse, adp):
                 "action": "approve",
                 "expected_revision": 1,
                 "expected_manifest_sha256": prop["manifest_sha256"],
+                "expected_evidence_sha256": prop["evidence_sha256"],
             },
         )
     )
@@ -194,6 +195,7 @@ def test_native_publication(warehouse, adp):
                 "action": "approve",
                 "expected_revision": 1,
                 "expected_manifest_sha256": proposal["manifest_sha256"],
+                "expected_evidence_sha256": proposal["evidence_sha256"],
             },
         )
     )
@@ -811,6 +813,7 @@ def test_manual_review_permissions(warehouse):
         "action": "approve",
         "expected_revision": 1,
         "expected_manifest_sha256": proposal["manifest_sha256"],
+        "expected_evidence_sha256": proposal["evidence_sha256"],
     }
     for user in (author, other_reviewer):
         assert client.post(endpoint + "/decide", json=decision, headers=user).status_code == 403

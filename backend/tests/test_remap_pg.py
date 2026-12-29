@@ -151,6 +151,7 @@ def test_rename_requires_republication_and_rollback_keeps_old_column_blocked(
                 action="approve",
                 expected_revision=1,
                 expected_manifest_sha256=detail["manifest_sha256"],
+                expected_evidence_sha256=detail["evidence_sha256"],
             ),
         )
     )

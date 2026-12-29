@@ -662,6 +662,7 @@ def test_multilevel_review_and_revalidation(warehouse):
                 action="approve",
                 expected_revision=revision,
                 expected_manifest_sha256=proposal["manifest_sha256"],
+                expected_evidence_sha256=proposal["evidence_sha256"],
             ),
         )
         assert (
@@ -693,6 +694,7 @@ def test_multilevel_review_and_revalidation(warehouse):
                 action="approve",
                 expected_revision=4,
                 expected_manifest_sha256=fixed["manifest_sha256"],
+                expected_evidence_sha256=fixed["evidence_sha256"],
             ),
         )
     )

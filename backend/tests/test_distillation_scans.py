@@ -220,7 +220,12 @@ def test_conversation_hint_needs_independent_definition_and_cannot_escape_scope(
         rev.evidence_refs_json = "[]"
     decision = client.post(
         ROOT + "/items/" + row["proposal_id"] + "/decide",
-        json=dict(action="approve", expected_revision=1),
+        json=dict(
+            action="approve",
+            expected_revision=1,
+            expected_manifest_sha256=draft["manifest_sha256"],
+            expected_evidence_sha256=draft["evidence_sha256"],
+        ),
     )
     assert decision.status_code == 409 and decision.json()["code"] == "FEEDBACK_CHANGED"
 

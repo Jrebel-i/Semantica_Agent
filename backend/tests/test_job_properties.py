@@ -282,6 +282,7 @@ def test_slow_git_tree_allows_heartbeat_and_commits_past_first_deadline(pg, monk
             action="approve",
             expected_revision=1,
             expected_manifest_sha256=proposal["manifest_sha256"],
+            expected_evidence_sha256=proposal["evidence_sha256"],
         ),
     )
     approved.raise_for_status()

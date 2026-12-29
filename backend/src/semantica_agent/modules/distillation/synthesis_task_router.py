@@ -87,7 +87,14 @@ def migration_tasks(
         phases = {task.task_id: Counter() for task in tasks}
         outcomes = {task.task_id: Counter() for task in tasks}
         if phases:
-            grouped = (Run.task_id, Run.phase, Run.source, Run.proposal_id, Run.blocker)
+            grouped = (
+                Run.task_id,
+                Run.phase,
+                Run.source,
+                Run.proposal_id,
+                Run.blocker,
+                Run.blocker_kind,
+            )
             counts = db.execute(
                 select(*grouped, func.count().label("amount"))
                 .where(Run.project_id == pid, Run.task_id.in_(phases))

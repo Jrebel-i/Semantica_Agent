@@ -617,6 +617,7 @@ def test_celery_commits_approved_revision_and_defers_build(
                 "action": "approve",
                 "expected_revision": 1,
                 "expected_manifest_sha256": prop["manifest_sha256"],
+                "expected_evidence_sha256": prop["evidence_sha256"],
             },
         )
         assert approved.status_code == 200, approved.text

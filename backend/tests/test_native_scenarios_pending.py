@@ -125,6 +125,7 @@ def decide(client, pid, revision=1):
             action="approve",
             expected_revision=revision,
             expected_manifest_sha256=proposal["manifest_sha256"],
+            expected_evidence_sha256=proposal["evidence_sha256"],
         ),
     )
 
@@ -339,7 +340,7 @@ def test_unassigned_merge_and_bind(warehouse, new_evidence):
                 action="reject",
                 expected_revision=1,
                 expected_manifest_sha256=collision["manifest_sha256"],
-                rationale="先由正式模型提交",
+                comment="先由正式模型提交",
             ),
         )
     )

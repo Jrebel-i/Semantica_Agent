@@ -10,7 +10,6 @@ from test_chat_runs import BODY, events
 from test_chat_runs import setup as setup_chat
 from test_chat_sessions import chat as chat
 from test_document_snapshots import kb as kb
-from test_native_knowledge_topics import decide
 from test_native_knowledge_topics import sources as sources
 from test_postgres_projects import pg as pg
 from test_semantic_pipeline import Local, prepare
@@ -245,12 +244,19 @@ def test_auto_approval_keeps_blocked_manual_and_overlapping_proposals_pending(wa
     client, _, factory, _ = warehouse
     settings = client.app.state.settings
     settings.distillation_require_manual_approval = False
+    from test_sql_variant_integration import merged_run
+
+    from semantica_agent.modules.distillation.synthesis_draft import materialize
+
     invalid_grain_doc = DOCUMENT.replace("- EventID", "按订单汇总")
     context = _setup_empty_grain_warehouse_release(warehouse, sources, invalid_grain_doc)
-    blocked = propose(warehouse, context, task="blocked-variant")
-    assert blocked["status"] == "pending_review"
-    assert blocked["impact_summary"]["review_only_blocker"] is True
-    assert decide(client, blocked).json()["code"] == "DISTILL_REVIEW_ONLY_BLOCKED"
+    with factory.begin() as db:
+        run = merged_run(db, context, "blocked-variant")
+        materialize(db, run, settings=settings, user_id=run.user_id)
+        assert run.phase == "blocked"
+        assert run.proposal_id is None
+        assert run.blocker_kind in ("evidence", "conflict")
+        assert run.blocker_code
 
     manual_doc = dict(
         version="0.3.0.dev0",
