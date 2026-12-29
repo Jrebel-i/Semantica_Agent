@@ -1,5 +1,6 @@
 """Index unresolved domain work in place. Source owners still validate every decision."""
 
+import json
 from collections import defaultdict
 from typing import Literal
 
@@ -317,11 +318,13 @@ def _alignment_rows(db, pid, uid, ids):
         )
 
 
-def unlinked_rows(db, pid, uid, permissions, *, ids=None):
+def unlinked_rows(db, pid, uid, permissions, *, ids=None, settings=None):
     admin = "admin:platform" in permissions
     if not admin and "knowledge:assets" not in permissions:
         return
     if admin or "ask:chat" in permissions:
+        from ..evidence_sources import reauthorize
+
         query = select(
             Migration.run_id,
             Migration.source,
@@ -330,26 +333,37 @@ def unlinked_rows(db, pid, uid, permissions, *, ids=None):
             Migration.blocker,
             Migration.blocker_kind,
             Migration.proposal_id,
+            Migration.frozen,
             Migration.updated_at,
-        ).where(
-            Migration.project_id == pid,
-            or_(
-                and_(Migration.blocker_kind.is_(None), pending_migration_review()),
-                and_(
-                    Migration.source == "migration",
-                    Migration.phase == "blocked",
-                    Migration.proposal_id.is_(None),
-                    Migration.blocker_kind.in_(("evidence", "conflict")),
-                ),
-            ),
-        )
+        ).where(Migration.project_id == pid, pending_migration_review())
         if ids is not None:
             query = query.where(Migration.run_id.in_(ids))
+        checked: dict[str, bool] = {}
         for run in db.execute(query):
-            kind = run.blocker_kind or migration_review_kind(run)
-            if kind:
-                yield (
-                    _unlinked("migration", run.run_id, "migration", run.updated_at, kind),
-                    run.target,
-                )
+            kind = migration_review_kind(run)
+            if not kind:
+                continue
+            frozen = run.frozen or {}
+            if (
+                settings is not None
+                and frozen.get("project_id") == pid
+                and frozen.get("release_id")
+            ):
+                cache_key = json.dumps(frozen, sort_keys=True)
+                allowed = checked.get(cache_key)
+                if allowed is None:
+                    try:
+                        reauthorize(
+                            db, user_id=uid, frozen=frozen, settings=settings, metadata_only=True
+                        )
+                        allowed = True
+                    except AppError:
+                        allowed = False
+                    checked[cache_key] = allowed
+                if not allowed:
+                    continue
+            yield (
+                _unlinked("migration", run.run_id, "migration", run.updated_at, kind),
+                run.target,
+            )
     yield from _alignment_rows(db, pid, uid, ids)

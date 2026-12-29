@@ -4,8 +4,7 @@ from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import and_, event, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, or_, select
 
 from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
 
@@ -29,20 +28,6 @@ def set_run_blocker(run: Run, *, kind: BlockerKind, code: str, message: str, det
 
 def clear_run_blocker(run: Run):
     run.blocker_kind = run.blocker_code = run.blocker = run.blocker_details = None
-
-
-@event.listens_for(Session, "do_orm_execute")
-def _include_projected_blocker_kind(state):
-    """Keep the inbox and grouped task projections keyed by the persisted kind."""
-    if not state.is_select or state.bind_mapper is not Run.__mapper__:
-        return
-    statement = state.statement
-    columns = {column["name"] for column in statement.column_descriptions}
-    if columns == {"task_id", "phase", "source", "proposal_id", "blocker", "amount"}:
-        statement = statement.group_by(Run.blocker_kind)
-    elif columns != {"run_id", "source", "target", "phase", "blocker", "proposal_id", "updated_at"}:
-        return
-    state.statement = statement.add_columns(Run.blocker_kind)
 
 
 def pending_migration_review():
@@ -145,10 +130,7 @@ def requires_migration_review(db, project_id, proposal_id):
 
 
 def proposal_outcomes(db, pid, proposal_ids):
-    from semantica_agent.modules.builds.models import CurrentRelease
-    from semantica_agent.modules.builds.policy import iter_published_summaries
-
-    from .evolution.verification import _published
+    from .evolution.verification import current_effective_proposals
     from .models import DistillationProposal as Proposal
 
     if not proposal_ids:
@@ -158,47 +140,21 @@ def proposal_outcomes(db, pid, proposal_ids):
             Proposal.proposal_id,
             Proposal.status,
             Proposal.commit_status,
-            Proposal.committed_revision,
         ).where(Proposal.project_id == pid, Proposal.proposal_id.in_(proposal_ids))
     )
     outcomes = {}
-    file_revisions = {}
-    evidence_only_ids = set()
-    for key, status, commit, committed_revision in statuses:
-        if status == "approved" and commit == "committed":
-            file_revisions[key] = committed_revision
-            outcomes[key] = "committed"
-        elif status == "approved" and commit == "evidence_only":
-            evidence_only_ids.add(key)
+    committed_ids = []
+    for key, status, commit in statuses:
+        if status == "approved" and commit in ("committed", "evidence_only"):
+            committed_ids.append(key)
             outcomes[key] = "committed"
         elif status == "approved" and commit in ("conflict", "failed", "needs_reconcile"):
             outcomes[key] = "commit_failed"
         else:
             outcomes[key] = status
-    if file_revisions or evidence_only_ids:
-        current = db.get(CurrentRelease, pid)
-        if not current:
-            return outcomes
-        if file_revisions:
-            for build, summary in iter_published_summaries(db, pid, release_id=current.release_id):
-                view = summary.delivery
-                if view.get("project_id") == pid and view.get("c_commit") == build.c_commit:
-                    approvals = summary.approval_keys or ()
-                    for key, revision in file_revisions.items():
-                        if (key, revision) in approvals:
-                            outcomes[key] = "published"
-        remaining = {
-            key for key in (*file_revisions, *evidence_only_ids) if outcomes[key] == "committed"
-        }
-        if remaining:
-            delivered = _published(
-                db,
-                pid,
-                release_id=current.release_id,
-                proposal_id=next(iter(remaining)) if len(remaining) == 1 else None,
-            )
-            for key in delivered.intersection(remaining):
-                outcomes[key] = "published"
+    if committed_ids:
+        for key in current_effective_proposals(db, pid, committed_ids):
+            outcomes[key] = "published"
     return outcomes
 
 

@@ -9203,12 +9203,36 @@
             ],
             "title": "Case Id"
           },
+          "case_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Case Ids",
+            "type": "array"
+          },
           "claim_groups": {
             "items": {
               "$ref": "#/components/schemas/ClaimGroup"
             },
             "title": "Claim Groups",
             "type": "array"
+          },
+          "delivery_problem": {
+            "anyOf": [
+              {
+                "enum": [
+                  "failed",
+                  "needs_reconcile",
+                  "conflict",
+                  "build_failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Problem"
           },
           "disposition": {
             "anyOf": [
@@ -9273,7 +9297,9 @@
               "resolve_conflict",
               "review_proposal",
               "triage",
-              "none"
+              "none",
+              "recover_commit",
+              "recover_build"
             ],
             "title": "Next Action",
             "type": "string"
@@ -9390,6 +9416,10 @@
             ],
             "title": "Work Id"
           },
+          "work_key": {
+            "title": "Work Key",
+            "type": "string"
+          },
           "work_kind": {
             "anyOf": [
               {
@@ -9408,6 +9438,7 @@
           }
         },
         "required": [
+          "work_key",
           "case_id",
           "generation",
           "proposal_id",
@@ -16474,7 +16505,7 @@
             "type": "integer"
           },
           "reason": {
-            "maxLength": 2000,
+            "maxLength": 512,
             "minLength": 1,
             "title": "Reason",
             "type": "string"
@@ -16531,6 +16562,10 @@
             "title": "Items",
             "type": "array"
           },
+          "matched_total": {
+            "title": "Matched Total",
+            "type": "integer"
+          },
           "non_additive": {
             "const": true,
             "default": true,
@@ -16553,6 +16588,10 @@
             "title": "Snapshot Id",
             "type": "string"
           },
+          "snapshot_total": {
+            "title": "Snapshot Total",
+            "type": "integer"
+          },
           "total": {
             "title": "Total",
             "type": "integer"
@@ -16571,6 +16610,8 @@
           "page",
           "page_size",
           "total",
+          "matched_total",
+          "snapshot_total",
           "total_pages",
           "outstanding_total",
           "by_source",
@@ -16607,6 +16648,30 @@
               }
             ],
             "title": "Case Id"
+          },
+          "case_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Case Ids",
+            "type": "array"
+          },
+          "delivery_problem": {
+            "anyOf": [
+              {
+                "enum": [
+                  "failed",
+                  "needs_reconcile",
+                  "conflict",
+                  "build_failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Problem"
           },
           "feedback_channel": {
             "anyOf": [
@@ -16645,7 +16710,9 @@
               "resolve_conflict",
               "review_proposal",
               "triage",
-              "none"
+              "none",
+              "recover_commit",
+              "recover_build"
             ],
             "title": "Next Action",
             "type": "string"
@@ -16744,6 +16811,10 @@
             ],
             "title": "Work Id"
           },
+          "work_key": {
+            "title": "Work Key",
+            "type": "string"
+          },
           "work_kind": {
             "anyOf": [
               {
@@ -16762,6 +16833,7 @@
           }
         },
         "required": [
+          "work_key",
           "case_id",
           "generation",
           "proposal_id",
@@ -20973,12 +21045,26 @@
             "type": "string"
           },
           "evidence_sha256": {
-            "title": "Evidence Sha256",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Sha256"
           },
           "manifest_sha256": {
-            "title": "Manifest Sha256",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manifest Sha256"
           },
           "proposal_id": {
             "title": "Proposal Id",
@@ -20992,8 +21078,6 @@
         "required": [
           "proposal_id",
           "revision",
-          "manifest_sha256",
-          "evidence_sha256",
           "code"
         ],
         "title": "PreviewBlock",
@@ -21006,12 +21090,26 @@
             "type": "string"
           },
           "evidence_sha256": {
-            "title": "Evidence Sha256",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Sha256"
           },
           "manifest_sha256": {
-            "title": "Manifest Sha256",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manifest Sha256"
           },
           "paths": {
             "items": {
@@ -21046,8 +21144,6 @@
         "required": [
           "proposal_id",
           "revision",
-          "manifest_sha256",
-          "evidence_sha256",
           "code",
           "proposals",
           "paths",
@@ -23189,14 +23285,28 @@
             "title": "Disclosure"
           },
           "expected_evidence_sha256": {
-            "pattern": "^[0-9a-f]{64}$",
-            "title": "Expected Evidence Sha256",
-            "type": "string"
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Evidence Sha256"
           },
           "expected_manifest_sha256": {
-            "pattern": "^[0-9a-f]{64}$",
-            "title": "Expected Manifest Sha256",
-            "type": "string"
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Manifest Sha256"
           },
           "expected_revision": {
             "minimum": 1.0,
@@ -23213,8 +23323,6 @@
         "required": [
           "action",
           "expected_revision",
-          "expected_manifest_sha256",
-          "expected_evidence_sha256",
           "proposal_id"
         ],
         "title": "Reviewed",
@@ -24028,6 +24136,11 @@
       },
       "ScanReport": {
         "properties": {
+          "budget_blocked": {
+            "default": 0,
+            "title": "Budget Blocked",
+            "type": "integer"
+          },
           "channel": {
             "enum": [
               "conversation",
@@ -24104,6 +24217,11 @@
           "queued": {
             "default": 0,
             "title": "Queued",
+            "type": "integer"
+          },
+          "registered": {
+            "default": 0,
+            "title": "Registered",
             "type": "integer"
           },
           "release_id": {
@@ -26549,6 +26667,10 @@
             "title": "Backend",
             "type": "string"
           },
+          "baseline_stale": {
+            "title": "Baseline Stale",
+            "type": "boolean"
+          },
           "blocker": {
             "anyOf": [
               {
@@ -26559,6 +26681,49 @@
               }
             ],
             "title": "Blocker"
+          },
+          "blocker_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Blocker Code"
+          },
+          "blocker_details": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Blocker Details"
+          },
+          "blocker_kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "evidence",
+                  "conflict",
+                  "dependency",
+                  "technical",
+                  "budget",
+                  "authorization",
+                  "stale"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Blocker Kind"
           },
           "coverage": {
             "$ref": "#/components/schemas/SynthesisCoverage"
@@ -26699,7 +26864,11 @@
           "proposal_id",
           "revision",
           "previous_id",
-          "blocker"
+          "blocker",
+          "blocker_kind",
+          "blocker_code",
+          "blocker_details",
+          "baseline_stale"
         ],
         "title": "SynthesisRunDetail",
         "type": "object"
@@ -27206,6 +27375,17 @@
       },
       "TraceAttempt": {
         "properties": {
+          "attempt_seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempt Seq"
+          },
           "query_exec_id": {
             "anyOf": [
               {
@@ -39291,7 +39471,7 @@
     },
     "/api/v1/distillation/{project_id}/proposals": {
       "post": {
-        "description": "Create a manual or b_zone_alignment review proposal.",
+        "description": "Register a review proposal. B-C alignment drafts originate from scans.",
         "operationId": "post_distillation_proposal_api_v1_distillation__project_id__proposals_post",
         "parameters": [
           {

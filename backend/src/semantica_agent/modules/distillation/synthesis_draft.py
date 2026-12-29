@@ -1246,13 +1246,24 @@ def _materialize(
         )
     )
     for proposal, revision in prior:
+        previous = verify_review_evidence(revision)
+        rev_items = json.loads(revision.evidence_items_json)
+        manual_ids = {
+            s["source_id"]
+            for s in previous.get("merged_sources") or ()
+            if s.get("source") == "manual" and s.get("source_id")
+        }
+        comparable_items = (
+            [item for item in rev_items if item.get("evidence_id") not in manual_ids]
+            if manual_ids
+            else rev_items
+        )
         if (
-            json.loads(revision.evidence_items_json) != anchors
+            comparable_items != anchors
             or json.loads(revision.evidence_refs_json) != reused_refs
             or json.loads(revision.pending_items_json) != pending
         ):
             continue
-        previous = verify_review_evidence(revision)
         if previous.get("topic_evidence") != impact.get("topic_evidence"):
             continue
         for peer in runs:

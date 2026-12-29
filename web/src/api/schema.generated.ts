@@ -1283,7 +1283,7 @@ export interface paths {
         put?: never;
         /**
          * Post Distillation Proposal
-         * @description Create a manual or b_zone_alignment review proposal.
+         * @description Register a review proposal. B-C alignment drafts originate from scans.
          */
         post: operations["post_distillation_proposal_api_v1_distillation__project_id__proposals_post"];
         delete?: never;
@@ -3864,8 +3864,12 @@ export interface components {
             alignment_side?: ("c_head" | "c_live") | null;
             /** Case Id */
             case_id: string | null;
+            /** Case Ids */
+            case_ids?: string[];
             /** Claim Groups */
             claim_groups: components["schemas"]["ClaimGroup"][];
+            /** Delivery Problem */
+            delivery_problem?: ("failed" | "needs_reconcile" | "conflict" | "build_failed") | null;
             /** Disposition */
             disposition: string | null;
             /** Disposition Reason */
@@ -3882,7 +3886,7 @@ export interface components {
              * Next Action
              * @enum {string}
              */
-            next_action: "wait_system" | "wait_owner" | "resolve_conflict" | "review_proposal" | "triage" | "none";
+            next_action: "wait_system" | "wait_owner" | "resolve_conflict" | "review_proposal" | "triage" | "none" | "recover_commit" | "recover_build";
             /** Owner User Id */
             owner_user_id: string | null;
             /**
@@ -3917,6 +3921,8 @@ export interface components {
             updated_at: string;
             /** Work Id */
             work_id?: string | null;
+            /** Work Key */
+            work_key: string;
             /** Work Kind */
             work_kind?: ("migration" | "alignment" | "feedback") | null;
         };
@@ -6442,6 +6448,8 @@ export interface components {
             };
             /** Items */
             items: components["schemas"]["InboxRow"][];
+            /** Matched Total */
+            matched_total: number;
             /**
              * Non Additive
              * @default true
@@ -6456,6 +6464,8 @@ export interface components {
             page_size: number;
             /** Snapshot Id */
             snapshot_id: string;
+            /** Snapshot Total */
+            snapshot_total: number;
             /** Total */
             total: number;
             /** Total Pages */
@@ -6469,6 +6479,10 @@ export interface components {
             alignment_side?: ("c_head" | "c_live") | null;
             /** Case Id */
             case_id: string | null;
+            /** Case Ids */
+            case_ids?: string[];
+            /** Delivery Problem */
+            delivery_problem?: ("failed" | "needs_reconcile" | "conflict" | "build_failed") | null;
             /** Feedback Channel */
             feedback_channel?: ("gaps" | "correction") | null;
             /** Generation */
@@ -6479,7 +6493,7 @@ export interface components {
              * Next Action
              * @enum {string}
              */
-            next_action: "wait_system" | "wait_owner" | "resolve_conflict" | "review_proposal" | "triage" | "none";
+            next_action: "wait_system" | "wait_owner" | "resolve_conflict" | "review_proposal" | "triage" | "none" | "recover_commit" | "recover_build";
             /**
              * Priority
              * @enum {string}
@@ -6510,6 +6524,8 @@ export interface components {
             updated_at: string;
             /** Work Id */
             work_id?: string | null;
+            /** Work Key */
+            work_key: string;
             /** Work Kind */
             work_kind?: ("migration" | "alignment" | "feedback") | null;
         };
@@ -7882,9 +7898,9 @@ export interface components {
             /** Code */
             code: string;
             /** Evidence Sha256 */
-            evidence_sha256: string;
+            evidence_sha256?: string | null;
             /** Manifest Sha256 */
-            manifest_sha256: string;
+            manifest_sha256?: string | null;
             /** Proposal Id */
             proposal_id: string;
             /** Revision */
@@ -7895,9 +7911,9 @@ export interface components {
             /** Code */
             code: string;
             /** Evidence Sha256 */
-            evidence_sha256: string;
+            evidence_sha256?: string | null;
             /** Manifest Sha256 */
-            manifest_sha256: string;
+            manifest_sha256?: string | null;
             /** Paths */
             paths: string[];
             /** Proposal Id */
@@ -8751,9 +8767,9 @@ export interface components {
             /** Disclosure */
             disclosure?: ("confirmed" | "cannot_redact") | null;
             /** Expected Evidence Sha256 */
-            expected_evidence_sha256: string;
+            expected_evidence_sha256?: string | null;
             /** Expected Manifest Sha256 */
-            expected_manifest_sha256: string;
+            expected_manifest_sha256?: string | null;
             /** Expected Revision */
             expected_revision: number;
             /** Proposal Id */
@@ -9027,6 +9043,11 @@ export interface components {
         /** ScanReport */
         ScanReport: {
             /**
+             * Budget Blocked
+             * @default 0
+             */
+            budget_blocked: number;
+            /**
              * Channel
              * @enum {string}
              */
@@ -9079,6 +9100,11 @@ export interface components {
              * @default 0
              */
             queued: number;
+            /**
+             * Registered
+             * @default 0
+             */
+            registered: number;
             /** Release Id */
             release_id: string;
             /** Scan Id */
@@ -9971,8 +9997,18 @@ export interface components {
             available_actions: string[];
             /** Backend */
             backend: string;
+            /** Baseline Stale */
+            baseline_stale: boolean;
             /** Blocker */
             blocker: string | null;
+            /** Blocker Code */
+            blocker_code: string | null;
+            /** Blocker Details */
+            blocker_details: {
+                [key: string]: unknown;
+            } | null;
+            /** Blocker Kind */
+            blocker_kind: ("evidence" | "conflict" | "dependency" | "technical" | "budget" | "authorization" | "stale") | null;
             coverage: components["schemas"]["SynthesisCoverage"];
             /** Manifest Digest */
             manifest_digest: string;
@@ -10202,6 +10238,8 @@ export interface components {
         };
         /** TraceAttempt */
         TraceAttempt: {
+            /** Attempt Seq */
+            attempt_seq?: number | null;
             /** Query Exec Id */
             query_exec_id?: string | null;
             /** Sql */

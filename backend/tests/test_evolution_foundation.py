@@ -38,7 +38,7 @@ TABLES = ("zone_b_grain_declarations", "project_evolution_policies", "project_da
 
 
 def test_evolution_head_and_replay(kb):
-    assert get_expected_migration_head() == "0073_fixed_review_policy"
+    assert get_expected_migration_head() == "0074_unified_proposal_and_trace_hardening"
     # Replay only the original 0065/0066 pair for the schema equality checks below.
     url = kb[1].database_url
     cfg = build_alembic_config(url)
@@ -558,10 +558,13 @@ def test_legacy_gap_replay_does_not_create_a_second_job(chat):
         mention.receipt_id = None
     assert report() == dict(first, auto_draft_triggered=False)
     with Session(engine) as db:
+        assert job is None
         assert db.scalars(select(Feedback)).one().trigger_count == 1
-        assert db.scalars(
-            select(BackgroundJob.job_id).where(BackgroundJob.kind == "feedback.intake")
-        ).all() == [job]
+        assert (
+            db.scalars(select(BackgroundJob.job_id).where(BackgroundJob.kind == "feedback.intake"))
+            .all()
+            == []
+        )
         assert db.scalars(select(Mention)).one().fields["question"] == raw
 
 

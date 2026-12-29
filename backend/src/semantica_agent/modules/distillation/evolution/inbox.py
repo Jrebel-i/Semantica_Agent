@@ -358,7 +358,7 @@ def _unify(rows, reporters):
     return result
 
 
-def _snapshot(db, pid, uid, permissions, *, counts_only=False):
+def _snapshot(db, pid, uid, permissions, *, counts_only=False, settings=None):
     labels, links, reporters = feedback_links(db, pid)
     proposals, stages, origins = proposal_rows(db, pid)
     attempts = build_states(db, pid, proposals.values())
@@ -428,7 +428,7 @@ def _snapshot(db, pid, uid, permissions, *, counts_only=False):
     rows = _unify(rows, reporters)
     for row in rows:
         row["stage"] = stage_for(row, stages)
-    for row, title in unlinked_rows(db, pid, uid, permissions):
+    for row, title in unlinked_rows(db, pid, uid, permissions, settings=settings):
         rows.append(row)
         titles[row["work_id"]] = title
     if counts_only:
@@ -579,6 +579,7 @@ def _page(
     verify_membership=True,
     uid=None,
     permissions=(),
+    settings=None,
 ):
     # Membership is frozen in the snapshot token; deleted or foreign rows invalidate the page.
     # Titles are hydrated per page so business text never inflates or leaks through snapshot_id.
@@ -600,7 +601,9 @@ def _page(
         if work_ids:
             current = {
                 r["work_id"]: title
-                for r, title in unlinked_rows(db, pid, uid, permissions, ids=work_ids)
+                for r, title in unlinked_rows(
+                    db, pid, uid, permissions, ids=work_ids, settings=settings
+                )
             }
             if current.keys() != work_ids:
                 raise expired()
@@ -743,7 +746,9 @@ def inbox_summary(request: Request, project_id: str) -> ApiEnvelope[InboxSummary
     uid = actor.user.user_id
     permissions = get_project_effective_permissions(actor, project_id)
     with _read_synced(request.app.state.engine, project_id, uid) as db:
-        rows, _ = _snapshot(db, project_id, uid, permissions, counts_only=True)
+        rows, _ = _snapshot(
+            db, project_id, uid, permissions, counts_only=True, settings=request.app.state.settings
+        )
         return reply(request, InboxSummary(**_counts(rows)))
 
 
@@ -768,9 +773,10 @@ def _build_initial_page(
     key: bytes,
     page: int,
     page_size: int,
+    settings=None,
 ):
     cutoff = time()
-    rows, proposal_titles = _snapshot(db, project_id, uid, permissions)
+    rows, proposal_titles = _snapshot(db, project_id, uid, permissions, settings=settings)
     matches = [
         r
         for r in rows
@@ -935,6 +941,7 @@ def inbox(
                 payload["rows"][(page - 1) * page_size : page * page_size],
                 uid=uid,
                 permissions=permissions,
+                settings=request.app.state.settings,
             )
     else:
         build_kwargs = dict(
@@ -956,6 +963,7 @@ def inbox(
             key=key,
             page=page,
             page_size=page_size,
+            settings=request.app.state.settings,
         )
         with _read_synced(engine, project_id, uid) as db:
             payload, snapshot_id, page_rows = _build_initial_page(db, **build_kwargs)
