@@ -98,7 +98,7 @@ const PROJECT_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 
 const LOCATORS = new Set([
   'tab', 'search', 'job_id', 'b_version', 'proposal', 'commit_sha', 'batch_id', 'a_snapshot_ref',
-  'release_id', 'version', 'entity_id', 'tag', 'snapshot_id',
+  'release_id', 'version', 'entity_id', 'tag', 'snapshot_id', 'alignment_id', 'reconcile_side', 'migration',
 ]);
 
 function publicLocator(key: string, value: string) {

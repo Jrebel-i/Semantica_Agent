@@ -92,12 +92,16 @@ function ExpiredRuns({access,task,open}:Pick<ListProps,'access'|'open'> & {task:
   const {send,busy,error}=useMigration(access);
   const [references,setReferences]=useState<Schema['TaskReferences']>();
   const [confirmation,setConfirmation]=useState<{id:string;key:string}>();
+  const [retryUncertain,setRetryUncertain]=useState(false);
   async function recover(ref:Schema['RecoveryReference']){
     if(busy || confirmation?.id!==ref.synthesis_run_id || !ref.available_actions.includes('reanalyze')) return;
     const result=await send<Schema['SynthesisControlResult']>('runs/'+encodeURIComponent(confirmation.id)+'/reanalyze',{
-      expected_version:ref.version,idempotency_key:confirmation.key,
+      expected_version:ref.version,idempotency_key:confirmation.key,retry_uncertain:retryUncertain,
     });
-    if(result?.previous_id===confirmation.id) open(result.synthesis_run_id);
+    if(result?.previous_id===confirmation.id){
+      setRetryUncertain(false);
+      open(result.synthesis_run_id);
+    }
   }
   useEffect(()=>{
     void send<Schema['TaskReferences']>('tasks/'+encodeURIComponent(task)+'/references').then(setReferences);
@@ -109,10 +113,14 @@ function ExpiredRuns({access,task,open}:Pick<ListProps,'access'|'open'> & {task:
       执行 {ref.synthesis_run_id}
       {ref.available_actions?.includes('reanalyze') ? confirmation?.id===ref.synthesis_run_id ? <>
         <p>将使用最新发布创建新执行，可能重新计费。原人工稿会保留。</p>
+        <label className="inline-flex items-center gap-1.5 text-xs">
+          <input type="checkbox" checked={retryUncertain} onChange={e=>setRetryUncertain(e.target.checked)}/>
+          已核对未确认请求（允许重试不确定批次）
+        </label>
         <Button disabled={busy} onClick={()=>void recover(ref)}>确认用最新版重新分析</Button>
-        <Button disabled={busy} onClick={()=>setConfirmation(undefined)}>返回</Button>
+        <Button disabled={busy} onClick={()=>{setConfirmation(undefined);setRetryUncertain(false);}}>返回</Button>
       </> : <Button disabled={busy || !!confirmation}
-        onClick={()=>setConfirmation({id:ref.synthesis_run_id,key:crypto.randomUUID()})}>用最新版重新分析</Button>
+        onClick={()=>{setRetryUncertain(false);setConfirmation({id:ref.synthesis_run_id,key:crypto.randomUUID()});}}>用最新版重新分析</Button>
         : <span>当前无可用恢复操作</span>}
     </div>)}
   </div>;
