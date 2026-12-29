@@ -1,14 +1,18 @@
 """Review-only B/C alignment against verified project snapshots."""
 
+import json
+from collections import defaultdict
+from dataclasses import asdict
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 from sqlalchemy import JSON, DateTime, Index, String, Text, false, select
 from sqlalchemy.orm import Mapped, mapped_column
 
-from semantica_agent.core.envelope import ApiEnvelope
+from semantica_agent.core.envelope import ApiEnvelope, as_utc
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import get_request_id, reply
 from semantica_agent.db.base import Base
@@ -16,33 +20,64 @@ from semantica_agent.db.engine import create_session_factory, database_session
 from semantica_agent.modules.builds.document_policy import DEFAULT, pending
 from semantica_agent.modules.builds.models import CurrentRelease
 from semantica_agent.modules.builds.policy import baseline
-from semantica_agent.modules.builds.sources import compile_sources
+from semantica_agent.modules.builds.sources import _documents, _reviewed_links, _tree
+from semantica_agent.modules.builds.views import ReleaseView
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _utc_now
+from semantica_agent.modules.semantics import join_proofs
+from semantica_agent.modules.semantics.baselines import current_files
+from semantica_agent.modules.semantics.dependencies import index_dependencies
 from semantica_agent.modules.semantics.ledger import validate_ledger_draft
+from semantica_agent.modules.semantics.mapping_types import build_assets
+from semantica_agent.modules.semantics.ossie import _published_tree
+from semantica_agent.modules.semantics.physical import check_physical
+from semantica_agent.modules.semantics.physical_contracts import build_dataset_contract_projection
 from semantica_agent.modules.semantics.usecases import _require_zone_c_project, lock_revision_actor
-from semantica_agent.modules.warehouse.models import DtbPullConfig, ZoneBTableSnapshot
-from semantica_agent.modules.warehouse.publication import latest_success, manifest_for
+from semantica_agent.modules.semantics.validator import StrictYamlError, load_strict_yaml
+from semantica_agent.modules.warehouse.delivery import latest_delivered_batch
+from semantica_agent.modules.warehouse.grain import load_grain_declarations, resolve_grain_proof
+from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig, ZoneBTableSnapshot
+from semantica_agent.modules.warehouse.publication import manifest_for
 from semantica_agent.modules.warehouse.snapshot_store import digest as manifest_digest
+from semantica_agent.modules.warehouse.snapshot_store import verify
+from semantica_agent.modules.warehouse.usecases import _scope
 
 from .alignment_candidates import candidates
+from .approved_evidence import approvals
 from .feedback import digest
-from .feedback_router import authorized
-from .models import DistillationProposal, DistillationRevision
+from .feedback_router import authorized, missing
+from .models import DistillationDecision, DistillationProposal, DistillationRevision
 from .usecases import (
-    _maybe_auto_approve_in_session,
     _register_draft,
     _resolve_frozen_project_context,
+    verify_review_evidence,
 )
+
+Side = Literal["c_head", "c_live"]
+TargetState = Literal["open", "in_review", "pending_publish", "ignored", "resolved"]
+RULES = "bc-v2"
 
 
 class AlignmentScan(BaseModel):
+    reconcile_side: Side = "c_head"
     model_config = ConfigDict(extra="forbid")
     expected_b_version: str | None = Field(default=None, min_length=1, max_length=64)
     limit: int = Field(default=60, ge=1, le=100, strict=True)
 
 
 class AlignmentItem(BaseModel):
+    target_ref: str
+    diff_fingerprint: str
+    diff_kind: str
+    severity: str
+    state: TargetState
+    reconcile_side: Side
+    scope_epoch: int
+    occurrence_count: int
+    expected: dict
+    observed: dict
+    generation: int
+    coverage_complete: bool = False
     target: str
     direction: Literal["term_to_b", "b_to_c"]
     evidence: list[str]
@@ -53,6 +88,10 @@ class AlignmentItem(BaseModel):
 
 
 class AlignmentReport(BaseModel):
+    reconcile_side: Side = "c_head"
+    generation: int = 0
+    coverage_complete: bool = False
+    failed_count: int = 0
     b_version: str | None = None
     processed: int = 0
     remaining: int = 0
@@ -175,190 +214,605 @@ def _document_mode(db, pid):
     return policy["mode"]
 
 
-def _check_inputs(db, project, inputs):
-    pid = project.project_id
+def _delivery(db, pid):
     cfg = db.get(DtbPullConfig, pid)
-    batch = latest_success(db, pid)
-    context = _resolve_frozen_project_context(db, project)
+    batch = latest_delivered_batch(db, pid)
     if (
         not cfg
         or not batch
-        or project.project_type != "warehouse"
         or cfg.baseline_pending
+        or not batch.manifest_sha256
         or cfg.scope_hash != cfg.approved_scope_hash
         or cfg.scope_hash != batch.scope_hash
-        or batch.snapshot_status != "imported"
-        or inputs["document_mode"] != _document_mode(db, pid)
+    ):
+        raise stale()
+    return cfg, batch
+
+
+def _release(db, pid):
+    pointer = db.get(CurrentRelease, pid)
+    return pointer.release_id if pointer else None
+
+
+def _check_inputs(db, project, inputs, uid=None):
+    pid = project.project_id
+    cfg, batch = _delivery(db, pid)
+    context = _resolve_frozen_project_context(db, project)
+    if (
+        project.project_type != "warehouse"
+        or inputs.get("rules_version") != RULES
+        or inputs["scope_epoch"] != cfg.scope_epoch
         or inputs["scope_hash"] != cfg.scope_hash
         or inputs["manifest_sha256"] != batch.manifest_sha256
         or inputs["b_version"] != batch.batch_id
         or inputs["a_version"] != context["a_snapshot_ref"]
-        or inputs["c_commit"] != context["base_c_commit"]
+        or inputs["document_mode"] != _document_mode(db, pid)
+        or inputs["release_id"] != _release(db, pid)
     ):
+        raise stale()
+    if inputs["reconcile_side"] == "c_head":
+        if inputs["c_commit"] != context["base_c_commit"] or inputs["approval_digest"] != digest(
+            approvals(db, pid)
+        ):
+            raise stale()
+    else:
+        live = baseline(db, pid, inputs["release_id"])
+        if (
+            live["c_commit"] != inputs["c_commit"]
+            or live["evidence_sha256"] != inputs["evidence_sha256"]
+        ):
+            raise stale()
+    manual = _manual_proofs(db, pid, batch, inputs["manual_tables"], uid)
+    failures = _join_failures(db, pid, batch, inputs["joins"])
+    if _proof_digest(manual, failures) != inputs["proof_digest"]:
         raise stale()
     return batch
 
 
-def check_alignment(session, project, proposal_id, actor):
-    """The original scan, not reviewer-editable evidence, identifies the admitted inputs."""
-    pid = project.project_id
-    row = session.scalar(
-        select(Target).where(
-            Target.project_id == pid, Target.proposal_id == proposal_id,
-            Target.reconcile_side == "c_head",
+def _manifest(db, pid, delivery, tables):
+    batch = db.get(DtbPullBatch, delivery.batch_id)
+    manifest = manifest_for(batch, tables)
+    if (
+        batch.project_id != pid
+        or manifest_digest(manifest) != delivery.manifest_sha256
+        or json.loads(batch.manifest_json) != manifest
+    ):
+        raise stale()
+    return manifest
+
+
+def _legacy_tables(db, pid, version):
+    batch = db.scalar(select(DtbPullBatch).filter_by(project_id=pid, batch_id=version))
+    if not batch or batch.status != "succeeded" or batch.snapshot_status != "imported":
+        return {}
+    tables = _tables(db, pid, version)
+    try:
+        _manifest(db, pid, batch, tables)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return {}
+    except AppError as exc:
+        if exc.code != "ALIGNMENT_STALE":
+            raise
+        return {}
+    return {t.table_fqn: t for t in tables if t.query_policy == "queryable"}
+
+
+def _contracts(db, pid, reviews, assets):
+    paths = {p: r for p, r in reviews.items() if p.startswith("semantic_models/")}
+    if not paths:
+        return {}
+    rev = DistillationRevision
+    rows = {
+        (r.proposal_id, r.revision): r
+        for r in db.scalars(
+            select(rev).where(
+                rev.project_id == pid,
+                rev.proposal_id.in_({r["proposal_id"] for r in paths.values()}),
+            )
         )
+    }
+    datasets = defaultdict(list)
+    for asset in assets.values():
+        if asset.kind == "dataset":
+            datasets[asset.file_path].append(asset)
+    contracts = {}
+    historical = {}
+    for path, review in paths.items():
+        row = rows[review["proposal_id"], review["revision"]]
+        verify_review_evidence(row)
+        if (
+            review["evidence_sha256"] != row.evidence_sha256
+            or review["b_snapshot"] != row.b_snapshot_ref
+        ):
+            raise stale()
+        projections = json.loads(row.impact_summary_json).get("dataset_contracts") or {}
+        for ds in datasets[path]:
+            if ds.ref in projections:
+                contracts[ds.ref] = projections[ds.ref]
+                continue
+            version = row.b_snapshot_ref
+            if version not in historical:
+                historical[version] = _legacy_tables(db, pid, version)
+            table = historical[version].get(ds.table_ref)
+            if table:
+                try:
+                    # Only the manifest-bound B1 bytes establish the historical baseline.
+                    b1 = load_strict_yaml(table.b1_ossie_yaml)
+                    contracts[ds.ref] = build_dataset_contract_projection(ds, b1)
+                except (StrictYamlError, ValueError, TypeError, KeyError, AttributeError):
+                    continue  # Missing projections produce contract_unverified below.
+    return contracts
+
+
+def _manual_proofs(db, pid, batch, schemas, uid):
+    declarations = load_grain_declarations(
+        db, pid, batch.batch_id, batch.scope_hash, list(schemas), actor_user_id=uid
     )
-    if row:
-        require_permission(actor, "knowledge:assets", project_id=pid)
-        inputs = row.inputs
-        scan = session.get(Scan, (pid, "c_head"))
-        if scan and row.fingerprint in scan.receipt.get("unchanged", []):
-            # The target is unchanged. Only a newly saved revision on the verified
-            # baseline can use the newer scan, never a previously approved revision.
-            inputs = scan.inputs
-            revision = session.scalar(
-                select(DistillationRevision)
-                .join(
-                    DistillationProposal,
-                    (DistillationProposal.proposal_id == DistillationRevision.proposal_id)
-                    & (DistillationProposal.current_revision == DistillationRevision.revision),
-                )
-                .where(
-                    DistillationRevision.project_id == pid,
-                    DistillationRevision.proposal_id == proposal_id,
+    return {
+        name: resolve_grain_proof(
+            db,
+            project_id=pid,
+            batch_id=batch.batch_id,
+            table_fqn=name,
+            scope_hash=batch.scope_hash,
+            schema_core_hash=schema,
+            raw_grain_candidates=[],
+            declarations=declarations,
+        )
+        for name, schema in schemas.items()
+    }
+
+
+def _proof_digest(manual, failures):
+    return digest({k: asdict(v) if v else None for k, v in manual.items()}, failures)
+
+
+def _join_failures(db, pid, batch, joins):
+    if not joins:
+        return {}
+    revoked = set(
+        db.scalars(
+            select(DistillationDecision.evidence_sha256)
+            .filter_by(project_id=pid, action="revoke_join")
+            .where(
+                DistillationDecision.evidence_sha256.in_(
+                    {info["report_sha256"] for info in joins.values() if info["report_sha256"]}
                 )
             )
-            if (
-                not revision
-                or revision.b_snapshot_ref != inputs["b_version"]
-                or revision.a_snapshot_ref != inputs["a_version"]
-                or revision.base_c_commit != inputs["c_commit"]
-            ):
-                raise stale()
-        batch = _check_inputs(session, project, inputs)
-        try:
-            if (
-                manifest_digest(manifest_for(batch, _tables(session, pid, batch.batch_id)))
-                != batch.manifest_sha256
-            ):
-                raise stale()
-        except (ValueError, KeyError, TypeError) as exc:
-            raise stale() from exc
-
-
-def _pending(db, pid, inputs, queue):
-    history = db.execute(
-        select(Target, DistillationProposal.status)
-        .outerjoin(
-            DistillationProposal,
-            (DistillationProposal.proposal_id == Target.proposal_id)
-            & (DistillationProposal.project_id == pid),
         )
-        .where(Target.project_id == pid, Target.reconcile_side == "c_head")
-        .order_by(Target.updated_at.desc())
     )
-    reusable = {}
-    unchanged = []
-    seen = set()
-    prior = {}
     failures = {}
-    for row, status in history:
-        if row.inputs["scope_hash"] != inputs["scope_hash"]:
+    for ref, info in joins.items():
+        sha = info["report_sha256"]
+        if not sha:
+            failures[ref] = "缺少关联质量证明"
             continue
-        if row.failed:
-            failures[row.fingerprint] = row
+        try:
+            join_proofs.report_for(
+                db, info["scope"], sha, latest_batch=batch, revoked_digests=revoked
+            )
+        except ValueError as exc:
+            failures[ref] = str(exc)
         else:
-            signature = (row.target, row.basis, row.patch_digest)
-            seen.add(signature)
-            if status == "pending_review" and row.inputs != inputs:
-                reusable[signature] = row.fingerprint
-            if row.proposal_id:
-                prior.setdefault(row.target, row)
-    work = []
-    for item in queue:
-        patch = item.patch.fingerprint() if item.patch else digest(None)
-        signature = (item.target, item.basis, patch)
-        if signature in seen:
-            if signature in reusable:
-                unchanged.append(reusable[signature])
-            continue
-        key = digest(pid, inputs, item.target, item.basis, patch)
-        work.append((item, prior.get(item.target), failures.get(key), key, patch))
-    return unchanged, sorted(
-        work, key=lambda entry: (bool(entry[2]), entry[0].priority, entry[0].target)
+            if info["review_batch"] != batch.batch_id:
+                failures[ref] = "缺少同版 S11 审批"
+            elif info["issues"]:
+                failures[ref] = "、".join(info["issues"])
+    return failures
+
+
+def _scan_fence(scan):
+    if scan:
+        return scan.generation, scan.receipt.get("page")
+    return None
+
+
+def discover(db, settings, project, uid, side, expected=None):
+    """Read the delivered B manifest and an independently pinned C tree outside the lock."""
+    pid = project.project_id
+    fence = _scan_fence(db.get(Scan, (pid, side)))
+    cfg, batch = _delivery(db, pid)
+    scope, valid = _scope(cfg, settings)
+    if (
+        not valid
+        or scope != json.loads(batch.scope_snapshot_json)["catalog_whitelist"]
+        or (expected and expected != batch.batch_id)
+    ):
+        raise stale()
+    rows = _tables(db, pid, batch.batch_id)
+    verify(settings.resolved_zone_a_snapshot_root / "zone_b", _manifest(db, pid, batch, rows), rows)
+    tables = {t.table_fqn: t for t in rows}
+    release = _release(db, pid)
+    view = dict(
+        project_id=pid,
+        b_version=batch.batch_id,
+        c_commit=project.git_head or "empty_tree",
+        documents={},
+        chunks=[],
+        mentions=[],
+        reviews={},
+        policy={"project_type": "warehouse"},
+    )
+    _documents(db, pid, view, {})
+    mode = _document_mode(db, pid)
+    if mode not in ("bootstrap", "continuous"):
+        view["mentions"] = []
+    if side == "c_live":
+        if not release:
+            raise AppError.conflict("ALIGNMENT_LIVE_UNAVAILABLE", "项目尚无生效发布")
+        live = baseline(db, pid, release)
+        docs = _published_tree(
+            db.get_bind(), settings, ReleaseView(pid, release, live), project=project
+        )
+        for key in ("c_commit", "reviews", "asset_reviews", "evidence_sha256"):
+            view[key] = live.get(key, {}) if key == "asset_reviews" else live[key]
+    else:
+        files = current_files(db, pid)
+        docs = _tree(db, settings, project, view, files)
+    assets = build_assets(docs, include_yaml=False)
+    index_dependencies(assets)
+    if side == "c_head":
+        _reviewed_links(db, pid, view, assets, files, True)
+    manual_tables = {}
+    proofs = {}
+    for name in {a.table_ref for a in assets.values() if a.kind == "dataset"} & tables.keys():
+        table = tables[name]
+        grain = json.loads(table.grain_candidates_json)
+        if not grain:
+            manual_tables[name] = table.schema_core_hash
+        else:
+            proofs[name] = resolve_grain_proof(
+                db,
+                project_id=pid,
+                batch_id=batch.batch_id,
+                table_fqn=name,
+                scope_hash=batch.scope_hash,
+                schema_core_hash=table.schema_core_hash,
+                raw_grain_candidates=grain,
+            )
+    manual = _manual_proofs(db, pid, batch, manual_tables, uid)
+    proofs.update(manual)
+    # Use the pinned file review on both sides. HEAD's current file may differ from LIVE.
+    contracts = _contracts(db, pid, view["reviews"], assets)
+    source = db.get(DtbPullBatch, batch.batch_id)
+
+    def bind_scope(item):
+        item.join_scope = join_proofs.scope(source, item, assets)
+
+    check_physical(assets, tables, {}, grain_proofs=proofs, verify_join=bind_scope)
+    joins = {
+        a.ref: dict(
+            scope=a.join_scope or join_proofs.scope(source, a, assets),
+            report_sha256=a.payload.get("quality_report_sha256"),
+            review_batch=view["reviews"][a.file_path]["b_snapshot"],
+            issues=list(a.issues),
+        )
+        for a in assets.values()
+        if a.kind == "join"
+    }
+    failures = _join_failures(db, pid, batch, joins)
+    view.update(
+        joins=joins,
+        join_failures=failures,
+        docs=docs,
+        assets=assets,
+        grain_proofs=proofs,
+        contracts=contracts,
+        evidence={ref: {"sql_eligible": a.sql_eligible} for ref, a in assets.items()},
+    )
+    inputs = {key: view[key] for key in ("a_version", "b_version", "c_commit", "evidence_sha256")}
+    inputs.update(
+        document_mode=mode,
+        scope_epoch=cfg.scope_epoch,
+        scope_hash=cfg.scope_hash,
+        manifest_sha256=batch.manifest_sha256,
+        release_id=release,
+        reconcile_side=side,
+        rules_version=RULES,
+        manual_tables=manual_tables,
+        joins=joins,
+        proof_digest=_proof_digest(manual, failures),
+        approval_digest=digest(view.get("evidence_approvals", [])),
+    )
+    queue = {}
+    for c in candidates(db, view, tables):
+        fp = c.fingerprint(view.get("asset_reviews", {}).get(c.target, {}))
+        queue[c.target, fp] = c
+    ordered = sorted(queue.items(), key=lambda entry: (entry[1].priority, entry[0]))
+    inputs["queue_digest"] = digest([key for key, _ in ordered])
+    return view, inputs, ordered, fence
+
+
+def check_alignment(session, project, proposal_id, actor):
+    pid = project.project_id
+    row = session.scalar(
+        select(Target).filter_by(project_id=pid, proposal_id=proposal_id, reconcile_side="c_head")
+    )
+    if not row:
+        return
+    require_permission(actor, "knowledge:assets", project_id=pid)
+    scan = session.get(Scan, (pid, "c_head"))
+    if not scan or scan.c_evidence_sha256 != row.inputs.get("evidence_sha256"):
+        raise stale()
+    if row.state == "resolved" or row.failed:
+        raise stale()
+    batch = _check_inputs(session, project, row.inputs, actor.user.user_id)
+    try:
+        _manifest(session, pid, batch, _tables(session, pid, batch.batch_id))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise stale() from exc
+
+
+def _active_ignores(pid, epoch):
+    return select(AlignmentIgnore).where(
+        AlignmentIgnore.project_id == pid,
+        AlignmentIgnore.scope_epoch == epoch,
+        AlignmentIgnore.revoked_at.is_(None),
+        AlignmentIgnore.expires_at.is_(None) | (AlignmentIgnore.expires_at > _utc_now()),
     )
 
 
-def _record(db, actor, request_id, project, view, inputs, work, report, settings):
-    candidate, prior, retry, key, patch = work
-    item = AlignmentItem(
-        target=candidate.target,
-        direction=candidate.direction,
-        evidence=candidate.evidence,
-        proposal_id=None,
-        previous_proposal_id=prior.proposal_id if prior else None,
-        reason=candidate.reason,
-        reason_codes=list(candidate.reason_codes),
-    )
-    if prior:
-        old = set(prior.item["evidence"])
-        added = sorted(set(item.evidence) - old)
-        removed = sorted(old - set(item.evidence))
-        item.reason += f" 上次依据 {prior.basis[:12]}，本次 {candidate.basis[:12]}。"
-        if removed:
-            item.reason += " 原依据：" + "；".join(removed)[:500]
-        if added:
-            item.reason += " 新依据：" + "；".join(added)[:500]
-    failed = False
-    if candidate.patch:
+def _proposal_state(proposal, published):
+    if proposal and proposal.status == "pending_review":
+        return "in_review"
+    if (
+        proposal
+        and proposal.status == "approved"
+        and proposal.commit_status == "committed"
+        and (proposal.proposal_id, proposal.committed_revision) not in published
+    ):
+        return "pending_publish"
+    return "open"
+
+
+def _record(
+    db, actor, request_id, project, view, inputs, entry, report, history, prior, ignored, published
+):
+    (target, fp), c = entry
+    pid, side, epoch = project.project_id, inputs["reconcile_side"], inputs["scope_epoch"]
+    now = _utc_now()
+    row, proposal = history.get((target, fp), (None, None))
+    # A live issue can reference a committed HEAD repair without owning a second draft.
+    repair = view.get("pending_repairs", {}).get((target, fp))
+    previous = prior.get((target, c.diff_kind))
+    reason = c.reason
+    if row is None:
+        row = Target(
+            project_id=pid,
+            reconcile_side=side,
+            scope_epoch=epoch,
+            target_ref=target,
+            diff_fingerprint=fp,
+            fingerprint=digest(pid, side, epoch, target, fp),
+            target=target,
+            first_seen_at=now,
+            occurrence_count=1,
+            row_version=1,
+        )
+        if previous:
+            reason += f" 上次依据 {previous.basis[:12]}，本次 {c.basis[:12]}。"
+    else:
+        row.occurrence_count += 1
+        row.row_version += 1
+    state = "pending_publish" if repair else _proposal_state(proposal, published)
+    if (target, fp) in ignored:
+        state = "ignored"
+    if row.state == "resolved" and state != "ignored":
+        state = "open"
+    row.failed = False
+    if c.patch and side == "c_head" and state != "ignored" and not row.proposal_id:
         try:
             with db.begin_nested():
-                payload = candidate.draft(view)
-                payload.summary = item.reason
+                payload = c.draft(view)
+                payload.summary = reason
                 file = payload.files[0]
                 validate_ledger_draft(
                     db,
                     project,
-                    view["b_version"],
+                    inputs["b_version"],
                     file.file_path,
                     file.structured_doc,
                     actor_user_id=actor.user.user_id,
                     grain_permission="distill:manage",
                 )
-                detail = _register_draft(db, project, actor, payload, request_id, _utc_now())
-                item.proposal_id = detail.proposal_id
+                detail = _register_draft(db, project, actor, payload, request_id, now)
+            row.proposal_id = detail.proposal_id
+            state = "in_review"
         except AppError as exc:
             if exc.status_code not in (409, 422):
                 raise
-            failed = True
+            row.failed = True
             report.failed += 1
-            item.reason = "当前补丁未通过审校校验，请核对来源后重试。"
-    row = retry or Target(
-        fingerprint=key,
-        project_id=project.project_id,
-        target=item.target,
-        basis=candidate.basis,
-        inputs=inputs,
-        patch_digest=patch,
+            reason = "当前补丁未通过审校校验，请核对来源后重试。"
+    row.inputs = inputs
+    row.basis = c.basis
+    row.patch_digest = c.patch.fingerprint() if c.patch else digest(None)
+    row.diff_kind = c.diff_kind
+    row.severity = c.severity
+    row.expected_json = c.expected
+    row.observed_json = c.observed
+    row.last_seen_generation = report.generation
+    row.state = state
+    row.updated_at = now
+    row.resolved_at = row.resolution_reason = None
+    item = AlignmentItem(
+        target=target,
+        target_ref=target,
+        direction=c.direction,
+        evidence=c.evidence,
+        proposal_id=row.proposal_id or repair,
+        previous_proposal_id=row.item.get("previous_proposal_id")
+        if row.item
+        else previous.proposal_id
+        if previous
+        else None,
+        reason=reason,
+        reason_codes=list(c.reason_codes),
+        state=state,
+        diff_kind=c.diff_kind,
+        severity=c.severity,
+        diff_fingerprint=fp,
+        reconcile_side=side,
+        scope_epoch=epoch,
+        occurrence_count=row.occurrence_count,
+        expected=c.expected,
+        observed=c.observed,
+        generation=report.generation,
     )
     row.item = item.model_dump()
-    row.proposal_id = item.proposal_id
-    row.failed = failed
-    row.updated_at = _utc_now()
     db.add(row)
-    db.flush()
-    if item.proposal_id and not failed:
-        _maybe_auto_approve_in_session(
-            db,
-            project=project,
-            actor=actor,
-            proposal_id=item.proposal_id,
-            request_id=request_id,
-            settings=settings,
-            ts=_utc_now(),
-        )
     report.items.append(item)
     report.processed += 1
+
+
+def reconcile(db, project, actor, request_id, snapshot, limit):
+    view, inputs, queue, fence = snapshot
+    pid, side, epoch = project.project_id, inputs["reconcile_side"], inputs["scope_epoch"]
+    _check_inputs(db, project, inputs, actor.user.user_id)
+    last = db.get(Scan, (pid, side))
+    if fence != _scan_fence(last):
+        raise stale()
+    resume = last and last.inputs == inputs and last.receipt.get("remaining")
+    recovering = last and last.inputs == inputs and last.status == "failed"
+    offset = last.receipt["offset"] if resume else 0
+    if resume or recovering:
+        generation = last.generation
+        page = last.receipt["page"] + 1
+    else:
+        generation = (last.generation if last else 0) + 1
+        page = 1
+    now = _utc_now()
+    history = {}
+    prior = {}
+    for row, proposal in db.execute(
+        select(Target, DistillationProposal)
+        .outerjoin(
+            DistillationProposal,
+            (Target.proposal_id == DistillationProposal.proposal_id)
+            & (DistillationProposal.project_id == pid),
+        )
+        .where(
+            Target.project_id == pid,
+            Target.reconcile_side == side,
+            Target.scope_epoch == epoch,
+            Target.diff_fingerprint.is_not(None),
+        )
+        .order_by(Target.updated_at.desc())
+    ):
+        history[row.target_ref, row.diff_fingerprint] = row, proposal
+        if row.proposal_id:
+            prior.setdefault((row.target_ref, row.diff_kind), row)
+    # Retry only failed entries after the entire unchanged queue has been visited.
+    # Persist that subset so failures on a retry page cannot cause a retry loop.
+    retry_keys = last.receipt.get("retry_keys") if resume else None
+    if recovering:
+        retry_keys = [
+            row.fingerprint
+            for row, _ in history.values()
+            if row.failed and row.last_seen_generation == generation
+        ]
+        if not retry_keys or len(retry_keys) != last.receipt["failed_count"]:
+            raise stale()
+    if retry_keys:
+        keys = set(retry_keys)
+        queue = [entry for entry in queue if history[entry[0]][0].fingerprint in keys]
+        if len(queue) != len(keys):
+            raise stale()
+    report = AlignmentReport(
+        b_version=inputs["b_version"],
+        reconcile_side=side,
+        generation=generation,
+        remaining=max(0, len(queue) - offset - limit),
+    )
+    ignored = {
+        (i.target_ref, i.diff_fingerprint)
+        for i in db.scalars(_active_ignores(pid, epoch).filter_by(reconcile_side=side))
+    }
+    published = set()
+    if inputs["release_id"]:
+        live = baseline(db, pid, inputs["release_id"])
+        published = {(r["proposal_id"], r["revision"]) for r in live["reviews"].values()}
+    if side == "c_live":
+        view["pending_repairs"] = {
+            (t.target_ref, t.diff_fingerprint): t.proposal_id
+            for t, p in db.execute(
+                select(Target, DistillationProposal)
+                .join(
+                    DistillationProposal,
+                    (Target.proposal_id == DistillationProposal.proposal_id)
+                    & (DistillationProposal.project_id == pid),
+                )
+                .where(
+                    Target.project_id == pid,
+                    Target.reconcile_side == "c_head",
+                    Target.scope_epoch == epoch,
+                    DistillationProposal.commit_status == "committed",
+                    DistillationProposal.status == "approved",
+                )
+            )
+            if _proposal_state(p, published) == "pending_publish"
+        }
+    for entry in queue[offset : offset + limit]:
+        _record(
+            db,
+            actor,
+            request_id,
+            project,
+            view,
+            inputs,
+            entry,
+            report,
+            history,
+            prior,
+            ignored,
+            published,
+        )
+    report.failed_count = report.failed + (last.receipt["failed_count"] if resume else 0)
+    report.coverage_complete = not report.remaining and not report.failed_count
+    if report.coverage_complete:
+        for row, _ in history.values():
+            if row.last_seen_generation < generation and row.state in (
+                "open",
+                "in_review",
+                "pending_publish",
+                "ignored",
+            ):
+                _set_state(row, "resolved")
+                row.resolution_reason = "reconciled_in_latest_scan"
+                row.resolved_at = now
+    for item in report.items:
+        item.coverage_complete = report.coverage_complete
+    db.merge(
+        Scan(
+            project_id=pid,
+            reconcile_side=side,
+            scope_epoch=epoch,
+            generation=generation,
+            b_version=inputs["b_version"],
+            b_manifest_sha256=inputs["manifest_sha256"],
+            c_commit=inputs["c_commit"],
+            c_evidence_sha256=inputs["evidence_sha256"],
+            rules_version=RULES,
+            inputs=inputs,
+            budget=limit,
+            started_at=last.started_at if page > 1 else now,
+            completed_at=None if report.remaining else _utc_now(),
+            coverage_complete=report.coverage_complete,
+            status="partial"
+            if report.remaining
+            else "failed"
+            if report.failed_count
+            else "completed",
+            receipt=dict(
+                report.model_dump(),
+                offset=offset + report.processed,
+                page=page,
+                retry_keys=retry_keys if report.remaining else None,
+            ),
+        )
+    )
+    db.flush()
+    return report
 
 
 def _warehouse(db, pid, actor, write):
@@ -373,106 +827,184 @@ def _warehouse(db, pid, actor, write):
 
 @router.post("/scan")
 def scan(request: Request, project_id: str, payload: AlignmentScan) -> ApiEnvelope[AlignmentReport]:
-    state = request.app.state
     actor = authorized(request, project_id)
-    factory = create_session_factory(state.engine)
-    # Verify Git, document versions and delivered B1/B2/B3 before taking the project lock.
+    factory = create_session_factory(request.app.state.engine)
     with factory() as db:
         project, _ = _warehouse(db, project_id, actor, False)
         try:
-            view = compile_sources(
+            snapshot = discover(
                 db,
-                state.settings,
+                request.app.state.settings,
                 project,
-                allow_stale=True,
-                actor_user_id=actor.user.user_id,
-                grain_permission="distill:manage",
+                actor.user.user_id,
+                payload.reconcile_side,
+                payload.expected_b_version,
             )
-            inputs = {
-                key: view[key]
-                for key in ("a_version", "b_version", "c_commit", "scope_hash", "manifest_sha256")
-            }
-            if payload.expected_b_version and payload.expected_b_version != inputs["b_version"]:
-                raise stale()
-            inputs["document_mode"] = _document_mode(db, project_id)
-            if inputs["document_mode"] not in ("bootstrap", "continuous"):
-                view["mentions"] = []
-            tables = {
-                t.table_fqn: t
-                for t in _tables(db, project_id, view["b_version"])
-                if t.query_policy == "queryable"
-            }
-            last = db.get(Scan, (project_id, "c_head"))
-            complete = (
-                last
-                and last.inputs == inputs
-                and not last.receipt["remaining"]
-                and not last.receipt["failed"]
-            )
-            queue = [] if complete else list(candidates(db, view, tables))
         except (KeyError, ValueError, TypeError, OSError) as exc:
             raise stale() from exc
     with factory.begin() as db:
         project, actor = _warehouse(db, project_id, actor, True)
-        _check_inputs(db, project, inputs)
-        if complete:
-            return reply(request, AlignmentReport(b_version=inputs["b_version"]))
-        unchanged, pending = _pending(db, project_id, inputs, queue)
-        report = AlignmentReport(
-            b_version=inputs["b_version"], remaining=max(0, len(pending) - payload.limit)
+        return reply(
+            request, reconcile(db, project, actor, get_request_id(request), snapshot, payload.limit)
         )
-        for work in pending[: payload.limit]:
-            _record(
-                db,
-                actor,
-                get_request_id(request),
-                project,
-                view,
-                inputs,
-                work,
-                report,
-                state.settings,
-            )
-        last = db.get(Scan, (project_id, "c_head"))
-        if report.processed or not last or last.inputs != inputs:
-            db.merge(
-                Scan(
-                    reconcile_side="c_head",
-                    project_id=project_id,
-                    inputs=inputs,
-                    budget=payload.limit,
-                    receipt=dict(report.model_dump(), unchanged=unchanged),
-                )
-            )
-        return reply(request, report)
 
 
 @router.get("")
-def latest(request: Request, project_id: str) -> ApiEnvelope[AlignmentReport]:
+def latest(
+    request: Request,
+    project_id: str,
+    reconcile_side: Side = "c_head",
+    state: TargetState | None = None,
+) -> ApiEnvelope[AlignmentReport]:
     actor = authorized(request, project_id)
     with database_session(request.app.state.engine) as db:
         project, _ = _warehouse(db, project_id, actor, False)
-        row = db.get(Scan, (project_id, "c_head"))
-        if row:
-            try:
-                _check_inputs(db, project, row.inputs)
-            except AppError as exc:
-                if exc.code != "ALIGNMENT_STALE":
-                    raise
-            else:
-                # Older receipts predate the public batch field. Only trust checked inputs.
-                report = AlignmentReport.model_validate(row.receipt)
-                report.b_version = row.inputs["b_version"]
+        report = AlignmentReport(reconcile_side=reconcile_side)
+        last = db.get(Scan, (project_id, reconcile_side))
+        try:
+            cfg, batch = _delivery(db, project_id)
+            report.b_version = batch.batch_id
+            if not last:
                 return reply(request, report)
-        # Never attach a previous scan's items to a newer delivery.
-        cfg = db.get(DtbPullConfig, project_id)
-        batch = latest_success(db, project_id)
-        if (
-            cfg
-            and batch
-            and not cfg.baseline_pending
-            and cfg.scope_hash == cfg.approved_scope_hash == batch.scope_hash
-            and batch.snapshot_status == "imported"
+            _check_inputs(db, project, last.inputs, actor.user.user_id)
+        except AppError as exc:
+            if exc.code != "ALIGNMENT_STALE":
+                raise
+            return reply(request, report)
+        report = AlignmentReport.model_validate(last.receipt)
+        query = (
+            select(Target)
+            .filter_by(
+                project_id=project_id, reconcile_side=reconcile_side, scope_epoch=cfg.scope_epoch
+            )
+            .where(Target.diff_fingerprint.is_not(None))
+        )
+        if state:
+            query = query.where(Target.state == state)
+        else:
+            query = query.where(Target.state != "resolved")
+        report.items = [
+            AlignmentItem.model_validate(
+                dict(row.item, state=row.state, coverage_complete=last.coverage_complete)
+            )
+            for row in db.scalars(query.order_by(Target.target_ref, Target.diff_fingerprint))
+        ]
+        return reply(request, report)
+
+
+class IgnoreRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    reconcile_side: Side = "c_head"
+    expected_scope_epoch: int = Field(ge=1)
+    target_ref: str = Field(min_length=1)
+    diff_fingerprint: str = Field(pattern="^[a-f0-9]{64}$")
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+class IgnoreRecord(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    ignore_id: str
+    reconcile_side: Side
+    scope_epoch: int
+    target_ref: str
+    diff_fingerprint: str
+    reason: str
+    ignored_at: Annotated[datetime, AfterValidator(as_utc)]
+    ignored_by: str
+
+
+class IgnoreList(BaseModel):
+    items: list[IgnoreRecord]
+
+
+def _ignore_actor(request, project_id):
+    actor = authorized(request, project_id)
+    require_permission(actor, "knowledge:assets", project_id=project_id)
+    return actor
+
+
+def _epoch(db, pid, actor, write):
+    _warehouse(db, pid, actor, write)
+    cfg = db.get(DtbPullConfig, pid)
+    if not cfg or cfg.baseline_pending or cfg.scope_hash != cfg.approved_scope_hash:
+        raise stale()
+    return cfg.scope_epoch
+
+
+@router.get("/ignores")
+def ignores(request: Request, project_id: str) -> ApiEnvelope[IgnoreList]:
+    actor = authorized(request, project_id)
+    with database_session(request.app.state.engine) as db:
+        epoch = _epoch(db, project_id, actor, False)
+        rows = db.scalars(
+            _active_ignores(project_id, epoch).order_by(AlignmentIgnore.ignored_at.desc())
+        )
+        return reply(request, IgnoreList(items=[IgnoreRecord.model_validate(r) for r in rows]))
+
+
+def _set_state(row, state):
+    row.state = state
+    row.updated_at = _utc_now()
+    row.row_version += 1
+    row.item = dict(row.item, state=state)
+
+
+@router.post("/ignores")
+def ignore(request: Request, project_id: str, payload: IgnoreRequest) -> ApiEnvelope[IgnoreRecord]:
+    actor = _ignore_actor(request, project_id)
+    with create_session_factory(request.app.state.engine).begin() as db:
+        epoch = _epoch(db, project_id, actor, True)
+        if payload.expected_scope_epoch != epoch:
+            raise AppError.conflict(
+                "ALIGNMENT_SCOPE_EPOCH_MISMATCH", "授权范围代次已变更，请刷新对齐列表后重试"
+            )
+        key = dict(
+            project_id=project_id,
+            scope_epoch=epoch,
+            **payload.model_dump(exclude={"reason", "expected_scope_epoch"}),
+        )
+        row = db.scalar(select(Target).filter_by(**key))
+        if not row or row.state == "resolved":
+            raise missing()
+        record = db.scalar(select(AlignmentIgnore).filter_by(**key))
+        if record and (
+            record.revoked_at or (record.expires_at and as_utc(record.expires_at) <= _utc_now())
         ):
-            return reply(request, AlignmentReport(b_version=batch.batch_id))
-        return reply(request, AlignmentReport())
+            db.delete(record)
+            db.flush()
+            record = None
+        if not record:
+            record = AlignmentIgnore(
+                **key,
+                ignore_id=uuid4().hex,
+                ignored_by=actor.user.user_id,
+                ignored_at=_utc_now(),
+                reason=payload.reason,
+            )
+            db.add(record)
+        if row.state != "ignored":
+            _set_state(row, "ignored")
+        return reply(request, IgnoreRecord.model_validate(record))
+
+
+@router.delete("/ignores/{ignore_id}")
+def unignore(request: Request, project_id: str, ignore_id: str) -> ApiEnvelope[IgnoreRecord]:
+    actor = _ignore_actor(request, project_id)
+    with create_session_factory(request.app.state.engine).begin() as db:
+        epoch = _epoch(db, project_id, actor, True)
+        record = db.scalar(_active_ignores(project_id, epoch).filter_by(ignore_id=ignore_id))
+        if not record:
+            raise missing()
+        row = db.scalar(
+            select(Target).filter_by(
+                project_id=project_id,
+                scope_epoch=epoch,
+                reconcile_side=record.reconcile_side,
+                target_ref=record.target_ref,
+                diff_fingerprint=record.diff_fingerprint,
+            )
+        )
+        if row and row.state == "ignored":
+            _set_state(row, "open")
+        db.delete(record)
+        return reply(request, IgnoreRecord.model_validate(record))

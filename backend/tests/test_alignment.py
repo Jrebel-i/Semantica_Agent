@@ -70,7 +70,20 @@ def test_term_search_and_offline_lineage_are_separate_resumable_work(warehouse):
     assert reverse["direction"] == "b_to_c"
     assert all(s in str(reverse["evidence"]) for s in ("B2", "B3", "聚合", "过滤", "关联"))
     assert "20250101" not in str(items) and "SELECT" not in str(items)
-    assert data(client.post(SCAN, json={}))["processed"] == 0
+    repeated = data(client.post(SCAN, json={}))
+    assert repeated["coverage_complete"]
+
+    def identities(entries):
+        return {
+            (i["reconcile_side"], i["scope_epoch"], i["target_ref"], i["diff_fingerprint"]): i[
+                "proposal_id"
+            ]
+            for i in entries
+        }
+
+    assert len(repeated["items"]) == len(items) == len(identities(items))
+    assert identities(repeated["items"]) == identities(items)
+    assert all(i["occurrence_count"] == 2 for i in repeated["items"])
 
 
 def test_rejection_is_sticky_until_related_evidence_changes(warehouse):
@@ -105,11 +118,11 @@ def test_rejection_is_sticky_until_related_evidence_changes(warehouse):
         == 422
     )
     data(client.post(path + "/decide", json=dict(decision, action="reject", comment="来源不足")))
-    assert not data(client.post(SCAN, json={}))["processed"]
+    assert data(client.post(SCAN, json={}))["items"][0]["proposal_id"] == item["proposal_id"]
     other = next(r for r in gateway.tables_rows if r["column_name"] == "net_sales_amt")
     other["column_comment"] = "无关字段的变化"
     _next(warehouse)
-    assert not data(client.post(SCAN, json={}))["processed"]
+    assert data(client.post(SCAN, json={}))["items"][0]["proposal_id"] == item["proposal_id"]
     task["task_src"] = task["task_src"].replace("COUNT(", "COUNT(DISTINCT ")
     _next(warehouse)
     fresh = data(client.post(SCAN, json={}))["items"][0]
@@ -160,7 +173,7 @@ def test_scan_is_project_scoped_and_requires_an_authorized_delivery(warehouse):
     assert client.post(SCAN, json={}).status_code == 409
 
 
-def test_frozen_scan_cannot_be_reused_after_another_delivery(warehouse):
+def test_equivalent_delivery_refreshes_alignment_without_replacing_the_draft(warehouse):
     import pytest
 
     from semantica_agent.core.errors import AppError
@@ -187,9 +200,8 @@ def test_frozen_scan_cannot_be_reused_after_another_delivery(warehouse):
     other = next(r for r in gateway.tables_rows if r["column_name"] == "net_sales_amt")
     other["column_comment"] = "无关字段变化"
     _next(warehouse)
-    assert not data(client.post(SCAN, json={}))["processed"]
-    with pytest.raises(AppError, match=".*"):
-        verify()
+    assert data(client.post(SCAN, json={}))["items"][0]["proposal_id"] == item["proposal_id"]
+    verify()
     path = ROOT + "/items/" + item["proposal_id"]
     data(
         client.patch(
