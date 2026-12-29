@@ -243,13 +243,7 @@ def preflight_target(state, db, ctx, target):
 def _reverify_target_locked(db, settings, project, ctx, target, verified_target):
     """Recheck runtime visibility under lock (no Git reads, writes, or extra DB sessions)."""
     from semantica_agent.modules.builds.diff import _walk
-    from semantica_agent.modules.builds.impacts import (
-        LOCAL_CAUSES,
-        _group,
-        applies,
-        dependencies,
-        entries,
-    )
+    from semantica_agent.modules.builds.impacts import active_blocks, dependencies
     from semantica_agent.modules.builds.models import Build
     from semantica_agent.modules.builds.usecases import check_scope
     from semantica_agent.modules.builds.views import revoked_clue_refs
@@ -286,32 +280,10 @@ def _reverify_target_locked(db, settings, project, ctx, target, verified_target)
         if _latest_b_version(db, pid) != verified_target["latest_b_version"]:
             raise invalid
     edges, _ = dependencies(inputs)
-    # 1. Pure-DB RuntimeDisable check (read-only, never invokes _record_damage).
-    by_ref = None
-    for key, item in entries(db, inputs).items():
-        pending = inputs.get("pending_disables", {}).get(key)
-        if pending and item["cause_code"] in LOCAL_CAUSES:
-            item = dict(item, definition_sha256=pending)
-        if inputs.get("recovery_proofs", {}).get(key):
-            continue
-        if by_ref is None and item["cause_code"] == "evidence_damaged":
-            by_ref = _group(inputs.get("evidence_manifest", ()), "entity_ref")
-        if not applies(inputs, item, by_ref):
-            continue
-        root = item["ref"]
-        targets = {root} if item["cause_code"] == "grain_proof" else _walk(edges, [root])
-        if item["cause_code"] == "unknown" and item.get("confirmed_at"):
-            model = inputs["evidence"].get(root, {}).get("payload", {}).get("model")
-            targets |= _walk(
-                edges,
-                [
-                    r
-                    for r, n in inputs["evidence"].items()
-                    if r.startswith("metric:") and (not model or n["payload"].get("model") == model)
-                ],
-            )
-        if target in targets:
-            raise invalid
+    # The preflight checked the pinned dependencies against this exact B batch.
+    # Supply empty failures to keep the locked ledger check free of file I/O and writes.
+    if target in inputs.get("quarantine", {}) or target in active_blocks(db, inputs, failures={}):
+        raise invalid
     # 2. Pure-DB approval status & Zone A document withdrawal check (zero disk reads).
     records = inputs.get("evidence_manifest", [])
     if records:

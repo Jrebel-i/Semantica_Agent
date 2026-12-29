@@ -244,7 +244,7 @@ def test_b1_restores_unmodeled_table_disable_after_first_modeling(warehouse):
 
 
 @real_pg
-def test_unknown_recovered_by_reviewed_zone_b_and_legacy_physical(warehouse):
+def test_unknown_lineage_and_legacy_physical_need_no_recovery_proofs(warehouse):
     from native_adp_helpers import native_files, prepare
 
     from semantica_agent.modules.builds.impacts import cause, entries
@@ -263,13 +263,13 @@ def test_unknown_recovered_by_reviewed_zone_b_and_legacy_physical(warehouse):
     _next(warehouse)
     with factory.begin() as db:
         view = baseline(db, "proj_dw", release)
-        rows = entries(db, view)
-        unknown = next(
-            r for r in rows.values() if r["ref"] == GMV and r["reason"] == "B 区依赖范围未知"
-        )
-        assert unknown["cause_code"] == "unknown"
+        assert not entries(db, view)
         # Simulate an upgrade from the persisted pre-split physical format.
-        record = db.scalar(select(RuntimeDisable).filter_by(ref=GMV))
+        from semantica_agent.modules.builds.models import Build
+
+        job = db.scalar(select(Build.job_id).filter_by(project_id="proj_dw", release_id=release))
+        record = RuntimeDisable(project_id="proj_dw", ref=GMV, source_job_id=job)
+        db.add(record)
         legacy = {}
         for code, reason in [
             ("b1_type_drift", "client_os 类型不兼容"),
@@ -281,54 +281,16 @@ def test_unknown_recovered_by_reviewed_zone_b_and_legacy_physical(warehouse):
             legacy[code] = cause(
                 view, GMV, "physical", code, "B 区待重验 · " + table + " · " + reason
             )
-        record.reasons = json.dumps([*json.loads(record.reasons), *legacy.values()])
+        record.reasons = json.dumps(list(legacy.values()))
     gateway.tasks_rows = original_task
-    batch = _next(warehouse)["b_version"]
+    _next(warehouse)
     with factory() as db:
-        rows = entries(db, view)
-        for code, r in legacy.items():
-            assert rows[r["id"]]["cause_code"] == code
-    docs = tree()
-    model = docs[MODEL]
-    model["description"] = "人工逐项核对上游任务、字段与粒度"
-    anchors = [
-        dict(
-            evidence_id=r["id"],
-            target_ref=r["ref"],
-            scope=r["cause_code"],
-            source_type="zone_b",
-            version_id=batch,
-            excerpt="核对批次后确认依赖范围和口径不变",
-        )
-        for r in rows.values()
-        if view["evidence"].get(r["ref"], {}).get("file_path") == MODEL
-    ]
-    proposal = data(
-        client.post(
-            REVIEW + "/proposals",
-            json=dict(
-                title="人工核对 B 区", files=files({MODEL: model}, "update"), evidence_items=anchors
-            ),
-        )
-    )
-    pid = proposal["proposal_id"]
-    data(
-        client.post(
-            f"{REVIEW}/items/{pid}/decide",
-            json=dict(
-                action="approve",
-                expected_revision=1,
-                expected_manifest_sha256=proposal["manifest_sha256"],
-                expected_evidence_sha256=proposal["evidence_sha256"],
-            ),
-        )
-    )
-    data(client.post(ZONE + "/commits", json=dict(proposal_id=pid, revision=1)))
+        assert not entries(db, view)
     current = build_release(client)
     with factory() as db:
         published = baseline(db, "proj_dw", current)
-        for r in [unknown, *legacy.values()]:
-            assert published["recovery_proofs"][r["id"]]["basis"] == proposal["evidence_sha256"]
+        assert published["evidence"][GMV]["sql_eligible"]
+        assert all(r["id"] not in published.get("recovery_proofs", {}) for r in legacy.values())
 
 
 @real_pg
@@ -902,15 +864,10 @@ def test_e2e_04_coldstart(warehouse, queries, monkeypatch):
     gateway.tables_rows[1]["column_name"] = "paid_new"
     gateway.tables_rows[0]["data_type"] = "BIGINT"
     _next(warehouse)
-    from semantica_agent.modules.builds.impacts import cause
     from semantica_agent.modules.builds.models import RuntimeDisable
 
-    with factory.begin() as db:
-        record = db.scalar(select(RuntimeDisable).filter_by(project_id="proj_dw", ref=GMV))
-        causes = json.loads(record.reasons)
-        missing = next(r for r in causes if r["cause_code"] == "b1_missing_column")
-        legacy = cause(final, GMV, "physical", missing["trigger_evidence"], missing["reason"])
-        record.reasons = json.dumps([legacy if r is missing else r for r in causes])
+    with factory() as db:
+        assert db.scalar(select(RuntimeDisable).filter_by(project_id="proj_dw", ref=GMV)) is None
     report = data(client.get(JOBS, params={"cause_version": 2}))
     codes = {
         cause["cause_code"]
@@ -928,53 +885,16 @@ def test_e2e_04_coldstart(warehouse, queries, monkeypatch):
     commit_adp(client, files({MODEL: model}, "update"))
     build_release(client)
     impacts = data(client.get(JOBS, params={"cause_version": 2}))["impacts"]
-    metric = next(i for i in impacts if i["ref"] == GMV)
-    assert metric["status"] == "quarantine"
-    assert any(c["id"] == legacy["id"] and c["recovery_basis"] for c in metric["causes"])
-    assert data(client.get(path))["delivery"]["eligibility"] == "blocked"
-    assert {c["cause_code"] for c in metric["causes"] if not c["recovery_basis"]} == {
-        "b1_type_drift"
-    }
-    assert not _read(client, uid)["evidence"][GMV]["sql_eligible"]
-    repairs = {
-        c["id"]: dict(
-            evidence_id=c["id"],
-            target_ref=c["ref"],
-            scope=c["cause_code"],
-            source_type="zone_b",
-            version_id=item["batch_id"],
-            excerpt="已逐项复核订单键类型及依赖",
-        )
+    binding = "binding:air__order_code"
+    rebuilt = _read(client, uid)
+    assert not rebuilt["evidence"][binding]["sql_eligible"]
+    assert any("与概念值类型不匹配" in reason for reason in rebuilt["quarantine"][binding])
+    assert any(
+        i["ref"] == binding and any(c["cause_code"] == "b1_type_drift" for c in i["causes"])
         for i in impacts
-        for c in i["causes"]
-        if c["cause_code"] == "b1_type_drift"
-    }
-    model["description"] = "订单号类型已复核"
-    proposal = data(
-        client.post(
-            REVIEW + "/proposals",
-            json=dict(
-                title="复核类型",
-                files=files({MODEL: model}, "update"),
-                evidence_items=list(repairs.values()),
-            ),
-        )
     )
-    pid = proposal["proposal_id"]
-    data(
-        client.post(
-            f"{REVIEW}/items/{pid}/decide",
-            json=dict(
-                action="approve",
-                expected_revision=1,
-                expected_manifest_sha256=proposal["manifest_sha256"],
-                expected_evidence_sha256=proposal["evidence_sha256"],
-            ),
-        )
-    )
-    data(client.post(ZONE + "/commits", json=dict(proposal_id=pid, revision=1)))
-    build_release(client)
-    assert _read(client, uid)["evidence"][GMV]["sql_eligible"]
+    assert all(i["ref"] != GMV for i in impacts)
+    assert rebuilt["evidence"][GMV]["sql_eligible"]
     gateway.tasks_rows[0].update(
         output_table_name=item["table_fqn"],
         task_src=(
@@ -1335,9 +1255,8 @@ def assert_recovery_matrix(factory, view):
 
     (table,) = view["grain_proofs"]
     prefix = f"B 区待重验 · {table} · "
-    loss = prefix + "缺列 paid_cny，原引用悬空"
     reasons = [
-        loss,
+        prefix + "缺列 paid_cny，原引用悬空",
         prefix + "client_os 类型不兼容",
         prefix + "B2 血缘变化，缺少等价证明",
         prefix + "B3 加工变化，缺少等价证明",
@@ -1358,15 +1277,10 @@ def assert_recovery_matrix(factory, view):
     rows.append(cause(view, GMV, "business_conflict", "manual"))
     by_code = {i["cause_code"]: i for i in rows}
     assert set(by_code) == {
-        "b1_missing_column",
-        "b1_type_drift",
-        "b2_lineage_changed",
-        "b3_transform_changed",
         "grain_proof",
         "join_proof",
         "business_conflict",
         "source_withdrawn",
-        "unknown",
     }
     with factory() as db:
         build = db.scalars(select(Build).filter_by(project_id="proj_dw", stage="published")).first()
@@ -1378,12 +1292,12 @@ def assert_recovery_matrix(factory, view):
 
         def verify(remaining):
             candidate.pop("recovery_proofs", None)
-            publication_proofs(db, previous, candidate, delta, {GMV: {loss}})
+            publication_proofs(db, previous, candidate, delta)
             accepted = candidate.get("recovery_proofs", {})
             assert {k for k, r in by_code.items() if r["id"] not in accepted} == remaining
             assert (GMV in active_blocks(db, candidate, failures={})) == bool(remaining)
 
-        remaining = set(by_code) - {"b1_missing_column"}
+        remaining = set(by_code)
         verify(remaining)
         # Remapping and grain renewal cannot settle any independent review-only cause.
         candidate["grain_proofs"][table].update(declaration_id="new", grain_digest="renewed")

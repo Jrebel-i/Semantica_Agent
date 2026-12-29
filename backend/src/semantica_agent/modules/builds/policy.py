@@ -319,22 +319,15 @@ def assess(
         if any(review.get("stale_targets") for review in inputs["reviews"].values()):
             raise ValueError("Cannot verify stale review across scope change")
         return None
-    from .diff import compare, repaired_reasons
+    from .diff import compare
 
     delta = compare(session, project, previous, inputs)
-    proven = repaired_reasons(previous, inputs, delta)
-    disabled = {
-        ref: pending
-        for ref, reasons in delta["disabled"].items()
-        if (pending := [reason for reason in reasons if reason not in proven.get(ref, set())])
-    }
-    publication_proofs(session, previous, inputs, delta, proven)
-    restrict(inputs, disabled)
+    publication_proofs(session, previous, inputs, delta)
+    restrict(inputs, delta["disabled"])
     _require_promotions(session, inputs, promotions)
     delta["gate"] = (
         "blocked"
-        if not delta["impact_known"]
-        or (
+        if (
             inputs.get("ossie_revision")
             and any(
                 set(review.get("stale_documents", [])) & inputs["documents"].keys()
@@ -342,7 +335,8 @@ def assess(
             )
         )
         or delta["counts"]["REMOVED"] > inputs["policy"].get("max_deletions", 0)
-        or (strict and (disabled or inputs["quarantine"]))
+        # Only actual candidate failures count. L2/L3 paths and lineage are diagnostics.
+        or (strict and inputs["quarantine"])
         else "ready"
     )
     delta["base_snapshot_id"] = previous["b_version"]
@@ -351,12 +345,21 @@ def assess(
     return delta
 
 
+def publication_blocked(inputs, delta, strict):
+    if delta is not None:
+        return delta["gate"] == "blocked"
+    return strict and bool(inputs["quarantine"])
+
+
 def record_disables(session: Session, build: Build, delta: dict):
     if not delta["disabled"]:
         return
     prior = baseline(session, build.project_id, build.base_release)
+    findings = list(changes(prior, json.loads(build.manifest), delta))
+    if not findings:
+        return
     items = entries(session, prior)
-    for item in changes(prior, json.loads(build.manifest), delta):
+    for item in findings:
         items.setdefault(item["id"], item)
     save(session, build, items)
 

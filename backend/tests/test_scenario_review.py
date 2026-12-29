@@ -121,7 +121,6 @@ def test_only_file_create_then_remove_is_still_a_buildable_tree(kb):
 
         with Session(client.app.state.engine) as db:
             args = (db, "proj_kb", after["build_job_id"], result["commit_sha"])
-            assert not revision_delivery(*args, b_version="unrelated", affected=[]).effective
             ref = SALES
             db.add(
                 RuntimeDisable(
@@ -132,10 +131,8 @@ def test_only_file_create_then_remove_is_still_a_buildable_tree(kb):
                 )
             )
             db.flush()
-            assert not revision_delivery(*args, b_version=None, affected=[ref]).effective
-            assert revision_delivery(
-                *args, b_version=None, affected=["metric:independent"]
-            ).effective
+            assert not revision_delivery(*args, affected=[ref]).effective
+            assert revision_delivery(*args, affected=["metric:independent"]).effective
 
 
 def test_joint_patch_rechecks_the_preview_and_supersedes_single_approval(kb):

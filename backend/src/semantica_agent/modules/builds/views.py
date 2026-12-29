@@ -276,10 +276,11 @@ def _runtime_blocks(
     online_recall=None,
     actor_user_id=None,
     permission="ask:chat",
+    include_quarantine=False,
 ):
     from .impacts import blocking_reasons
 
-    return blocking_reasons(
+    blocks = blocking_reasons(
         runtime_impacts(
             session,
             settings,
@@ -290,6 +291,121 @@ def _runtime_blocks(
             permission=permission,
         )
     )
+    if include_quarantine:
+        for ref, reasons in inputs["quarantine"].items():
+            if ref in inputs["evidence"] and not inputs["evidence"][ref]["sql_eligible"]:
+                # Eligibility belongs to this release. Its historical compiler messages
+                # must not masquerade as today's physical diagnosis in delivery.
+                blocks.setdefault(ref, ["固定发布未授予 SQL 执行资格"])
+            else:
+                blocks[ref] = sorted(set(blocks.get(ref, ())) | set(reasons))
+    return blocks
+
+
+def _published_failures(inputs):
+    from .table_diff import published_type_failures
+
+    check_types = False
+    # Compiler diagnostics on the sealed release remain useful even without a ledger row.
+    for ref, reasons in inputs["quarantine"].items():
+        node = inputs["evidence"].get(ref)
+        if not node or node.get("status") == "valid" or ref in inputs.get("join_failures", {}):
+            continue
+        for reason in reasons:
+            if reason.startswith("B1 未找到原物理列"):
+                detail = f"{node['table_ref']}.{node['column']} · {reason}"
+                yield ref, "b1_missing_column", detail, ref
+            elif reason.startswith("B1 列类型"):
+                yield ref, "b1_type_drift", reason, ref
+            elif "B1 类型" in reason or "B1 列类型" in reason:
+                check_types = True
+            elif "粒度" in reason:
+                yield ref, "grain_proof", reason, ref
+            elif "B1" in reason:
+                yield ref, "physical", reason, ref
+    if check_types:
+        yield from published_type_failures(inputs)
+
+
+def _reviewed_field_types(session, pid, inputs):
+    """Resolve the reviewed baseline column types only for fields isolated by type drift."""
+    quarantined = [
+        (ref, node)
+        for ref, node in inputs["evidence"].items()
+        if ref.startswith("field:")
+        and not node.get("sql_eligible")
+        and node.get("table_ref")
+        and node.get("column")
+        and any(
+            r.startswith("B1 列类型") or "B1 类型" in r
+            for r in inputs.get("quarantine", {}).get(ref, ())
+        )
+    ]
+    if not quarantined:
+        return {}
+    from semantica_agent.modules.distillation.models import DistillationRevision
+    from semantica_agent.modules.warehouse.models import DtbPullBatch, ZoneBTableSnapshot
+
+    reviews = inputs.get("reviews", {})
+    by_file = {}
+    for _, node in quarantined:
+        path = node.get("file_path")
+        if path and path not in by_file:
+            rev = reviews.get(path)
+            if rev and rev.get("proposal_id") and rev.get("revision") is not None:
+                by_file[path] = session.scalar(
+                    select(DistillationRevision.b_snapshot_ref).where(
+                        DistillationRevision.project_id == pid,
+                        DistillationRevision.proposal_id == rev["proposal_id"],
+                        DistillationRevision.revision == rev["revision"],
+                    )
+                )
+            else:
+                by_file[path] = None
+    result = {}
+    cache = {}
+    for ref, node in quarantined:
+        table_fqn = node["table_ref"]
+        batch_id = by_file.get(node.get("file_path"))
+        key = (table_fqn, batch_id)
+        if key not in cache:
+            row = None
+            if batch_id and batch_id != "b_snap_empty":
+                row = session.scalar(
+                    select(ZoneBTableSnapshot).where(
+                        ZoneBTableSnapshot.project_id == pid,
+                        ZoneBTableSnapshot.batch_id == batch_id,
+                        ZoneBTableSnapshot.table_fqn == table_fqn,
+                    )
+                )
+            if row is None:
+                row = session.scalar(
+                    select(ZoneBTableSnapshot)
+                    .join(
+                        DtbPullBatch,
+                        (DtbPullBatch.project_id == ZoneBTableSnapshot.project_id)
+                        & (DtbPullBatch.batch_id == ZoneBTableSnapshot.batch_id),
+                    )
+                    .where(
+                        ZoneBTableSnapshot.project_id == pid,
+                        ZoneBTableSnapshot.table_fqn == table_fqn,
+                        DtbPullBatch.status == "succeeded",
+                        DtbPullBatch.scope_hash == inputs.get("scope_hash"),
+                    )
+                    .order_by(DtbPullBatch.created_at.asc(), DtbPullBatch.batch_id.asc())
+                    .limit(1)
+                )
+            cache[key] = (
+                {
+                    c["column_name"]: c["data_type"].strip().lower()
+                    for c in json.loads(row.columns_json)
+                }
+                if row
+                else {}
+            )
+        if col_type := cache[key].get(node["column"]):
+            result[ref] = col_type
+    return result
 
 
 def runtime_impacts(
@@ -303,12 +419,12 @@ def runtime_impacts(
     permission="ask:chat",
 ):
     """Apply negative evidence only. Never add an unpublished asset to a pinned read."""
-    from semantica_agent.modules.warehouse.models import DtbPullBatch
+    from semantica_agent.modules.warehouse.delivery import latest_delivered_batch
 
-    from .diff import compare
-    from .impacts import cause, changes, impacts
+    from .diff import _walk
+    from .impacts import cause, dependencies, impacts
     from .join_guard import join_blocks
-    from .sources import compile_sources
+    from .table_diff import current_physical_failures, tables
 
     pid = project.project_id
     if online_recall is None:
@@ -316,35 +432,48 @@ def runtime_impacts(
     blocked = impacts(session, inputs, online_recall=online_recall)
     # Consent can change independently of both the release pointer and B batch.
     revoked = revoked_clue_refs(session, inputs, actor_user_id, permission)
+    edges, _ = dependencies(inputs)
     if revoked:
-        from .diff import _walk
-        from .impacts import dependencies
-
-        edges, _ = dependencies(inputs)
-        for ref in _walk(edges, revoked):
-            item = cause(inputs, ref, "source_withdrawn", "cli_consent")
-            blocked[ref].append(dict(item, recovery_basis=None))
+        for root in revoked:
+            item = cause(inputs, root, "source_withdrawn", "cli_consent")
+            for ref in _walk(edges, [root]):
+                blocked[ref].append(dict(item, recovery_basis=None))
     if not inputs["b_version"]:
         return blocked
-    latest = session.scalar(
-        select(DtbPullBatch.batch_id)
-        .where(
-            DtbPullBatch.project_id == pid,
-            DtbPullBatch.status == "succeeded",
-            DtbPullBatch.snapshot_status == "imported",
-        )
-        .order_by(DtbPullBatch.created_at.desc(), DtbPullBatch.batch_id.desc())
-        .limit(1)
-    )
+    batch = latest_delivered_batch(session, pid)
+    latest = batch.batch_id if batch else None
 
     def merge(ref, item):
         if not any(row["id"] == item["id"] and not row["recovery_basis"] for row in blocked[ref]):
             blocked[ref].append(dict(item, recovery_basis=None))
 
+    def physical(findings, version):
+        for root, code, reason, field_ref in findings:
+            item = cause(inputs, root, code, f"{version} · {reason}", reason)
+            node = inputs["evidence"].get(field_ref, {})
+            if code != "grain_proof" and node.get("table_ref"):
+                item.update(table_fqn=node["table_ref"], column=node.get("column"))
+            for target in _walk(edges, [root]):
+                merge(target, item)
+
+    def join_failure(root, report, reason):
+        item = cause(inputs, root, "join_proof", report, reason)
+        for target in _walk(edges, [root]):
+            if not any(
+                row["cause_code"] == "join_proof"
+                and row["ref"] == root
+                and row["trigger_evidence"] == report
+                and not row["recovery_basis"]
+                for row in blocked[target]
+            ):
+                merge(target, item)
+
+    for root, report in inputs.get("join_failures", {}).items():
+        join_failure(root, report, "、".join(inputs["quarantine"].get(root, ())))
     # Declaration state changes without a new B delivery. Check even the same batch.
     if inputs.get("grain_proofs"):
         from ..projects.pg_scope import authorize_grain_scope
-        from ..warehouse.grain import active_grain_blocks
+        from ..warehouse.grain import active_grain_blocks, grain_reason
 
         if actor_user_id:
             try:
@@ -359,43 +488,56 @@ def runtime_impacts(
                 grain_blocks = active_grain_blocks(session, pid, inputs, authorized=False)
         else:
             grain_blocks = active_grain_blocks(session, pid, inputs)
+        declarations = (
+            {
+                grain_reason(pid, proof, ref): name
+                for name, proof in inputs["grain_proofs"].items()
+                if proof.get("declaration_id")
+                for ref in proof["affected_refs"]
+            }
+            if grain_blocks
+            else {}
+        )
         for ref, reasons in grain_blocks.items():
             for reason in reasons:
-                merge(ref, cause(inputs, ref, "grain_proof", reason, reason))
+                item = cause(inputs, ref, "grain_proof", reason, reason)
+                item["table_fqn"] = declarations.get(reason)
+                merge(ref, item)
 
     try:
-        for ref, diagnostics in join_blocks(
+        live = join_blocks(
             session, project, inputs, actor_user_id=actor_user_id, permission=permission
-        ).items():
+        )
+        for ref, diagnostics in live.items():
             for join, report, reason in diagnostics:
-                merge(ref, cause(inputs, join, "join_proof", report, f"{join} · {reason}"))
+                if ref == join:
+                    join_failure(join, report, f"{join} · {reason}")
         if latest == inputs["b_version"] and comparable(session, inputs, inputs):
+            physical(_published_failures(inputs), latest)
             return blocked
-        candidate = None
-        if online_recall:
-            try:
-                candidate = compile_sources(
-                    session,
-                    settings,
-                    session.get(Project, pid),
-                    allow_stale=True,
-                    actor_user_id=actor_user_id,
-                    grain_permission=permission,
-                )
-            except (AppError, ValueError, OSError, KeyError, TypeError):
-                # A draft or stale topic must not prevent checking the live B snapshot.
-                pass
-        if candidate is None:
-            # An archived release can recheck B without opening A or the current Git tree.
-            from .sources import _warehouse
-
-            candidate = dict(inputs, chunks=[], policy=dict(inputs["policy"]), quarantine={})
-            _warehouse(session, settings, pid, candidate, {})
+        if not batch:
+            raise ValueError("Missing imported snapshot")
+        candidate = dict(
+            project_id=pid,
+            b_version=latest,
+            scope_hash=batch.scope_hash,
+            scope=json.loads(batch.scope_snapshot_json)["catalog_whitelist"],
+            manifest_sha256=batch.manifest_sha256,
+        )
+        check_scope(session, settings, pid, candidate)
         if not comparable(session, inputs, candidate):
             raise ValueError("Scope baseline required")
-        delta = compare(session, project, inputs, candidate)
-        for item in changes(inputs, candidate, delta):
-            merge(item["ref"], item)
+        current = {
+            "table:" + name: {"payload": table.schema}
+            for name, table in tables(session, candidate).items()
+            if table.schema["query_policy"] == "queryable"
+        }
+        physical(
+            current_physical_failures(
+                inputs, current, reviewed_types=_reviewed_field_types(session, pid, inputs)
+            ),
+            latest,
+        )
     except (AppError, ValueError, OSError, KeyError, TypeError):
         for node in inputs["graph"]:
             if node["zone"] == "B" or node.get("sql_eligible"):

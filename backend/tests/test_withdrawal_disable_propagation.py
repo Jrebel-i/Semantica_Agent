@@ -511,6 +511,10 @@ def test_two_missing_columns_recover_in_separate_releases(warehouse):
         if col["column_name"] in ("paid_cny", "cost_cny"):
             col["column_name"] += "_new"
     _next(warehouse)
+    listing = data(client.get(JOBS))
+    assert listing["root_cause_count"] == 2
+    assert len(listing["impacts"]) > 2
+    assert all(group["affected_count"] > 1 for group in listing["root_cause_groups"])
     build_release(client)
     model = docs[MODEL]
     profit = "metric:air__profit"
@@ -521,13 +525,11 @@ def test_two_missing_columns_recover_in_separate_releases(warehouse):
             propose(client, [dict(operation="update", file_path=MODEL, structured_doc=model)]),
         )
         rid = build_release(client)
-        impact = next(row for row in data(client.get(JOBS))["impacts"] if row["ref"] == profit)
-        assert {
-            bool(c["recovery_basis"]) for c in impact["causes"] if "paid_cny" in c["reason"]
-        } == {True}
-        assert {
-            bool(c["recovery_basis"]) for c in impact["causes"] if "cost_cny" in c["reason"]
-        } == {index == -1}
+        listing = data(client.get(JOBS))
+        causes = [c for row in listing["impacts"] if row["ref"] == profit for c in row["causes"]]
+        assert not any("paid_cny" in c["reason"] for c in causes)
+        assert any("cost_cny" in c["reason"] for c in causes) is (index == 1)
+        assert listing["root_cause_count"] == (1 if index == 1 else 0)
         assert search(warehouse, rid)["evidence"][profit]["sql_eligible"] is (index == -1)
 
 
@@ -565,8 +567,34 @@ def test_join_expiry_revocation_and_reviewed_replacement(warehouse, monkeypatch)
         commit(client, prop)
         return prop, digest, build_release(client)
 
+    from test_build_rollback import _rollback_url
+
+    from semantica_agent.modules.builds.delivery import revision_delivery
+
+    def check_isolated_join():
+        listing = data(client.get(JOBS))
+        (group,) = listing["root_cause_groups"]
+        assert group["cause_code"] == "join_proof" and group["root_ref"] == JOIN
+        assert {JOIN, TOTAL} <= set(group["affected_refs"])
+        with warehouse[2]() as db:
+            delivery = revision_delivery(
+                db, "proj_dw", None, listing["current"]["c_commit"], affected=[TOTAL],
+                settings=client.app.state.settings,
+            )
+            assert delivery.eligibility == "blocked"
+            assert group["summary"] in delivery.blocking_reasons
+
+    isolated = build_release(client)
+    check_isolated_join()
     prop, digest, initial = publish_report()
     assert search(warehouse, initial)["evidence"][TOTAL]["sql_eligible"]
+    assert not data(client.get(JOBS))["root_cause_groups"]
+    rollback = data(
+        client.post(_rollback_url(isolated, JOBS), json=dict(expected_release_id=initial))
+    )
+    assert {JOIN, TOTAL} <= set(rollback["disabled"])
+    check_isolated_join()
+    data(client.post(_rollback_url(initial, JOBS), json=dict(expected_release_id=isolated)))
 
     def replay_total(release=initial):
         from types import SimpleNamespace
@@ -631,6 +659,7 @@ def test_join_expiry_revocation_and_reviewed_replacement(warehouse, monkeypatch)
     assert_build_eligibility(False)
     assert not replay_total()
     broken = build_release(client)
+    check_isolated_join()
     assert reasons() == {"join_proof"}
     assert not search(warehouse, broken)["evidence"][TOTAL]["sql_eligible"]
     _, _, latest = publish_report()
@@ -727,6 +756,7 @@ def test_two_causes_and_derived_recovery(warehouse, business):
     update()
     partial = build_release(client)
     sql = "SELECT SUM(paid_cny) - SUM(cost_new) FROM hive.air_dw.eligible_orders"
+    recorded.remove("physical")
     assert not validate(check(partial, business), sql, "Doris", {profit})[0]["valid"]
     gateway.tables_rows[0]["table_comment"] = "无关说明"
     _next(warehouse)
@@ -755,6 +785,7 @@ def test_two_causes_and_derived_recovery(warehouse, business):
         assert all(not pinned["evidence"][ref]["sql_eligible"] for ref in chain)
     path = JOBS.removesuffix("/jobs") + "/snapshots/" + v1 + "/rollback"
     data(client.post(path, json=dict(expected_release_id=v2)))
+    recorded.add("physical")
     check(v1, business, "physical")
 
 

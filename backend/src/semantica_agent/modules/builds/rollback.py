@@ -14,7 +14,8 @@ from semantica_agent.modules.iam.usecases import (
     _utc_now,
     resolve_job_actor,
 )
-from semantica_agent.modules.warehouse.publication import latest_success, lock_project
+from semantica_agent.modules.warehouse.delivery import latest_delivered_batch
+from semantica_agent.modules.warehouse.publication import lock_project
 
 from .events import pending
 from .indexes import verify_published
@@ -91,14 +92,15 @@ def rollback(
             after,
             actor_user_id=actor.user.user_id,
             permission="builds:manage",
+            include_quarantine=True,
         )
         old, new = _dependencies(before), _dependencies(after)
-        latest = latest_success(session, pid) if after["b_version"] else None
+        latest = latest_delivered_batch(session, pid) if after["b_version"] else None
         preview = RollbackPreview(
             current=_summary(session, current, before),
             target=_summary(session, target, after),
             dependencies=sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k)),
-            disabled=sorted(after["quarantine"].keys() | blocked.keys()),
+            disabled=sorted(blocked),
             pending=bool(pending(session, pid))
             or current_snapshot_ref(session, pid) != after["a_version"]
             or (project.git_head or "empty_tree") != after["c_commit"]
@@ -140,8 +142,9 @@ def rollback(
             locked_target,
             actor_user_id=live.user.user_id,
             permission="builds:manage",
+            include_quarantine=True,
         )
-        preview.disabled = sorted(after["quarantine"].keys() | blocked.keys())
+        preview.disabled = sorted(blocked)
         from .pg_retention import pin_release
 
         pin_release(session, actor.user.user_id, pid, target)

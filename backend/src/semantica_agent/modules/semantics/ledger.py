@@ -18,9 +18,9 @@ from semantica_agent.modules.distillation.models import DistillationDecision, Di
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import SessionData
 from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.warehouse.delivery import latest_delivered_batch
 from semantica_agent.modules.warehouse.grain import load_grain_declarations, resolve_grain_proof
 from semantica_agent.modules.warehouse.models import DtbPullBatch, ZoneBTableSnapshot
-from semantica_agent.modules.warehouse.publication import latest_success
 from semantica_agent.modules.warehouse.usecases import _resolve_target_succeeded_batch
 
 from .baselines import current_files as _current_files
@@ -180,7 +180,7 @@ def analyze(
                 str, list[tuple[ZoneCCommit, DistillationRevision, DistillationDecision]]
             ] = defaultdict(list)
             if batch and joins_with_digest:
-                latest_join_batch = latest_success(session, project.project_id, summary=True)
+                latest_join_batch = latest_delivered_batch(session, project.project_id)
                 digests = {i.payload["quality_report_sha256"] for i in joins_with_digest}
                 revoked_digests = set(
                     session.scalars(

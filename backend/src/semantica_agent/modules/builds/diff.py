@@ -1,6 +1,5 @@
 """Diff two pinned releases. Never infer deletion from a missing input."""
 
-import json
 from collections import defaultdict, deque
 
 from sqlalchemy import select
@@ -11,11 +10,14 @@ from semantica_agent.modules.documents.snapshots import _snapshot_ref
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.validator import StrictYamlError
 
-from .table_diff import classify, missing_column, tables
+from .table_diff import classify, tables
 
-B_CAUSES = {"b1_missing_column", "b1_type_drift", "b2_lineage_changed", "b3_transform_changed"}
-REVIEWED_B_CAUSES = (B_CAUSES - {"b1_missing_column"}) | {"unknown", "grain_proof"}
-_RECHECK = "B 区待重验 · "
+B_HISTORICAL_CAUSES = {
+    "b1_missing_column",
+    "b1_type_drift",
+    "b2_lineage_changed",
+    "b3_transform_changed",
+}
 
 
 def reason_code(reason):
@@ -32,60 +34,6 @@ def reason_code(reason):
     if detail.startswith("粒度变化"):
         return "grain_proof"
     return "unknown"
-
-
-def _reviewed_repairs(session, previous, candidate):
-    """A human review must name the exact outstanding cause, scope and B version."""
-    from ..distillation.models import DistillationRevision
-    from ..distillation.usecases import verify_review_evidence
-    from .impacts import entries
-
-    pid = candidate["project_id"]
-    active = entries(session, previous)
-    if not active:
-        return {}
-    approved = {}
-    for path, review in candidate["reviews"].items():
-        if review.get("b_snapshot") != candidate["b_version"] or review.get("commit") == previous[
-            "reviews"
-        ].get(path, {}).get("commit"):
-            continue
-        revision = session.scalar(
-            select(DistillationRevision).filter_by(
-                project_id=pid, proposal_id=review["proposal_id"], revision=review["revision"]
-            )
-        )
-        if not revision or revision.evidence_sha256 != review["evidence_sha256"]:
-            continue
-        verify_review_evidence(revision)
-        for anchor in json.loads(revision.evidence_items_json):
-            item = active.get(anchor.get("evidence_id"))
-            if not item or item["cause_code"] not in REVIEWED_B_CAUSES:
-                continue
-            ref = item["ref"]
-            node = candidate["evidence"].get(ref, {})
-            if (
-                not item.get("confirmed_at")
-                and not item.get("table_fqn")
-                and node.get("sql_eligible") is True
-                and node.get("file_path") == path
-                and anchor.get("source_type") == "zone_b"
-                and anchor.get("version_id") == candidate["b_version"]
-                and anchor.get("scope") == item["cause_code"]
-                and anchor.get("target_ref") == ref
-                and (anchor.get("excerpt") or "").strip()
-            ):
-                approved[item["id"]] = revision.evidence_sha256
-    unresolved = {
-        (item["ref"], item["reason"])
-        for key, item in active.items()
-        if key not in approved and key not in previous.get("recovery_proofs", {})
-    }
-    return {
-        key: dict(basis=basis, ref=active[key]["ref"], reason=active[key]["reason"])
-        for key, basis in approved.items()
-        if (active[key]["ref"], active[key]["reason"]) not in unresolved
-    }
 
 
 def _nodes(view):
@@ -244,22 +192,28 @@ def _compare(session, project, previous, candidate):
     if candidate["b_version"]:
         old, new = (tables(session, v) for v in (previous, candidate))
     unknown = set()
-    physical_change = False
     downstream = defaultdict(set)
     for snapshot in (old, new):
         for name, table in snapshot.items():
-            if not table.entry["lineage_collected"] or any(
-                task["parse_status"] != "parsed" for task in table.lineage.get("tasks", [])
+            if snapshot is new and (
+                not table.entry["lineage_collected"]
+                or any(
+                    task.get("parse_status") != "parsed" for task in table.lineage.get("tasks", [])
+                )
             ):
                 unknown.add("table:" + name)
             for edge in table.lineage["edges"]:
-                src, dest = edge["source_table_fqn"], edge["target_table_fqn"]
-                if src and dest:
-                    if src != dest:
-                        edges["table:" + src].add("table:" + dest)
-                        downstream[src].add("table:" + dest)
-                else:
-                    unknown.add("table:" + name)
+                src, dest = edge.get("source_table_fqn"), edge.get("target_table_fqn")
+                statuses = [edge.get(f"{side}_resolution_status") for side in ("source", "target")]
+                if any(
+                    status != "temporary_view" and (not fqn or status not in (None, "resolved"))
+                    for status, fqn in zip(statuses, (src, dest), strict=True)
+                ):
+                    if snapshot is new:
+                        unknown.add("table:" + name)
+                elif "temporary_view" not in statuses and src != dest:
+                    edges["table:" + src].add("table:" + dest)
+                    downstream[src].add("table:" + dest)
     counts = dict(UNCHANGED=0, ADDED=0, MODIFIED=0, REMOVED=0)
     entries = []
     for name in sorted(old.keys() | new.keys()):
@@ -279,7 +233,6 @@ def _compare(session, project, previous, candidate):
         for risk, reason, column, downstream_only in changes:
             if risk == "L1":
                 continue
-            physical_change = True
             roots = {key}
             if downstream_only:
                 roots = downstream[name]
@@ -301,49 +254,30 @@ def _compare(session, project, previous, candidate):
                 entry["risk"] = "L3"
                 reason += "，依赖证明不足"
                 entry["reasons"].append(reason)
-            if name not in new or new[name].entry["query_policy"] != "queryable":
-                disabled[key].add(reason)
-            for ref in physical:
-                disabled[ref].add(f"{_RECHECK}{name} · {reason}")
         entry["paths"] = sorted(paths)
-    # A subsequent no-op or unrelated commit cannot prove a prior ETL change safe.
-    for ref, reasons in previous["quarantine"].items():
-        if ref in candidate["evidence"]:
-            pending = {r for r in reasons if r.startswith(_RECHECK)}
-            if pending:
-                for target in _walk(edges, [ref]) & sql_refs:
-                    disabled[target].update(pending)
     # Keep the proof owner separate from downstream diagnostic text.
     proof_failures = {}
     for root, report in candidate.get("join_failures", {}).items():
         for ref in _walk(edges, [root]) & sql_refs:
             proof_failures.setdefault(ref, {})[root] = report
     for ref in sql_refs:
-        if (
-            ref in previous["evidence"]
-            and previous["evidence"][ref]["sql_eligible"]
-            and ref not in candidate["evidence"]
-        ):
-            disabled[ref].add("原语义引用已删除")
-        elif ref in candidate["quarantine"] and (
+        # A quarantined definition is still a published semantic reference.
+        reasons = candidate["quarantine"].get(ref, ())
+        retired = {reason for reason in reasons if reason.startswith("已废弃")}
+        if ref in previous["evidence"] and (retired or ref not in candidate["evidence"]):
+            disabled[ref].update(retired or {"原语义引用已删除"})
+        elif reasons and (
             ref in disabled or previous["evidence"].get(ref, {}).get("sql_eligible")
         ):
+            # Fresh compiler failures are local diagnostics, never inherited from the base.
             disabled[ref].update(candidate["quarantine"][ref])
-    known = not (unknown and physical_change)
-    if not known:
-        # The unresolved source could have fed any executable project path.
-        for ref in sql_refs:
-            disabled[ref].add("B 区依赖范围未知")
     affected.update(disabled)
-    repairs = (
-        _reviewed_repairs(session, previous, candidate) if known and candidate["b_version"] else {}
-    )
     return dict(
-        reviewed_repairs=repairs,
         counts=counts,
         entries=entries,
         documents=messages,
-        impact_known=known,
+        impact_known=True,
+        unknown_lineage_tables=sorted(unknown),
         proof_failures=proof_failures,
         affected=sorted(affected),
         disabled={ref: sorted(disabled[ref]) for ref in sorted(disabled)},
@@ -355,61 +289,3 @@ def compare(session: Session, project: Project, previous: dict, candidate: dict)
         return _compare(session, project, previous, candidate)
     except (OSError, StrictYamlError, AttributeError, KeyError, IndexError, TypeError) as exc:
         raise ValueError("Incomplete comparison input") from exc
-
-
-def repaired_reasons(previous: dict, candidate: dict, delta: dict) -> dict[str, set[str]]:
-    """Permit a candidate remap without unblocking the old release before publication.
-
-    A mapping edit elsewhere in the same file proves nothing for a damaged path.
-    Each incoming reason must be covered by a changed physical field with a fresh
-    review and all its required checks must pass in the candidate.
-    """
-    if not delta["impact_known"] or not candidate["b_version"]:
-        return {}
-    reviewed = {
-        path
-        for path, review in candidate["reviews"].items()
-        if review["b_snapshot"] == candidate["b_version"]
-        and review.get("commit") != previous["reviews"].get(path, {}).get("commit")
-    }
-    proofs = defaultdict(set)
-    for node in candidate["graph"]:
-        if node["kind"] != "field" or node["file_path"] not in reviewed:
-            continue
-        ref = node["id"]
-        old = previous["evidence"].get(ref)
-        new = candidate["evidence"][ref]
-        if (
-            not old
-            or not new["sql_eligible"]
-            or old["table_ref"] != new["table_ref"]
-            or old["column"] == new["column"]
-        ):
-            continue
-        reason = f"{_RECHECK}{old['table_ref']} · {missing_column(old['column'])}"
-        if reason in delta["disabled"].get(ref, []):
-            proofs[reason].add(ref)
-    # Multiple logical fields may have shared the missing column. A valid path
-    # must no longer depend on any unresolved instance of that physical field.
-    edges = defaultdict(set)
-    for ref, item in candidate["evidence"].items():
-        for source in item["sources"]:
-            edges[source].add(ref)
-    covered = defaultdict(set)
-    for repair in delta.get("reviewed_repairs", {}).values():
-        covered[repair["ref"]].add(repair["reason"])
-    for reason, roots in proofs.items():
-        for ref in _walk(edges, roots):
-            covered[ref].add(reason)
-    return covered
-
-
-def repaired(previous: dict, candidate: dict, delta: dict) -> set[str]:
-    covered = repaired_reasons(previous, candidate, delta)
-    return {
-        ref
-        for ref, reasons in delta["disabled"].items()
-        if ref in covered
-        and candidate["evidence"][ref]["sql_eligible"]
-        and set(reasons) <= covered[ref]
-    }

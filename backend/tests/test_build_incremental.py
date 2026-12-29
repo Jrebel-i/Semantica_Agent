@@ -105,7 +105,7 @@ def test_authenticated_delivery_events_coalesce_behind_active_job(warehouse):
         assert merged.state == "pending_dispatch" and not merged.result_json
 
 
-def test_import_fences_before_dispatch_strict_blocks_then_isolated_release(warehouse, tmp_path):
+def test_current_missing_column_blocks_strict_then_publishes_local_quarantine(warehouse, tmp_path):
     from test_build_diff import NET, REFUND, _next
     from test_build_sources import prepare_warehouse
 
@@ -177,8 +177,24 @@ def test_import_fences_before_dispatch_strict_blocks_then_isolated_release(wareh
     execute(client, job)
     assert check() != base.release_id
     assert full == records()
+    from sqlalchemy import select
+
+    from semantica_agent.modules.builds.models import RuntimeDisable
+
+    with factory() as session:
+        assert session.scalar(select(RuntimeDisable).filter_by(project_id="proj_dw")) is None
     assert submit(client, "full", url) == job
     assert client.get(url, params=dict(job_id=blocked)).json()["data"]["report"]["stale"]
+    isolated = check()
+    missing, proof = client.get(url).json()["data"]["root_cause_groups"]
+    assert missing["cause_code"] == "b1_missing_column"
+    assert proof["cause_code"] == "join_proof"
+    next(r for r in gateway.tables_rows if r["column_name"] == "refund_new")[
+        "column_name"
+    ] = "refund_ticket_cnt"
+    _next(warehouse)
+    assert check() == isolated
+    assert client.get(url).json()["data"]["root_cause_groups"] == [proof]
 
 
 def test_approved_commit_dispatches_only_after_git(kb):

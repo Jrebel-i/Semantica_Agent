@@ -77,7 +77,6 @@ def _project_receipt(db, mention, row):
                 pid,
                 proposal.build_job_id or proposal.commit_job_id,
                 commit_sha,
-                b_version=None,
                 affected=[],
             )
             release = (
@@ -111,7 +110,6 @@ def _project_receipt(db, mention, row):
             pid,
             proposal.build_job_id or proposal.commit_job_id,
             proposal.committed_sha,
-            b_version=None,
             affected=[],
         )
         if delivery.effective:
@@ -216,7 +214,6 @@ def snapshot_published_adoptions(db, *, project_id: str, release_id: str):
                 project_id,
                 proposal.build_job_id or proposal.commit_job_id,
                 commit_sha,
-                b_version=None,
                 affected=[],
             )
             published_rel = delivery.published_release or (

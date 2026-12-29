@@ -1,15 +1,17 @@
 """Project-locked negative evidence. Only sealed releases carry positive proofs."""
 
 import json
+import re
 from collections import defaultdict, deque
 from contextlib import contextmanager
 from hashlib import sha256
+from uuid import uuid4
 
 from sqlalchemy import event, select
 
 from semantica_agent.db.engine import database_session, read_snapshot
 
-from .diff import B_CAUSES, REVIEWED_B_CAUSES, _walk, reason_code
+from .diff import B_HISTORICAL_CAUSES, _walk, reason_code
 from .models import RuntimeDisable
 from .visibility import effective_recall, recall_enabled, source_failures
 
@@ -31,6 +33,134 @@ LABELS = {
 
 
 LOCAL_CAUSES = {"business_conflict", "missing_exception", "deprecated", "unknown"}
+
+
+_TABLE_DIAGNOSTICS = {
+    "删除表，原引用悬空",
+    "查询权限变化",
+    "分区变化",
+    "主键变化",
+    "分区证明变化",
+}
+
+_COLUMN_CHANGE = re.compile(r"\w+ (?:可空性|分区状态|位置)变化")
+_RECHECK = re.compile(r"B 区待重验 · [\w-]+(?:\.[\w-]+)*(?: · (.+))?")
+
+_B_DIAGNOSTICS = (
+    "未通过校验",
+    "不可用于生成 SQL",
+    "缺少经证明的物理粒度",
+    "B 区依赖范围未知",
+    "B1 未找到原物理列",
+    "B1 列类型",
+    "当前 B1",
+    "B1 分区或候选粒度键",
+    "数据集粒度与 B1 键不一致",
+    "B1 存在未确定的分区列",
+    "未映射 B1 分区列",
+)
+
+
+def _classification(item):
+    if isinstance(item, str):
+        item = {"cause_code": "unknown", "reason": item}
+    code = item.get("cause_code")
+    reason = item.get("reason") or ""
+    if code in B_HISTORICAL_CAUSES:
+        return "b_historical"
+    # The old diff also tagged B1 grain drift as grain_proof. A declaration's
+    # identity takes precedence over the historical diagnostic text.
+    recheck = _RECHECK.fullmatch(reason)
+    detail = recheck.group(1) if recheck else reason
+    if (
+        code in {"unknown", "physical", "grain_proof"}
+        and not item.get("confirmed_at")
+        and detail == "粒度变化"
+    ):
+        if item.get("table_fqn") or item.get("declaration_id"):
+            return "governance_preserved"
+        return "b_historical"
+    if code in {"unknown", "physical"} and not item.get("confirmed_at"):
+        if (
+            detail is None
+            # Pre-split physical rows used this placeholder when no subtype was known.
+            or (code == "physical" and recheck and detail == "旧原因未分类")
+            or detail in _TABLE_DIAGNOSTICS
+            or _COLUMN_CHANGE.fullmatch(detail)
+            or reason_code(detail) in B_HISTORICAL_CAUSES
+            or any(s in detail for s in _B_DIAGNOSTICS)
+        ):
+            return "b_historical"
+        return "unclassified_review"
+    if code in LOCAL_CAUSES or code in {
+        "source_withdrawn",
+        "evidence_damaged",
+        "grain_proof",
+        "join_proof",
+    }:
+        return "governance_preserved"
+    return "unclassified_review"
+
+
+def _legacy_plan(db, project_id, *, apply):
+    groups = {"b_historical": [], "governance_preserved": [], "unclassified_review": []}
+    query = select(RuntimeDisable).filter_by(project_id=project_id).order_by(RuntimeDisable.ref)
+    if apply:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    for row in db.scalars(query):
+        items = json.loads(row.reasons)
+        if not isinstance(items, list):
+            raise ValueError("Invalid disable ledger")
+        keep = []
+        for item in items:
+            category = _classification(item)
+            key = item.get("id") if isinstance(item, dict) else None
+            if not key:
+                # Pre-S17 text has no durable key. Never depend on the current release here.
+                key = sha256(
+                    json.dumps(
+                        [project_id, row.ref, row.source_job_id, item], sort_keys=True
+                    ).encode()
+                ).hexdigest()
+            groups[category].append({"ref": row.ref, "id": key})
+            if category != "b_historical":
+                keep.append(item)
+        if apply and len(keep) != len(items):
+            if keep:
+                row.reasons = json.dumps(keep, ensure_ascii=False, sort_keys=True)
+            else:
+                db.delete(row)
+    return groups
+
+
+def classify_legacy_disables(db, project_id):
+    """Inventory individual identities without changing the project or its ledger."""
+    return _legacy_plan(db, project_id, apply=False)
+
+
+def prune_b_historical_disables(db, project_id, dry_run=True):
+    """Apply and audit under the project lock. The caller owns the transaction."""
+    from ..iam.usecases import _record_audit, _utc_now
+    from ..warehouse.publication import lock_project
+
+    if dry_run is not False:
+        return classify_legacy_disables(db, project_id)
+    lock_project(db, project_id)
+    groups = _legacy_plan(db, project_id, apply=True)
+    removed, preserved, review = map(len, groups.values())
+    _record_audit(
+        db,
+        action="prune_b_historical_disables",
+        outcome="success",
+        project_id=project_id,
+        request_id=uuid4().hex,
+        now=_utc_now(),
+        reason_code=f"removed={removed},preserved={preserved},review={review}",
+        target_id=sha256(json.dumps(groups["b_historical"], sort_keys=True).encode()).hexdigest(),
+    )
+    db.flush()
+    db.info.get("impact_snapshot", {}).pop(("disables", project_id), None)
+    return groups
 
 
 def definition(view, ref):
@@ -81,6 +211,8 @@ def entries(db, view):
     result = {}
     for row in records[key]:
         for item in json.loads(row.reasons):
+            if _classification(item) == "b_historical":
+                continue
             if isinstance(item, str):
                 # Pre-S17 rows had no recovery proof. Keep them fenced for review.
                 item = cause(view, row.ref, "unknown", row.source_job_id + ":" + item, item)
@@ -106,11 +238,17 @@ def save(db, build, items):
     pid = build.project_id
     existing = db.scalars(select(RuntimeDisable).filter_by(project_id=pid))
     current = {row.ref: row for row in existing}
-    for ref, values in _group(items.values(), "ref").items():
+    active = [item for item in items.values() if _classification(item) != "b_historical"]
+    for ref, values in _group(active, "ref").items():
         row = current.get(ref)
         if row is None:
             row = RuntimeDisable(project_id=pid, ref=ref)
             db.add(row)
+        else:
+            # Only the audited migration removes historical records from storage.
+            values.extend(
+                i for i in json.loads(row.reasons) if _classification(i) == "b_historical"
+            )
         row.source_job_id = build.job_id
         row.reasons = json.dumps(values, ensure_ascii=False, sort_keys=True)
 
@@ -141,61 +279,24 @@ def grain_invalidated(db, declaration):
 
 
 def imported_batch(db, batch):
-    """Fence changed B paths before dispatch, even if a later C build cannot compile."""
-    from ..projects.models import Project
-    from .diff import compare
-    from .models import Build, CurrentRelease
-    from .policy import baseline
-
-    pid = batch.project_id
-    pointer = db.get(CurrentRelease, pid)
-    if not pointer:
-        return
-    prior = baseline(db, pid, pointer.release_id)
-    if not prior.get("b_version") or prior["scope_hash"] != batch.scope_hash:
-        return
-    candidate = dict(prior, b_version=batch.batch_id, manifest_sha256=batch.manifest_sha256)
-    delta = compare(db, db.get(Project, pid), prior, candidate)
-    if delta["disabled"]:
-        build = db.scalar(select(Build).filter_by(project_id=pid, release_id=pointer.release_id))
-        items = entries(db, prior)
-        for item in changes(prior, candidate, delta):
-            items.setdefault(item["id"], item)
-        save(db, build, items)
+    """Import hook retained for S05. Live physical checks require no ledger write."""
 
 
 def changes(previous, candidate, delta):
     for ref, reasons in delta["disabled"].items():
-        # B1 diagnostics and downstream ineligibility describe the same column loss.
-        # Keep each independent root proof instead of persisting those symptoms.
-        physical = [r for r in reasons if r.startswith("B 区待重验")]
+        # Only independent governance decisions and proof failures are durable.
         joins = delta.get("proof_failures", {}).get(ref, {})
         if ref in joins:
             yield cause(
                 previous, ref, "join_proof", joins[ref], "、".join(candidate["quarantine"][ref])
             )
         for reason in reasons:
-            independent = reason.startswith(("A 区", "已废弃")) or reason in {
-                "B 区依赖范围未知",
-                "原语义引用已删除",
-            }
-            if (
-                not independent
-                and (joins or physical)
-                and reason in candidate["quarantine"].get(ref, [])
-                and not reason.startswith("B 区待重验")
-            ):
-                continue
-            if reason in previous["quarantine"].get(ref, []) and reason.startswith("B 区待重验"):
-                continue
-            code = reason_code(reason)
-            trigger = candidate["b_version"] or candidate["c_commit"]
             if reason.startswith("A 区"):
                 code, trigger = "source_withdrawn", candidate["a_version"]
             elif reason.startswith("已废弃") or reason == "原语义引用已删除":
                 code, trigger = "deprecated", candidate["c_commit"]
-            elif reason == "B 区依赖范围未知":
-                code = "unknown"
+            else:
+                continue
             item = cause(previous, ref, code, f"{trigger} · {reason}", reason)
             if code == "source_withdrawn":
                 target = reason.partition(" · ")[2]
@@ -205,7 +306,7 @@ def changes(previous, candidate, delta):
             yield item
 
 
-def publication_proofs(db, previous, candidate, delta, repaired):
+def publication_proofs(db, previous, candidate, delta):
     """Run identically at submission and worker revalidation, including new findings."""
     items = entries(db, previous)
     for item in changes(previous, candidate, delta):
@@ -227,36 +328,6 @@ def publication_proofs(db, previous, candidate, delta, repaired):
                 accepted[key] = dict(
                     definition=definition(candidate, ref), basis=candidate["evidence_sha256"]
                 )
-            continue
-        if (
-            code in B_CAUSES
-            or (code == "unknown" and not item.get("confirmed_at"))
-            or (code == "grain_proof" and not item.get("table_fqn"))
-        ):
-            review_proof = delta.get("reviewed_repairs", {}).get(key)
-            if (
-                code in REVIEWED_B_CAUSES
-                and review_proof
-                and review_proof["basis"]
-                and review_proof["ref"] == ref
-                and review_proof["reason"] == item["reason"]
-                and evidence.get("sql_eligible")
-                and delta["impact_known"] is True
-            ):
-                accepted[key] = dict(
-                    definition=definition(candidate, ref), basis=review_proof["basis"]
-                )
-            elif (
-                code == "b1_missing_column"
-                and item["reason"] in repaired.get(ref, set())
-                and reason_code(item["reason"]) == "b1_missing_column"
-            ):
-                accepted[key] = dict(
-                    definition=definition(candidate, ref),
-                    basis=f"{candidate['b_version']} · {candidate['c_commit']}",
-                )
-            elif old and item["reason"] not in delta["disabled"].get(ref, []):
-                accepted[key] = old
             continue
         if (
             code in LOCAL_CAUSES
