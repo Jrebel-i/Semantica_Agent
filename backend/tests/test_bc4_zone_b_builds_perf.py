@@ -8,6 +8,9 @@ from datetime import UTC, datetime
 
 from fastapi.testclient import TestClient
 from sqlalchemy import event
+from test_build_incremental import URL, execute, submit
+from test_document_snapshots import confirm, publish_version, stage
+from test_document_snapshots import kb as kb
 from test_dtb_pull import PROJECT_PULL_SECRET, FakeDtbGatewayClient
 from test_zone_b_lineage import _task
 from warehouse_gateway_helpers import (
@@ -21,7 +24,6 @@ from warehouse_gateway_helpers import (
 
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.iam.usecases import resolve_job_actor
-from semantica_agent.modules.jobs.usecases import run_claimed_job
 from semantica_agent.modules.warehouse import usecases as warehouse_usecases
 from semantica_agent.modules.warehouse.grain import list_grain_declarations
 from semantica_agent.modules.warehouse.models import DtbPullBatch, ZoneBTableSnapshot
@@ -338,51 +340,30 @@ def test_lineage_graph_slimming_and_max_nodes_bound(migrated_settings_factory):
         assert client.get(url, params={"max_nodes": 501}, headers=maint).status_code == 422
 
 
-def test_build_jobs_include_details_false_slims_payload(migrated_settings_factory, tmp_path):
-    from test_zone_c_git_commit import _bootstrap_admin_headers
-
-    from semantica_agent.app import create_app
-
-    settings, _ = migrated_settings_factory()
-    settings = settings.model_copy(update={"zone_c_git_root": tmp_path / "git"})
-    app = create_app(settings)
-    with TestClient(app) as client:
-        uid, headers = _bootstrap_admin_headers(client, settings)
-        client.headers.update(headers)
-        res = client.post(
-            "/api/v1/projects",
-            json={
-                "id": "proj_slim",
-                "name": "proj_slim",
-                "type": "knowledge_only",
-                "initial_members": [{"user_id": uid, "role_id": "admin"}],
-            },
-        )
-        assert res.status_code == 201
-        job_id = client.post(
-            "/api/v1/builds/proj_slim/jobs",
-            json={"mode": "full", "trigger_reason": "首次构建"},
-        ).json()["data"]["job_id"]
-        assert run_claimed_job(app.state.engine, job_id, settings=settings) == "succeeded"
-
-        full = client.get("/api/v1/builds/proj_slim/jobs")
-        assert full.status_code == 200
-        assert full.json()["data"]["current"]["job_id"] == job_id
-
-        slim = client.get("/api/v1/builds/proj_slim/jobs", params={"include_details": False})
-        assert slim.status_code == 200
-        slim_data = slim.json()["data"]
-        assert slim_data["report"] is None
-        assert slim_data["impacts"] == []
-        assert slim_data["current"]["job_id"] == job_id
-        assert len(slim_data["items"]) == 1
-        assert (
-            client.get(
-                "/api/v1/builds/proj_slim/jobs",
-                params={"include_details": False, "job_id": "missing_job"},
-            ).status_code
-            == 404
-        )
+def test_build_jobs_page_keeps_current_and_active_independent_of_page(kb):
+    client, settings = kb
+    publish_version(client, settings)
+    first = submit(client, "full")
+    execute(client, first)
+    confirm(client, settings, stage(client, "新增", filename="hotel.md"))
+    active = submit(client)
+    for page, expected in enumerate(([active], [first], []), start=1):
+        result = client.get(URL, params={"page": page, "page_size": 1})
+        assert result.is_success, result.text
+        data = result.json()["data"]
+        assert set(data) == {
+            "items",
+            "page",
+            "page_size",
+            "total",
+            "total_pages",
+            "active_job_id",
+            "current",
+        }
+        assert data["page"] == page and data["page_size"] == 1
+        assert data["total"] == data["total_pages"] == 2
+        assert data["active_job_id"] == active and data["current"]["job_id"] == first
+        assert [row["job_id"] for row in data["items"]] == expected
 
 
 def test_b1_catalog_tree_special_chars_and_unicode_case_differential(migrated_settings_factory):
@@ -486,79 +467,39 @@ def test_b1_catalog_tree_special_chars_and_unicode_case_differential(migrated_se
             assert actual_fqns == expected_fqns, (raw_q, actual_fqns, expected_fqns)
 
 
-def test_b2_n1_build_jobs_impacts_verified_and_undefer_queries(migrated_settings_factory, tmp_path):
-    from test_zone_c_git_commit import _bootstrap_admin_headers
-
-    from semantica_agent.app import create_app
+def test_build_jobs_never_load_manifest_report_or_disables(kb):
     from semantica_agent.modules.builds.models import Build
 
-    settings, _ = migrated_settings_factory()
-    settings = settings.model_copy(update={"zone_c_git_root": tmp_path / "git"})
-    app = create_app(settings)
-    with TestClient(app) as client:
-        uid, headers = _bootstrap_admin_headers(client, settings)
-        client.headers.update(headers)
-        res = client.post(
-            "/api/v1/projects",
-            json={
-                "id": "proj_b2",
-                "name": "proj_b2",
-                "type": "knowledge_only",
-                "initial_members": [{"user_id": uid, "role_id": "admin"}],
-            },
-        )
-        assert res.status_code == 201
-        # Empty project (no current release) -> impacts_verified=True for include_details=False
-        empty_slim = client.get("/api/v1/builds/proj_b2/jobs", params={"include_details": False})
-        assert empty_slim.status_code == 200
-        assert empty_slim.json()["data"]["impacts_verified"] is True
+    client, _ = kb
+    engine = client.app.state.engine
 
-        job_id = client.post(
-            "/api/v1/builds/proj_b2/jobs",
-            json={"mode": "full", "trigger_reason": "首次构建"},
-        ).json()["data"]["job_id"]
-        assert run_claimed_job(app.state.engine, job_id, settings=settings) == "succeeded"
-
-        sql_log: list[str] = []
+    def history():
+        statements = []
 
         def trace(conn, cursor, sql, params, context, many):
-            if "knowledge_builds" in sql:
-                sql_log.append(sql)
+            statements.append(sql.lower())
 
-        event.listen(app.state.engine, "before_cursor_execute", trace)
+        event.listen(engine, "before_cursor_execute", trace)
         try:
-            # 1) include_details=False with valid current -> impacts_verified=False, no blob loads
-            sql_log.clear()
-            slim = client.get("/api/v1/builds/proj_b2/jobs", params={"include_details": False})
-            assert slim.status_code == 200
-            assert slim.json()["data"]["impacts_verified"] is False
-            assert slim.json()["data"]["impacts"] == []
-            assert slim.json()["data"]["report"] is None
-            assert not any("manifest" in s or "report_json" in s for s in sql_log)
-
-            # 2) include_details=True with valid current -> manifest & report_json undeferred
-            sql_log.clear()
-            full = client.get("/api/v1/builds/proj_b2/jobs")
-            assert full.status_code == 200
-            assert full.json()["data"]["impacts_verified"] is True
-            assert len(sql_log) <= 5
-            assert any("manifest" in s for s in sql_log)
-            assert any("report_json" in s for s in sql_log)
+            response = client.get(URL)
         finally:
-            event.remove(app.state.engine, "before_cursor_execute", trace)
+            event.remove(engine, "before_cursor_execute", trace)
+        assert response.is_success, response.text
+        assert 0 < sum("knowledge_builds" in sql for sql in statements) <= 4
+        for sql in statements:
+            assert "manifest" not in sql and "report_json" not in sql
+            assert "knowledge_disables" not in sql
+        return response.json()["data"]
 
-        # 3) Corrupted manifest -> impacts_verified=False for both include_details=True and False
-        sessions = create_session_factory(app.state.engine)
-        with sessions.begin() as db:
-            db.get(Build, job_id).manifest = '{"corrupt": true}'
-        for include_details in (True, False):
-            corrupt_res = client.get(
-                "/api/v1/builds/proj_b2/jobs",
-                params={"include_details": include_details},
-            )
-            assert corrupt_res.status_code == 200
-            assert corrupt_res.json()["data"]["impacts_verified"] is False
-            assert corrupt_res.json()["data"]["impacts"] == []
+    assert history()["total"] == 0
+    job = submit(client, "full")
+    assert history()["active_job_id"] == job
+    execute(client, job)
+    published = history()
+    assert published["current"]["job_id"] == job
+    with create_session_factory(engine).begin() as db:
+        db.get(Build, job).manifest = "x" * 2_000_000
+    assert history() == published
 
 
 def test_b3_lineage_truncation_root_cycles_and_diagnostics(migrated_settings_factory):

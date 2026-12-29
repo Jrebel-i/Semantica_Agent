@@ -36,62 +36,9 @@ class BuildItem(BaseModel):
     failure: str | None
 
 
-class BuildDiff(BaseModel):
-    job_id: str
-    base_release_id: str
-    base_snapshot_id: str | None
-    target_snapshot_id: str | None
-    scope_hash: str | None
-    c_commit: str
-    a_snapshot: str
-    rules_version: str
-    policy_version: str
-    generated_at: str
-    gate: str
-    counts: dict[str, int]
-    disabled: dict[str, list[str]]
-    affected: list[str]
-    unknown_lineage_tables: list[str] = Field(default_factory=list)
-    impact_known: bool
-    documents: list[str]
-    stale: bool
-
-
-class ImpactReason(BaseModel):
-    id: str
-    ref: str
-    definition_sha256: str
-    cause_code: str
-    trigger_evidence: str
-    reason: str
-    recovery_basis: str | None
-
-
-class AssetImpact(BaseModel):
-    ref: str
-    status: Literal["hidden", "quarantine", "recovered"]
-    causes: list[ImpactReason]
-
-
-class RootCauseImpactGroup(BaseModel):
-    cause_code: str
-    label: str
-    severity: str
-    category: Literal["physical", "governance", "proof"]
-    root_ref: str
-    summary: str
-    affected_count: int
-    affected_refs: list[str]
-
-
 class BuildPage(PaginatedData[BuildItem]):
-    root_cause_count: int = 0
-    root_cause_groups: list[RootCauseImpactGroup] = Field(default_factory=list)
-    impacts_verified: bool = True
-    impacts: list[AssetImpact] = Field(default_factory=list)
     active_job_id: str | None
     current: BuildItem | None
-    report: BuildDiff | None
 
 
 class ReleaseSummary(BaseModel):
@@ -113,7 +60,6 @@ class RollbackPreview(BaseModel):
     current: ReleaseSummary
     target: ReleaseSummary
     dependencies: list[str]
-    disabled: list[str]
     pending: bool
 
 

@@ -30,7 +30,6 @@ class Build(Base):
     manifest: Mapped[str] = deferred(mapped_column(Text, nullable=False))
     mode: Mapped[str] = mapped_column(String(16), default="full", server_default="full")
     reused_chunks: Mapped[int] = mapped_column(default=0, server_default="0")
-    report_json: Mapped[str | None] = mapped_column(Text, deferred=True)
     stage: Mapped[str] = mapped_column(String(20))
     graph_total: Mapped[int]
     chunk_total: Mapped[int]

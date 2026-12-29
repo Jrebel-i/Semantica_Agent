@@ -23,7 +23,7 @@ from .models import Build, CurrentRelease, Rollback
 from .policy import baseline
 from .schemas import ReleaseSummary, RollbackPreview
 from .usecases import _available, check_scope, current_id, project_for
-from .views import _runtime_blocks, require_native_release
+from .views import require_native_release
 
 
 def _summary(session, version, inputs):
@@ -85,22 +85,12 @@ def rollback(
         require_native_release(project, after)
         if after["b_version"]:
             check_scope(session, settings, pid, after)
-        blocked = _runtime_blocks(
-            session,
-            settings,
-            project,
-            after,
-            actor_user_id=actor.user.user_id,
-            permission="builds:manage",
-            include_quarantine=True,
-        )
         old, new = _dependencies(before), _dependencies(after)
         latest = latest_delivered_batch(session, pid) if after["b_version"] else None
         preview = RollbackPreview(
             current=_summary(session, current, before),
             target=_summary(session, target, after),
             dependencies=sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k)),
-            disabled=sorted(blocked),
             pending=bool(pending(session, pid))
             or current_snapshot_ref(session, pid) != after["a_version"]
             or (project.git_head or "empty_tree") != after["c_commit"]
@@ -126,25 +116,14 @@ def rollback(
         live = resolve_job_actor(
             session, user_id=actor.user.user_id, job_id=request_id, project_id=pid
         )
-        locked_project = project_for(session, pid, live, write=True)
+        project_for(session, pid, live, write=True)
         _available(session, pid)
-        # Reopen the exact sealed view under #20. Consent may have been revoked
-        # during index verification even when the release digest is unchanged.
+        # Recheck the sealed target under the project lock after index verification.
         locked_target = baseline(session, pid, target)
         if current_id(session, pid) != expected or locked_target != after:
             _changed()
         if locked_target["b_version"]:
             check_scope(session, settings, pid, locked_target)
-        blocked = _runtime_blocks(
-            session,
-            settings,
-            locked_project,
-            locked_target,
-            actor_user_id=live.user.user_id,
-            permission="builds:manage",
-            include_quarantine=True,
-        )
-        preview.disabled = sorted(blocked)
         from .pg_retention import pin_release
 
         pin_release(session, actor.user.user_id, pid, target)

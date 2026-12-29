@@ -21,19 +21,15 @@ from semantica_agent.modules.jobs.usecases import (
     live_attempt,
     lock_job,
 )
-from semantica_agent.modules.projects.pg_scope import (
-    authorize_evolution_scope,
-    authorize_grain_scope,
-)
+from semantica_agent.modules.projects.pg_scope import authorize_evolution_scope
 from semantica_agent.modules.warehouse.delivery import latest_delivered_batch
-from semantica_agent.modules.warehouse.grain import active_grain_blocks
-from semantica_agent.modules.warehouse.publication import drop_policy, lock_project
+from semantica_agent.modules.warehouse.publication import lock_project
 
 from .events import check_approvals, complete_covered, project_group
 from .indexes import open_embedder, open_indexes
 from .models import Build, CurrentRelease
-from .policy import baseline, publication_blocked
-from .usecases import check_scope, compile_manifest, current_id, digest, project_for
+from .policy import baseline, digest
+from .usecases import check_scope, compile_manifest, current_id, project_for
 
 
 def _fence(session: Session, job: ClaimedJob, **values) -> None:
@@ -93,28 +89,14 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
         ):
             raise AppError.conflict("BUILD_BASE_CHANGED", "构建基准已变更")
         if project.project_type == "warehouse" and inputs["b_version"]:
-            cfg = check_scope(session, settings, pid, inputs)
+            check_scope(session, settings, pid, inputs)
             latest = latest_delivered_batch(session, pid)
             if (
                 not latest
                 or latest.batch_id != build.b_version
                 or latest.snapshot_status != "imported"
-                or any(inputs["policy"].get(k) != v for k, v in drop_policy(cfg).items())
             ):
                 raise AppError.conflict("BUILD_SCOPE_CHANGED", "数仓范围已变更")
-            if inputs.get("grain_proofs"):
-                if active_grain_blocks(session, pid, inputs):
-                    raise AppError.conflict("GRAIN_PROOF_INVALID", "粒度证明已失效，请重新构建")
-            from .join_guard import join_blocks
-
-            if join_blocks(
-                session,
-                project,
-                inputs,
-                actor_user_id=actor.user.user_id,
-                permission="builds:manage",
-            ):
-                raise AppError.conflict("JOIN_REPORT_INVALID", "关联证明失效，请重新构建")
         check_approvals(session, pid, inputs)
         transition = _transition(session, project, build, job, actor)
         policy = inputs.get("a_policy", {})
@@ -136,12 +118,6 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
             error_code=None,
             error_message=None,
         )
-        if build.report_json:
-            report = json.loads(build.report_json)
-            report["disabled"] = {
-                ref: r for ref, r in report["disabled"].items() if ref in inputs["quarantine"]
-            }
-            build.report_json = json.dumps(report, ensure_ascii=False, sort_keys=True)
         build.release_id = version
         build.published_digest = job.input_version
         build.stage = "published"
@@ -150,7 +126,6 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
             from .pg_store import publish
 
             publish(session, job, version, inputs)
-        # Recovery proofs belong to this immutable release. Never delete historical fences.
         session.merge(CurrentRelease(project_id=pid, release_id=version))
         session.flush()
         if engine.dialect.name != "postgresql":
@@ -190,19 +165,8 @@ def _check_inputs(session, settings, engine, project, job):
     if current_id(session, job.project_id) != build.base_release:
         raise AppError.conflict("BUILD_BASE_CHANGED", "生效基准已变化")
     actor = _build_actor(session, job)
-    frozen = json.loads(build.manifest)
-    if frozen.get("grain_proofs"):
-        authorize_grain_scope(
-            session,
-            project_id=job.project_id,
-            actor_user_id=actor.user.user_id,
-            permission="builds:manage",
-            write=False,
-        )
-        if active_grain_blocks(session, job.project_id, frozen):
-            raise AppError.conflict("GRAIN_PROOF_INVALID", "构建期间粒度证明已失效")
     transition = _transition(session, project, build, job, actor)
-    manifest, delta = compile_manifest(
+    manifest = compile_manifest(
         session,
         settings,
         engine,
@@ -214,15 +178,7 @@ def _check_inputs(session, settings, engine, project, job):
     )
     candidate = json.loads(manifest)
     check_approvals(session, job.project_id, candidate)
-    saved_report = json.loads(build.report_json) if build.report_json else None
-    if isinstance(saved_report, dict):
-        saved_report.pop("entries", None)
-        saved_report.pop("next_cursor", None)
-    if (
-        publication_blocked(candidate, delta, settings.build_strict_isolation)
-        or digest(manifest) != job.input_version
-        or delta != saved_report
-    ):
+    if digest(manifest) != job.input_version:
         raise AppError.conflict("BUILD_INPUT_CHANGED", "构建输入已变更")
 
 
