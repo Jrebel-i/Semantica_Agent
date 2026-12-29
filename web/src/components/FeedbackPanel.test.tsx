@@ -3,6 +3,8 @@ import userEvent from '@testing-library/user-event';
 import {afterEach, expect, it, vi} from 'vitest';
 import type {components} from '../api/schema.generated';
 import {DistillationReviewPanel} from './DistillationReviewPanel';
+import {FeedbackPanel} from './FeedbackPanel';
+import {ReviewWorkspace} from './ReviewBatch';
 
 const project = {project_id:'proj_dw',type:'warehouse',status:'active'} as components['schemas']['ProjectItem'];
 const gap:components['schemas']['FeedbackItem'] = {
@@ -101,6 +103,15 @@ it('filters corrections and opens only the linked revision, preserving it until 
   await user.click(screen.getByText('查看候选定义与修订'));
   const title=await screen.findByText('候选订单口径');
   expect(title).toBeVisible();
+  const wide=screen.getByRole('button',{name:'宽屏编辑'});
+  wide.focus();
+  await user.keyboard('{Enter}');
+  expect(screen.getByRole('button',{name:'返回问题详情'})).toHaveFocus();
+  expect(screen.getByLabelText('问题或编号')).not.toBeVisible();
+  expect(title).toBeVisible();
+  await user.keyboard('{Enter}');
+  expect(wide).toHaveFocus();
+  expect(screen.getByLabelText('问题或编号')).toBeVisible();
   await user.click(screen.getByText('收起候选定义与修订'));
   expect(title).toBeInTheDocument();
   expect(title).not.toBeVisible();
@@ -121,6 +132,7 @@ it('clears all sources and evidence when retry loses project permission',async()
   }));
   render(<DistillationReviewPanel canRetryFeedback project={project} subView="gaps"/>);
   await user.click(await screen.findByRole('button',{name:/有效订单如何计算/}));
+  await user.type(await screen.findByLabelText('专家提示'),'核对出票时间');
   await user.click(await screen.findByText('重试生成初稿'));
   expect(await screen.findByRole('alert')).toHaveTextContent('无权');
   expect(screen.queryByText('有效订单如何计算')).toBeNull();
@@ -145,7 +157,7 @@ it('ignores a late gap detail after switching projects',async()=>{
   expect(screen.queryByText('v2#orders')).toBeNull();
 });
 
-it('restores focus and filters after inspecting timeout evidence without retry rights',async()=>{
+it('在详情旁保持选中反馈与筛选条件，保留键盘操作并限制无权限重试',async()=>{
   const user=userEvent.setup();
   const detail={...gap,evidence_items:[
     {source_type:'zone_a',doc_id:'doc-2',target_ref:'订单',version_id:'version-3',start_line:9,end_line:11,excerpt:'按支付完成时间计算'},
@@ -161,7 +173,72 @@ it('restores focus and filters after inspecting timeout evidence without retry r
   expect(screen.getByText(/doc-2/)).toHaveTextContent('version-3 · L9–L11');
   expect(screen.queryByText('内部表结构')).toBeNull();
   expect(screen.queryByText('重试生成初稿')).toBeNull();
-  await user.click(screen.getByRole('button',{name:'返回问题列表'}));
+  expect(trigger).toBeVisible();
+  expect(trigger).toHaveAttribute('aria-pressed','true');
+  trigger.focus();
+  await user.keyboard('{Enter}');
   expect(trigger).toHaveFocus();
+  expect(screen.getByText('按支付完成时间计算')).toBeVisible();
   expect(screen.getByLabelText('问题或编号')).toHaveValue('订单');
+});
+
+it('从事项直接打开待分诊缺口，须有补充口径才能起草且不会自动批准',async()=>{
+  const user=userEvent.setup();
+  const row={...gap,status:'pending_triage',source_kind:'mcp_gap',requires_manual_review:true};
+  const url='/api/v1/distillation/proj_dw/gaps/items/g1';
+  const writes:unknown[]=[];
+  const onDone=vi.fn();
+  vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
+    if(path===url) return reply(row);
+    if(path===url+'/retry' && init.method==='POST'){
+      writes.push(JSON.parse(String(init.body)));
+      return reply({...row,status:'open'});
+    }
+    return reply(null,404);
+  }));
+  render(<ReviewWorkspace projectId={project.project_id} canReadBuilds canAlign onUnauthorized={undefined}>
+    <FeedbackPanel project={project} channel="gaps" initialItemId="g1" canRetry onDone={onDone}/>
+  </ReviewWorkspace>);
+  expect(await screen.findByText('待管理员分诊')).toBeVisible();
+  expect(screen.queryByLabelText('问题或编号')).toBeNull();
+  const field=screen.getByLabelText('补充业务口径或依据');
+  const submit=screen.getByRole('button',{name:'确认缺口并生成初稿'});
+  expect(field).toBeRequired();
+  await user.type(field,'   ');
+  expect(submit).toBeDisabled();
+  await user.type(field,'只统计已支付订单{Enter}按支付日归属');
+  await user.click(submit);
+  expect(await screen.findByText('正在等待初稿，请稍后刷新。')).toBeVisible();
+  expect(onDone).toHaveBeenCalledTimes(1);
+  expect(writes).toEqual([{expert_hint:'只统计已支付订单\n按支付日归属'}]);
+});
+
+it('按来源筛选用户主动补充，沿用原建议且不需要重复输入',async()=>{
+  const user=userEvent.setup();
+  const row={...gap,source_kind:'mcp_supplement',status:'open',expected_definition:'以支付日为准'};
+  vi.stubGlobal('fetch',vi.fn(async(path:string)=>{
+    if(path.endsWith('/g1')) return reply(row);
+    const params=new URL(path,'http://localhost').searchParams;
+    return reply(params.get('source_kind')==='mcp_supplement'?{items:[row],total:1}:{items:[],total:0});
+  }));
+  render(<DistillationReviewPanel canRetryFeedback project={project} subView="gaps"/>);
+  await user.selectOptions(screen.getByLabelText('反馈来源'),'mcp_supplement');
+  await user.click(await screen.findByRole('button',{name:/有效订单如何计算/}));
+  expect(await screen.findByText('以支付日为准')).toBeVisible();
+  expect(screen.queryByLabelText('补充业务口径或依据')).toBeNull();
+});
+
+it('关闭缺口沿用现有知识，核验完成的草稿仍需查看提案确认发布状态',async()=>{
+  const user=userEvent.setup();
+  const closed={...gap,status:'closed',source_kind:'mcp_gap',remaining:[]};
+  const draft={...gap,status:'RESOLVED',source_kind:'mcp_supplement',question:'订单定义补充',item_id:'g2',proposal_id:'p2'};
+  vi.stubGlobal('fetch',vi.fn(async(path:string)=>reply(path.endsWith('/g1')?closed:{items:[closed,draft],total:2})));
+  render(<DistillationReviewPanel canRetryFeedback project={project} subView="gaps"/>);
+  const card=await screen.findByRole('button',{name:/订单定义补充/});
+  expect(card).toHaveTextContent('已完成核验');
+  expect(card).toHaveTextContent('已有提案');
+  expect(card).not.toHaveTextContent('已生效');
+  await user.click(screen.getByRole('button',{name:/有效订单如何计算/}));
+  expect(await screen.findByText('该缺口已关闭，沿用现有知识。')).toBeVisible();
+  expect(screen.queryByText('重试生成初稿')).toBeNull();
 });

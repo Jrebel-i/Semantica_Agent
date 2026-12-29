@@ -13,7 +13,6 @@ import { StatusBadge } from './ui/StatusBadge';
 import { WorkbenchTabs } from './WorkbenchTabs';
 import { KnowledgeMigration } from './KnowledgeMigration';
 import {
-  ArrowLeft,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -271,7 +270,6 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
   const preSearchExpandedRef = useRef<Record<string, boolean> | null>(null);
   const searchOrigin = useRef<{folder:string;page:number;status:string;doc:string|null;version:string|null;section:string|null;tab:typeof readerTab;range:SourceRange|null} | null>(null);
   const searchField = useRef<HTMLInputElement>(null);
-  const opener = useRef<HTMLButtonElement | null>(null);
 
   const [treeData, setTreeData] = useState<ZoneATreeData | null>(null);
   const [treeLoading, setTreeLoading] = useState(true);
@@ -303,9 +301,6 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
   const [flagPending, setFlagPending] = useState(false);
   const [taskActionError, setTaskActionError] = useState<string | null>(null);
 
-  // Narrow-screen reading mode & scroll restoration
-  const [mobileReading, setMobileReading] = useState(false);
-  const returnedToList = useRef(false);
   const [startAtScope, setStartAtScope] = useState(false);
   const [documentTab, setDocumentTab] = useState('library');
   const migrationAllowed = canMigrate && project.status === 'active';
@@ -470,7 +465,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
           });
         }
         const firstId = res.data.items?.[0]?.doc_id;
-        if (firstId && !returnedToList.current && (typeof window === 'undefined' || window.innerWidth > 720)) {
+        if (firstId) {
           setActiveDocId(current => current ?? firstId);
         }
         if (searchInput.trim()) {
@@ -588,13 +583,9 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     setReaderTab('original');
     setReaderFormat('auto');
     setMigrationDetailsOpen(false);
-    setMobileReading(true);
   }
 
   const handleOpenDocument = (docId: string) => {
-    if (listContainerRef.current) {
-      savedScrollTopRef.current = listContainerRef.current.scrollTop;
-    }
     openVersion(docId, null);
     setTaskActionError(null);
   };
@@ -789,18 +780,6 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     await refreshDocument(docDetail);
   };
 
-  const handleMobileBackToList = () => {
-    returnedToList.current = true;
-    setMobileReading(false);
-  };
-
-  useLayoutEffect(() => {
-    if (!mobileReading && returnedToList.current && listContainerRef.current) {
-      opener.current?.focus({preventScroll:true});
-      listContainerRef.current.scrollTop = savedScrollTopRef.current;
-    }
-  }, [mobileReading]);
-
   function acceptSubmission<T>(
     res: ApiResult<T>,
     close: (open: boolean) => void,
@@ -888,7 +867,6 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
       (item) => (item.outcome === 'accepted' || item.outcome === 'duplicate') && item.doc_id,
     );
     if (firstDoc?.doc_id) {
-      opener.current = null;
       openVersion(firstDoc.doc_id, firstDoc.version_id ?? null);
     }
   };
@@ -994,10 +972,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
           type="button"
           data-testid={`open-doc-${item.doc_id}`}
           title={`${path} · v${item.latest_version_number} · ${statusLabel(item.migration_status)}${item.is_frozen ? ' · 已冻结' : ''}`}
-          onClick={(event) => {
-            opener.current = event.currentTarget;
-            handleOpenDocument(item.doc_id);
-          }}
+          onClick={() => handleOpenDocument(item.doc_id)}
           aria-current={isActive ? 'true' : undefined}
           className="flex min-h-10 min-w-0 flex-1 flex-wrap items-center gap-1.5 py-2 text-left"
         >
@@ -1250,7 +1225,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     } />
   );
   const library = (
-    <SplitPane masterWidth="34%" mobileShowDetail={mobileReading}
+    <SplitPane masterWidth="34%"
       className="min-h-80 [&>div]:scroll-auto" master={
         <Panel padded={false} className="flex h-full flex-col gap-3 p-3" data-testid="zone-a-index-pane">
           <Toolbar className="[&>div:first-child]:w-full" selectionBar={selection.ids.length > 0 && <>
@@ -1368,20 +1343,6 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
         </Panel>
       } detail={
         <Panel data-testid="zone-a-doc-reader" className="min-h-full">
-            {mobileReading && (
-              <div className="mb-3 border-b border-[var(--line)] pb-2.5 min-[721px]:hidden">
-                <Button
-                  autoFocus
-                  data-testid="btn-mobile-back-to-list"
-                  onClick={handleMobileBackToList}
-                  size="sm"
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                  <span>返回文档目录</span>
-                </Button>
-              </div>
-            )}
-
             {!activeDocId ? (
               <RequestStateView
                 state={{

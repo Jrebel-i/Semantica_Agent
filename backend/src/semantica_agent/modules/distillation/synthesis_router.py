@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from typing import Literal
 
 from fastapi import APIRouter, Query, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
@@ -20,11 +20,20 @@ from semantica_agent.modules.iam.dependencies import require_actor
 from .evidence_ledger import Evidence, Run, coverage
 from .evidence_sources import reauthorize
 from .synthesis_control import (
+    MigrationReviewCommand,
     SynthesisCommand,
     SynthesisControlResult,
     actions,
     control,
     visible_phase,
+)
+from .synthesis_review import (
+    MigrationReviewRecord,
+    ReviewKind,
+    migration_outcome,
+    migration_review_kind,
+    proposal_outcomes,
+    review_history,
 )
 from .target_triage import is_safe_public_label
 
@@ -120,6 +129,9 @@ class SynthesisRunDetail(BaseModel):
     revision: int | None
     previous_id: str | None
     blocker: str | None
+    outcome: str | None = None
+    review_kind: ReviewKind | None = None
+    review_history: list[MigrationReviewRecord] = Field(default_factory=list)
 
 
 def _reply(request, response, data):
@@ -203,7 +215,7 @@ def _public_target(db, run, *, restricted=None):
     return run.target
 
 
-def run_detail(db, run, *, restricted=None):
+def run_detail(db, run, *, restricted=None, proposals=None, histories=None):
     from .budget_ledger import _Scope
     from .synthesis_records import uncertain_summary
 
@@ -216,7 +228,17 @@ def run_detail(db, run, *, restricted=None):
     usage.input_limit = scope.limits["input_tokens"] if scope else _CONCEPT.input_tokens
     usage.output_limit = scope.limits["output_tokens"] if scope else _CONCEPT.output_tokens
     stats = coverage(db, run.run_id)
+    if proposals is None:
+        proposals = proposal_outcomes(
+            db, run.project_id, {run.proposal_id} if run.proposal_id else set()
+        )
+    if histories is None:
+        histories = review_history(db, [run])
+    outcome = "pausing" if phase == "pausing" else migration_outcome(run, proposals)
+    if outcome == "merged" and not run.proposal_id and set(stats["destinations"]) == {"reuse"}:
+        outcome = "reused"
     return SynthesisRunDetail(
+        outcome=outcome,
         usage=usage,
         uncertain_batches=uncertain,
         unconfirmed_request_ids=unconfirmed_ids,
@@ -231,7 +253,11 @@ def run_detail(db, run, *, restricted=None):
         manifest_digest=run.frozen["manifest_digest"],
         phase=phase,
         coverage=stats,
-        available_actions=actions(phase),
+        available_actions=[
+            a for a in actions(phase) if a != "cancel" or not migration_review_kind(run)
+        ],
+        review_kind=migration_review_kind(run),
+        review_history=histories.get(run.run_id, []),
         proposal_id=run.proposal_id,
         revision=run.revision,
         previous_id=run.previous_id,
@@ -534,12 +560,14 @@ def review_statements(
             restricted = _run_restricted(db, all_proposal_run_ids)
         except (AppError, ValueError, TypeError, KeyError):
             restricted = _RESTRICTED_UNAVAILABLE
+        shown = [r for r in runs if r.run_id in page_ids or not total]
+        proposals = proposal_outcomes(db, project_id, {proposal_id})
+        histories = review_history(db, shown)
         result = SynthesisEvidencePage.page_of(
             version=expected_revision,
             runs=[
-                run_detail(db, r, restricted=restricted)
-                for r in runs
-                if r.run_id in page_ids or not total
+                run_detail(db, r, restricted=restricted, proposals=proposals, histories=histories)
+                for r in shown
             ],
             items=[_item(row, project_id, restricted=restricted) for row in entries],
             page=page,
@@ -633,3 +661,14 @@ def cancel_synthesis_run(
     body: SynthesisCommand,
 ) -> ApiEnvelope[SynthesisControlResult]:
     return _control(request, response, project_id, synthesis_run_id, "cancel", body)
+
+
+@router.post(ROOT + "/review")
+def review_migration_run(
+    request: Request,
+    response: Response,
+    project_id: str,
+    synthesis_run_id: str,
+    body: MigrationReviewCommand,
+) -> ApiEnvelope[SynthesisControlResult]:
+    return _control(request, response, project_id, synthesis_run_id, body.decision, body)

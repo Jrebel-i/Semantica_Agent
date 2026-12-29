@@ -112,7 +112,7 @@ function Records({data,trace,disabled}:{data:AuditPage;trace:(id:string)=>void;d
               </tr>
               {open && <tr><td colSpan={6} className="whitespace-normal">
                 <Panel variant="section" title="审计详情">
-                  <dl className="grid max-w-[80vw] gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                  <dl className="grid max-w-[80vw] gap-3 grid-cols-2 xl:grid-cols-3">
                     <SystemIdentifier label="审计编号" value={row.audit_id} />
                     <SystemIdentifier label="请求号" value={row.request_id} />
                     <SystemIdentifier label="操作者" value={row.actor_user_id} />
@@ -226,7 +226,7 @@ export function AuditPanel({onUnauthorized}:Pick<ApiRequestOptions,'onUnauthoriz
     <form onSubmit={e=>{e.preventDefault();if(!saving) setApplied({filters:draft,page:1});}}>
       <fieldset disabled={saving} className="min-w-0 space-y-3 border-b border-[var(--line)] pb-4">
         <legend className="text-[13px] text-[var(--muted)]">关键词模糊匹配编号、动作和结果，其他条件精确匹配。导出包含所有匹配记录，最多 10,000 条。</legend>
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="grid gap-3 grid-cols-2 xl:grid-cols-4">
           {Object.entries(fields).map(([key,label])=><TextField key={key} id={`audit-${key}`} label={label}
             ref={key==='request_id'?request:undefined} autoComplete="off" maxLength={64} value={draft[key as keyof typeof fields]}
             onValue={value=>setDraft({...draft,[key]:value})} />)}

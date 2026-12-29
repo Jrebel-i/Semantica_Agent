@@ -4,7 +4,7 @@ import type { InboxPage } from '../lib/distillationApi';
 import { EvolutionInboxQueue } from './EvolutionInboxQueue';
 
 const data: InboxPage = {
-  total: 43, page: 2, page_size: 20, total_pages: 3, snapshot_id: 'frozen', outstanding_total: 5,
+  total: 43, page: 2, page_size: 20, total_pages: 3, snapshot_id: 'frozen', outstanding_total: 5, actionable_total: 3,
   by_source: { correction: 3, gaps: 4 }, non_additive: true, truncated: false,
   items: [{ case_id: 'c', proposal_id: 'a', generation: 3, priority: 'P1', next_action: 'review_proposal',
     requires_action: true, signal_count: 6, title: '订单定义', target_ref: null, source_channels: ['correction','gaps'],
@@ -31,7 +31,7 @@ it('快速切换清除预设派生条件并回到首页，折叠时仍挂载全�
   expect(summary).toHaveTextContent('1');
   expect(screen.getByLabelText('处理范围')).not.toBeVisible();
   fireEvent.click(summary);
-  expect(screen.getAllByRole('combobox')).toHaveLength(5);
+  expect(screen.getAllByRole('combobox')).toHaveLength(6);
   fireEvent.change(screen.getByLabelText('处理范围'), { target: { value: 'waiting_system' } });
   expect(change).toHaveBeenLastCalledWith({
     source: 'correction', page: 1, view: 'waiting_system', preset: undefined, pendingMetric: undefined, updatedSince: undefined,

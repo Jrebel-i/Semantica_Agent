@@ -303,8 +303,19 @@ def _save(
                 select(ledger.Evidence).filter_by(run_id=live.run_id, status="CONFLICTED")
             )
         )
-        if conflicted and not fatal_blocker:
+        if incomplete_batch and not blocker:
+            live.blocker = "提取或独立核验不完整，请回读原文"
+        elif conflicted and not fatal_blocker:
             live.blocker = "业务分歧 · 两阶段已核实双方原文，请核对范围、有效期和口径"
+        elif not blocker and stats["blocked"]:
+            # Never offer a business disposition for a model or budget failure.
+            for reason in issues.values():
+                if reason in (semantic_reduce._LIMIT, semantic_reduce._BUDGET):
+                    live.blocker = reason
+                    break
+                if reason.endswith((" · INCOMPLETE", " · PHYSICAL_LEAK")):
+                    live.blocker = "提取或独立核验不完整，请回读原文"
+                    break
         live.phase = "blocked" if live.blocker else "merged"
         live.updated_at = _utc_now()
         can_auto_continue = (
@@ -400,6 +411,9 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         if not run or run.phase != ("queued" if job else "discovered"):
             raise ledger.invalid()
         user_id = records.authorize(db, run, settings, job)
+        from .synthesis_review import review_hint
+
+        hint = review_hint(db, run)
         if not run.config or set(run.config) == {"partial_quarantine_enabled"}:
             ledger.require_new_verification_policy(settings)
         v2 = settings.stage2_verification_protocol == "semantic_v2"
@@ -536,12 +550,13 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             )
         calls = semantic_batches.Calls(engine, settings, run, client, job)
         journal = records.Journal(calls, job)
+        journal.review_hint = hint
         if v2:
             journal.on_pause = scrub_leaks
         batches = (
             _map_batches(journal, sources)
             if v2
-            else semantic_batches.plan(run.target, sources, calls.models)
+            else semantic_batches.plan(run.target, sources, calls.models, review_hint=hint)
         )
         for batch in batches:
             needed = pending_keys.intersection(s["id"] for s in batch.sources)

@@ -20,7 +20,6 @@ from test_document_snapshots import kb as kb
 from test_investigation import CLAIM, TERM, section
 from test_investigation import worker as worker
 
-from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import get_sqlite_file_path
 from semantica_agent.db.migrate import build_alembic_config, get_expected_migration_head
@@ -39,7 +38,7 @@ TABLES = ("zone_b_grain_declarations", "project_evolution_policies", "project_da
 
 
 def test_evolution_head_and_replay(kb):
-    assert get_expected_migration_head() == "0071_zone_bc_reconcile_schema"
+    assert get_expected_migration_head() == "0073_fixed_review_policy"
     # Replay only the original 0065/0066 pair for the schema equality checks below.
     url = kb[1].database_url
     cfg = build_alembic_config(url)
@@ -220,235 +219,19 @@ def _revision(db, owner, worker, release):
     return rev, change, freeze, feedback
 
 
-def test_policy_defaults_blockers_and_read_failure(kb, worker):
-    from test_document_snapshots import publish_version
-    from test_frozen_sources import publish
-
-    publish_version(*kb, text="")
-    release = publish(kb[0])["release_id"]
-    from semantica_agent.modules.distillation.evolution_policy import (
-        resolve_effective_approval_mode,
-    )
-
-    settings = Settings(distillation_require_manual_approval=False)
-    with Session(kb[0].app.state.engine) as db:
-        owner = db.get(Project, "proj_kb").created_by
-        rev, change, freeze, feedback = _revision(db, owner, worker, release)
-
-        def resolve(**changes):
-            options = dict(
-                actor_user_id=owner,
-                revision_id=rev.revision_id,
-                risk_level="L0",
-                proposal_source="gaps",
-                has_topic_disclosure=False,
-                is_user_correction_claim=False,
-                is_evidence_only=False,
-            )
-            return resolve_effective_approval_mode(db, settings, "proj_kb", **(options | changes))
-
-        manual = (False, "manual_all")
-        assert resolve() == manual
-        assert resolve(proposal_source="evolution") == (False, "manual_all")
-        policy = ProjectEvolutionPolicy(project_id="proj_kb")
-        db.add(policy)
-        db.flush()
-        assert resolve() == manual
-        policy.approval_mode = "tiered_auto"
-        db.flush()
-        assert resolve() == manual
-        policy.tier0_auto_enabled = True
-        db.flush()
-        assert resolve() == (True, "tiered_auto")
-        from semantica_agent.modules.distillation.models import DistillationProposal
-
-        proposal = db.get(DistillationProposal, rev.proposal_id)
-        proposal.evidence_refs_json = "[]"
-        assert resolve() == manual
-        proposal.evidence_refs_json = rev.evidence_refs_json
-        for key, value in [
-            ("project_id", "other"),
-            ("channel", "correction"),
-            ("details", dict(feedback.details, proposal_id="other")),
-            ("details", dict(feedback.details, expected_definition="用户建议")),
-            ("details", dict(feedback.details, evidence_refs=["COR-old"])),
-            ("details", dict(feedback.details, user_correction_claim=True)),
-        ]:
-            before = getattr(feedback, key)
-            setattr(feedback, key, value)
-            assert resolve() == manual
-            setattr(feedback, key, before)
-        for key, value in [
-            ("evidence_refs_json", []),
-            ("evidence_refs_json", ["COR-old"]),
-            ("evidence_refs_json", ["GAP-missing"]),
-            ("evidence_items_json", []),
-            (
-                "evidence_items_json",
-                [dict(source_type="conversation", target_ref="COR-user", excerpt="用户建议")],
-            ),
-            (
-                "pending_items_json",
-                [dict(json.loads(rev.pending_items_json)[0], status="UNRESOLVED")],
-            ),
-        ]:
-            before = getattr(rev, key)
-            setattr(rev, key, json.dumps(value))
-            if key == "evidence_refs_json":
-                proposal.evidence_refs_json = rev.evidence_refs_json
-            rev.evidence_sha256 = freeze()["evidence_sha256"]
-            assert resolve() == manual
-            setattr(rev, key, before)
-            proposal.evidence_refs_json = rev.evidence_refs_json
-            rev.evidence_sha256 = freeze()["evidence_sha256"]
-        for parents, allowed in [({}, True), ({"ontology/order.ontology.yaml": "unknown"}, False)]:
-            frozen = freeze(evidence_parents=parents)
-            rev.impact_summary_json = frozen["impact_summary_json"]
-            rev.evidence_sha256 = frozen["evidence_sha256"]
-            assert resolve()[0] is allowed
-        rev.impact_summary_json = freeze()["impact_summary_json"]
-        rev.evidence_sha256 = freeze()["evidence_sha256"]
-        assert resolve()[0]
-        assert resolve(risk_level=None) == (True, "tiered_auto")
-        for level in ("L0", "L1", "L2", "L3"):
-            frozen = freeze(risk_level=level)
-            rev.impact_summary_json = frozen["impact_summary_json"]
-            rev.evidence_sha256 = frozen["evidence_sha256"]
-            assert resolve(risk_level=None)[0] is (level == "L0")
-        rev.impact_summary_json = freeze()["impact_summary_json"]
-        rev.evidence_sha256 = freeze()["evidence_sha256"]
-        for level in ("L1", "L2", "L3", "unexpected"):
-            assert resolve(risk_level=level) == manual
-        for source in (
-            "correction",
-            "manual",
-            "unrecognized",
-            "b_zone_alignment",
-            "conversation",
-            "coldstart",
-        ):
-            assert resolve(proposal_source=source) == manual
-        for flag in ("has_topic_disclosure", "is_user_correction_claim", "is_evidence_only"):
-            assert resolve(**{flag: True}) == manual
-        assert resolve(actor_user_id=None) == resolve(revision_id=None) == manual
-        for changes in [
-            dict(changed_keys=[dict(change, kind=kind)])
-            for kind in ("metric", "formula", "binding", "pending_metric", "topic", "unknown")
-        ] + [
-            dict(promotions={"metric:x": {}}),
-            dict(affected_metrics=["metric:x"]),
-            dict(topic_disclosure=True),
-            dict(evidence_only=True),
-            dict(user_correction_claim=True),
-            dict(changed_keys=[]),
-        ]:
-            frozen = freeze(**changes)
-            rev.impact_summary_json = frozen["impact_summary_json"]
-            rev.evidence_sha256 = frozen["evidence_sha256"]
-            assert resolve() == manual
-        rev.impact_summary_json = freeze()["impact_summary_json"]
-        assert resolve() == manual
-        rev.evidence_sha256 = freeze()["evidence_sha256"]
-        assert resolve()[0]
-        # B1-R3-1: real investigation evidence for concept A cannot auto-approve concept B.
-        other_path = "ontology/other.ontology.yaml"
-        other_ref = "concept:air__other"
-        other_old = dict(
-            concept="Other",
-            type="ValueType",
-            extends=["String"],
-            description="其他概念定义 ",
-            annotations=dict(semantica=dict(schema_version=1, ref=other_ref, display_name="其他")),
-        )
-        other_doc = dict(
-            version="0.3.0.dev0", name="other", description="其他", ontology=[other_old]
-        )
-        other_orig = json.dumps(other_doc, ensure_ascii=False)
-        other_new = json.dumps(
-            dict(other_doc, ontology=[dict(other_old, description="其他概念定义")]),
-            ensure_ascii=False,
-        )
-        from semantica_agent.modules.distillation.models import DistillationRevision
-        from semantica_agent.modules.distillation.usecases import (
-            _revision_digest,
-            manifest_digest,
-            manifest_version,
-            reviewed_files,
-            verify_review_evidence,
-        )
-        from semantica_agent.modules.semantics.models import ZoneCFile
-
-        db.add(
-            ZoneCFile(
-                file_id="file_other",
-                project_id="proj_kb",
-                file_path=other_path,
-                layer="ontology",
-                template_version=1,
-                yaml_content=other_orig,
-                content_sha256=hashlib.sha256(other_orig.encode()).hexdigest(),
-                commit_sha="base",
-                updated_by=owner,
-                created_at=datetime.now(UTC),
-                updated_at=datetime.now(UTC),
-            )
-        )
-        other_files = [
-            dict(
-                file_path=other_path,
-                operation="update",
-                layer="ontology",
-                template_version=1,
-                base_commit="base",
-                yaml_content=other_new,
-                content_sha256=hashlib.sha256(other_new.encode()).hexdigest(),
-            )
-        ]
-        other_impact = dict(
-            json.loads(rev.impact_summary_json),
-            changed_keys=[
-                dict(kind="concept", change="modified", ref=other_ref, file_path=other_path)
-            ],
-            affected_entities=[other_ref],
-        )
-        rev2 = DistillationRevision(
-            revision_id="drev_cross_target",
-            proposal_id=rev.proposal_id,
-            project_id="proj_kb",
-            revision=2,
-            base_c_commit=rev.base_c_commit,
-            base_commits_json=json.dumps({other_path: "base"}, ensure_ascii=False),
-            files_json=json.dumps(other_files, ensure_ascii=False),
-            impact_summary_json=json.dumps(other_impact, ensure_ascii=False),
-            conflicts_json="[]",
-            field_pairs_json="[]",
-            ambiguous_candidates_json="[]",
-            clarifications_json="{}",
-            pending_items_json=rev.pending_items_json,
-            evidence_refs_json=rev.evidence_refs_json,
-            evidence_items_json=rev.evidence_items_json,
-            decision_rationale=rev.decision_rationale,
-            manifest_version=manifest_version(other_files),
-            manifest_sha256=manifest_digest(other_files),
-            evidence_sha256="",
-            edited_by_user_id=owner,
-            edited_by_username="admin",
-            created_at=datetime.now(UTC),
-        )
-        rev2.evidence_sha256 = _revision_digest(rev2, other_impact)
-        db.add(rev2)
-        proposal.current_revision = 2
-        db.flush()
-        # Prove rev2 passes manifest & evidence checks and is rejected ONLY by target binding.
-        assert reviewed_files(rev2)[0][0]["file_path"] == other_path
-        assert verify_review_evidence(rev2)["affected_entities"] == [other_ref]
-        assert resolve(revision_id=rev2.revision_id) == manual
-        proposal.current_revision = 1
-        db.flush()
-        assert resolve()[0]
-        db.connection().exec_driver_sql("DROP TABLE project_evolution_policies")
-        assert resolve() == manual
-        assert db.scalar(select(Project.project_id)) == "proj_kb"
+def test_approval_mode_is_read_only_and_rejects_legacy_switches(kb):
+    client, settings = kb
+    path = "/api/v1/distillation/proj_kb/governance/policy"
+    with Session(client.app.state.engine) as db, db.begin():
+        db.add(ProjectEvolutionPolicy(project_id="proj_kb"))
+    assert client.get(path).json()["data"]["approval_mode"] == "manual_all"
+    for body in ({"approval_mode": "tiered_auto"}, {"tier0_auto_enabled": True}):
+        assert client.put(path, json=body).status_code == 422
+    settings.distillation_require_manual_approval = False
+    result = client.put(path, json={"daily_llm_call_budget": 20}).json()["data"]
+    assert result["approval_mode"] == "verified_migration"
+    assert "tier0_auto_enabled" not in result
+    assert result["daily_llm_call_budget"] == 20
 
 
 def test_budget_transitions_and_p0_floor(kb, monkeypatch):
@@ -777,7 +560,7 @@ def test_legacy_gap_replay_does_not_create_a_second_job(chat):
     with Session(engine) as db:
         assert db.scalars(select(Feedback)).one().trigger_count == 1
         assert db.scalars(
-            select(BackgroundJob.job_id).where(BackgroundJob.kind == "feedback.draft")
+            select(BackgroundJob.job_id).where(BackgroundJob.kind == "feedback.intake")
         ).all() == [job]
         assert db.scalars(select(Mention)).one().fields["question"] == raw
 
@@ -874,13 +657,13 @@ def test_mcp_gap_preserves_dates_and_separates_redacted_questions(chat):
     jan = report("2026-01-01 的销量")
     feb = report("2026-02-01 的销量")
     assert jan["gap_id"] != feb["gap_id"]
-    assert jan["auto_draft_triggered"] and feb["auto_draft_triggered"]
+    assert not jan["auto_draft_triggered"] and not feb["auto_draft_triggered"]
 
     alice = report("请联系 alice@example.com 核实销量")
     bob = report("请联系 bob@example.com 核实销量")
     alice_replay = report("请联系 alice@example.com 核实销量")
     assert alice["gap_id"] != bob["gap_id"]
-    assert alice["auto_draft_triggered"] and bob["auto_draft_triggered"]
+    assert not alice["auto_draft_triggered"] and not bob["auto_draft_triggered"]
     assert alice_replay["gap_id"] == alice["gap_id"] and not alice_replay["auto_draft_triggered"]
 
     with Session(client.app.state.engine) as db:

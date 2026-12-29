@@ -207,6 +207,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     await waitFor(() => {
       expect(screen.getByTestId('settings-identity-card')).toHaveTextContent('钉钉登录');
     });
+    expect(screen.getAllByRole('button', { name: '返回问数' })).toHaveLength(1);
     expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual([
       '账户与外观', '个人凭据', '模型偏好', '个人技能', '环境变量', '本地接入',
     ]);
@@ -217,10 +218,9 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     await user.click(screen.getByTestId('settings-theme-dark'));
     expect(document.documentElement.classList.contains('dark')).toBe(true);
 
-    // Switch settings page selector (mobile bar) and return to account.
-    await user.selectOptions(screen.getByTestId('settings-mobile-select'), 'models');
+    await user.click(screen.getByRole('tab', { name: '模型偏好' }));
     expect(await screen.findByText('跟随平台默认')).toBeVisible();
-    await user.selectOptions(screen.getByTestId('settings-mobile-select'), 'credentials');
+    await user.click(screen.getByRole('tab', { name: '个人凭据' }));
     expect(screen.getByTestId('settings-credentials-section')).toHaveTextContent(/个人问数.*平台.*迁移.*核对/);
 
     // 3. Manage LiteLLM SK -> password input starts empty (NEVER echoes old secret) -> replace!
@@ -249,7 +249,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
       expect(screen.getByTestId('status-dtb-dev-key')).toHaveTextContent('未绑定');
     });
 
-    await user.click(screen.getByTestId('btn-settings-return-workbench'));
+    await user.click(screen.getByTestId('btn-settings-return-desktop'));
     await waitFor(() => {
       expect(screen.getByTestId('ask-credential-readiness')).toBeInTheDocument();
     });
@@ -274,7 +274,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
       expect(screen.getByTestId('status-litellm-sk')).toHaveTextContent('未绑定');
     });
 
-    await user.click(screen.getByTestId('btn-settings-return-workbench'));
+    await user.click(screen.getByTestId('btn-settings-return-desktop'));
     await ensureAskSettings(user);
     await waitFor(() => {
       expect(screen.getByTestId('btn-ask-send')).toBeDisabled();
@@ -282,9 +282,8 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     expect(await askButton(user, 'btn-ask-send')).toHaveTextContent('412');
   });
 
-  it('navigates tabs by keyboard, restores modal focus and returns with the mobile draft', async () => {
+  it('navigates tabs by keyboard, restores modal focus and returns with the chat draft', async () => {
     setup();
-    vi.stubGlobal('innerWidth', 390);
     const user = userEvent.setup();
     render(<App />);
     await user.type(await screen.findByLabelText('问数草稿'), '保留这段');
@@ -298,7 +297,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     expect(screen.getByRole('dialog')).toContainElement(document.activeElement as HTMLElement);
     await user.keyboard('{Escape}');
     expect(trigger).toHaveFocus();
-    await user.click(screen.getByTestId('btn-settings-return-workbench'));
+    await user.click(screen.getByTestId('btn-settings-return-desktop'));
     expect(await screen.findByLabelText('问数草稿')).toHaveValue('保留这段');
     expect(window.location.pathname).toBe('/p/proj_dw');
   });
@@ -356,7 +355,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
       { agent_id: 'pi', model_ids: ['gpt-5.4'] },
       { agent_id: 'codex', model_ids: null },
     ]);
-    await user.click(screen.getByTestId('btn-settings-return-workbench'));
+    await user.click(screen.getByTestId('btn-settings-return-desktop'));
     await user.selectOptions(await screen.findByLabelText('问数运行器'), 'codex');
     expect(screen.getByLabelText('问数模型')).toHaveValue('qwen-plus');
     expect(await askButton(user, 'btn-ask-send')).toBeEnabled();
@@ -469,7 +468,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     await user.click(screen.getByText('管理个人技能与版本'));
     expect(await screen.findByTestId('skill-card-图表')).toBeVisible();
     await user.click(screen.getByText('本轮已选 v2'));
-    await user.click(screen.getByTestId('btn-settings-return-workbench'));
+    await user.click(screen.getByTestId('btn-settings-return-desktop'));
     expect(await screen.findByLabelText('问数草稿')).toHaveValue('分析趋势');
     expect(screen.getByText('发送问题')).toBeEnabled();
   });

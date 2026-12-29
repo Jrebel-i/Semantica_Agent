@@ -4,9 +4,11 @@
 
 **前端设计以[S18 定稿工作台](../../init/Semantica-S18-Prototype.html)为准。** 开发与评审共用[前端设计指引](../frontend-design.md)，[个人设置](../../init/Semantica-S18-Prototype.html#settings)的交互细节见 [S03](03-workspace.md)。
 
+**接手知识演进**　从[七类知识提案与演进工作台实施交接](../knowledge-proposal-handoff.md)开始，按已有实现、待集成项和验收场景定位工作。审批与回传规则见 [ADR 0006](../adr/0006-knowledge-proposal-review.md)。
+
 跨模块设计见[快照差异与 B-C 双向对齐](../snapshot-alignment.md)，覆盖 S04–S11 和 S14。[跨文件取证与多文件审校](../../init/cross_file_knowledge_and_distillation_design.md)补充文档提及、证据失效、跨篇检索及修订校验。#77 承接已合入的 #32，供 #36 与 #55 复用。
 
-架构与接口从 `92c5f8b` 演进，C 区按[三层设计](../../init/c_zone/README.md)细化。开发时核对当前的[总体架构](../../init/Semantica%20System%20Architecture.md)、[契约](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)、[运行时规则](../../init/Agents.md)和[检索技能](../../init/Skill.md)。执行时核对本仓库[最新工程约束](../code-standards.md)与后续决策。已确认事项见 [ADR 0001](../adr/0001-modular-monolith.md)、[ADR 0002](../adr/0002-pg-hybrid-retrieval.md) 和 [ADR 0003](../adr/0003-mcp-knowledge-contributions.md)（外部 MCP 扩展至 13 项，在线保持 10 项）。其余新增接口与未决事项为建议。旧项目只作[接入参考](../legacy-integrations.md)和[交互回归参考](../ui-implementation-review.md)。
+架构与接口从 `92c5f8b` 演进，C 区按[三层设计](../../init/c_zone/README.md)细化。开发时核对当前的[总体架构](../../init/Semantica%20System%20Architecture.md)、[契约](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)、[运行时规则](../../init/Agents.md)和[检索技能](../../init/Skill.md)。执行时核对本仓库[最新工程约束](../code-standards.md)与后续决策。已确认事项见 [ADR 0001](../adr/0001-modular-monolith.md)、[ADR 0002](../adr/0002-pg-hybrid-retrieval.md) 和 [ADR 0003](../adr/0003-mcp-knowledge-contributions.md)（外部 MCP 扩展至 14 项，在线保持 10 项）。其余新增接口与未决事项为建议。旧项目只作[接入参考](../legacy-integrations.md)和[交互回归参考](../ui-implementation-review.md)。
 
 开发任务按[主 Issue 与子任务依赖表](tickets.md)推进。模块编号用于查找设计，表中的前置任务决定开工顺序。
 
@@ -24,7 +26,7 @@
 | [S08 检索与 MCP](08-retrieval-mcp.md) | 项目工具、证据与调试台 | S07 已发布知识，按用例接入其余工具 |
 | [S09 查询与交付](09-query.md) | 三重校验、确认、个人取样、执行下载 | S03、S05、S07 |
 | [S10 对话与沙箱](10-chat.md) | SSE、附件、澄清、引用、分享、结果分析 | S02、S03、S08 和 S13 就绪镜像 |
-| [S11 蒸馏与审校](11-distillation.md) | 四路提案、手工稿、审校、提交恢复 | S06 校验，来源随会话等能力接通 |
+| [S11 蒸馏与审校](11-distillation.md) | 七类来源、待办、审校、提交恢复 | S06 校验，来源随会话等能力接通 |
 | [S12 工单与评测](12-evaluation.md) | 案例、审定题库和可核对的回归报告 | S08、S10，数仓题另需 S09 |
 | [S13 平台与审计](13-operations.md) | 运行器、基础设施、模型探测与双台账 | S01 先建审计写入，管理面依赖 S02、S03 |
 | [S14 集群交付](14-release.md) | 测试部署、验证、升级及恢复 | S01 起步，按候选版本复验 |
@@ -52,7 +54,7 @@
 1. **环境与登录**。S01、S14 先部署空工作台和测试存储，补 S02、S03 与 S13 的审计、配置和单个运行器。验收 L01–L02。并行用脱敏样例验证 S05 格式，尽早做测试 Gov 小范围只读核验。
 2. **纯知识问答**。S04 导入一份文档，S06 先支持空树及校验，S11 先支持手工审批和缺口登记，S07 全量发布，S08 与 S10 用一个真实 Agent 查证据。验收 L03，保证纯知识项目全程不访问数仓。
 3. **数仓问数**。接入 S05 的完整快照与 S06 指标，补齐 S08 工具、S09 执行和 S10 沙箱分析。Web 与集群外 CLI 分别验证 L04–L06。加入附件、断流恢复及受限分享，验证 L07。
-4. **知识演进与评测**。补齐 S11 四个来源、S07 增量及回滚、S12 题库和效果报告、S13 调试与审计视图。执行 L08–L10 和实际规模测试。
+4. **知识演进与评测**。核对 S11 七种提案来源及用户主动补充、S07 增量及回滚、S12 题库和效果报告、S13 调试与审计视图。执行 L08–L10 和实际规模测试。
 5. **候选版本验收**。S14 对固定版本执行 L11–L12，重跑前述链路和所有 A4，核对未完成项与回滚证据。
 
 **独立排期**　[S15](15-business-scenarios.md) 在 S06、S07 首批七项合并后按五张子任务交付，独立执行 L13。包含场景管理的候选版本须附 L13 证据。原有 L01–L12 的依赖保持不变。[场景设计](../business-scenarios.md)中的 Step 2–4 另行安排。

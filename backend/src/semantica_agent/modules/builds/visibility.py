@@ -31,23 +31,27 @@ def withdrawals(db, pid, docs):
 
 
 def recall_enabled(view):
-    return view.get("a_policy", {}).get("online_recall", True) is True
+    policy = view.get("a_policy", {})
+    return policy.get("mode") != "frozen" and policy.get("online_recall", True) is True
 
 
 def effective_recall(db, view, release_id=None):
     """A pinned release can lose online recall, never regain it through replay."""
+    return online_policy(db, view, release_id)[0]
+
+
+def online_policy(db, view, release_id=None):
+    """Return document recall and the stricter post-migration online boundary."""
     from .models import CurrentRelease
     from .policy import baseline
 
-    if not recall_enabled(view):
-        return False
     pid = view["project_id"]
     current = db.scalar(select(CurrentRelease.release_id).where(CurrentRelease.project_id == pid))
     if not current:
-        return False
-    if current == release_id:
-        return True
-    return recall_enabled(baseline(db, pid, current))
+        return False, True
+    active = view if current == release_id else baseline(db, pid, current)
+    frozen = any(v.get("a_policy", {}).get("mode") == "frozen" for v in (view, active))
+    return recall_enabled(view) and recall_enabled(active), frozen
 
 
 def withdrawn_anchor_docs(db, pid, view):

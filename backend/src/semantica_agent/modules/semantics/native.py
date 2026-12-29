@@ -100,7 +100,13 @@ class Variant(Closed):
     sql: Text
 
 
+class MetricDeprecation(Closed):
+    reason: Label
+    replacement_ref: MetricRef | None = None
+
+
 class MetricData(Versioned):
+    deprecated: MetricDeprecation | None = None
     knowledge_refs: list[KnowledgeRef] = []
     ref: MetricRef
     required_filters: list[Text] = []
@@ -675,6 +681,15 @@ def validate_tree(docs, project_type, *, pending_expansions=None):
     yield from _check_members(docs, refs)
     items = build_assets(docs, include_yaml=False)
     for item in items.values():
+        replacement = item.payload.get("deprecated", {}).get("replacement_ref")
+        if replacement:
+            target = items.get(replacement)
+            if not target or target.kind != "metric" or "deprecated" in target.payload:
+                yield (
+                    item.file_path,
+                    "deprecated.replacement_ref",
+                    f"{item.ref} 必须指定仍有效的替代指标",
+                )
         topics = [entry["ref"] for entry in item.payload.get("knowledge_refs", [])]
         if len(topics) != len(set(topics)) or set(topics) - items.keys():
             yield item.file_path, "knowledge_refs", f"{item.ref} 引用的专题不存在或重复"

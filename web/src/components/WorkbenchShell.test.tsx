@@ -138,7 +138,7 @@ describe('WorkbenchShell & App integration', () => {
       if (url.includes('/cli-tasks/summary')) return ok(emptySummary('kb'));
       if (url.includes('/distillation/') || url.includes('/iam/')) {
         requests.push(url);
-        return ok({ total: 37 });
+        return ok({ actionable_total: 37, by_source: {migration: 37}, by_stage: {evidence: 37} });
       }
       return ok({ ready: true, items: [] });
     });
@@ -171,7 +171,8 @@ describe('WorkbenchShell & App integration', () => {
     await user.keyboard('{Enter}');
     expect(screen.getByLabelText('收起侧栏')).toHaveFocus();
     expect(screen.getByText('项目工作台')).toHaveAttribute('aria-expanded', 'false');
-    expect(requests).toHaveLength(0);
+    expect(requests).toEqual(['/api/v1/distillation/dw/inbox/summary']);
+    expect(screen.getByLabelText('我的待办')).toHaveAttribute('title', '有 37 条知识待办');
     await user.type(await askControl(user, '会话名称'), '未保存');
     for (const action of ['取消留在当前页', '放弃更改并离开']) {
       await user.click(screen.getByTestId('header-project-context'));
@@ -187,7 +188,8 @@ describe('WorkbenchShell & App integration', () => {
     await user.keyboard('{Escape}');
     await user.click(screen.getByLabelText('我的待办'));
     expect(await screen.findByText('暂无待办')).toBeVisible();
-    expect(requests).toEqual([]);
+    expect(requests).toEqual(['/api/v1/distillation/dw/inbox/summary']);
+    expect(screen.getByRole('button',{name:'我的待办'})).not.toHaveAttribute('title', '有 37 条知识待办');
   });
 
   it.each(['warehouse', 'knowledge_only', 'archived', 'no-ask'])('scopes bell counts and restores both dialogs from settings (%s)', async mode => {
@@ -331,7 +333,7 @@ describe('WorkbenchShell & App integration', () => {
         tasksSignal = options.signal!;
         return new Promise<Response>(resolve => { resolveTasks = resolve; });
       }
-      return ok({ ready: true, items: [], total: 0 });
+      return ok({ ready: true, items: [], total: 0, actionable_total: 0, by_stage: {}, by_source: {} });
     });
     render(<App />);
     await askControl(user, '会话名称');
@@ -354,7 +356,7 @@ describe('WorkbenchShell & App integration', () => {
     await screen.findByText('暂无待办');
     await act(async () => {
       checks[0].resolve(ok({ items: [{ ...projects[1], status: 'archived' }] }));
-      resolveTasks(ok({ total: 37 }));
+      resolveTasks(ok({ actionable_total: 37, by_stage: {evidence:37}, by_source: {} }));
     });
     expect(screen.queryByText('37')).toBeNull();
     expect(screen.getByTestId('header-project-context')).toHaveTextContent('项目c');
@@ -391,6 +393,7 @@ describe('WorkbenchShell & App integration', () => {
     window.history.pushState({}, '', '/p/dw');
     const { data } = await defaultSessionResponse().json();
     const project = { project_id: 'dw', type: 'warehouse', name: '隔离项目', status: 'active' };
+    let sessionChanged = false;
     let checks = 0;
     vi.stubGlobal('fetch', async (url: string) => {
       if (url.endsWith('/auth/session')) {
@@ -399,11 +402,13 @@ describe('WorkbenchShell & App integration', () => {
         return jsonResponse({ code: 'OK', data });
       }
       if (url.endsWith('/projects')) return jsonResponse({ code: 'OK', data: { items: [project] } });
+      if (!sessionChanged && url.endsWith('/inbox/summary')) return okResponse('ok', {actionable_total: 0, by_stage: {}, by_source: {}});
       if (url.includes('/distillation/')) return jsonResponse({ code: mode === 'revoked' ? 'IAM_PERMISSION_DENIED' : mode, request_id: 'denied', message: '权限变化' }, mode === 'expired' ? 401 : 403);
       return jsonResponse({ code: 'OK', data: { ready: true, items: [], total: 0 } });
     });
     render(<App />);
     await user.type(await askControl(user, '会话名称'), '私人草稿');
+    sessionChanged = true;
     await user.click(screen.getByLabelText('我的待办'));
     if (mode === 'expired') {
       expect(await screen.findByTestId('login-expired-notice')).toHaveTextContent('denied');
@@ -428,6 +433,7 @@ describe('WorkbenchShell & App integration', () => {
     const { data } = await defaultSessionResponse().json();
     data.user.permissions = ['ask:chat', 'distill:manage'];
     data.authorized_projects = [{ project_id: 'dw', effective_permissions: data.user.permissions }];
+    let sessionChanged = false;
     let checks = 0;
     let finish!: (res: Response) => void;
     const pending = new Promise<Response>(resolve => { finish = resolve; });
@@ -436,11 +442,13 @@ describe('WorkbenchShell & App integration', () => {
       if (url.endsWith('/projects')) return jsonResponse({ code: 'OK', data: { items: [
         { project_id: 'dw', name: '隔离数仓', type: 'warehouse', status: 'active' },
       ] } });
+      if (!sessionChanged && url.endsWith('/inbox/summary')) return okResponse('ok', {actionable_total: 0, by_stage: {}, by_source: {}});
       if (url.includes('/distillation/')) return jsonResponse({ code: 'IAM_PERMISSION_DENIED', message: '重新核验' }, 403);
       return jsonResponse({ code: 'OK', data: { ready: true, items: [] } });
     });
     render(<App />);
     await user.type(await askControl(user, '会话名称'), '待核验的输入');
+    sessionChanged = true;
     await user.click(screen.getByLabelText('我的待办'));
     await waitFor(() => expect(checks).toBe(2));
     expect(screen.getByDisplayValue('待核验的输入')).toBeVisible();
@@ -488,46 +496,25 @@ describe('WorkbenchShell & App integration', () => {
     expect(screen.queryByText('原项目')).toBeNull();
   });
 
-  it.each(['password', 'dingtalk'])('cycles focus in the mobile drawer and announces %s on both sidebars', async method => {
+  it.each(['password', 'dingtalk'])('announces %s in the sidebar and lets Tab reach the header', async method => {
     const user = userEvent.setup();
     window.history.pushState({}, '', '/');
-
     stubEmptyWorkspace(() => okResponse('req_ok', { ...version, ...ready, detail: 'ready' }, 'ok'), method);
-
     render(<App />);
 
-    const trigger = await screen.findByRole('button', { name: '打开导航抽屉' });
-    await user.click(trigger);
-
-    const drawer = screen.getByTestId('mobile-nav-drawer');
-    expect(drawer).toHaveAttribute('aria-modal', 'true');
-    for (const sidebar of [screen.getByTestId('desktop-sidebar'), drawer]) {
-      const label = method === 'password' ? '账号密码登录' : '钉钉登录';
-      expect(within(sidebar).getByText(label)).toHaveClass('sr-only');
-    }
-    const nav = within(drawer);
-    const first = nav.getByRole('link', { name: 'Semantica' });
-    const last = nav.getByRole('button', { name: '退出登录' });
-    expect(nav.getByRole('button', { name: '关闭导航抽屉' })).toHaveFocus();
-    await user.tab({ shift: true });
-    expect(first).toHaveFocus();
-    await user.tab({ shift: true });
-    expect(last).toHaveFocus();
+    const nav = within(await screen.findByTestId('desktop-sidebar'));
+    const label = method === 'password' ? '账号密码登录' : '钉钉登录';
+    expect(nav.getByText(label)).toHaveClass('sr-only');
+    const logout = nav.getByRole('button', { name: '退出登录' });
+    logout.focus();
     await user.tab();
-    expect(first).toHaveFocus();
-
-    const controls = Array.from(drawer.querySelectorAll<HTMLElement>('a[href], button:not(:disabled)'));
-    for (const shift of [false, true]) {
-      for (let i = 1; i <= controls.length; i++) {
-        await user.tab({ shift });
-        const index = shift ? controls.length - i : i % controls.length;
-        expect(controls[index]).toHaveFocus();
-      }
-    }
-
+    expect(screen.getByTestId('header-project-context')).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(logout).toHaveFocus();
+    await user.keyboard('{Control>}k{/Control}');
+    expect(screen.getByRole('searchbox')).toHaveFocus();
     await user.keyboard('{Escape}');
-    expect(screen.queryByTestId('mobile-nav-drawer')).not.toBeInTheDocument();
-    expect(trigger).toHaveFocus();
+    expect(logout).toHaveFocus();
   });
 
   it('shows readiness outage banner with request_id and recovers when retried', async () => {

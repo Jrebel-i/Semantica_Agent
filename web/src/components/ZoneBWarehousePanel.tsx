@@ -195,9 +195,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
   const [selectedColumn, setSelectedColumn] = useState<string | null>(null);
   const [copyStatus, setCopyStatus] = useState<'copied' | 'manual' | null>(null);
   const [jumpError, setJumpError] = useState('');
-  const [showDetail, setShowDetail] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
-  const origin = useRef<HTMLButtonElement | null>(null);
   const detailPane = useRef<HTMLDivElement>(null);
   const batchId = treeData?.batch_id;
 
@@ -215,7 +213,6 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
     treeGuardRef.current.abort();
     invalidateJump();
     restore.current = null;
-    origin.current = null;
     setSteps([]);
     setControls(defaultControls);
     setTreeData(null);
@@ -227,7 +224,6 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
     setCollapsed(new Set());
     setActiveTab('schema');
     setDetailError(null);
-    setShowDetail(false);
     setDetailLoading(false);
     setTreeLoading(false);
     setCopyStatus(null);
@@ -373,7 +369,6 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
       const next = stillPresent ? selectedFqn : firstFqn;
       setSelectedFqn(next);
       if (next && res.data.batch_id) void loadDetail(next, res.data.batch_id);
-      else setShowDetail(false);
     },
     [denyWarehouse, selectedFqn, project.project_id],
   );
@@ -392,11 +387,6 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
     // Intentionally reset & reload cleanly when project changes; search/policy filter use explicit handler or effect below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project.project_id, project.type]);
-
-  useEffect(() => {
-    if (showDetail) detailPane.current?.focus();
-    else origin.current?.focus();
-  }, [showDetail]);
 
   function switchTab(tab: string) {
     if (tab !== 'schema' && tab !== 'lineage' && tab !== 'sample') return false;
@@ -562,7 +552,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
           }
         />
       ) : (
-        <SplitPane mobileShowDetail={showDetail} className="min-[721px]:max-h-[max(28rem,calc(100dvh-180px))]" master={
+        <SplitPane className="max-h-[max(28rem,calc(100dvh-180px))]" master={
           <Panel title="数据目录" padded={false} data-testid="zone-b-catalog-tree" className="space-y-3 p-3">
             <div className="space-y-2">
               <div className="relative">
@@ -666,10 +656,8 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                                           aria-description={`${policy} · ${coverage}`}
                                           aria-pressed={active}
                                           title={`${tbl.table_fqn}${tbl.table_comment ? ` · ${tbl.table_comment}` : ''} · ${tbl.column_count} 列 · ${tbl.partition_count} 分区 · ${tbl.query_policy}`}
-                                          onClick={(event) => {
+                                          onClick={() => {
                                             if (!batchId) return;
-                                            origin.current = event.currentTarget;
-                                            setShowDetail(true);
                                             detailPane.current?.focus();
                                             resetTrail();
                                             void loadDetail(tbl.table_fqn, batchId);
@@ -725,16 +713,6 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
             className="min-w-0 p-1"
           >
             <div className="mb-3 flex flex-wrap items-center gap-2 empty:hidden">
-              <Button
-                size="sm" className="min-[721px]:hidden"
-                onClick={() => {
-                  invalidateJump();
-                  resetTrail();
-                  setShowDetail(false);
-                }}
-              >
-                返回目录
-              </Button>
               {steps.length > 0 && batchId && (
                 <Button variant="ghost" size="sm"
                   onClick={() => {

@@ -21,7 +21,7 @@ S08 在 S01 关系库保存 MCP 会话归属及本轮证据索引，由 S07 提�
 
 ### S08.2 本地 CLI · [#48](https://github.com/Jrebel-i/Semantica_Agent/issues/48)
 
-[接入与验证步骤](../project-mcp.md)说明 SA、协商版本、关闭和工具开放范围。首次成功检索固定发布，A 区路径随发布清单冻结。工作台和 CLI 共用版本化检索与在线召回策略，旧会话仍须核验当前授权。原文读取只接受本会话已返回的来源。关闭在线 A 后须显式携带已获准的历史锚点。
+[接入与验证步骤](../project-mcp.md)说明 SA、协商版本、关闭和工具开放范围。首次成功检索固定发布，A 区路径随发布清单冻结。工作台和 CLI 共用版本化检索与在线召回策略，旧会话仍须核验当前授权。原文读取只接受本会话已返回的来源。持续治理模式关闭在线 A 后须显式携带已获准的历史锚点。固定发布或当前发布处于冻结归档时，在线会话不得回读 A 区原文，已有锚点同样失效。默认检索和显式分区仅返回获准 B 区和已发布 C 区内容，纯知识项目只返回 C 区。相似工单在冻结期间不参与在线检索，授权后台历史核验仍可按版本进行。
 
 ### S08.3 表描述、维值和加工血缘 · [#49](https://github.com/Jrebel-i/Semantica_Agent/issues/49)
 
@@ -33,13 +33,15 @@ S08 在 S01 关系库保存 MCP 会话归属及本轮证据索引，由 S07 提�
 
 ## 外部 MCP 知识贡献
 
-按 [ADR 0003](../adr/0003-mcp-knowledge-contributions.md) 和契约 §3.2，原 10 项名称、入参和行为全部兼容。在线 `TurnSession` 只列原 10 项，直调扩展项返回 `TOOL_UNAVAILABLE`。外部 `McpSession` 完整授权时列 13 项。`tools/list` 按当前能力展示，`tools/call` 独立复核，不能依赖先前枚举结果。
+按 [ADR 0003](../adr/0003-mcp-knowledge-contributions.md) 和契约 §3.2，原 10 项名称、入参和行为全部兼容。在线 `TurnSession` 只列原 10 项，直调扩展项返回 `TOOL_UNAVAILABLE`。外部 `McpSession` 完整授权时列 14 项。`tools/list` 按当前能力展示，`tools/call` 独立复核，不能依赖先前枚举结果。
 
 1. 核对当前项目、本人 SA 和 `ask:chat`。主动提交另须本人在签发 SA 时勾选 `allow_knowledge_contributions`，且维护者在项目演化策略中开启 `allow_mcp_knowledge_contributions`。二者默认 `false`，旧 SA 不提权。任一关闭时隐藏两项提交，调用返回 `MCP_CONTRIBUTIONS_DISABLED`。
 2. 在 `SEARCH_REQUIRED` 检查前分派 `get_feedback_status`。无需首搜或新发布，交 S11 纯只读查询本人回执。项目关闭主动贡献或原业务因缺口终止后，有效授权仍可查询。
 3. 两项提交先 `search_knowledge`。服务端保存本轮实际检索范围和全部返回的可纠错引用，覆盖 `top_k=20`。`submit_knowledge_correction` 必填 `target_entity_ref`，仅接受当前上下文实际返回、固定发布仍可见且符合澄清选择的 `concept:` 或 `metric:`。`submit_knowledge_supplement` 要求覆盖 C 区查重，成功零命中有效。检索失败、无发布、无权限均不算零命中。
 4. 按项目、会话、查询计划顺序加锁。重读 `revision`、`turn_id`、授权、策略和证据，上下文已变返回 `MCP_SESSION_CHANGED`。S11 新登记与 S09 使本会话未执行 SQL 计划失效同事务完成，含已确认计划。持锁期间不等待外部调用或用户交互。
 5. 新登记保留固定发布、当前检索上下文和澄清选择，允许继续检索和提交。再次取数须重验并由本人确认。重放、失败、查回执不改变计划。`report_knowledge_gap` 保持原重放和业务终止语义。
+
+6. 外部 `submit_completed_interaction` 要求项目及本人 SA 的 `allow_interaction_upload` 均开启，且用户同意本轮回传。该授权与纠错、补充独立。完整性、留存及读取见 [ADR 0006](../adr/0006-knowledge-proposal-review.md)。
 
 ## 调试台与问数共用一次检索
 

@@ -187,12 +187,12 @@ function Planner({ project, initialRef = '', onUnauthorized }: Props) {
   return (
     <Panel aria-label="指标原地转正" title="指标原地转正" className="space-y-4 text-[13px] [overflow-wrap:anywhere]"
       description="核对原指标与目标文件，生成规划并通过八项等价性校验后，再登记提案。">
-      <fieldset disabled={archived || busy === 'registering'} className="grid min-w-0 gap-3 sm:grid-cols-2 [&>div]:min-w-0">
+      <fieldset disabled={archived || busy === 'registering'} className="grid min-w-0 gap-3 grid-cols-2 [&>div]:min-w-0">
         <TextField label="待转正指标 ref" mono {...control('ref')} required />
         <TextField label="指标名称" {...control('metric')} required />
         <TextField label="本体文件路径" mono {...control('ontology')} required />
         <TextField label="目标语义模型文件路径" mono {...control('model')} required />
-        <h3 className="border-t border-[var(--line)] pt-3 text-[14px] font-semibold sm:col-span-2">指标口径与绑定</h3>
+        <h3 className="border-t border-[var(--line)] pt-3 text-[14px] font-semibold col-span-2">指标口径与绑定</h3>
         <SelectField id={`${prefix}-scope`} label="目标范围" value={fields.scope} onChange={e => control('scope').onValue(e.target.value)}>
           <option value="dataset">数据集指标</option><option value="derived">派生指标</option>
         </SelectField>
@@ -204,9 +204,9 @@ function Planner({ project, initialRef = '', onUnauthorized }: Props) {
         </>}
         {dataset ? <TextareaField label="必选过滤条件（每行一项）" mono rows={2} {...control('filters')} />
           : <TextField label="依赖指标 ref（英文逗号分隔）" {...control('dependencies')} />}
-        <div className="sm:col-span-2"><TextField label="指标表达式 SQL" mono {...control('sql')} required /></div>
-        <div className="sm:col-span-2"><TextareaField label="业务口径 JSON" mono {...control('meaning')} /></div>
-        <p className="sm:col-span-2 text-[var(--sub)]">按已审定义填写 entity、scope、business_formula、time_window、effective_from、effective_to、exceptions、null_handling、rounding 和 precision。不适用项请提供 status 为 not_applicable 的对象并填写 reason。</p>
+        <div className="col-span-2"><TextField label="指标表达式 SQL" mono {...control('sql')} required /></div>
+        <div className="col-span-2"><TextareaField label="业务口径 JSON" mono {...control('meaning')} /></div>
+        <p className="col-span-2 text-[var(--sub)]">按已审定义填写 entity、scope、business_formula、time_window、effective_from、effective_to、exceptions、null_handling、rounding 和 precision。不适用项请提供 status 为 not_applicable 的对象并填写 reason。</p>
       </fieldset>
       <Button loading={busy === 'planning'} disabled={archived || !!busy || !valid} onClick={() => void generate()}>
         {busy === 'planning' ? '规划中…' : '生成转正规划'}

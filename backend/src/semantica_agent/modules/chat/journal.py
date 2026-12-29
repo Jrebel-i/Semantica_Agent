@@ -70,6 +70,10 @@ def append(db, run, event, **payload):
         )
     )
     db.flush()
+    if event.startswith("run."):
+        from ..distillation.interaction_traces import finish_web_trace
+
+        finish_web_trace(db, run)
 
 
 def _expired(run):

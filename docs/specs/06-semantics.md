@@ -8,13 +8,13 @@
 
 按[原生模型契约](contracts.md)与 [ADP 三文件](../../web/src/components/adp)校验本体、语义模型和 Mapping。专题使用 Markdown，证据按段落审校。场景和待绑定指标属于本体。
 
-[S18 语义资产](18-workbench-ui.md)按文件浏览。[映射模型](../../init/Semantica-S18-Prototype.html#mapping)展示绑定、角色和切片，数据集与表关联归[语义模型](../../init/Semantica-S18-Prototype.html#semantic)。统一模板与字段规则见[模型契约](../../init/Semantica-S18-Prototype.html#contract)。按概念、表或字段查找，从指标反查数据集与维度，展开关联的方向、键对、快照条件和证明状态。详情联动 B1，移动端返回保留搜索条件。编写映射时从固定 B1 选表列，先看引用影响，再保存草稿。YAML 和表单共用字段路径、校验结果与版本冲突处理。纯知识项目隐藏物理操作与导出选项。
+[S18 语义资产](18-workbench-ui.md)按文件浏览。[映射模型](../../init/Semantica-S18-Prototype.html#mapping)展示绑定、角色和切片，数据集与表关联归[语义模型](../../init/Semantica-S18-Prototype.html#semantic)。统一模板与字段规则见[模型契约](../../init/Semantica-S18-Prototype.html#contract)。按概念、表或字段查找，从指标反查数据集与维度，展开关联的方向、键对、快照条件和证明状态。详情联动 B1，查看详情时保留搜索条件。编写映射时从固定 B1 选表列，先看引用影响，再保存草稿。YAML 和表单共用字段路径、校验结果与版本冲突处理。纯知识项目隐藏物理操作与导出选项。
 
 ## 界面与契约
 
 API 契约 §2.5 的 `/api/v1/knowledge/{project_id}` 路由要求 `knowledge:assets`。
 
-- `GET /zone-c/files` 浏览 `ontology/`、`semantic_models/`、`mappings/` 和 `knowledge/`。目录、分页台账、详情联动，窄屏返回保留筛选与选中实体。
+- `GET /zone-c/files` 浏览 `ontology/`、`semantic_models/`、`mappings/` 和 `knowledge/`。目录、分页台账、详情联动，返回列表保留筛选与选中实体。
 - `GET /zone-c/entities` 按类型、名称、来源和绑定状态筛选。稳定标识 `entity_ref` 在文件移动后仍可定位。详情切换 YAML、来源与映射图，悬空列可查影响范围。纯知识项目不要求或展示物理绑定。
 - `PUT /zone-c/files` 保留 `file_path`、`yaml_content`、`commit_message`。先人工批准，再按修订提交。编辑器先保存草稿并展示差异，审批后走同一提交逻辑。建议在同一项目前缀下新增 `POST /zone-c/drafts`，按文件、操作、基准提交和正文创建 S11 手工稿，返回提案号及修订号。手工稿在独立列表复用 S11 审批，不扩展四个蒸馏通道。PUT 与后台提交调用同一用例，从服务端按提案修订取得批准记录并比对内容摘要，不接受客户端自报已批准。重复调用返回已有提交号。
 - `GET /export/ossie` 导出当前生效版本的 Ossie YAML 归档，记录锁定的目标版本和校验器。界面标明版本与范围，无法表示的资产明确报告，禁止将未审稿或样本数据混入导出。

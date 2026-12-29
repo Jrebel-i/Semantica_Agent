@@ -53,8 +53,19 @@ describe.each([
     }
   });
 
+  it('returns focus to the search field if paging removed the selected row', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([row('first')]))
+      .mockResolvedValueOnce(ok(row('first'))).mockResolvedValueOnce(page([row('second')], 2)));
+    render(<Panel projectId="air" />);
+    fireEvent.click(await screen.findByRole('button', { name: /first/ }));
+    await screen.findByTestId(name + '-detail-card');
+    fireEvent.click(screen.getByText('下一页'));
+    await screen.findByText('second');
+    fireEvent.click(screen.getByRole('button', { name: /返回.*列表/ }));
+    expect(screen.getByRole('searchbox')).toHaveFocus();
+  });
+
   it('keeps the latest page, selection, focus and scroll when old reads complete late', async () => {
-    vi.stubGlobal('innerWidth', 390);
     for (const status of [200, 401, 403]) {
       let finish!: (response: Response) => void;
       const waiting = new Promise<Response>(resolve => { finish = resolve; });
@@ -68,13 +79,17 @@ describe.each([
       const button = (await screen.findByText('second')).closest('button')!;
       const list = screen.getByTestId(name + 's-list-scroll');
       list.scrollTop = 72;
+      button.focus();
       fireEvent.click(button);
       const back = screen.getByText(/返回.*列表/).closest('button')!;
-      expect(back).toHaveFocus();
-      list.scrollTop = 0;
+      expect(button).toHaveFocus();
+      expect(button).toHaveAttribute('aria-current', 'true');
+      expect(list).toBeVisible();
+      list.scrollTop = 96;
+      back.focus();
       fireEvent.click(back);
       expect(button).toHaveFocus();
-      expect(list.scrollTop).toBe(72);
+      expect(list.scrollTop).toBe(96);
       fireEvent.click(screen.getByText('third'));
       const detail = await screen.findByTestId(name + '-detail-card');
       await act(async () => {

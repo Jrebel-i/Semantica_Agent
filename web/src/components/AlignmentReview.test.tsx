@@ -9,7 +9,7 @@ const target={reconcile_side:'c_head',target_ref:'air.tickets',diff_fingerprint:
 const record={...target,scope_epoch:7,ignore_id:'x/1',reason:'工作台人工忽略',ignored_by:'u1',ignored_at:'2026-12-01T00:00:00Z'};
 afterEach(()=>vi.unstubAllGlobals());
 
-function mount(readOnly=false, rejection=0, legacy=false) {
+function mount(readOnly=false, rejection=0, legacy=false, search='?job_id=old&b_version=old&entity_ref=old') {
   const onUnauthorized=vi.fn();
   const writes:unknown[]=[];
   const reads:string[]=[];
@@ -26,8 +26,8 @@ function mount(readOnly=false, rejection=0, legacy=false) {
       target:'air.tickets',direction:'b_to_c',reason:'字段缺失',evidence:['缺少 refund_ticket_cnt'],proposal_id:'p1',
       observed:{affected_refs:['metric:air__refund_ticket_cnt','metric:air__net_ticket_cnt','metric:air__refund_ticket_ratio']}};
     const items=params.get('state')==='resolved' ? [{...row,state:'resolved',target_ref:'air.closed'}] :
-      reconcile_side==='c_live' ? [{...row,target_ref:'air.online',state:'pending_publish'}] : [row,
-        {...row,target_ref:'air.price',state:'in_review',severity:'soft',evidence:[],proposal_id:null,observed:{}},
+      reconcile_side==='c_live' ? [{...row,alignment_id:'live-id',target_ref:'air.online',state:'pending_publish'}] : [row,
+        {...row,alignment_id:'head-id',target_ref:'air.price',state:'in_review',severity:'soft',evidence:[],proposal_id:null,observed:{}},
         {...row,target_ref:'air.price',diff_fingerprint:'b'.repeat(64),state:'in_review',proposal_id:'p2',observed:{}}];
     if(!write) reads.push(path);
     const data=write ? (ignored ? record : null) : path===root+'/ignores' ? {items:[
@@ -39,7 +39,7 @@ function mount(readOnly=false, rejection=0, legacy=false) {
     return new Response(JSON.stringify({code,message:'test',request_id:'r',data:status===200?data:null}),{status});
   }));
   render(<ReviewWorkspace projectId="dw" canAlign canReadBuilds onUnauthorized={onUnauthorized}>
-    <AlignmentReview projectId="dw" readOnly={readOnly} search="?job_id=old&b_version=old&entity_ref=old"
+    <AlignmentReview projectId="dw" readOnly={readOnly} search={search}
       onUnauthorized={onUnauthorized} render={id=><p>{id || '审校队列'}</p>}/>
   </ReviewWorkspace>);
   return {user:userEvent.setup(),writes,reads,onUnauthorized};
@@ -129,4 +129,19 @@ it.each([401,403])('忽略返回 %i 时清空工作台',async status=>{
   expect(await screen.findByRole('alert')).toHaveTextContent('无权访问');
   expect(screen.queryByText('air.tickets')).toBeNull();
   expect(onUnauthorized).toHaveBeenCalledTimes(status===401?1:0);
+});
+
+it('从工作台按记录标识打开没有提案的差异，可回到当前队列',async()=>{
+  const {user}=mount(false,0,false,'?alignment_id=head-id&reconcile_side=c_head');
+  expect(await screen.findByText('air.price')).toBeVisible();
+  expect(screen.queryByText('air.tickets')).toBeNull();
+  await user.click(screen.getByText('查看该侧全部差异'));
+  expect(screen.getByText('air.tickets')).toBeVisible();
+});
+
+it('工作台定位线上差异并提示失效的标识',async()=>{
+  const {reads}=mount(false,0,false,'?alignment_id=missing&reconcile_side=c_live');
+  expect(await screen.findByText(/当前队列中没有这条差异/)).toBeVisible();
+  expect(reads.at(-1)).toBe(root+'?reconcile_side=c_live');
+  expect(screen.queryByText('air.online')).toBeNull();
 });

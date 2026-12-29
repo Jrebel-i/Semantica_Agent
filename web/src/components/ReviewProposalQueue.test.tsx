@@ -34,10 +34,10 @@ it('切换审批与线索，未知数量留空，线索独立挂载', () => {
   expect(screen.queryByText('原始问题列表')).toBeNull();
   fireEvent.click(tabs.getByRole('tab', { name: '全部提案 3' }));
   update({ activeTab: 'all' });
-  fireEvent.click(tabs.getByRole('tab', { name: '线索' }));
+  fireEvent.click(tabs.getByRole('tab', { name: '统一待办' }));
   update({ activeTab: 'clues', cluesCount: 0 });
-  expect(tabs.getByRole('tab', { selected: true })).toHaveTextContent('线索 0');
-  expect(screen.getByText('尚未成稿的原始问题与待归属线索，独立于提案审批')).toBeVisible();
+  expect(tabs.getByRole('tab', { selected: true })).toHaveTextContent('统一待办 0');
+  expect(screen.getByText('原始问题列表')).toBeVisible();
   expect(screen.getByText('原始问题列表')).toBeVisible();
   expect(screen.queryByText(proposal.title)).toBeNull();
   expect(screen.queryByLabelText('提案关键词')).toBeNull();

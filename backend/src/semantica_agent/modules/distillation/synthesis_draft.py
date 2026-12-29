@@ -739,7 +739,10 @@ def _preview(db, run, changes, plan, settings, user_id, reused_anchors=None):
                 f["structured_doc"] != change.structured_doc
                 and f["yaml_content"] != change.yaml_content
             ):
-                run.phase, run.blocker = "blocked", f"{path} 与人工稿存在差异，请核对文件后重新分析"
+                run.phase, run.blocker = (
+                    "blocked",
+                    f"业务分歧 · {path} 与人工稿存在差异，请核对文件后重新分析",
+                )
                 return None
         else:
             changes.append(
@@ -765,7 +768,7 @@ def _preview(db, run, changes, plan, settings, user_id, reused_anchors=None):
 
 
 _ACTIVE_PHASES = frozenset({"discovered", "queued", "paused"})
-_TERMINAL_PHASES = frozenset({"merged", "blocked", "cancelled", "failed"})
+_TERMINAL_PHASES = frozenset({"merged", "blocked", "cancelled", "failed", "kept", "superseded"})
 
 
 def eligible_runs(db, project_id, task_id):

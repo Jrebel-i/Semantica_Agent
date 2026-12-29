@@ -1075,7 +1075,7 @@ function Directory({
     const blocked = usersLoading || dirty || memberBusy || (!adminFlag && user.authorized_projects.some(pid => !manageableIds.has(pid))) ||
       (user.status !== 'active' && !draft.projectIds.length) || !roleIds.has(draft.roleId);
     const label = user.status === 'disabled' ? '重新批准准入' : user.status === 'active' ? '核对授权' : '批准准入';
-    return <div className="grid gap-4 lg:grid-cols-[minmax(12rem,1fr)_2fr_auto] lg:items-end">
+    return <div className="grid gap-4 grid-cols-[minmax(12rem,1fr)_2fr_auto] items-end">
       <SelectField id={`grant-role-${id}`} label="授予角色" size="medium" data-testid={`select-approve-role-${id}`}
         disabled={usersLoading} value={draft.roleId} onChange={e => change({ roleId: e.target.value })}>
         {!roleIds.has(draft.roleId) && <option value={draft.roleId} disabled>请选择角色</option>}
@@ -1150,7 +1150,7 @@ function Directory({
           <div className="space-y-4">
             {renderUserDirectoryControls()}
             <fieldset disabled={memberBusy} className="min-w-0 space-y-4">
-              <div className="grid gap-3 rounded-xl bg-[var(--rail)] p-4 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_auto] md:items-end">
+              <div className="grid gap-3 rounded-xl bg-[var(--rail)] p-4 grid-cols-[minmax(0,2fr)_minmax(0,1fr)_auto] items-end">
                 <SelectField id="add-member-user" label="添加成员" size="medium" data-testid="select-add-member-user"
                   disabled={memberBusy || usersLoading} value={addUserId} onChange={e => setAddUserId(e.target.value)}>
                   <option value="">选择用户…</option>
@@ -1263,7 +1263,7 @@ function Directory({
         title="平台级模型凭据与主密钥轮换" badge={<StatusBadge tone={platformCred?.bound ? 'green' : 'neutral'}>
           {platformCred ? platformCred.bound ? '已绑定' : '未绑定' : '绑定状态未知'}
         </StatusBadge>} description="Platform LLM SK 仅供 A 区后台任务与蒸馏使用，个人问数使用个人凭据。">
-        <form onSubmit={handleSavePlatformSk} className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+        <form onSubmit={handleSavePlatformSk} className="grid gap-3 grid-cols-[minmax(0,1fr)_auto] items-end">
           <TextField id="platform-sk" label="平台后台 LLM SK" size="medium" type="password" autoComplete="off" mono
             data-testid="input-platform-sk" value={platformSkInput} onValue={setPlatformSkInput}
             placeholder={platformCred?.bound ? '已绑定 · 输入新密钥替换' : '输入平台后台 LLM SK'} />
@@ -1357,13 +1357,13 @@ function Directory({
         <form id="create-role" onSubmit={handleCreateRole}>
           <fieldset disabled={roleSubmitting} className="space-y-4">
             <FormError message={roleModalError} />
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-3 grid-cols-2">
               <TextField id="create-role-id" label="角色标识" size="large" mono required value={roleIdInput} onValue={setRoleIdInput} placeholder="例如 domain_reviewer" />
               <TextField id="create-role-name" label="角色名称" size="large" required value={roleNameInput} onValue={setRoleNameInput} placeholder="例如 领域语义审校员" />
             </div>
             <fieldset>
               <legend className="mb-2 font-medium">权限码集合（九项标准全集）</legend>
-              <div className="grid gap-2 sm:grid-cols-2">
+              <div className="grid gap-2 grid-cols-2">
                 {catalog.map(item => <label key={item.code} className="flex cursor-pointer items-center gap-3 rounded-lg border border-[var(--line)] p-3 has-[:checked]:bg-[var(--tint)]">
                   <input type="checkbox" checked={rolePermsInput.includes(item.code)} onChange={() => setRolePermsInput(prev =>
                     prev.includes(item.code) ? prev.filter(code => code !== item.code) : [...prev, item.code])} />

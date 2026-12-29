@@ -19,8 +19,8 @@ const count = (v: unknown): v is number => typeof v === 'number' && Number.isSaf
 const counts = (row: Record<string, unknown>, keys: string[]) => keys.every(key => count(row[key]));
 
 function policy(v: unknown): v is Schema['PolicyData'] {
-  return object(v) && (v.approval_mode === 'manual_all' || v.approval_mode === 'tiered_auto') &&
-    typeof v.tier0_auto_enabled === 'boolean' && typeof v.auto_alignment_enabled === 'boolean' &&
+  return object(v) && (v.approval_mode === 'manual_all' || v.approval_mode === 'verified_migration') &&
+    (v.allow_interaction_upload === undefined || typeof v.allow_interaction_upload === 'boolean') && typeof v.auto_alignment_enabled === 'boolean' &&
     (v.allow_mcp_knowledge_contributions === undefined || typeof v.allow_mcp_knowledge_contributions === 'boolean') &&
     (v.auto_alignment_actor_user_id == null ? !v.auto_alignment_enabled :
       idString(v.auto_alignment_actor_user_id) && v.auto_alignment_actor_user_id.length <= 64) &&
@@ -67,8 +67,7 @@ export const getPolicy = (id: string, signal?: AbortSignal) => checked(`${govern
 export const putPolicy = (id: string, body: PolicyInput, signal?: AbortSignal) =>
   checked(`${governance(id)}/policy`, { method: 'PUT', body, signal }, (v): v is Schema['PolicyData'] =>
     policy(v) &&
-    (body.approval_mode === undefined || v.approval_mode === body.approval_mode) &&
-    (body.tier0_auto_enabled === undefined || v.tier0_auto_enabled === body.tier0_auto_enabled) &&
+    (body.allow_interaction_upload === undefined || v.allow_interaction_upload === body.allow_interaction_upload) &&
     (body.allow_mcp_knowledge_contributions === undefined || v.allow_mcp_knowledge_contributions === body.allow_mcp_knowledge_contributions) &&
     (body.daily_llm_call_budget === undefined || v.daily_llm_call_budget === body.daily_llm_call_budget) &&
     (body.auto_alignment_enabled === undefined || v.auto_alignment_enabled === body.auto_alignment_enabled) &&

@@ -125,6 +125,24 @@ def test_exact_confirmation_and_replay(card, monkeypatch, dialect, source):
     result = data(client.post(url, json=body))
     assert len(calls) == 1 and result["status"] == "completed" and result["row_count"] == 4
     assert data(client.get(base + "/queries"))["executions"] == [result]
+    from semantica_agent.modules.distillation.interaction_traces import (
+        InteractionTrace,
+        bind_trace_scope,
+    )
+
+    with factory() as db:
+        bind_trace_scope(db, "proj_dw", mode="review")
+        attempts = (
+            db.scalars(select(InteractionTrace).filter_by(turn_id=base.rsplit("/", 1)[-1]))
+            .one()
+            .sql_attempts
+        )
+        assert len(attempts) == (1 if dialect == "Doris" else 2)
+        assert attempts[-1]["verified_status"] == "executed"
+        assert attempts[-1]["query_exec_id"] == result["query_exec_id"]
+        assert attempts[-1]["version"] == body["version"]
+        assert all(a["verified_status"] == "validated" for a in attempts[:-1])
+        assert key not in str(attempts) and "rows" not in str(attempts)
     assert key not in str(result) and "1234" not in str(result.get("query_key", ""))
     # #66. Replays and worker transitions keep one audit trail for the original request.
     with factory() as db:

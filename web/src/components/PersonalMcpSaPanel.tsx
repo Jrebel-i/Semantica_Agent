@@ -163,7 +163,7 @@ function Onboarding({project, checks}: {project: OnboardingProject; checks: Chec
         <StatusBadge key={label} tone={!checks ? 'neutral' : passed ? 'green' : 'amber'}>{label}{status(passed)}</StatusBadge>)}
     </div>
     <h4 className="font-semibold">第二层 · 本机客户端</h4>
-    <p>在线问数使用 10 项工具。外部 Agent 最多可用 13 项工具，含知识纠错、主动补充与本人回执查询。提交需项目开启知识贡献并由本人显式授权 SA。</p>
+    <p>在线问数使用 10 项工具。外部 Agent 最多可用 14 项工具，含知识纠错、主动补充、本人回执查询和完整交互回传。知识贡献与交互回传需分别获得项目和本人 SA 授权，回传还需用户同意本轮内容。</p>
     <p>服务端拒绝带 Origin 的请求，浏览器不可直连 MCP。用 Bash、curl 和 jq 在本机检查协议协商、基础工具、首搜及 DELETE。首搜无结果表示连接成功，可换词再查。连接失败请检查地址和网络，鉴权失败请检查项目、SA 范围及有效期。</p>
     <Button size="sm" onClick={async () => setScriptMessage(await copyToClipboard(script) ? '已复制本机自检脚本。' : '复制失败，请在通用 HTTP 标签手动复制。')}>复制本机自检脚本</Button>
     {scriptMessage && <p role="status">{scriptMessage}</p>}
@@ -215,6 +215,7 @@ function ServiceAccounts({
   const [issueProjectId, setIssueProjectId] = useState('');
   const [nameSuffix, setNameSuffix] = useState('');
   const [selectedScope, setSelectedScope] = useState('knowledge_read');
+  const [allowUpload, setAllowUpload] = useState(false);
   const [allowContributions, setAllowContributions] = useState(false);
   const [expiresDays, setExpiresDays] = useState<number>(90);
   const [issueError, setIssueError] = useState<string | null>(null);
@@ -466,6 +467,7 @@ function ServiceAccounts({
     setNameSuffix('');
     setExpiresDays(90);
     setAllowContributions(false);
+    setAllowUpload(false);
     setIssueError(null);
     setIssueOpen(true);
   };
@@ -473,6 +475,7 @@ function ServiceAccounts({
   const handleChangeIssueProject = (nextProjId: string) => {
     setIssueProjectId(nextProjId);
     setAllowContributions(false);
+    setAllowUpload(false);
     const nextProj = issuableProjects.find((p) => p.project_id === nextProjId);
     const nextScopes = nextProj?.scopes ?? [];
     const currentStillValid = nextScopes.find(
@@ -511,6 +514,7 @@ function ServiceAccounts({
       scope: selectedScopeMeta.code,
       expires_days: expiresDays,
       allow_knowledge_contributions: allowContributions,
+      allow_interaction_upload: allowUpload,
     };
     const res = await createPersonalServiceAccount(payload, signal);
     if (!issuance.current.isCurrent(generation)) return;
@@ -525,6 +529,7 @@ function ServiceAccounts({
     const issued = res.data?.service_account;
     if (!res.ok || !res.data?.client_secret || !issued || !active(issued) || !liveAccess.current(issued) ||
         issued.project_id !== selectedIssueProject.project_id || issued.scope !== selectedScopeMeta.code ||
+        (issued.allow_interaction_upload ?? false) !== allowUpload ||
         (issued.allow_knowledge_contributions ?? false) !== allowContributions) {
       setIssueError(`${res.code === 'SA_NAME_CONFLICT' ? 'SA_NAME_CONFLICT · 账号已存在，请更换后缀。' : '无法确认签发结果，请检查账号列表。'} 请求号 ${res.requestId ?? '未知'}`);
       return;
@@ -595,7 +600,7 @@ function ServiceAccounts({
       <ActionBanner banner={banner} testId="mcp-sa-action-banner" />
 
       {/* Search & Status Filter */}
-      <div className="grid gap-3 sm:grid-cols-[1fr_12rem]">
+      <div className="grid gap-3 grid-cols-[1fr_12rem]">
         <TextField id="sa-search" size="medium" type="search" label="搜索服务账号"
           data-testid="input-sa-search"
           value={searchInput}
@@ -644,7 +649,7 @@ function ServiceAccounts({
                 <div
                   key={item.sa_id}
                   data-testid={`sa-row-${item.sa_id}`}
-                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-5"
+                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
                 >
                   <div className="min-w-0 flex-auto basis-72 space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
@@ -663,6 +668,7 @@ function ServiceAccounts({
                         项目：{accountProjectName(item)}（<span className="font-mono">{item.project_id}</span>）
                       </span>
                       <span>范围：{item.scope_label}</span>
+                      {item.allow_interaction_upload && <StatusBadge tone="amber">允许回传完整交互</StatusBadge>}
                       <StatusBadge tone={item.allow_knowledge_contributions === true ? 'info' : 'neutral'}>
                         {item.allow_knowledge_contributions === true ? '允许知识贡献' : '未授权知识贡献'}
                       </StatusBadge>
@@ -810,6 +816,13 @@ function ServiceAccounts({
               onChange={e => setAllowContributions(e.target.checked)} />
             允许通过外部 MCP 提交知识纠错与补充（会使用项目每日调查额度，所有提交仍须维护者人工审校）
           </label>
+          <label className="flex min-h-11 cursor-pointer items-start gap-3 rounded-xl border border-[var(--line)] p-3 text-sm">
+            <input type="checkbox" className="mt-1 size-4 shrink-0 accent-[var(--primary)]" checked={allowUpload}
+              onChange={event => setAllowUpload(event.target.checked)} />
+            <span>允许本地 Agent 回传完整交互
+              <span className="mt-1 block text-xs leading-5 text-[var(--muted)]">项目同时开启时，可上传提问、最终回答与每次 SQL 正文，供项目维护者查阅和演化提炼。仅提交建议无需开启。</span>
+            </span>
+          </label>
           </fieldset>
           {/* Pre-issue summary check */}
           <div
@@ -830,6 +843,9 @@ function ServiceAccounts({
             </div>
             <div>
               知识贡献委托：{allowContributions ? '允许通过外部 MCP 提交纠错与补充（强制人工审校）' : '未授权（仅按上述范围使用）'}
+            </div>
+            <div>
+              交互正文回传{allowUpload ? '已授权' : '未授权'}
             </div>
             <div>
               有效期：{expiresDays} 天 · 接入端点：

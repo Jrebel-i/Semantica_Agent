@@ -383,7 +383,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
           leadingIcon={<RefreshCw size={16} aria-hidden />} onClick={() => void loadOverview()}>刷新批次</Button>
       } />
       <Panel className="space-y-4">
-      <dl className="grid gap-4 md:grid-cols-3 [&_dt]:mb-1 [&_dt]:text-[13px] [&_dt]:text-[var(--muted)]">
+      <dl className="grid gap-4 grid-cols-3 [&_dt]:mb-1 [&_dt]:text-[13px] [&_dt]:text-[var(--muted)]">
         <div><dt>当前在线 B_latest</dt><dd aria-label="当前在线 B_latest" className="font-mono text-sm">
           {loadError ? '待核对' : config?.current_batch_id === null ? '尚未交付' : config?.current_batch_id ?? '未知'}
         </dd></div>
@@ -462,7 +462,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
               </span>
             </div>
 
-            <div className="grid gap-3.5 sm:grid-cols-2">
+            <div className="grid gap-3.5 grid-cols-2">
               <TextField
                 id="dtb-whitelist-input" data-testid="input-dtb-whitelist"
                 label="授权库表范围白名单（逗号分隔 `catalog` 或 `catalog.database`）" mono
@@ -539,7 +539,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
 
             <fieldset className="space-y-2">
               <legend className="text-[13px] font-semibold">熔断阈值（0–1，按小数填写）</legend>
-              <div className="grid gap-3 sm:grid-cols-3">
+              <div className="grid gap-3 grid-cols-3">
                 {thresholds.map(({ key, label }) => (
                   <TextField key={key} id={`dtb-${key}`} label={label} type="number" min={0} max={1} step="any" required
                     value={ratios[key]} onValue={value => setRatios(current => ({ ...current, [key]: value }))} />
@@ -610,7 +610,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                 <article
                   key={batch.batch_id}
                   data-testid={`dtb-batch-card-${batch.batch_id}`}
-                  className="wb-card space-y-3 p-4 text-[13px] sm:p-5"
+                  className="wb-card space-y-3 p-5 text-[13px]"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
@@ -647,7 +647,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                     </div>
                   </div>
 
-                  <div className="grid gap-3 rounded-lg bg-[var(--tint2)] p-3 tabular-nums text-[var(--sub)] sm:grid-cols-2 xl:grid-cols-4">
+                  <div className="grid gap-3 rounded-lg bg-[var(--tint2)] p-3 tabular-nums text-[var(--sub)] grid-cols-2 xl:grid-cols-4">
                     <span>
                       表字段行数：<strong className="text-[var(--ink)]">{batch.table_row_count}</strong>
                       {batch.table_expected_total !== null && ` / 预期 ${batch.table_expected_total}`}

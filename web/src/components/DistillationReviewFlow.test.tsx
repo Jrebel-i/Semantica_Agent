@@ -78,7 +78,7 @@ describe('DistillationReviewFlow', () => {
     expect(select).toHaveValue('approved');
     const tabs=within(screen.getByRole('tablist',{name:'审校范围'}));
     tabs.getByRole('tab',{name:/全部提案/}).focus();
-    for(const [key,label] of [['ArrowLeft','待审批'],['ArrowRight','全部提案'],['End','线索'],['Home','待审批']]){
+    for(const [key,label] of [['ArrowLeft','待审批'],['ArrowRight','全部提案'],['End','统一待办'],['Home','待审批']]){
       await user.keyboard(`{${key}}`);
       const tab=tabs.getByRole('tab',{name:new RegExp(label)});
       expect(tab).toHaveFocus();
@@ -408,7 +408,7 @@ describe('DistillationReviewFlow', () => {
 
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" canAlign />);
     await user.click(await screen.findByTestId('distill-item-prop_delay'));
-    const backBtn = await screen.findByTestId('btn-mobile-back-to-list');
+    const backBtn = await screen.findByRole('button', { name: '返回审校列表' });
     expect(backBtn).toBeEnabled();
     await user.click(await screen.findByText('更多依据'));
     const isolated = within(screen.getByRole('list', { name: '隔离来源' }));

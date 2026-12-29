@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import event, select
 from sqlalchemy.orm import Session
+from test_chat_sessions import chat as chat
 from test_document_snapshots import kb as kb
 from test_document_snapshots import publish_version
 from test_evolution_foundation import _revision
@@ -13,12 +14,10 @@ from test_frozen_sources import publish
 from test_investigation import CLAIM
 from test_investigation import worker as worker
 
-from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.builds.models import Build, CurrentRelease, Rollback
 from semantica_agent.modules.distillation.evolution import clustering
-from semantica_agent.modules.distillation.evolution_models import ProjectEvolutionPolicy
-from semantica_agent.modules.distillation.evolution_policy import resolve_effective_approval_mode
+from semantica_agent.modules.distillation.evolution_policy import requires_manual_review
 from semantica_agent.modules.distillation.feedback import Feedback, Mention
 from semantica_agent.modules.distillation.feedback_receipts import (
     compute_personal_receipt,
@@ -67,29 +66,24 @@ def draft(kb, worker, earlier_release):
         yield db, owner, rev, row, mention
 
 
-def test_tier_zero_checks_contributions_even_on_reused_gap_proposals(draft):
-    db, owner, rev, row, mention = draft
-    db.add(
-        ProjectEvolutionPolicy(
-            project_id=row.project_id, approval_mode="tiered_auto", tier0_auto_enabled=True
-        )
+def test_contributions_even_on_reused_gap_proposals(draft):
+    db, _, rev, row, mention = draft
+
+    assert requires_manual_review(db, rev)
+    # Recreate a legacy gap predating the manual-review marker. Each surviving marker
+    # must still block approval even if the other storage locations predate it.
+    signal = db.scalars(select(clustering.Signal).filter_by(source_ref=mention.receipt_id)).one()
+    signal.payload_json = json.dumps(
+        dict(json.loads(signal.payload_json), requires_manual_review=False)
     )
+    mention.fields = dict(mention.fields, requires_manual_review=False)
+    row.details = dict(row.details, requires_manual_review=False)
 
     def resolve():
-        return resolve_effective_approval_mode(
-            db,
-            Settings(distillation_require_manual_approval=False),
-            row.project_id,
-            actor_user_id=owner,
-            revision_id=rev.revision_id,
-            risk_level="L0",
-            proposal_source="gaps",
-            has_topic_disclosure=False,
-            is_user_correction_claim=False,
-            is_evidence_only=False,
-        )
+        db.flush()
+        return requires_manual_review(db, rev)
 
-    assert resolve() == (True, "tiered_auto")
+    assert not resolve()
     for marker in (
         {"source_kind": "mcp_supplement"},
         {"source_kind": "mcp_correction"},
@@ -97,22 +91,22 @@ def test_tier_zero_checks_contributions_even_on_reused_gap_proposals(draft):
     ):
         details, fields = row.details, mention.fields
         row.details = details | marker
-        assert resolve() == (False, "manual_all")
+        assert resolve()
         row.details = details
         mention.fields = fields | marker
-        assert resolve() == (False, "manual_all")
+        assert resolve()
         mention.fields = fields
-    assert resolve() == (True, "tiered_auto")
+    assert not resolve()
     original = mention.source_ref
     for ref in ("mcp_corr:01", "mcp_supp:02"):
         mention.source_ref = ref
-        assert resolve() == (False, "manual_all")
+        assert resolve()
     mention.source_ref = original
-    assert resolve() == (True, "tiered_auto")
+    assert not resolve()
     signal = db.scalars(select(clustering.Signal).filter_by(source_ref=mention.receipt_id)).one()
     for kind in ("mcp_supplement", "mcp_correction"):
         signal.payload_json = json.dumps({"source_kind": kind})
-        assert resolve() == (False, "manual_all")
+        assert resolve()
 
 
 def test_single_supplement_needs_a_verdict_even_without_conflicts(draft):
@@ -122,7 +116,7 @@ def test_single_supplement_needs_a_verdict_even_without_conflicts(draft):
     assert cases and not any(case.conflict_flag for case in cases)
     clustering.check_decision(db, proposal, rev, cases, owner, True)
     mention.source_ref = "mcp_supp:aa"
-    mention.fields = dict(mention.fields, expected_definition=CLAIM)
+    mention.fields = dict(mention.fields, source_kind="mcp_supplement", expected_definition=CLAIM)
     db.flush()
     with pytest.raises(AppError) as exc:
         clustering.check_decision(db, proposal, rev, cases, owner, True)
@@ -183,6 +177,7 @@ def test_only_my_mcp_receipts_filter_before_pagination(draft):
     )
     legacy.receipt_id = None
     legacy.source_ref = "a" * 64
+    legacy.fields = {k: v for k, v in legacy.fields.items() if k != "source_kind"}
     row.details = dict(
         row.details, alternatives=["内部意见"], remaining=["待查"], expert_hint="提示"
     )
@@ -352,8 +347,15 @@ def test_supplement_review_delivery_and_explicit_snapshot(earlier_release, draft
     assert rejected.personal_disposition == "rejected"
     assert accepted.fields["approved_revision"] == 3
     assert compute_personal_receipt(db, rejected, row)["status"] == "not_adopted"
+    pending = compute_personal_receipt(db, accepted, row)
+    assert pending["proposal_created"] and pending["status"] == "in_review"
+    assert pending["adoption"] == "partially_accepted" and not pending["adopted_release_id"]
     # A later supplement shares the topic but was never approved with this revision.
     later = _mention(db, row, owner, "d", "mcp_supp:dd", expected_definition="另一条建议")
+    # Legacy mistaken claim markers must never make a gap look individually adopted.
+    gap.fields = dict(gap.fields, source_kind="mcp_gap", approved_revision=3)
+    gap.personal_disposition = "accepted"
+    gap.adopted_release_id = row.release_id
     # Bind the approved revision to the fixture's successful build.
     build = db.scalars(select(Build).filter_by(release_id=row.release_id)).one()
     proposal.build_job_id = build.job_id
@@ -374,6 +376,9 @@ def test_supplement_review_delivery_and_explicit_snapshot(earlier_release, draft
     topic = compute_personal_receipt(db, later, row)
     assert topic["status"] == "topic_updated" and topic["adopted_release_id"] is None
     assert topic["adoption"] == "undecided"
+    gap_receipt = compute_personal_receipt(db, gap, row)
+    assert gap_receipt["status"] == "topic_updated"
+    assert gap_receipt["adoption"] == "undecided" and not gap_receipt["adopted_release_id"]
     assert list_personal_mcp_receipts(
         db, project_id=row.project_id, user_id=owner, receipt_id=accepted.receipt_id
     )["items"] == [receipt]
@@ -400,6 +405,9 @@ def test_supplement_review_delivery_and_explicit_snapshot(earlier_release, draft
         created_at=row.created_at + timedelta(seconds=10),
         updated_at=row.created_at + timedelta(seconds=10),
     )
+    from semantica_agent.modules.builds.policy import digest
+
+    later_manifest = json.dumps(dict(json.loads(build.manifest), a_version="a_snap_rebuilt"))
     db.add(later_job)
     db.flush()
     db.add(
@@ -451,3 +459,33 @@ def test_supplement_review_delivery_and_explicit_snapshot(earlier_release, draft
     )
     db.flush()
     assert compute_personal_receipt(db, accepted, row)["status"] == "rolled_back"
+
+
+def test_mcp_gap_triage_and_closure_are_visible_on_the_original_receipt(chat):
+    from test_chat_runs import setup
+    from test_chat_sessions import data
+    from test_feedback import GAP, MCP, ROOT
+    from test_project_mcp import account, call, initialize
+
+    client, _, _ = setup(chat)
+    headers = initialize(client, account(client, project="kb_gamma")[0], MCP)
+    assert not call(client, headers, url=MCP, query="订单口径")["isError"]
+    key = call(client, headers, "report_knowledge_gap", MCP, **GAP)["structuredContent"]["gap_id"]
+
+    def receipt():
+        result = call(client, headers, "get_feedback_status", MCP, item_id=key)
+        (item,) = result["structuredContent"]["items"]
+        assert item["source_kind"] == "mcp_gap" and not item["proposal_created"]
+        assert not item["adopted_release_id"] and item["adoption"] == "undecided"
+        return item
+
+    before = receipt()
+    assert before["investigation_status"] == "pending_triage" and before["status"] == "submitted"
+    (case,) = data(client.get(ROOT + "/inbox?source=gaps"))["items"]
+    payload = dict(
+        action="answered_by_existing", expected_generation=case["generation"], reason="沿用现有口径"
+    )
+    data(client.post(ROOT + "/cases/" + case["case_id"] + "/action", json=payload))
+    after = receipt()
+    assert after["receipt_id"] == before["receipt_id"]
+    assert after["investigation_status"] == "closed" and after["status"] == "not_adopted"

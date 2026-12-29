@@ -183,19 +183,17 @@ def measure_clicks(page, operation: str):
 
 
 def check_shell(page):
-    # 47df79c. Verify generated CSS against actual layout, not class names.
-    sizes = [(1366, 768), (921, 650), (920, 650), (720, 600), (390, 844), (844, 390)]
+    # Verify the desktop layout with the generated CSS.
+    sizes = [(1152, 720), (1280, 720), (1366, 800), (1440, 900), (1920, 1080)]
     for width, height in sizes:
         page.set_viewport_size({"width": width, "height": height})
-        mobile = width <= 920
-        if mobile:
-            page.get_by_role("button", name="打开导航抽屉").click()
-        sidebar = page.get_by_test_id(
-            "mobile-nav-drawer" if mobile else "desktop-sidebar"
-        )
+        sidebar = page.get_by_test_id("desktop-sidebar")
         sidebar.wait_for()
         sidebar.evaluate("""rail => {
           const header = document.querySelector('header.workbench-top');
+          if (document.documentElement.scrollWidth > innerWidth ||
+              rail.getBoundingClientRect().right > header.getBoundingClientRect().left)
+            throw Error("Desktop navigation overlaps the workspace or exceeds the viewport");
           const brand = getComputedStyle(rail.querySelector(".wb-brand-mark"));
           const main = getComputedStyle(document.querySelector("main > div"));
           if (brand.width !== "30px" || brand.backgroundColor === "rgba(0, 0, 0, 0)" ||
@@ -234,9 +232,6 @@ def check_shell(page):
             menu.wait_for(state="detached")
             if not trigger.evaluate("button => document.activeElement === button"):
                 raise AssertionError("Closing the menu did not return focus")
-        if mobile:
-            page.keyboard.press("Escape")
-            sidebar.wait_for(state="detached")
     for search in ("", "?noask=1"):
         page.goto("https://bench.invalid/p/kb/builds/dtb-pull" + search)
         fallback = page.get_by_test_id("workbench-restricted")
@@ -275,6 +270,7 @@ def check_anchors(page):
       }
       return [article.textContent, height, positions.slice(1)];
     }"""
+
     def sample(mode):
         layout = page.evaluate(async_sample, mode)
         # Paint containment can change text antialiasing even at identical coordinates.
@@ -282,7 +278,7 @@ def check_anchors(page):
         return layout, image
 
     expected = {(1440, True, "markdown"): sample("markdown")}
-    for width in (1440, 980, 1440):
+    for width in (1440, 1152, 1440):
         page.set_viewport_size({"width": width, "height": 960})
         for toggle in ("", "", "收起侧栏", "展开侧栏"):
             for mode in ("raw", "markdown"):
@@ -293,11 +289,13 @@ def check_anchors(page):
                 actual = sample(mode)
                 key = (width, page.get_by_test_id("desktop-sidebar").is_visible(), mode)
                 if expected.setdefault(key, actual) != actual:
-                    raise AssertionError(f"Changed text, layout or highlighted pixels at {key}")
+                    raise AssertionError(
+                        f"Changed text, layout or highlighted pixels at {key}"
+                    )
     # A resize should preserve the same reading position as a fresh render.
     positions = []
     for cached in (False, True):
-        page.set_viewport_size({"width": 980, "height": 960})
+        page.set_viewport_size({"width": 1152, "height": 960})
         page.reload()
         page.get_by_test_id("zone-a-markdown-article").wait_for()
         if cached:
@@ -314,8 +312,15 @@ def check_anchors(page):
         page.set_viewport_size({"width": 1440, "height": 960})
         positions.append((start, line.evaluate(settle)))
     if positions[0] != positions[1]:
-        raise AssertionError(f"Resize changed the scroll offset after a round trip: {positions}")
-    return {"widths": [1440, 980, 1440], "samples": 25, "anchors_per_sample": 5, "resize": True}
+        raise AssertionError(
+            f"Resize changed the scroll offset after a round trip: {positions}"
+        )
+    return {
+        "widths": [1440, 1152, 1440],
+        "samples": 25,
+        "anchors_per_sample": 5,
+        "resize": True,
+    }
 
 
 def measure(browser, dist: Path, rows: int, reader: str, operation: str):
@@ -430,7 +435,10 @@ def main():
                     # Each context retains seven full cycles, always starting in Markdown.
                     raw = [v[::2] for v in timings]
                     formatted = [v[1::2] for v in timings]
-                    cycles = [[x + y for x, y in zip(a, b, strict=True)] for a, b in zip(raw, formatted)]
+                    cycles = [
+                        [x + y for x, y in zip(a, b, strict=True)]
+                        for a, b in zip(raw, formatted)
+                    ]
                     summary["to_raw"] = timing_summary(raw)
                     summary["to_markdown"] = timing_summary(formatted)
                     summary["round_trip"] = timing_summary(cycles)

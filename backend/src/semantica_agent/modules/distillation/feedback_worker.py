@@ -6,7 +6,6 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
-from semantica_agent.modules.documents.snapshots import preload_evidence
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now, resolve_job_actor
 from semantica_agent.modules.jobs.models import BackgroundJob
@@ -18,18 +17,17 @@ from .evolution import clustering
 from .feedback import (
     Feedback,
     _comparable_details,
+    await_gap_triage,
     check_scan_sources,
     feedback_reasons,
     invalid,
+    is_traditional_gap,
     redact_contacts,
-    requires_manual_review,
 )
 from .models import DistillationProposal
 from .usecases import (
-    _maybe_auto_approve_in_session,
     _register_draft,
     _resolve_frozen_project_context,
-    _zone_a_anchors,
 )
 
 
@@ -137,47 +135,83 @@ def _draft(db, project, job, row, result, shared):
     return _register_draft(db, project, actor, draft, job.job_id, _utc_now()).proposal_id
 
 
+def _save_result(db, project, job, row, initial, result, shared):
+    details = dict(row.details)
+    history = details.get("attempts", [])
+    anchors = [a.model_dump() for a in result.evidence]
+    details["attempts"] = [
+        *history,
+        dict(
+            job=job.job_id,
+            status=result.status,
+            evidence=anchors,
+            expert_hint=details["expert_hint"],
+        ),
+    ]
+    refs = [a.target_ref or a.evidence_id for a in result.evidence]
+    details.update(
+        evidence_refs=sorted(set(details["evidence_refs"] + refs)),
+        remaining=result.remaining,
+        rounds=result.rounds,
+        calls=result.calls,
+        elapsed_ms=result.elapsed_ms,
+        budget=result.budget,
+    )
+    row.status = result.status
+    created_proposal_id = None
+    if _comparable_details(initial.channel, initial.details) != _comparable_details(
+        row.channel, row.details
+    ):
+        row.status = "UNRESOLVED"
+        details["remaining"] = ["补证期间收到新反馈，请重新核对。"]
+    elif result.proposal:
+        try:
+            with db.begin_nested():
+                created_proposal_id = _draft(db, project, job, row, result, shared)
+                details["proposal_id"] = created_proposal_id
+        except (AppError, ValueError):
+            row.status = "SOURCE_UNAVAILABLE"
+            details["remaining"] = ["证据基准或候选校验未通过，请复核。"]
+    row.details = details
+    for sibling in shared:
+        if sibling is row:
+            continue
+        sibling.status = row.status
+        sibling.details = dict(
+            sibling.details,
+            proposal_id=created_proposal_id,
+            remaining=details["remaining"],
+            evidence_refs=details["evidence_refs"],
+            attempts=details["attempts"],
+        )
+
+
 def execute_feedback(engine, settings, job):
     stale = JobExecutionOutcome(status="failed", error_code="STALE_FEEDBACK")
     key = job.payload["item_id"]
     with Session(engine) as db:
         initial = db.get(Feedback, key)
-        if not initial or initial.project_id != job.project_id or initial.job_id != job.job_id:
+        if (
+            not initial
+            or initial.project_id != job.project_id
+            or initial.job_id != job.job_id
+            or initial.status != "open"
+        ):
             return stale
         db.expunge(initial)
-    try:
-        with Session(engine) as db:
-            _check_access(db, job, initial)
-        result = _investigate(engine, settings, job, initial)
-    except (AppError, OSError, http.client.HTTPException):
-        result = investigation.InvestigationResult("SOURCE_UNAVAILABLE")
+    # Jobs already queued before triage was introduced must also wait for a reviewer.
+    needs_triage = is_traditional_gap(initial.channel, initial.details) and (
+        not job.payload.get("retry") or not initial.details.get("expert_hint", "").strip()
+    )
+    result = None
+    if not needs_triage:
+        try:
+            with Session(engine) as db:
+                _check_access(db, job, initial)
+            result = _investigate(engine, settings, job, initial)
+        except (AppError, OSError, http.client.HTTPException):
+            result = investigation.InvestigationResult("SOURCE_UNAVAILABLE")
     with Session(engine) as db, db.begin():
-        preload_ok = True
-        if (
-            result.status == "RESOLVED"
-            and result.proposal is not None
-            and settings
-            and not settings.distillation_require_manual_approval
-        ):
-            docs = {
-                doc_id
-                for doc_id, _ in _zone_a_anchors(
-                    result.proposal.evidence_refs,
-                    [item.model_dump() for item in result.proposal.evidence_items],
-                    [conflict.model_dump() for conflict in result.proposal.conflicts],
-                )
-            }
-            docs.update(anchor.doc_id for anchor in result.evidence if anchor.doc_id)
-            docs.update(
-                span.doc_id
-                for binding in result.proposal.topic_bindings
-                for span in binding.source_evidence_refs
-                if span.doc_id
-            )
-            try:
-                preload_evidence(db, job.project_id, docs)
-            except AppError:
-                preload_ok = False
         project = db.get(Project, job.project_id, with_for_update=True, populate_existing=True)
         shared = list(
             db.scalars(
@@ -196,77 +230,13 @@ def execute_feedback(engine, settings, job):
             or row.status != "open"
         ):
             return stale
-        details = dict(row.details)
-        history = details.get("attempts", [])
-        anchors = [a.model_dump() for a in result.evidence]
-        details["attempts"] = [
-            *history,
-            dict(
-                job=job.job_id,
-                status=result.status,
-                evidence=anchors,
-                expert_hint=details["expert_hint"],
-            ),
-        ]
-        refs = [a.target_ref or a.evidence_id for a in result.evidence]
-        details.update(
-            evidence_refs=sorted(set(details["evidence_refs"] + refs)),
-            remaining=result.remaining,
-            rounds=result.rounds,
-            calls=result.calls,
-            elapsed_ms=result.elapsed_ms,
-            budget=result.budget,
-        )
-        row.status = result.status
-        created_proposal_id = None
-        if _comparable_details(initial.channel, initial.details) != _comparable_details(
-            row.channel, row.details
-        ):
-            row.status = "UNRESOLVED"
-            details["remaining"] = ["补证期间收到新反馈，请重新核对。"]
-        elif result.proposal:
-            try:
-                with db.begin_nested():
-                    created_proposal_id = _draft(db, project, job, row, result, shared)
-                    details["proposal_id"] = created_proposal_id
-            except (AppError, ValueError):
-                row.status = "SOURCE_UNAVAILABLE"
-                details["remaining"] = ["证据基准或候选校验未通过，请复核。"]
-        row.details = details
-        for sibling in shared:
-            if sibling is row:
-                continue
-            sibling.status = row.status
-            sibling.details = dict(
-                sibling.details,
-                proposal_id=created_proposal_id,
-                remaining=details["remaining"],
-                evidence_refs=details["evidence_refs"],
-                attempts=details["attempts"],
-            )
+        if result is None:
+            await_gap_triage(row)
+        else:
+            _save_result(db, project, job, row, initial, result, shared)
         db.flush()
-        if (
-            result.status == "RESOLVED"
-            and created_proposal_id
-            and preload_ok
-            and row.channel != "correction"
-            # shared includes the primary row, all reloaded under lock after investigation.
-            and not any(requires_manual_review(s.channel, s.details) for s in shared)
-        ):
-            actor = resolve_job_actor(
-                db, user_id=job.user_id, job_id=job.job_id, project_id=job.project_id
-            )
-            _maybe_auto_approve_in_session(
-                db,
-                project=project,
-                actor=actor,
-                proposal_id=created_proposal_id,
-                request_id=job.job_id,
-                settings=settings,
-                ts=_utc_now(),
-            )
         # The lease is last, after all proposal/revision locks. A lost lease rolls
-        # back even the draft and approval savepoints released above.
+        # back even the draft savepoint released above.
         lease = db.get(BackgroundJob, job.job_id, with_for_update=True, populate_existing=True)
         if (
             not lease

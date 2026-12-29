@@ -17,7 +17,6 @@ import type { TextFeed } from './useChatRuns';
 import { buildWorkbenchPath } from '../lib/routes';
 import { isPaused, type Turn } from '../lib/chatRun';
 import { ChatMarkdownView } from './ChatMarkdownView';
-import { AccessibleModal } from './AccessibleModal';
 
 const failures = new Map([
   ['RETRIEVAL_FAILED','知识检索失败，请稍后重试。'],
@@ -137,21 +136,11 @@ const ChatTurn=memo(function ChatTurn({turn,projectId,live,warehouse,readOnly,bo
 
 export function EvidenceDrawer({turn,close,refresh}:{turn:Turn;close:()=>void;refresh?:()=>void}) {
   const correction = useChatCorrection(turn,refresh);
-  const [overlay,setOverlay] = useState(()=>window.innerWidth<=1120);
-  useEffect(()=>{
-    // Keep the lower modal mounted while the correction owns keyboard focus.
-    if (correction.open) return;
-    const resize = ()=>setOverlay(window.innerWidth<=1120);
-    resize();
-    window.addEventListener('resize',resize);
-    return ()=>window.removeEventListener('resize',resize);
-  },[correction.open]);
   const heading = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(()=>{
-    if (!overlay) heading.current?.focus({preventScroll:true});
-  },[overlay,turn.run_id]);
+    heading.current?.focus({preventScroll:true});
+  },[turn.run_id]);
   useEffect(()=>{
-    if (overlay) return;
     function dismiss(event:KeyboardEvent) {
       if (event.key!=='Escape' || event.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
       event.preventDefault();
@@ -159,7 +148,7 @@ export function EvidenceDrawer({turn,close,refresh}:{turn:Turn;close:()=>void;re
     }
     window.addEventListener('keydown',dismiss);
     return ()=>window.removeEventListener('keydown',dismiss);
-  },[overlay,close]);
+  },[close]);
   const content = <div className="text-sm leading-6 [overflow-wrap:anywhere]">
       <p className="font-medium">{turn.content}</p>
       <p className="mt-2"><StatusBadge tone={turn.release?'green':'neutral'} className="whitespace-normal">发布版本 {turn.release ?? '不可用'}</StatusBadge></p>
@@ -181,13 +170,11 @@ export function EvidenceDrawer({turn,close,refresh}:{turn:Turn;close:()=>void;re
         </details>}
       </section>)}
     </div>;
-  const drawer = overlay ? <AccessibleModal open title="本轮引用" onClose={close} maxWidthClass="ask-evidence-overlay">{content}</AccessibleModal>
-    : <aside aria-label="本轮引用" className="ask-evidence">
+  return <><aside aria-label="本轮引用" className="ask-evidence">
     <div className="sticky top-0 flex h-[63px] items-center justify-between border-b border-[var(--line)] bg-[var(--paper)] px-5">
-      <h2 ref={heading} tabIndex={-1} className="font-semibold focus:outline-none [&:focus-visible]:outline-none">本轮引用</h2>
+      <h2 ref={heading} tabIndex={-1} className="font-semibold focus-visible:outline-offset-4">本轮引用</h2>
       <Button variant="ghost" size="sm" onClick={close}>关闭依据</Button>
     </div>
     <div className="p-5">{content}</div>
-  </aside>;
-  return <>{drawer}{correction.dialog}</>;
+  </aside>{correction.dialog}</>;
 }

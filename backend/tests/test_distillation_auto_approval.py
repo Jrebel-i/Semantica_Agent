@@ -138,13 +138,42 @@ def _setup_empty_grain_warehouse_release(warehouse, sources, document):
     return setup_release(warehouse, document=document, grain="")
 
 
+def _verified_variant(warehouse, context, task, formula=None):
+    # The shared SQL fixture starts directly at MERGED. Record independent verification
+    # for this positive path, just as semantic_pipeline does before materialization.
+    from test_sql_variant_integration import FORMULA, materialize, merged_run
+
+    from semantica_agent.modules.distillation.evidence_ledger import Decision, Evidence
+
+    client, _, factory, _ = warehouse
+    with factory.begin() as db:
+        run = merged_run(db, context, task, formula or FORMULA)
+        for item in db.scalars(select(Evidence).filter_by(run_id=run.run_id)):
+            db.add(
+                Decision(
+                    run_id=run.run_id,
+                    fingerprint=item.fingerprint,
+                    version=run.version,
+                    user_id=run.user_id,
+                    status="VERIFIED",
+                    reason="独立核验一致",
+                    rules=[dict(r, status="VERIFIED") for r in item.rules],
+                )
+            )
+        run.version += 1
+        db.flush()
+        materialize(db, run, settings=client.app.state.settings, user_id=run.user_id)
+        pid = run.proposal_id
+    return data(client.get(f"{REVIEW}/items/{pid}"))
+
+
 def test_migration_auto_approves_sql_variant_and_topic_by_policy_and_commits(warehouse, sources):
     client, _, factory, _ = warehouse
     settings = client.app.state.settings
     settings.distillation_require_manual_approval = False
     no_grain_doc = DOCUMENT.split("## 物理粒度")[0]
     context = _setup_empty_grain_warehouse_release(warehouse, sources, no_grain_doc)
-    item = propose(warehouse, context, task="auto-variant")
+    item = _verified_variant(warehouse, context, task="auto-variant")
     assert item["status"] == "approved"
     assert item["commit_status"] == "queued"
     assert item["summary"] == "跨篇迁移，已自动通过"
@@ -352,7 +381,7 @@ def test_auto_approval_savepoint_rollback_and_strict_eligibility_gates(kb, monke
     monkeypatch.setattr(usecases, "_recheck_dependencies", original_recheck)
 
 
-def test_feedback_worker_auto_approves_authorized_and_falls_back_for_chat_only(chat, monkeypatch):
+def test_feedback_worker_keeps_admin_and_chat_only_corrections_pending(chat, monkeypatch):
     from test_chat_sessions import API, KB
     from test_personal_model_pool import KEY, PERSONAL_LITELLM_SECRET, SYNC
 
@@ -482,7 +511,7 @@ def test_unbound_fallback_and_precision_variants_auto_approve_and_commit(warehou
         doc = base_doc.replace(FILTER, f"{FILTER}\n{extra}")
 
     context = setup_release(warehouse, document=doc, formula=formula)
-    item = propose(warehouse, context, task=f"auto-{kind}", formula=formula)
+    item = _verified_variant(warehouse, context, task=f"auto-{kind}", formula=formula)
     assert item["status"] == "approved"
     assert item["commit_status"] == "queued"
     assert not item["impact_summary"].get("review_only_blocker")
@@ -497,3 +526,278 @@ def test_unbound_fallback_and_precision_variants_auto_approve_and_commit(warehou
             assert any(p.startswith("ontology/") for p in paths)
             assert any(p.startswith("knowledge/") and p.endswith(".md") for p in paths)
             assert not any(p.startswith("semantic_models/") for p in paths)
+
+
+@pytest.mark.parametrize(
+    "problem", ["missing_verification", "different_rule", "prior_conflict", "pending_manual"]
+)
+def test_only_independently_verified_uncontested_migration_can_auto_approve(kb, problem):
+    from semantica_agent.modules.distillation.evidence_ledger import Decision
+
+    client, settings = kb
+    engine, _, run = prepare(kb, 2)
+    job = dispatch(client, run, "verify-auto")
+    result = analyze(engine, settings, run.run_id, client=Local(), job=job)
+    pid = result.proposal_id
+    original = data(client.get(f"{QUEUE}/items/{pid}"))
+    if problem == "pending_manual":
+        files = [
+            dict(
+                file_path=f["file_path"],
+                operation=f["operation"],
+                yaml_content=f["yaml_content"].replace("运营订单", "其他订单"),
+            )
+            for f in original["files"]
+        ]
+        duplicate = data(
+            client.post(
+                f"{QUEUE}/proposals", json=dict(source="manual", title="人工核对", files=files)
+            )
+        )
+        assert duplicate["proposal_id"] != pid
+    with create_session_factory(engine).begin() as db:
+        if problem != "pending_manual":
+            verification = db.scalar(
+                select(Decision).filter_by(run_id=run.run_id, status="VERIFIED")
+            )
+            assert verification is not None
+            if problem == "missing_verification":
+                db.delete(verification)
+            elif problem == "different_rule":
+                verification.rules = [
+                    dict(link, fingerprint="0" * 64) for link in verification.rules
+                ]
+            else:
+                verification.status = "CONFLICTED"
+        proposal = db.get(DistillationProposal, pid)
+        project = db.get(Project, proposal.project_id)
+        actor = resolve_job_actor(db, user_id=run.user_id, job_id=run.run_id)
+        settings.distillation_require_manual_approval = False
+        assert not _maybe_auto_approve_in_session(
+            db,
+            project=project,
+            actor=actor,
+            proposal_id=pid,
+            request_id=run.run_id,
+            settings=settings,
+            ts=_utc_now(),
+        )
+        assert proposal.status == "pending_review" and proposal.commit_job_id is None
+
+
+def test_exact_manual_migration_aggregates_evidence_on_new_human_revision(kb):
+    from test_review_batch import decision
+
+    client, settings = kb
+    engine, _, run = prepare(kb, 2)
+    job = dispatch(client, run, "duplicate-migration")
+    result = analyze(engine, settings, run.run_id, client=Local(), job=job)
+    original = data(client.get(f"{QUEUE}/items/{result.proposal_id}"))
+    (file,) = original["files"]
+
+    def submit(yaml):
+        return data(
+            client.post(
+                f"{QUEUE}/proposals",
+                json=dict(
+                    title="人工核对",
+                    source="manual",
+                    summary="与文档一致",
+                    files=[
+                        dict(
+                            file_path=file["file_path"],
+                            operation=file["operation"],
+                            yaml_content=yaml,
+                        )
+                    ],
+                    evidence_refs=["manual_ref"],
+                ),
+            )
+        )
+
+    merged = submit(file["yaml_content"])
+    assert merged["proposal_id"] == original["proposal_id"]
+    assert merged["current_revision"] == 2 and merged["status"] == "pending_review"
+    assert merged["evidence_sha256"] != original["evidence_sha256"]
+    assert merged["manifest_sha256"] == original["manifest_sha256"]
+    assert merged["evidence_items"] == original["evidence_items"]
+    assert "manual_ref" in merged["evidence_refs"]
+    assert [s["source"] for s in merged["impact_summary"]["merged_sources"]] == [
+        "migration",
+        "manual",
+    ]
+    for source in ("manual", "migration"):
+        items = data(client.get(f"{QUEUE}/items?source={source}"))["items"]
+        assert [item["proposal_id"] for item in items] == [merged["proposal_id"]]
+    url = f"{QUEUE}/items/{result.proposal_id}/decide"
+    assert client.post(url, json=decision(original)).status_code == 409
+    approved = data(client.post(url, json=decision(merged)))
+    assert run_claimed_job(engine, approved["commit_job_id"], settings=settings) == "succeeded"
+
+
+def test_manual_metric_deprecation_delete_and_invalid_replacement(warehouse):
+    import yaml
+    from native_adp_helpers import MODEL, build_release, commit_adp, native_files
+    from native_adp_helpers import prepare as seed
+    from test_review_batch import decision
+
+    client = warehouse[0]
+    seed(warehouse)
+    files = native_files()
+    commit_adp(client, files)
+    model = yaml.safe_load(next(f["yaml_content"] for f in files if f["file_path"] == MODEL))
+    dataset = model["datasets"][0]
+    metric = dataset["metrics"][0]["nonportable_extensions"][0]["data"]
+    ref = metric["ref"]
+    settings = client.app.state.settings
+    settings.distillation_require_manual_approval = False
+
+    def submit():
+        return client.post(
+            f"{REVIEW}/proposals",
+            json=dict(
+                source="manual",
+                title="旧口径下线",
+                files=[dict(file_path=MODEL, operation="update", structured_doc=model)],
+            ),
+        )
+
+    metric["deprecated"] = {"reason": "旧口径停用", "replacement_ref": ref}
+    assert submit().status_code == 422
+    metric["deprecated"].pop("replacement_ref")
+    for action in ("deprecate", "delete"):
+        if action == "delete":
+            dataset.pop("metrics")
+        proposal = data(submit())
+        assert proposal["status"] == "pending_review"
+        (plan,) = proposal["impact_summary"]["retirements"]
+        assert plan["ref"] == ref and plan["action"] == action
+        pid = proposal["proposal_id"]
+        reviewed = data(client.post(f"{REVIEW}/items/{pid}/decide", json=decision(proposal)))
+        assert (
+            run_claimed_job(client.app.state.engine, reviewed["commit_job_id"], settings=settings)
+            == "succeeded"
+        )
+        release = build_release(client)
+        with warehouse[2]() as db:
+            from semantica_agent.modules.builds.models import Build
+
+            current = db.scalar(select(Build).filter_by(release_id=release))
+            view = json.loads(current.manifest)
+            assert ref not in view["metric_index"]["by_ref"]
+            if action == "deprecate":
+                assert view["quarantine"][ref] == ["已废弃：旧口径停用"]
+
+
+@pytest.mark.parametrize("scope, expected_same", [("运营订单", True), ("国际订单", False)])
+def test_same_diff_mcp_supplement_must_match_scope_and_receive_a_verdict(kb, scope, expected_same):
+    from test_review_batch import decision
+
+    from semantica_agent.modules.distillation.evidence_ledger import Evidence
+    from semantica_agent.modules.distillation.feedback import register
+    from semantica_agent.modules.distillation.usecases import _register_draft
+
+    client, settings = kb
+    engine, _, run = prepare(kb, 2)
+    job = dispatch(client, run, "matching-mcp")
+    result = analyze(engine, settings, run.run_id, client=Local(), job=job)
+    original = data(client.get(f"{QUEUE}/items/{result.proposal_id}"))
+    (file,) = original["files"]
+    with create_session_factory(engine).begin() as db:
+        project = db.get(Project, run.project_id)
+        rule = db.scalar(select(Evidence).filter_by(run_id=run.run_id)).rules[0]["rule"]
+        row, receipt = register(
+            db,
+            project=project,
+            uid=run.user_id,
+            channel="gaps",
+            ref="mcp_supp:42",
+            release=run.frozen["release_id"],
+            backend=run.frozen["backend"],
+            question="有效订单定义",
+            missing=["有效订单"],
+            source_kind="mcp_supplement",
+            contribution_kind="concept",
+            expected=rule["assertion"],
+            scope_context=scope,
+        )
+        actor = resolve_job_actor(db, user_id=run.user_id, job_id=row.job_id)
+        request = CreateProposalRequest(
+            title="主动补充",
+            source="gaps",
+            files=[
+                dict(
+                    file_path=file["file_path"],
+                    operation=file["operation"],
+                    yaml_content=file["yaml_content"],
+                )
+            ],
+            evidence_items=original["evidence_items"],
+            evidence_refs=[row.item_id],
+        )
+        proposal = _register_draft(db, project, actor, request, row.job_id, _utc_now())
+        row.details = dict(row.details, proposal_id=proposal.proposal_id)
+        row.status = "RESOLVED"
+        assert (proposal.proposal_id == result.proposal_id) == expected_same, (
+            row.details["frozen"].keys(),
+            run.frozen.keys(),
+        )
+    if not expected_same:
+        return
+    path = f"{QUEUE}/items/{result.proposal_id}"
+    merged = data(client.get(path))
+    assert merged["status"] == "pending_review" and merged["current_revision"] == 2
+    assert merged["personal_verification"]["remaining_count"] == 1
+    assert (
+        client.post(path + "/decide", json=decision(merged)).json()["code"]
+        == "DISTILL_CONFLICT_UNRESOLVED"
+    )
+    verified = data(
+        client.patch(
+            path + "/draft",
+            json=dict(
+                expected_revision=2,
+                resolution_ops=[
+                    dict(
+                        op="verify_correction",
+                        conclusion="accepted",
+                        source_refs=[receipt.receipt_id],
+                    )
+                ],
+            ),
+        )
+    )
+    approved = data(client.post(path + "/decide", json=decision(verified)))
+    assert run_claimed_job(engine, approved["commit_job_id"], settings=settings) == "succeeded"
+
+
+def test_manual_delete_existing_file_rechecks_dependencies_and_commits(kb):
+    from test_commit_group_s07_v2 import draft
+    from test_review_batch import decision
+
+    client, settings = kb
+    settings.distillation_require_manual_approval = False
+    engine = client.app.state.engine
+    initial = draft(client, "proj_kb", 2)
+    path = initial["files"][0]["file_path"]
+
+    def submit(item):
+        approved = data(
+            client.post(f"{QUEUE}/items/{item['proposal_id']}/decide", json=decision(item))
+        )
+        assert run_claimed_job(engine, approved["commit_job_id"], settings=settings) == "succeeded"
+
+    submit(initial)
+    deletion = dict(file_path=path, operation="delete")
+    for body in (
+        dict(source="gaps", title="不得自动删除", files=[deletion]),
+        dict(title="禁止携带新内容", files=[dict(deletion, yaml_content="name: replacement")]),
+    ):
+        assert client.post(f"{QUEUE}/proposals", json=body).status_code == 422
+    item = data(client.post(f"{QUEUE}/proposals", json=dict(title="移除旧本体", files=[deletion])))
+    assert item["status"] == "pending_review"
+    assert item["manifest_version"] == "v2"
+    assert item["files"][0]["yaml_content"] == ""
+    submit(item)
+    with Session(engine) as db:
+        assert not db.scalar(select(ZoneCFile).filter_by(project_id="proj_kb", file_path=path))

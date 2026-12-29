@@ -160,6 +160,7 @@ def search(state, actor, context, args):
     chunks = {c["id"]: c for c in view["chunks"] if c["zone"] == "A"} if "A" in zones else {}
     nodes = visible_nodes(view) if "B" in zones or "C" in zones else {}
     evidence = dict(context.evidence)
+    drift = metric_drift(state, release, hits) if actor.project_type == "warehouse" else {}
     for hit in hits:
         if hit.zone not in zones:
             continue
@@ -198,7 +199,7 @@ def search(state, actor, context, args):
                 end_line=hit.end_line,
             )
             extra = {}
-            if hit.kind == "metric" and actor.project_type == "warehouse":
+            if hit.kind == "metric" and actor.project_type == "warehouse" and ref not in drift:
                 extra = metric_fields(node, nodes, view["policy"]["dialect"])
             data["c_zone_hits"].append(
                 dict(
@@ -231,9 +232,13 @@ def search(state, actor, context, args):
         )
     context.evidence = evidence
     notices = ["仅展示有限候选。未命中或来源关闭不能证明知识不存在。"]
-    if "A" in zones and not release.a_recall_enabled:
+    for ref, reason in drift.items():
+        notices.append(f"{ref} 仅供解释，{reason}。")
+    if release.a_frozen:
+        notices.append("A 区已冻结，在线问答不读取历史文档或相似工单。")
+    elif "A" in zones and not release.a_recall_enabled:
         notices.append("A 区在线召回已关闭，仅能核对已获准的历史锚点。")
-    if "TICKETS" in args.get("zones", ["TICKETS"]):
+    if not release.a_frozen and "TICKETS" in args.get("zones", ["TICKETS"]):
         data["similar_tickets"] = similar_tickets(
             state.engine, context, release, query, args.get("top_k", 8)
         )
@@ -593,6 +598,8 @@ def read(state, context, args, *, structured=False, prior_usage=0):
     if zone == "C":
         reading = read_c(release, context, refs, args, prior_usage=prior_usage)
         return reading if structured else reading.text
+    if release.a_frozen or (not release.a_recall_enabled and not args.get("anchor")):
+        raise unavailable()
     matches = [
         (key, r) for key, r in refs.items() if "anchor" not in args or r["anchor"] == args["anchor"]
     ]
@@ -602,8 +609,6 @@ def read(state, context, args, *, structured=False, prior_usage=0):
     doc = sample["doc_id"]
     meta = view["documents"][doc]
     if meta.get("file_path") != path or meta["version_id"] != sample["version_id"]:
-        raise unavailable()
-    if not release.a_recall_enabled and not args.get("anchor"):
         raise unavailable()
     anchors = {r["anchor"] for _, r in matches}
     ranges = [
@@ -662,6 +667,41 @@ def read(state, context, args, *, structured=False, prior_usage=0):
     if any(meta["version_id"] + ":" + line["section_id"] not in anchors for line in lines):
         raise unavailable()
     return "\n".join(line["text"] for line in lines)
+
+
+def metric_drift(state, release, hits):
+    """Check only the physical dependencies of returned metrics in one B_latest read."""
+    from semantica_agent.modules.query.live_schema import (
+        check_physical_drift,
+        referenced_tables_for_refs,
+        resolve_live_schema,
+    )
+
+    refs = sorted({hit.ref for hit in hits if hit.zone == "C" and hit.kind == "metric"})
+    if not refs:
+        return {}
+    view = release.manifest
+    tables = referenced_tables_for_refs(view, refs)
+    if not tables:
+        return {}
+    try:
+        with Session(state.engine) as db:
+            schema = resolve_live_schema(
+                db,
+                state.settings,
+                release.project_id,
+                tables,
+                expected_scope_hash=view["scope_hash"],
+            )
+    except AppError as exc:
+        if exc.code != "SNAPSHOT_STALE":
+            raise
+        return dict.fromkeys(refs, "最新物理快照无法核验")
+    return {
+        ref: findings[0]["message"]
+        for ref in refs
+        if (findings := check_physical_drift(view, [ref], schema))
+    }
 
 
 def metric_fields(node, nodes, dialect):

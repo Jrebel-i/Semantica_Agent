@@ -385,7 +385,7 @@ function Wizard(props: Props) {
       <StatusBadge tone="info" aria-live="polite">第 {step + 1} / {steps.length} 步</StatusBadge>
       <progress className="h-2 min-w-0 flex-1 accent-[var(--accent)]" aria-label="冷启动步骤" aria-valuetext={steps[step]} max={steps.length} value={step + 1}/>
     </div>
-    <nav aria-label="冷启动步骤" className="grid gap-2 md:grid-cols-3">
+    <nav aria-label="冷启动步骤" className="grid gap-2 grid-cols-3">
       {steps.map((label, i) => <Button key={label} aria-current={step === i ? 'step' : undefined}
         className={selectable(step === i)} onClick={() => setStep(i)}>{i + 1} · {label}</Button>)}
     </nav>
@@ -398,7 +398,7 @@ function Wizard(props: Props) {
     <div hidden={step !== 0} className="space-y-3">
       <h3 className="font-semibold">选择首批主题表</h3>
       <p className={note}>建议先选同一业务主题的 10–20 张核心表。候选粒度仅供参考，确认前请核对列语义。粒度声明不能替代 JOIN 唯一性证明。如需优先聚焦高频核心表，可先在第二步发现模板后按高频表筛选。</p>
-      <fieldset disabled={writing} className="grid min-w-0 items-end gap-3 sm:grid-cols-2 xl:grid-cols-[repeat(4,minmax(0,1fr))_auto]">
+      <fieldset disabled={writing} className="grid min-w-0 items-end gap-3 grid-cols-2 xl:grid-cols-[repeat(4,minmax(0,1fr))_auto]">
         {facetKeys.map(k => <SelectField key={k} id={`scope-${k}`} label={facets[k]} value={filter[k]} onChange={e => setFilter({ ...filter, [k]: e.target.value })}>
           <option value="">全部</option>
           {Array.from(new Set(tables.map(t => t[k]))).sort().map(v => <option key={v}>{v}</option>)}

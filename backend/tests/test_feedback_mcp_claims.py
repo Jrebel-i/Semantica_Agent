@@ -16,7 +16,7 @@ from test_zone_b_publication import warehouse as warehouse
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.builds.models import Build
-from semantica_agent.modules.distillation import feedback, feedback_worker, investigation
+from semantica_agent.modules.distillation import feedback, investigation, usecases
 from semantica_agent.modules.jobs.usecases import run_claimed_job
 from semantica_agent.modules.projects.models import Project
 
@@ -246,6 +246,8 @@ def test_resolved_supplement_never_calls_auto_approval(chat, monkeypatch, shared
         primary = claim
         if shared:
             primary, _ = register(db, **args, source_kind="mcp_gap")
+            primary.details = dict(primary.details, expert_hint=definition)
+            feedback.enqueue(db, primary, db.get(Project, "kb_gamma").created_by, retry=True)
             claim.job_id = primary.job_id
         key, job = primary.item_id, primary.job_id
 
@@ -255,7 +257,7 @@ def test_resolved_supplement_never_calls_auto_approval(chat, monkeypatch, shared
         lambda self, **kw: dict(definition=definition, citations=[1]),
     )
     monkeypatch.setattr(
-        feedback_worker,
+        usecases,
         "_maybe_auto_approve_in_session",
         lambda *args, **kw: pytest.fail("必审反馈进入自动审批"),
     )
@@ -272,7 +274,7 @@ def test_legacy_identity_and_manual_review_survive_merge(chat):
         for channel, label in (("correction", "web_correction"), ("gaps", "mcp_gap")):
             row, receipt = register(db, channel=channel, source_kind=label)
             assert register(db, channel=channel)[1].receipt_id == receipt.receipt_id
-            assert feedback.item(row).requires_manual_review == (channel == "correction")
+            assert feedback.item(row).requires_manual_review
             register(db, channel=channel, expected="需核对申请日")
             merged, _ = register(db, channel=channel, ref="another")
             assert merged.item_id == row.item_id and merged.details["requires_manual_review"]
@@ -309,3 +311,21 @@ def test_legacy_resolved_gap_merge_does_not_reenqueue_on_compat_backfill(chat):
         assert feedback._comparable_details(
             "gaps", {k: v for k, v in merged.details.items() if k != "requires_manual_review"}
         ) == feedback._comparable_details("gaps", merged.details)
+
+
+def test_legacy_queued_gap_returns_to_triage_without_spending_budget(chat, monkeypatch):
+    client, _, _ = setup(chat)
+    engine = client.app.state.engine
+    with Session(engine) as db, db.begin():
+        row, _ = register(db, source_kind="mcp_gap")
+        row.details = dict(row.details, calls=3, attempts=[])
+        feedback.enqueue(db, row, db.get(Project, "kb_gamma").created_by)
+        key, job = row.item_id, row.job_id
+
+    monkeypatch.setattr(
+        investigation, "investigate", lambda *args, **kwargs: pytest.fail("缺口未经分诊调用模型")
+    )
+    assert run_claimed_job(engine, job, settings=chat[1]) == "succeeded"
+    result = data(client.get(ROOT + "/gaps/items/" + key))
+    assert result["status"] == "pending_triage" and result["proposal_id"] is None
+    assert result["calls"] == 3 and result["requires_manual_review"]

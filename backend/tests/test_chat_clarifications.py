@@ -30,7 +30,9 @@ def test_missing_evidence_reports_exactly_once(chat, monkeypatch):
     with create_session_factory(client.app.state.engine)() as db:
         row = db.scalars(select(Feedback)).one()
         assert row.item_id == frames[-2]["gap_id"] and row.trigger_count == 1
-        assert db.scalars(select(Mention)).one()
+        assert row.details["source_kind"] == "web_gap"
+        assert row.status == "pending_triage" and not row.details["proposal_id"]
+        assert not db.scalars(select(Mention)).one().auto_draft_triggered
 
 
 @pytest.fixture

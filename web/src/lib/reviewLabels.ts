@@ -43,7 +43,7 @@ export const SOURCE_CHANNEL_LABELS = {
 };
 
 export const SOURCE_KIND_LABELS = {
-  clarification: '已完成澄清', correction: '用户纠错', ticket: '审定工单', sql: '脱敏历史 SQL',
+  interaction: '完整交互', clarification: '已完成澄清', correction: '用户纠错', ticket: '审定工单', sql: '脱敏历史 SQL',
   web_correction: 'Web 用户纠错', mcp_gap: '外部 MCP · 知识缺口',
   mcp_correction: '外部 MCP · 结构化纠错', mcp_supplement: '外部 MCP · 主动补充',
 };

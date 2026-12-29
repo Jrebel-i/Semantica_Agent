@@ -94,7 +94,7 @@ export function TopicReview({ project, proposal, revision, files, rows, bindings
       }
       return <div key={knowledge_ref + section_anchor} className="space-y-2 border-t border-[var(--line)] pt-2">
         <p className="font-semibold">{row.heading_path.join(' / ')} · {section_anchor} · 第 {start_line}–{end_line} 行</p>
-        <div className="grid gap-2 md:grid-cols-2">
+        <div className="grid gap-2 grid-cols-2">
           <TopicPreview text={text.split(/\r?\n/).slice(start_line-1,end_line).join('\n')} />
           <div>{row.needs_rebind ? '需重绑证据并复核' : `已绑定 ${row.source_evidence_refs.length} 处依据`}
             {comparison?.find(same)?.source_evidence_refs.map((s,i) => <blockquote key={i} className="break-all border-l-2 pl-2">
@@ -104,7 +104,7 @@ export function TopicReview({ project, proposal, revision, files, rows, bindings
           </div>
         </div>
         {!disabled && <fieldset className="space-y-2">
-          {spans?.map((span, i) => <div key={i} className="grid gap-2 sm:grid-cols-2">
+          {spans?.map((span, i) => <div key={i} className="grid gap-2 grid-cols-2">
             {(['doc_id','version_id','start_line','end_line'] as const).map((key,n) => <label key={key} className="grid">
               {['来源文档 ID','来源版本','起始行','结束行'][n]}
               <input className={field} type={n<2?'text':'number'} min={1} value={span[key]}

@@ -7,10 +7,17 @@ import type { Run } from './useMigration';
 
 const phases: Record<string, string> = {
   queued: '排队或分析中', pausing: '正在暂停', paused: '已暂停', cancelled: '已取消', merged: '已归并',
-  discovered: '已发现', blocked: '待核对', failed: '失败',
+  discovered: '已发现', blocked: '待核对', failed: '失败', evidence: '待补证', conflict: '待裁决',
+  kept: '沿用现状', superseded: '已重新分析', reused: '复用已有知识', pending_review: '待人工审校',
+  approved: '已批准待提交', committed: '已提交待发布', published: '已生效', rejected: '未采纳', commit_failed: '提交失败',
 };
 export function phase(run: Run) {
-  return phases[run.phase] ?? run.phase;
+  return phases[run.review_kind ?? run.outcome ?? run.phase] ?? phases[run.phase] ?? run.phase;
+}
+
+export function outcomeSummary(outcomes: Record<string, number>) {
+  return Object.entries(outcomes).filter(([, n]) => n > 0)
+    .map(([state, count]) => (phases[state] ?? '状态待核对') + ' ' + count).join(' · ');
 }
 
 function rate(value: number | null, denominator: number) {
@@ -35,8 +42,8 @@ export function RunProgress({ run }: { run: Run }) {
     <p className={failed || run.uncertain_batches ? 'font-medium text-[var(--warning)]' : undefined}>
       失败出处 {failed} · 不确定批次 {run.uncertain_batches ?? '未知'}
     </p>
-    {(run.blocker || c.blocked) && <Notice tone="warning">
-      {run.blocker && <p>{run.blocker.startsWith('业务分歧') ? '' : '技术阻断 · '}{run.blocker}</p>}
+    {!['kept', 'superseded'].includes(run.phase) && (run.blocker || c.blocked) && <Notice tone="warning">
+      {run.blocker && <p>{run.review_kind || run.blocker.startsWith('业务分歧') ? '' : '技术阻断 · '}{run.blocker}</p>}
       {run.blocker && /模型|预算|窗口/.test(run.blocker) && <p>请联系平台管理员核对推理模型、核对模型和各自预算。</p>}
       {c.blocked && <p>整份修订暂不能批准，请逐条核对依据。</p>}
     </Notice>}

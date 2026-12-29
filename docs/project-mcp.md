@@ -25,9 +25,9 @@
 
 ## 一次会话
 
-1. 通过 POST 发送下文的 `initialize`。保存响应头 `Mcp-Session-Id`。自下一次请求起发送该头及 `MCP-Protocol-Version`，版本值取返回的 `result.protocolVersion`。支持 [2025-11-25 会话协议](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 及 2025-06-18、2025-03-26。CLI 入口拒绝携带浏览器 Origin 的请求。单次 POST 最多 64 KiB。
-2. 发送初始化通知，成功返回 202。通过 `tools/list` 核对工具列表。以下各行均为独立请求。A 区示例使用本次检索同一项的 `file_path` 和 `anchor`。
-3. 查本人反馈进度时可直接调用 `get_feedback_status`（若已开放）。查证或提交建议时，用 `tools/call` 调用 `search_knowledge`。第一次成功检索固定发布和存储后端。A 区用已发布的真实路径与版本化章节标识回读，行号从 1 开始且包含首尾。C 区传 `zone=C`，将命中或已登记引用的 `source_path` 原样传入 `path`。空路径、根目录和未在本会话获准的目标不可读。没有可核实路径的旧发布需要重新构建。检索结果有数量上限，未命中不能证明知识缺失。A 在线召回关闭时只可按先前已授权的锚点复核。
+1. 通过 POST 发送下文的 `initialize`。保存响应头 `Mcp-Session-Id`。自下一次请求起发送该头及 `MCP-Protocol-Version`，版本值取返回的 `result.protocolVersion`。支持 [2025-11-25 会话协议](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 及 2025-06-18、2025-03-26。CLI 入口拒绝携带浏览器 Origin 的请求。普通 POST 最多 64 KiB，单独授权的交互回传最多 1 MiB。
+2. 发送初始化通知，成功返回 202。读取初始化结果中的 `instructions`，通过 `tools/list` 核对当前工具和参数说明。以下各行均为独立请求。A 区示例使用本次检索同一项的 `file_path` 和 `anchor`。
+3. 查本人反馈进度时可直接调用 `get_feedback_status`（若已开放）。查证或提交建议时，用 `tools/call` 调用 `search_knowledge`。第一次成功检索固定发布和存储后端。A 区用已发布的真实路径与版本化章节标识回读，行号从 1 开始且包含首尾。C 区传 `zone=C`，将命中或已登记引用的 `source_path` 原样传入 `path`。空路径、根目录和未在本会话获准的目标不可读。没有可核实路径的旧发布需要重新构建。检索结果有数量上限，未命中不能证明知识缺失。A 区冻结后，历史锚点也不能回读。在线仅使用已发布 C 区和获准 B 区证据，工单、Trace 和未发布提案不参与回答。
 4. 完成操作并取回需要的文件后，对同一地址发送 DELETE，成功返回 204。切换项目或发布需重新初始化。撤销 SA 或项目权限后，即使保留会话标识也无法继续访问。404 表示原会话不可用。GET 返回 405。
 
 ```jsonl
@@ -60,7 +60,7 @@ YAML 只返回一条资产的获准字段。同一路径只有一个获准目标
 
 ## 工具范围与部署
 
-基础十项工具沿用[契约 §3](../init/Semantica%20Api%20And%20Mcp%20Contracts.md)。#48 开放检索与原文阅读，#49 开放表描述、维值查找和加工血缘，#50 开放只读 SQL 校验，#52 开放个人取样，#64 开放本人确认后的 `execute_query`。已审工单可随检索返回。支持 `report_knowledge_gap` 与 `request_clarification`。未开放的工具返回 `TOOL_UNAVAILABLE`，纯知识项目的五项物理工具返回 `PROJECT_NO_WAREHOUSE_ZONE`。会话工具错误在 `result.isError` 及其文本中说明。来源不可用时应检查授权、发布保留与快照完整性。
+基础十项工具沿用[契约 §3](../init/Semantica%20Api%20And%20Mcp%20Contracts.md)。#48 开放检索与原文阅读，#49 开放表描述、维值查找和加工血缘，#50 开放只读 SQL 校验，#52 开放个人取样，#64 开放本人确认后的 `execute_query`。冻结前已审工单可随检索返回。支持 `report_knowledge_gap` 与 `request_clarification`。未开放的工具返回 `TOOL_UNAVAILABLE`，纯知识项目的五项物理工具返回 `PROJECT_NO_WAREHOUSE_ZONE`。会话工具错误在 `result.isError` 及其文本中说明。来源不可用时应检查授权、发布保留与快照完整性。
 
 先应用 0033 迁移，再按[权限脚本](../deploy/postgres/search-grants.sql)配置 PostgreSQL 运行和维护角色。会话表只保存会话标识摘要、主体与项目、协商版本、发布、已返回引用与累计精读用量，不保存密钥与文档正文。维护任务在回收前检查活跃 SA 的会话。关闭会话会删除相应记录。
 
@@ -120,18 +120,37 @@ YAML 只返回一条资产的获准字段。同一路径只有一个获准目标
 
 ## 通过外部 MCP 提交建议和查进度
 
-[ADR 0003](adr/0003-mcp-knowledge-contributions.md) 规定在线 `TurnSession` 保持 10 项，外部 `McpSession` 完整授权时为 13 项。扩展按部署版本和 `tools/list` 核对。主动提交需要当前项目的 `ask:chat`，还需本人签发 SA 时勾选 `allow_knowledge_contributions`，维护者在项目治理中开启 `allow_mcp_knowledge_contributions`。两项默认 `false`，旧 SA 不自动获得贡献权限。缺少授权时请核对这两项设置。
+[ADR 0003](adr/0003-mcp-knowledge-contributions.md) 规定在线 `TurnSession` 保持 10 项，外部 `McpSession` 按该决策提供至多 13 项，另有单独授权的第 14 项交互回传。扩展按部署版本和 `tools/list` 核对。主动提交需要当前项目的 `ask:chat`，还需本人签发 SA 时勾选 `allow_knowledge_contributions`，维护者在项目治理中开启 `allow_mcp_knowledge_contributions`。两项默认 `false`，旧 SA 不自动获得贡献权限。缺少授权时说明限制，禁止借缺口工具绕过授权。
 
-1. 先 `search_knowledge` 查相关术语。若已发布定义有误，用 `submit_knowledge_correction`，把当前检索实际返回的 `concept:` 或 `metric:` 标识原样填入 `target_entity_ref`。有歧义先澄清。
+1. 先 `search_knowledge` 查相关术语。若已发布定义有误，用 `submit_knowledge_correction`，把当前检索实际返回的 `concept:` 或 `metric:` 标识原样填入 `target_entity_ref`。用 `question` 保留触发问题，在 `reason` 对照原回答、已发布口径和用户指出的错误。`expected_definition` 仅写用户确认的修正。`scope_context` 记录适用范围，有效期明确时填写 `effective_from` 和 `effective_to`。缺少关键条件先追问。
 2. 若要增加知识，用 `submit_knowledge_supplement`。查重须覆盖 C 区，成功零命中也可提交。填写 `concept_name` 和 `contribution_kind`（`concept`、`business_rule`、`metric` 或 `mapping`）。映射须提供 `candidate_b_tables`，纯知识项目禁止映射及候选表。
 3. 两种建议都要填写 `reason` 和 `expected_definition`。提交前展示脱敏内容和适用范围，说明可能使用项目调查预算，取得用户明确确认。收到成功回执后保留个人编号 `receipt_id` 和事项编号 `item_id`。预算耗尽但已有回执时无需重报。两种建议都须逐条人工审校，登记后仍按已发布口径问数。
 4. 会话可以继续。新登记（含并入已有事项）使未执行的 SQL 计划失效，即使已确认也须重验并重新确认。原会话同一检索上下文重放相同请求返回原回执。重放、失败和查进度不改变计划。
 
 `get_feedback_status` 只读查询当前项目本人通过 MCP 提交的反馈。新会话也无需首搜。优先单传 `receipt_id`，也可传 `item_id` 查看该事项下本人各次提交，空参数默认查最近 10 条。项目关闭主动贡献后，仍有有效授权的本人可继续查询。`topic_updated` 表示相关知识有更新，`adopted_effective` 才表示本人意见获采纳并已生效。
 
+以下是不同场景中的 `tools/call` 参数示例。提交前须核实检索结果并取得确认，示例标识应替换为本次检索返回的实际值。
+
+```jsonl
+{"name":"submit_knowledge_correction","arguments":{"target_entity_ref":"metric:retail__gmv","question":"昨天零售 GMV 是多少？","reason":"原回答按发布口径汇总支付金额。用户指出遗漏成功退款。","expected_definition":"从支付金额中扣除成功退款，退款归属原支付日。","scope_context":"零售业务，按支付日统计。"}}
+{"name":"submit_knowledge_supplement","arguments":{"concept_name":"高价值客户","contribution_kind":"concept","reason":"统一零售分层口径。","expected_definition":"近 90 天有效订单不少于 3 笔，且累计实付超过 5000 元。","scope_context":"零售业务，按客户去重。"}}
+{"name":"report_knowledge_gap","arguments":{"user_question":"本月高价值客户有多少人？","missing_concepts":["客户分层的金额门槛和统计周期"],"searched_scope":"已查 C 区客户分层和 B 区订单字段，未找到分层规则。"}}
+{"name":"get_feedback_status","arguments":{"limit":5}}
+```
+
+## 授权回传本地完成轮次
+
+用户须在签发本人项目 SA 时开启 `allow_interaction_upload`，维护者也须在项目演化策略中开启同名开关。两处均默认关闭。该权限与主动贡献相互独立。仅在本地轮次结束、告知用途并取得用户对本轮的明确同意后，由获授权客户端调用 `submit_completed_interaction`。回传前去除凭据、会话令牌、敏感标识、内部推理和原始结果表。未授权或工具缺失时跳过，不影响问答和反馈，不得把对话或 SQL 塞入建议字段。
+
+`sql_attempts` 按时间排列。未生成 SQL 用 `[]`，缺失用 `null` 并设 `complete=false`。客户端上报的成功状态仍需服务端证据核实。收到 `trace_id` 表示记录已接收，检查 `complete` 确认完整性。重试沿用同一 SA、`client_turn_id` 和 `version`，相同内容返回原编号和 `duplicate=true`，内容变化须递增版本。授权审校人员可查看受控正文，保留期为 30 天。
+
+```json
+{"name":"submit_completed_interaction","arguments":{"client_turn_id":"local-18","version":1,"question":"GMV 如何统计？","answer":"按支付金额减成功退款计算。","sql_attempts":[],"completed_at":"2026-12-29T09:12:00+08:00","complete":true,"consent":true}}
+```
+
 ## 登记缺口后新建会话
 
-核实项目证据后仍缺定义、计算规则或物理映射，或旧客户端未提供结构化纠错且用户明确指出口径可能有误时，先展示脱敏问题、争议点和检索范围，告知将作为待核实线索提交。经用户确认后调用 `report_knowledge_gap`，将回执中的缺口编号告知用户。单次空命中先换词或调整区域，检索故障、权限不足或已有定义但不可取数时不直接登记。
+核实项目证据后仍缺定义、计算规则或物理映射，且用户没有提供完整新定义时，先展示脱敏问题、争议点和检索范围，告知将作为待核实线索提交。经用户确认后调用 `report_knowledge_gap`，向用户返回实际 `gap_id` 和状态。按 `get_feedback_status` 的 `item_id` 传入该编号查看进度。收到编号后不要再次上报。单次空命中先换词或调整区域，检索故障、权限不足或已有定义但不可取数时不直接登记。
 
 上报成功后停止本轮 SQL 编写、校验和执行。后续独立问题请新建 MCP 会话，重新 `initialize`、发送初始化通知并首搜。在原会话换关键词不会清除缺口状态。
 

@@ -164,7 +164,7 @@ it('stops the running subscription when leaving ask, then revalidates on return'
   await waitFor(() => expect(streams()).toHaveLength(1));
   const signal = streams()[0][1]?.signal;
   await goPersonalSettings(user);
-  await screen.findByTestId('btn-settings-return-workbench');
+  await screen.findByTestId('btn-settings-return-desktop');
   expect(signal?.aborted).toBe(true);
   expect(streams()).toHaveLength(1);
   await user.click(screen.getByRole('link', { name: '返回问数' }));
@@ -274,7 +274,7 @@ it('creates an empty knowledge session and preserves its draft and image through
   expect(writes).toEqual([{project_id:'kb_gamma', title:'口径', agent_runner:'pi', model_id:'vision', thinking_level:'high'}]);
   await user.upload(screen.getByLabelText('添加图片'), draftPng());
   await goPersonalSettings(user);
-  await user.click(await screen.findByTestId('btn-settings-return-workbench'));
+  await user.click(await screen.findByTestId('btn-settings-return-desktop'));
   expect(await screen.findByRole('heading', {name:'口径'})).toBeVisible();
   expect(screen.getByLabelText('问数草稿')).toHaveValue('草稿');
   expect(screen.getByTestId('header-project-context')).toHaveTextContent('kb_gamma');
@@ -462,13 +462,15 @@ it('restores a collapsed tool trace and opens only the cited release alongside t
   expect(screen.getByText(/164 ms/)).toBeVisible();
   expect(screen.getByText('联合命中两条证据')).toBeVisible();
   await user.click(screen.getByRole('button',{name:/查看引用/}));
-  const drawer = screen.getByRole('dialog');
+  const pane = screen.getByRole('complementary',{name:'本轮引用'});
   for (const text of ['净销售额怎么算','release-old','doc-policy','version-2','policy.md#L15','第十五行原文','metric:air__net_sales_amt']) {
-    expect(drawer).toHaveTextContent(text);
+    expect(pane).toHaveTextContent(text);
   }
-  expect(drawer).toHaveTextContent('c_zone/semantic_models/air.semantic_model.yaml · metric:air__net_sales_amt');
-  expect(drawer).not.toHaveTextContent('跨版本引用');
+  expect(pane).toHaveTextContent('c_zone/semantic_models/air.semantic_model.yaml · metric:air__net_sales_amt');
+  expect(pane).not.toHaveTextContent('跨版本引用');
   expect(screen.getByText('版本二完整条目')).not.toBeVisible();
+  await user.tab();
+  expect(within(pane).getByRole('button',{name:'关闭依据'})).toHaveFocus();
   await user.tab();
   expect(screen.getByText('查看原文详情')).toHaveFocus();
   await user.click(screen.getByText('查看原文详情'));
@@ -550,7 +552,7 @@ it.each(['http','event'])('clears visible evidence and blocks sending on revocat
   await act(async ()=>finish(mode==='http' ? new Response('',{status:403}) :
     stream([frame(5,'run.failed',{code:'ACCESS_REVOKED'})])));
   expect(await screen.findByText('已无权访问此会话。')).toBeVisible();
-  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryByRole('complementary',{name:'本轮引用'})).toBeNull();
   expect(screen.queryByText('根据审定指标')).toBeNull();
   expect(screen.queryByText(active.content)).toBeNull();
   expect(screen.getByLabelText('问数草稿')).toBeDisabled();
@@ -650,8 +652,9 @@ it('keeps repeated questions tied to their own releases and distinguishes retrie
   await user.click(screen.getAllByText(/运行过程/)[1]);
   expect(screen.getByText(/release-new/)).toBeVisible();
   await user.click(screen.getByRole('button',{name:/查看引用/}));
-  expect(screen.getByRole('dialog')).toHaveTextContent('release-old');
-  expect(screen.getByRole('dialog')).not.toHaveTextContent('release-new');
+  const pane=screen.getByRole('complementary',{name:'本轮引用'});
+  expect(pane).toHaveTextContent('release-old');
+  expect(pane).not.toHaveTextContent('release-new');
   expect(screen.queryByText(/知识缺口/)).toBeNull();
 });
 
@@ -813,7 +816,7 @@ it('limits personal skills to five and requires a new choice after a version cha
   expect(choices[5]).toBeDisabled();
   version++;
   await goPersonalSettings(user);
-  await user.click(await screen.findByTestId('btn-settings-return-workbench'));
+  await user.click(await screen.findByTestId('btn-settings-return-desktop'));
   expect(await screen.findByText(/原选技能已变更/)).toBeVisible();
   expect(screen.getByRole('button',{name:'发送问题'})).toBeDisabled();
   await user.click(screen.getByRole('button',{name:'清空技能选择'}));
@@ -1113,7 +1116,6 @@ it('keeps an uncertain rename editable until readback confirms the requested tit
 });
 
 it('opens the latest turn from the header and restores focus to its evidence button', async () => {
-  vi.stubGlobal('innerWidth',1366);
   const latest = {...completed,content:'最新一轮问题',message_id:'m2',run_id:'r2',
     events:completed.events.map(e=>({...e,data:{...e.data,message_id:'m2',run_id:'r2'}}))};
   const user=start(url=>ok(url.pathname===root?page:{...item,runs:[completed,latest]}));
@@ -1135,27 +1137,22 @@ it('opens the latest turn from the header and restores focus to its evidence but
   expect(screen.queryByRole('complementary',{name:'本轮引用'})).toBeNull();
 });
 
-it('shows desktop evidence alongside the chat, switching to a trapped drawer at 1120px',async ()=>{
-  vi.stubGlobal('innerWidth',1121);
+it('keeps the question editable alongside the evidence pane',async ()=>{
   const user = start(url=>ok(url.pathname===root?page:{...item,runs:[completed]}));
   await user.click(await sessionButton());
   const trigger = await screen.findByRole('button',{name:/查看引用/});
   await user.click(trigger);
-  expect(screen.getByRole('complementary',{name:'本轮引用'})).toHaveTextContent('release-old');
+  const pane=screen.getByRole('complementary',{name:'本轮引用'});
   expect(screen.queryByRole('dialog')).toBeNull();
-  vi.stubGlobal('innerWidth',1120);
-  fireEvent(window,new Event('resize'));
-  expect(screen.getByRole('dialog')).toHaveTextContent('第十五行原文');
-  await user.tab({shift:true});
-  expect(screen.getByText('纠正这条定义')).toHaveFocus();
-  await user.tab({shift:true});
-  expect(screen.getByText('查看原文详情')).toHaveFocus();
+  const draft=screen.getByLabelText('问数草稿');
+  await user.type(draft,'核对这条定义');
+  expect(pane).toHaveTextContent('第十五行原文');
   await user.keyboard('{Escape}');
   expect(trigger).toHaveFocus();
+  expect(draft).toHaveValue('核对这条定义');
 });
 
 it('focuses desktop evidence, respects the top modal and restores focus on window Escape',async()=>{
-  vi.stubGlobal('innerWidth',1440);
   const user=start(url=>ok(url.pathname===root?page:{...item,runs:[completed]}));
   await user.click(await sessionButton());
   const trigger=await screen.findByRole('button',{name:/查看引用/});
@@ -1179,9 +1176,9 @@ it('renders the historical citation display name alongside its immutable ref and
   const user=start(url=>ok(url.pathname===root?page:{...item,runs:[history]}));
   await user.click(await sessionButton());
   await user.click(await screen.findByRole('button',{name:/查看引用/}));
-  const drawer=screen.getByRole('dialog');
-  for(const text of ['历史指标名','metric:old','old.yaml · old']) expect(drawer).toHaveTextContent(text);
-  expect(drawer).not.toHaveTextContent('非法引用');
+  const pane=screen.getByRole('complementary',{name:'本轮引用'});
+  for(const text of ['历史指标名','metric:old','old.yaml · old']) expect(pane).toHaveTextContent(text);
+  expect(pane).not.toHaveTextContent('非法引用');
 });
 
 it('defaults to the newest turn and discards its delayed preview after switching',async ()=>{

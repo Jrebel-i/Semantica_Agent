@@ -114,6 +114,10 @@ def _finish(db, row, status, code=None):
     row.status = status
     row.updated_at = _utc_now()
     row.error_code = code
+    from ..distillation.interaction_traces import record_web_execution
+
+    if row.release_id and (plan := db.get(plans.QueryPlan, row.slot)):
+        record_web_execution(db, plan, row)
     if status == "completed":
         audit(db, row, "complete", "succeeded")
     else:

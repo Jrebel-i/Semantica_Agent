@@ -132,6 +132,7 @@ def test_history_bounded_grouped_and_never_saved_raw(warehouse, monkeypatch):
         assert not any(v.encode() in kwargs["request"] for v in values)
         assert kwargs["api_key"] == PLAT_LITELLM_SECRET
         prompt = json.loads(json.loads(kwargs["request"])["messages"][1]["content"])
+        assert prompt["history"]["frequency"] == 3
         seen.append([s["zone"] for s in prompt["sources"]])
         received.extend(
             json.loads(s["text"]) for s in prompt["sources"] if s["ref"] == expected["ref"]

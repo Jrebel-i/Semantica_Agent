@@ -70,7 +70,7 @@ function PolicyForm({ preview, draft, update, stale, busy, locked, onSubmit }: F
           {preview.pending_mode && <Notice tone="warning">构建中 · {labels[preview.pending_mode]}，请等待发布后重新预览。</Notice>}
           {preview.pending_mode === 'frozen' && <p>冻结候选已提交，文档写入已暂停。</p>}
         </Panel>
-        <div className="grid items-end gap-3 sm:grid-cols-2">
+        <div className="grid items-end gap-3 grid-cols-2">
           <SelectField id="policy-mode" label="目标模式" size="medium" value={mode}
             onChange={event => selectTarget(event.target.value as PolicyChange['mode'], event.target.value === 'bootstrap')}>
             {Object.entries(labels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -87,7 +87,7 @@ function PolicyForm({ preview, draft, update, stale, busy, locked, onSubmit }: F
         {mode === 'bootstrap' && <p>开放文档写入与召回，优先采用 C 区已审口径。纯知识项目可长期保留 A 区。</p>}
         {mode === 'continuous' && <p>保留上传、迁移和重试。默认关闭在线召回，仍可按授权核验历史依据。</p>}
         {(mode === 'frozen' || unfreeze) && (
-          <Notice role="note" tone="warning">从提交冻结候选起暂停上传、更新、迁移和撤回。冻结不等于撤权，仍可按授权核验历史依据。解除冻结不会恢复已撤权限。</Notice>
+          <Notice role="note" tone="warning">从提交冻结候选起暂停上传、更新、迁移和撤回。冻结发布后，所有在线会话仅可使用 B 区物理信息和已发布的 C 区知识。旧会话也无法读取 A 区原文或相似工单。授权审校人员仍可在后台核验历史依据。解除冻结不会恢复已撤权限。</Notice>
         )}
         {unfreeze && <label className="flex items-center gap-2 font-semibold">
           <input type="checkbox" checked={authorize} onChange={event => update({ authorize: event.target.checked })} />
@@ -118,7 +118,7 @@ function PolicyForm({ preview, draft, update, stale, busy, locked, onSubmit }: F
             </div>
           ))}
         </section>
-        {!online && <div className="grid gap-3 sm:grid-cols-[1fr_9rem]">
+        {!online && <div className="grid gap-3 grid-cols-[1fr_9rem]">
           <TextareaField id="policy-regression" label="人工金标回归记录" maxLength={500} required placeholder="填写题集、核对范围和结论"
             value={regression} onValue={regression => update({ regression })} />
           <TextField id="policy-differences" label="回归差异数" type="number" min={0} step={1} required value={differences}

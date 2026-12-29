@@ -117,7 +117,7 @@ function ConflictCard({ conflict, index, onChangeConflict, onQuickResolveConflic
         <StatusBadge tone={resolved ? 'green' : 'danger'}>{resolved ? '已裁决' : '未裁决'}</StatusBadge>
       </span>
     </div>
-    <div className="grid gap-2 min-[721px]:grid-cols-2">
+    <div className="grid gap-2 grid-cols-2">
       {(['side_a', 'side_b'] as const).map(key => {
         const side = conflict[key];
         const label = key === 'side_a' ? '来源 A' : '来源 B';
@@ -210,7 +210,7 @@ export function ProposalRequirements(props: ProposalRequirementsProps) {
   const saveBlocked = invalidResolvedConflict || invalidResolvedPending;
 
   return <fieldset disabled={props.readOnly || props.busy} aria-label="核验与裁决"
-    className="wb-card min-w-0 space-y-4 border-l-4 border-l-[var(--warning)] p-4 text-sm [overflow-wrap:anywhere] sm:p-5">
+    className="wb-card min-w-0 space-y-4 border-l-4 border-l-[var(--warning)] p-5 text-sm [overflow-wrap:anywhere]">
     {personalSources.length > 0 && <fieldset className="min-w-0" disabled={props.verdictsDisabled}><PersonalVerification {...props} /></fieldset>}
     {openConflicts.length > 0 && <section data-testid="distill-conflicts-section" className="space-y-2">
       <h3 className="font-semibold">冲突裁决</h3>

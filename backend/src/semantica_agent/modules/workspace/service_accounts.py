@@ -175,6 +175,7 @@ class ServiceAccountItem(BaseModel):
     name_suffix: str
     scope: str
     scope_label: str
+    allow_interaction_upload: bool
     allow_knowledge_contributions: bool
     required_permissions: list[str] = Field(default_factory=list)
     secret_prefix: str
@@ -204,6 +205,7 @@ class CreateServiceAccountInput(BaseModel):
     name_suffix: str = Field(min_length=1, max_length=32)
     scope: str = Field(min_length=1, max_length=64)
     expires_days: int = Field(default=90, ge=1, le=365)
+    allow_interaction_upload: bool = Field(default=False, strict=True)
     allow_knowledge_contributions: bool = Field(default=False, strict=True)
 
     _normalize = field_validator("project_id", "name_suffix", "scope", mode="before")(strip_text)
@@ -257,6 +259,7 @@ class VerifiedMcpServiceAccount(BaseModel):
     project_id: str
     project_type: str
     scope: str
+    allow_interaction_upload: bool = False
     allow_knowledge_contributions: bool = False
     effective_permissions: list[str]
     expires_at_utc: str
@@ -533,6 +536,7 @@ def create_service_account(
             name_suffix=payload.name_suffix,
             scope=spec.code,
             allow_knowledge_contributions=payload.allow_knowledge_contributions,
+            allow_interaction_upload=payload.allow_interaction_upload,
             required_permissions_json=json.dumps(list(spec.required_permissions)),
             secret_prefix=_mask_sa_secret(plaintext_secret),
             secret_salt=secret_salt,
@@ -543,6 +547,17 @@ def create_service_account(
         )
         session.add(row)
         _account_audit(session, row, actor, request_id, ts, "mcp_sa_created")
+        if row.allow_interaction_upload:
+            record_actor_audit(
+                session,
+                actor,
+                action="mcp_sa_trace_granted",
+                outcome="success",
+                request_id=request_id,
+                now=ts,
+                project_id=row.project_id,
+                target_id=row.sa_id,
+            )
         try:
             session.commit()
         except IntegrityError:

@@ -85,6 +85,9 @@ class McpServiceAccount(Base):
     client_id: Mapped[str] = mapped_column(String(149), nullable=False)
     name_suffix: Mapped[str] = mapped_column(String(32), nullable=False)
     scope: Mapped[str] = mapped_column(String(32), nullable=False)
+    allow_interaction_upload: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.false()
+    )
     allow_knowledge_contributions: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=sa.false()
     )

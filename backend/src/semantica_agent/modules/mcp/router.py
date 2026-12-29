@@ -26,16 +26,31 @@ TOOLS = json.loads(Path(__file__).with_name("tools.json").read_text(encoding="ut
 BASE_TOOLS = TOOLS[:10]
 EXTERNAL_CONTRIBUTION_TOOLS = {"submit_knowledge_correction", "submit_knowledge_supplement"}
 EXTERNAL_STATUS_TOOL = "get_feedback_status"
+INTERACTION_TOOL = "submit_completed_interaction"
+EXTERNAL_INSTRUCTIONS = (
+    "只用 tools/list 当前授权的工具。先 search_knowledge 核对已发布 C 区口径和获准 B 区物理信息。"
+    "单次零命中先换词复查，权限不足、检索故障或取数受限不能证明知识缺失。"
+    "用户明确纠正已有概念或指标用 submit_knowledge_correction，完整新定义查重后用 "
+    "submit_knowledge_supplement，仅缺少必要定义或映射用 report_knowledge_gap。"
+    "缺少关键条件先追问。先展示脱敏内容并取得用户明确确认，排除凭据、原始结果和完整聊天记录。"
+    "无权时说明限制，不得借其他工具绕过。按实际回执告知编号和状态，登记不代表批准或上线。"
+    "新纠错或补充使未执行计划失效，重新校验并请本人确认。已有 gap_id 则停止本轮 SQL，禁止重复登记。"
+    "用 get_feedback_status 查本人进度。"
+    "仅获单独授权及本人同意后才可用 submit_completed_interaction 回传已完成轮次。"
+)
 
 
 def available_tools(session, actor):
-    from .feedback_context import enabled
+    from .feedback_context import enabled, upload_enabled
 
     if isinstance(actor, turn.TurnActor):
         return BASE_TOOLS
-    if enabled(session, actor):
-        return TOOLS
-    return [tool for tool in TOOLS if tool["name"] not in EXTERNAL_CONTRIBUTION_TOOLS]
+    hidden = set()
+    if not enabled(session, actor):
+        hidden.update(EXTERNAL_CONTRIBUTION_TOOLS)
+    if not upload_enabled(session, actor):
+        hidden.add(INTERACTION_TOOL)
+    return [tool for tool in TOOLS if tool["name"] not in hidden]
 
 
 def error(code, message, status=400, rid=None):
@@ -66,12 +81,13 @@ def authenticate(request, project_id, scope="knowledge_read"):
 
 
 MAX_BODY = 65536
+MAX_UPLOAD_BODY = 1024 * 1024
 
 
 async def body(request: Request) -> bytes | None:
     raw = bytearray()
     async for chunk in request.stream():
-        if len(raw) + len(chunk) > MAX_BODY:
+        if len(raw) + len(chunk) > MAX_UPLOAD_BODY:
             return None
         raw.extend(chunk)
     return bytes(raw)
@@ -145,6 +161,7 @@ def initialize(session, actor, params, rid, request):
             protocolVersion=version,
             capabilities={"tools": {}},
             serverInfo={"name": "semantica", "version": "1"},
+            **({"instructions": EXTERNAL_INSTRUCTIONS} if isinstance(ctx, McpSession) else {}),
         ),
         {"Mcp-Session-Id": token},
     )
@@ -183,7 +200,9 @@ def dispatch(request, raw, actor):
         }
         if accepted and not accepted.intersection({"*/*", "application/*", "application/json"}):
             return error(-32600, "Client must accept JSON", 406)
-        if raw is None:
+        if raw is None or (
+            len(raw) > MAX_BODY and not getattr(actor, "allow_interaction_upload", False)
+        ):
             return error(-32600, "Request too large", 413)
         try:
             msg = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
@@ -204,6 +223,10 @@ def dispatch(request, raw, actor):
             return error(-32600, "Invalid request")
         if (rid is None) != method.startswith("notifications/"):
             return error(-32600, "Invalid request")
+        if len(raw) > MAX_BODY and not (
+            method == "tools/call" and params.get("name") == INTERACTION_TOOL
+        ):
+            return error(-32600, "Request too large", 413)
     sid = request.headers.get("mcp-session-id")
     with database_session(request.app.state.engine) as session:
         if method == "initialize" and sid is None:
@@ -306,7 +329,7 @@ def argument_error(tool, args):
     validator = Draft202012Validator(
         schema,
         format_checker=Draft202012Validator.FORMAT_CHECKER
-        if tool["name"] in EXTERNAL_CONTRIBUTION_TOOLS
+        if tool["name"] in EXTERNAL_CONTRIBUTION_TOOLS or tool["name"] == INTERACTION_TOOL
         else None,
     )
     errors = validator.iter_errors(args)
@@ -341,10 +364,22 @@ def call_tool(request, session, context, actor, rid, params, tool):
     name = tool["name"]
     args = params.get("arguments", {})
     contribution = name in EXTERNAL_CONTRIBUTION_TOOLS
-    if web and (contribution or name == EXTERNAL_STATUS_TOOL):
+    if web and tool not in BASE_TOOLS:
         return tool_result(rid, "TOOL_UNAVAILABLE", True)
     if code := argument_error(tool, args):
         return tool_result(rid, code, True)
+    if name == INTERACTION_TOOL:
+        from .feedback_context import upload_interaction
+
+        try:
+            data = upload_interaction(
+                session, context, actor, args, request.state.observation.trace_id
+            )
+            session.commit()
+        except AppError as exc:
+            session.rollback()
+            return tool_result(rid, exc.code, True)
+        return tool_result(rid, data, notice="已接收本轮交互。客户端上报的 SQL 状态仅供核查。")
     if name == EXTERNAL_STATUS_TOOL:
         from semantica_agent.modules.distillation import feedback_receipts
 
@@ -357,7 +392,11 @@ def call_tool(request, session, context, actor, rid, params, tool):
             )
         except AppError as exc:
             return tool_result(rid, exc.code, True)
-        return tool_result(rid, data, notice="仅展示本人在当前项目的 MCP 反馈进度。")
+        return tool_result(
+            rid,
+            data,
+            notice="仅展示本人在当前项目的反馈。只有 adopted_effective 表示本人建议已生效。",
+        )
     if contribution:
         from . import feedback_context
 
@@ -637,7 +676,13 @@ def call_tool(request, session, context, actor, rid, params, tool):
     if name == "validate_sql":
         session.flush()
         require_active(session, plan)
-        if not web:
+        if web:
+            from semantica_agent.modules.distillation.interaction_traces import record_web_sql
+
+            record_web_sql(
+                session, plan, args["sql"], "validated" if data["valid"] else "validation_failed"
+            )
+        else:
             from semantica_agent.modules.query.targets import KIND
 
             business = (plan.cli_request or {}).get("kind") == KIND

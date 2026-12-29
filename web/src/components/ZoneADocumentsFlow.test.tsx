@@ -106,8 +106,7 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
       .toEqual(['doc-line-2', 'doc-line-3']);
   });
 
-  it.each([720, 721])('opens only the first document above 720px and respects back at %i', async width => {
-    vi.stubGlobal('innerWidth', width);
+  it('opens only the first document and keeps the directory beside the reader', async () => {
     const project = { project_id: 'kb', name: '业务', status: 'active', type: 'knowledge_only' } as ProjectItem;
     const doc = { project_id: 'kb', doc_id: 'd', folder_path: '规则', filename: '订单.md', migration_status: 'pending' };
     const version = { version_id: 'v', version_number: 1, content_sha256: 'hash', migration_status: 'pending' };
@@ -120,18 +119,11 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     });
     render(<ZoneADocumentsPanel project={project}/>);
     const row = await screen.findByTestId('open-doc-d');
-    if (width === 720) {
-      expect(reads).toEqual([]);
-      await userEvent.click(row);
-    }
     expect(await screen.findByText('订单范围')).toBeVisible();
+    expect(row).toBeVisible();
+    expect(row).toHaveAttribute('aria-current', 'true');
+    expect(screen.getByTestId('open-doc-other')).toBeVisible();
     expect(reads).toEqual(['d']);
-    if (width === 720) {
-      await userEvent.click(screen.getByTestId('btn-mobile-back-to-list'));
-      await waitFor(() => expect(row).toHaveFocus());
-      expect(screen.queryByTestId('btn-mobile-back-to-list')).toBeNull();
-      expect(reads).toEqual(['d']);
-    }
   });
 
   it.each([true,false])('冻结请求迟到时按最新搜索刷新目录，清空搜索=%s',async clear=>{
@@ -156,7 +148,6 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     if(clear) await user.type(search,'订单');
     await user.click(await screen.findByTestId('open-doc-d'));
     await user.click(await screen.findByTestId('btn-toggle-frozen'));
-    await user.click(screen.getByTestId('btn-mobile-back-to-list'));
     if(clear) await user.click(screen.getByText('清空搜索'));
     else await user.type(search,'其他');
     const count=queries.length;
@@ -482,12 +473,11 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     expect(new URLSearchParams(ranges.at(-1)).get('version_id')).toBe('ver_new_1');
 
     await user.keyboard('{Escape}');
-    await user.click(screen.getByTestId('btn-mobile-back-to-list'));
     const open = screen.getByTestId('open-doc-doc_new');
-    await user.click(open);
-    expect(screen.getByTestId('btn-mobile-back-to-list')).toHaveFocus();
+    open.focus();
     await user.keyboard('{Enter}');
-    await waitFor(()=>expect(open).toHaveFocus());
+    expect(open).toHaveFocus();
+    expect(open).toHaveAttribute('aria-current', 'true');
     // 3. Check document box then switch project -> selection is cleared cleanly!
     await user.click(screen.getByTestId('checkbox-doc-doc_new'));
     expect(screen.getByTestId('zone-a-selected-bar')).toHaveTextContent('已勾选 1 篇');

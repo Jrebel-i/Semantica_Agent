@@ -170,14 +170,14 @@ export function AskModelControls({models, composer, projectId, bound, showFeedba
           ))}
           <Button ref={settingsBtnRef} variant="ghost" size="sm" aria-haspopup="dialog" aria-expanded={settingsOpen} aria-label="问数设置" title="问数设置"
             className="gap-1 px-2" onClick={onOpenSettings}>
-            <SlidersHorizontal size={16} aria-hidden="true"/><span className="hidden sm:inline">问数设置</span>
+            <SlidersHorizontal size={16} aria-hidden="true"/><span>问数设置</span>
             {settingsIndicator && <span aria-label="有待处理的问数设置" className="size-1.5 rounded-full bg-[var(--warning)]"/>}
           </Button>
         </div>
-        <div className="flex min-w-0 flex-auto flex-wrap items-center gap-1 sm:justify-end [&_select]:min-h-9 [&_select]:cursor-pointer [&_select]:border [&_select]:!border-[var(--control-border)] [&_select]:!bg-[var(--tint2)] [&_select]:!px-2 [&_select]:text-[var(--accent)] [&_select:disabled]:cursor-not-allowed [&_select:disabled]:text-[var(--muted)]">
+        <div className="flex min-w-0 flex-auto flex-wrap items-center gap-1 justify-end [&_select]:min-h-9 [&_select]:cursor-pointer [&_select]:border [&_select]:!border-[var(--control-border)] [&_select]:!bg-[var(--tint2)] [&_select]:!px-2 [&_select]:text-[var(--accent)] [&_select:disabled]:cursor-not-allowed [&_select:disabled]:text-[var(--muted)]">
           {models.pool?.bound === true && runners.length > 0 && <ModelChoices compact composer={composer} disabled={disabled}/>}
           {models.pool?.bound === true && runners.length === 0 && <span className="min-w-0 truncate text-xs">暂无可用运行器，请联系管理员。</span>}
-          {!bound && <span className="hidden min-w-0 truncate text-xs text-[var(--muted)] sm:inline" title="绑定个人密钥后可选模型">绑定个人密钥后可选模型</span>}
+          {!bound && <span className="min-w-0 truncate text-xs text-[var(--muted)]" title="绑定个人密钥后可选模型">绑定个人密钥后可选模型</span>}
           {composer.selected.length > 0 && !composer.staleSkills && !composer.incompatibleSkills && <StatusBadge tone="green" dot>已选 {composer.selected.length} 项技能</StatusBadge>}
           {children}
         </div>

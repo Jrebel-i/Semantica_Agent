@@ -1,6 +1,34 @@
 import { GitCompareArrows, History } from 'lucide-react';
 import type { DistillationProposalDetail, DistillationRevisionDetail } from '../lib/distillationApi';
-import { formatShortTime, labelOf } from '../lib/reviewLabels';
+import { formatShortTime, labelOf, SOURCE_CHANNEL_LABELS } from '../lib/reviewLabels';
+
+function records(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value) ? value.filter(item => item && typeof item === 'object') : [];
+}
+
+export function ProposalContext({impact}: {impact?: DistillationProposalDetail['impact_summary']}) {
+  const origins = records(impact?.merged_sources);
+  const retirements = records(impact?.retirements);
+  if (!origins.length && !retirements.length) return null;
+  return <>
+    {!!origins.length && <section aria-label="合并来源" className="wb-card space-y-3 p-4">
+      <h3 className="font-semibold">同一修改 · 合并审校</h3>
+      {origins.map((item, index) => <div key={index} className="space-y-1 border-l-2 border-[var(--accent)] pl-3">
+        <p className="text-xs text-[var(--sub)]">{labelOf(SOURCE_CHANNEL_LABELS, item.source, '其他来源')} · 第 {String(item.revision)} 次修订</p>
+        <p className="font-medium">{String(item.title ?? '')}</p>
+        {!!item.summary && <p className="whitespace-pre-wrap text-[var(--sub)]">{String(item.summary)}</p>}
+      </div>)}
+    </section>}
+    {!!retirements.length && <section aria-label="指标变更影响" className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--warm)] p-4">
+      {retirements.map((item, index) => <div key={index} className="space-y-1">
+        <h3 className="font-semibold">{item.action === 'delete' ? '删除指标' : '废弃指标'} · {String(item.ref)}</h3>
+        <p>{String(item.reason ?? '')}</p>
+        {!!item.replacement_ref && <p>替代指标 · {String(item.replacement_ref)}</p>}
+        {Array.isArray(item.affected_refs) && <p>影响下游 · {item.affected_refs.join('、') || '未发现下游引用'}</p>}
+      </div>)}
+    </section>}
+  </>;
+}
 
 export function ReviewImpact({ activeView }: {
   activeView: DistillationProposalDetail | DistillationRevisionDetail;

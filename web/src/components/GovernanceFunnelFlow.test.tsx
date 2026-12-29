@@ -11,7 +11,7 @@ import { DistillationReviewPanel } from './DistillationReviewPanel';
 const project = projectFixture({ project_id: 'dw', type: 'warehouse', name: '航旅' });
 const ui = (current = project) => <DistillationReviewPanel project={current} subView="all" currentUserId="alice" canAlign />;
 const ok = (data: unknown) => okResponse('r', data, 'ok');
-const policy = { approval_mode: 'manual_all', tier0_auto_enabled: false, daily_llm_call_budget: 80,
+const policy = { approval_mode: 'manual_all', daily_llm_call_budget: 80,
   auto_alignment_enabled: true, auto_alignment_actor_user_id: 'operator', auto_alignment_daily_cap: 6 };
 const inbox = { items: [], page: 1, page_size: 20, total: 0, total_pages: 1, snapshot_id: 'snapshot',
   outstanding_total: 0, by_source: {}, non_additive: true, truncated: false };
@@ -69,7 +69,7 @@ it('治理策略保存返回相反的外部贡献开关值时拒绝假成功并�
   expect(toggle).toHaveProperty('checked', false);
 });
 
-it('在工作台读取策略，独立开启 L0 并仅提交策略输入字段', async () => {
+it('审批规则只读，预算调整独立于外部交互回传', async () => {
   const writes: unknown[] = [];
   start((path, method, body) => {
     if (path === 'governance/policy' && method === 'PUT') {
@@ -79,14 +79,27 @@ it('在工作台读取策略，独立开启 L0 并仅提交策略输入字段', 
   });
   await click('治理策略');
   expect(await screen.findByLabelText('每日 LLM 调用预算')).toHaveValue(80);
-  change('审批模式', 'tiered_auto');
-  expect(screen.queryByText(/零歧义/)).toBeNull();
-  fireEvent.click(screen.getByLabelText('允许 L0 自动审批'));
-  expect(screen.getByText(/零歧义/)).toHaveTextContent('用户纠错');
+  expect(screen.getByText(/平台已开启全人工审批/)).toBeVisible();
+  expect(screen.queryByLabelText('允许 L0 自动审批')).toBeNull();
+  const upload = screen.getByLabelText('允许本地 Agent 回传完整交互');
+  expect(upload).not.toBeChecked();
+  fireEvent.click(upload);
   change('每日 LLM 调用预算', '0');
   await click('保存治理策略');
   await screen.findByText('治理策略已保存');
-  expect(writes).toEqual([{ approval_mode: 'tiered_auto', tier0_auto_enabled: true, daily_llm_call_budget: 0 }]);
+  expect(writes).toEqual([{ allow_interaction_upload: true, daily_llm_call_budget: 0 }]);
+});
+
+it('文档迁移自动审批显示限制，回传授权回读不一致时保留草稿', async () => {
+  start(path => path.endsWith('/policy') ? ok({ ...policy, policy_version: 1,
+    approval_mode: 'verified_migration', allow_interaction_upload: false }) : undefined);
+  await click('治理策略');
+  expect(await screen.findByText(/仅独立核验通过/)).toHaveTextContent('无冲突');
+  const upload = screen.getByLabelText('允许本地 Agent 回传完整交互');
+  fireEvent.click(upload);
+  await click('保存治理策略');
+  expect(await screen.findByRole('alert')).toHaveTextContent('INVALID_RESPONSE');
+  expect(upload).toBeChecked();
 });
 
 const problem = (code: string, message: string, status = 409) => jsonResponse({ code, message, request_id: 'err', data: null }, status);
@@ -313,7 +326,7 @@ it('归档项目仍可查阅已提交事项历史，禁止写入策略、域、�
 it('治理草稿跨工具和关闭保留，切项目后清空', async () => {
   const app = start(() => undefined);
   await click('治理策略');
-  await screen.findByLabelText('审批模式');
+  await screen.findByLabelText('每日 LLM 调用预算');
   change('每日 LLM 调用预算', '17');
   change('新业务域', '订单');
   change('新业务域负责人 ID', 'alice');
@@ -575,7 +588,7 @@ it('切换到纯知识项目后丢弃旧项目迟到的域台账，并隐藏自�
     if (path === 'governance/domains') return new Promise(resolve => { finish = resolve; });
   });
   await click('治理策略');
-  await screen.findByLabelText('审批模式');
+  await screen.findByLabelText('每日 LLM 调用预算');
   app.rerender(ui({ ...project, project_id: 'other', type: 'knowledge_only' }));
   await click('治理策略');
   await screen.findByText('暂无登记业务域');

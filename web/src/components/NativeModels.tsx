@@ -115,7 +115,7 @@ export function PublishedModels({ projectId, onUnauthorized }: Props) {
           <p className="break-all font-mono text-xs">
             已发布证据 · release_id {result.release_id} · {result.commit_sha}
           </p>
-          <div className="grid gap-3 md:grid-cols-2">
+          <div className="grid gap-3 grid-cols-2">
             <EvidenceList catalog={result} />
             {other && <EvidenceList catalog={other} />}
           </div>
@@ -617,7 +617,7 @@ export function NativeEditor({
                   )}
                   {file.file_path.endsWith('.md') && <TopicPreview text={file.yaml_content ?? ''} />}
                   {form && !file.file_path.endsWith('.md') ? (
-                    <div className="grid gap-2 md:grid-cols-2">
+                    <div className="grid gap-2 grid-cols-2">
                       <Fields
                         value={file.structured_doc}
                         path=""

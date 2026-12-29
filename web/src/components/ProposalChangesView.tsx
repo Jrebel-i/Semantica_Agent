@@ -198,7 +198,7 @@ function FieldChange({ view, file, overlay, duplicatePath, isEvidenceOnly, diff,
         disabled={busy || !writable || !anchored || !onStartFieldEdit}
         onClick={() => onStartFieldEdit?.({ filePath: path, ref, fieldKey: field, label, sha, beforeValue: row.before, savedAfterValue: row.after })}>编辑</Button>}
     </div>
-    <div className="grid min-w-0 gap-3 min-[1024px]:grid-cols-2">
+    <div className="grid min-w-0 gap-3 grid-cols-2">
       <div className="min-w-0 space-y-2 rounded-lg bg-[var(--diff-del-bg)] p-3 text-[var(--diff-del-fg)]">
         <p className="text-xs font-semibold">变更前</p>
         <BusinessValue field={field} value={valid ? edit.beforeValue : row.before} />

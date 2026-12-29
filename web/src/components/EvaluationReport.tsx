@@ -44,7 +44,7 @@ function Metrics({report,title}:{report:Report;title:string}){
       {pending>0 && <StatusBadge tone="info">待本人确认 {pending}</StatusBadge>}
       <StatusBadge tone={report.unfinished?'info':'neutral'}>未完成 {report.unfinished}</StatusBadge>
     </div>
-    <div className="grid gap-3 sm:grid-cols-3">
+    <div className="grid gap-3 grid-cols-3">
       {(['recall','clarification','consistency'] as const).map((key,i)=>{
         const metric=report[key];
         return <div className="rounded-lg bg-[var(--rail)] p-3" key={key}>
@@ -63,7 +63,7 @@ function Outcomes({item,prior}:{item:Result;prior?:Result}){
     ['业务回答',item.answer_ok,prior?.answer_ok],
     ['结果一致',item.result_ok,prior?.result_ok],
   ] as const;
-  return <div className="grid gap-2 rounded-lg bg-[var(--tint2)] p-3 text-[13px] sm:grid-cols-2">
+  return <div className="grid gap-2 rounded-lg bg-[var(--tint2)] p-3 text-[13px] grid-cols-2">
     {values.map(([label,now,old])=>{
       const direction=old==null || now==null || item.status!=='completed' || prior?.status!=='completed'?'':
         now>old?'提升':now<old?'退步':'持平';

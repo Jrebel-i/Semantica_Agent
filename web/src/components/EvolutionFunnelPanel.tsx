@@ -39,7 +39,7 @@ function Funnel({ projectId, onUnauthorized, onDenied, revision }: Props) {
     </Toolbar>}>
     {busy && <p role="status">正在加载漏斗…</p>}
     <RequestFeedback request={request} />
-    {data && budget && <div className="grid gap-6 md:grid-cols-[3fr_2fr]">
+    {data && budget && <div className="grid gap-6 grid-cols-[3fr_2fr]">
       <ol className="space-y-2 tabular-nums">
         {stages.map(([key, label]) => <li key={key} className={`flex items-center gap-3 ${key === 'corrections_submitted' ? 'border-t border-[var(--line)] pt-3' : ''}`}>
           <span className="w-24">{label}</span>

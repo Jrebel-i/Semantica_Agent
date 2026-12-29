@@ -54,7 +54,7 @@ export interface ReviewProposalQueueProps {
 export function ReviewProposalQueue(props: ReviewProposalQueueProps) {
   const { activeTab, onTabChange, pendingCount, allCount, cluesCount, disabled } = props;
   const id = useId();
-  const tabs = [['pending', '待审批', pendingCount], ['all', '全部提案', allCount], ['clues', '线索', cluesCount]] as const;
+  const tabs = [['pending', '待审批', pendingCount], ['all', '全部提案', allCount], ['clues', '统一待办', cluesCount]] as const;
   return <aside aria-label="知识审校队列" className="min-w-0 space-y-3 text-sm text-[var(--ink)]">
     <div role="tablist" aria-label="审校范围" className="wb-segment w-full text-xs">
       {tabs.map(([tab, label, count], index) => <button key={tab} type="button" role="tab" id={`${id}-${tab}`}
@@ -72,7 +72,6 @@ export function ReviewProposalQueue(props: ReviewProposalQueueProps) {
     </div>
     <div id={id} role="tabpanel" aria-labelledby={`${id}-${activeTab}`} className="space-y-2">
       {activeTab === 'clues' ? <>
-        <p className="text-xs leading-relaxed text-[var(--sub)]">尚未成稿的原始问题与待归属线索，独立于提案审批</p>
         {props.cluesSlot}
       </> : <ProposalList {...props} />}
     </div>

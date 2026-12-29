@@ -1,5 +1,6 @@
 """S16 active migration and project-scoped task history."""
 
+from collections import Counter
 from datetime import datetime
 
 from fastapi import APIRouter, Query, Request, Response
@@ -15,6 +16,7 @@ from .evidence_ledger import Run
 from .evidence_sources import reauthorize
 from .synthesis_control import actions
 from .synthesis_records import verify_run_origin
+from .synthesis_review import migration_outcome, proposal_outcomes, review_history
 from .synthesis_router import ROOT as RUN_ROOT
 from .synthesis_router import SynthesisRunDetail, _actor, _reply, run_detail
 from .synthesis_tasks import (
@@ -39,6 +41,7 @@ class MigrationTaskSummary(BaseModel):
     total: int
     merged: int
     blocked: int
+    outcomes: dict[str, int] = Field(default_factory=dict)
     created_at: datetime
 
 
@@ -81,20 +84,25 @@ def migration_tasks(
             .order_by(Task.created_at.desc(), Task.task_id)
         )
         total, tasks = scalar_page(db, stmt, (page - 1) * page_size, page_size)
-        phases = {task.task_id: {} for task in tasks}
+        phases = {task.task_id: Counter() for task in tasks}
+        outcomes = {task.task_id: Counter() for task in tasks}
         if phases:
-            counts = (
-                select(Run.task_id, Run.phase, func.count())
+            grouped = (Run.task_id, Run.phase, Run.source, Run.proposal_id, Run.blocker)
+            counts = db.execute(
+                select(*grouped, func.count().label("amount"))
                 .where(Run.project_id == pid, Run.task_id.in_(phases))
-                .group_by(Run.task_id, Run.phase)
-            )
-            for tid, phase, count in db.execute(counts):
-                phases[tid][phase] = count
+                .group_by(*grouped)
+            ).all()
+            proposals = proposal_outcomes(db, pid, {r.proposal_id for r in counts if r.proposal_id})
+            for row in counts:
+                phases[row.task_id][row.phase] += row.amount
+                outcomes[row.task_id][migration_outcome(row, proposals)] += row.amount
         items = [
             MigrationTaskSummary(
                 task_id=task.task_id,
                 mode=task.mode,
                 release_id=task.frozen["release_id"],
+                outcomes=outcomes[task.task_id],
                 total=sum(phases[task.task_id].values()),
                 merged=phases[task.task_id].get("merged", 0),
                 blocked=phases[task.task_id].get("blocked", 0),
@@ -140,9 +148,11 @@ def migration_runs(
 
         total, runs = scalar_page(db, stmt, (page - 1) * page_size, page_size)
         items = []
+        proposals = proposal_outcomes(db, pid, {r.proposal_id for r in runs if r.proposal_id})
+        histories = review_history(db, runs)
         for run in runs:
             verify_run_origin(db, run, user)
-            items.append(run_detail(db, run))
+            items.append(run_detail(db, run, proposals=proposals, histories=histories))
         return _reply(request, response, PaginatedData.page_of(items, total, page, page_size))
 
 

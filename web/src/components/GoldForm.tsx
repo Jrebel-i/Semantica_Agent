@@ -47,7 +47,7 @@ export function GoldForm({gold,warehouse,disabled,onSave}:Props){
         <TextareaField {...field('answer')} label="期望回答" rows={3} hint="最多 2000 字。审定时至少填写期望回答或期望引用之一。"/>
       </Panel>
       <Panel variant="section" title="引用与澄清" description="每行一项，每项最多 200 字，各最多 32 项。">
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid gap-3 grid-cols-2">
           <TextareaField {...field('references')} label="期望引用" rows={3} mono/>
           <TextareaField {...field('clarifications')} label="可接受澄清" rows={3}/>
         </div>
@@ -58,7 +58,7 @@ export function GoldForm({gold,warehouse,disabled,onSave}:Props){
         </SelectField>
         {dialect && <>
           <TextareaField {...field('sql')} label="金标 SQL" required spellCheck={false} mono hint="必填，最多 8000 字。"/>
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 grid-cols-2">
             <TextareaField {...field('columns')} label="比较列" required rows={2} hint="每行一列，填写 1–32 列。"/>
             <TextField {...field('tolerance')} label="数值容差" type="number" min="0" max="1" step="any" required hint="范围 0–1，0 表示精确比较。"/>
           </div>

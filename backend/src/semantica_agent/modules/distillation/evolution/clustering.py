@@ -1679,6 +1679,20 @@ def dispose(db, pid, case_id, actor, payload, request_id):
     elif action == "supplement":
         state = "CONFLICTED" if case.conflict_flag else "INVESTIGATING"
     else:
+        # Close the matching pre-draft intake in the same transaction as its case.
+        db.execute(
+            update(Feedback)
+            .where(
+                Feedback.project_id == pid,
+                Feedback.status == "pending_triage",
+                Feedback.item_id.in_(
+                    select(Mention.item_id).where(
+                        func.coalesce(Mention.receipt_id, Mention.fingerprint).in_(receipts)
+                    )
+                ),
+            )
+            .values(status="closed")
+        )
         reject_signals(db, case, signals, uid, reason, now)
         sources = [dict(source_channel=s.channel, source_id=s.source_ref) for s in signals]
         for mention in _personal_mentions(db, pid, sources):

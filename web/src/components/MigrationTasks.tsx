@@ -7,9 +7,9 @@ import {useEffect,useRef,useState} from 'react';
 import {ModelRecord} from './MigrationModels';
 import {useMigration,useMigrationPage,type Access,type Run,type Schema} from './useMigration';
 import {confirmDiscardEvidenceDrafts} from './MigrationEvidence';
-import {MigrationRun} from './MigrationRun';
+import {MigrationRun,MigrationReviewLink} from './MigrationRun';
 
-import {Pager,phase} from './MigrationProgress';
+import {Pager,phase,outcomeSummary} from './MigrationProgress';
 
 type Props={access:Access;initial:string;back:()=>void;selectBaseline?:(id:string)=>void};
 export function MigrationTasks({access,initial,back,selectBaseline}:Props){
@@ -55,7 +55,7 @@ function History({access,page,restore,change,open,selectBaseline}:ListProps & Pi
       <Button autoFocus={t.task_id===restore} className={`${row} flex-1 basis-64`} onClick={()=>open(t.task_id)}>
         <span className="flex flex-wrap items-center gap-2">
           <strong>{modes[t.mode] ?? t.mode} · 已归并 {t.merged}/{t.total}</strong>
-          <StatusBadge tone={t.blocked ? 'amber' : 'neutral'}>待核对 {t.blocked}</StatusBadge>
+          {t.outcomes ? <span>{outcomeSummary(t.outcomes)}</span> : <StatusBadge tone={t.blocked ? 'amber' : 'neutral'}>待核对 {t.blocked}</StatusBadge>}
         </span>
         <span className="text-xs text-[var(--muted)]">{new Date(t.created_at).toLocaleString()} · 发布 {t.release_id} · 任务 {t.task_id}</span>
       </Button>
@@ -75,12 +75,15 @@ function Concepts({access,task,page,restore,change,open}:ListProps & {task:strin
     {busy && <Notice>正在读取概念…</Notice>}
     {error && <Notice tone="danger">{error}</Notice>}
     {conflict && <ExpiredRuns task={task} access={access} open={open}/>}
-    {data?.items.map(r=><Button key={r.synthesis_run_id} autoFocus={r.synthesis_run_id===restore}
+    {data?.items.map(r=><div key={r.synthesis_run_id} className="min-w-0 [overflow-wrap:anywhere]">
+      <Button autoFocus={r.synthesis_run_id===restore}
       className={row} onClick={()=>open(r.synthesis_run_id)}>
       <strong>{r.target} · {phase(r)}</strong>
       <span>已归并 {r.coverage.merged}/{r.coverage.denominator} · 未读 {r.coverage.by_status.PENDING ?? 0} · 冲突 {r.coverage.by_status.CONFLICTED ?? 0}</span>
       {r.blocker && <span className="rounded-md bg-[var(--warm)] px-2 py-1 text-[var(--warning)]">{r.blocker}</span>}
-    </Button>)}
+      </Button>
+      {r.review_kind && <MigrationReviewLink run={r}/>}
+    </div>)}
     <Pager page={page} pages={data?.total_pages ?? 0} change={change}/>
   </>;
 }

@@ -3,7 +3,7 @@ import type { components } from '../api/schema.generated';
 import type { ApiResult } from '../lib/apiClient';
 import { Button } from './ui/Button';
 import { EmptyState } from './ui/EmptyState';
-import { SelectField, TextField } from './ui/FormControls';
+import { TextField } from './ui/FormControls';
 import { Notice } from './ui/Notice';
 import { Panel } from './ui/Panel';
 import { StatusBadge } from './ui/StatusBadge';
@@ -34,14 +34,14 @@ export function RequestFeedback({ request, children }: { request: Recovery; chil
 export function EvolutionGovernancePanel(props: Props) {
   const { project } = props;
   return <section key={`${project.project_id}:${project.status}:${project.type}:${props.canAlign}`}
-    aria-label="治理策略" className="grid items-start gap-4 text-sm [overflow-wrap:anywhere] lg:grid-cols-2">
+    aria-label="治理策略" className="grid items-start gap-4 text-sm [overflow-wrap:anywhere] grid-cols-2">
     <PolicyCard {...props} />
     <DomainOwners {...props} />
   </section>;
 }
 
 function policyForm(data: Schema['PolicyData']) {
-  return { tiered: data.approval_mode === 'tiered_auto', tier0: data.tier0_auto_enabled,
+  return { upload: data.allow_interaction_upload === true,
     contributions: data.allow_mcp_knowledge_contributions === true,
     budget: String(data.daily_llm_call_budget), enabled: data.auto_alignment_enabled,
     actor: data.auto_alignment_actor_user_id ?? '', cap: String(data.auto_alignment_daily_cap) };
@@ -50,12 +50,11 @@ type PolicyForm = ReturnType<typeof policyForm>;
 type PolicyField = keyof PolicyForm;
 type PolicyDraft = { baseVersion: number; base: PolicyForm; patch: Partial<PolicyForm> };
 const fieldLabels: Record<PolicyField, string> = {
-  tiered: '审批模式', tier0: '允许 L0 自动审批', budget: '每日 LLM 调用预算',
+  upload: '外部交互回传', budget: '每日 LLM 调用预算',
   contributions: '外部 MCP 知识贡献', enabled: '启用自动对齐', actor: '执行人用户 ID', cap: '每日自动对齐上限',
 };
 function formatPolicyValue(field: PolicyField, form: PolicyForm) {
-  if (field === 'tiered') return form.tiered ? '分级自动' : '全人工';
-  if (field === 'tier0' || field === 'enabled' || field === 'contributions') return form[field] ? '开' : '关';
+  if (field === 'upload' || field === 'enabled' || field === 'contributions') return form[field] ? '开' : '关';
   return form[field] || '无';
 }
 
@@ -112,8 +111,7 @@ function PolicyCard({ project, canAlign, onUnauthorized, onDenied }: Props) {
     if (readOnly || !policy || !form || locked || conflicts.length > 0) return;
     const patch = draft?.patch ?? {};
     const input: PolicyInput = {};
-    if ('tiered' in patch) input.approval_mode = form.tiered ? 'tiered_auto' : 'manual_all';
-    if ('tier0' in patch) input.tier0_auto_enabled = form.tier0;
+    if ('upload' in patch) input.allow_interaction_upload = form.upload;
     if ('contributions' in patch) input.allow_mcp_knowledge_contributions = form.contributions;
     if ('budget' in patch) input.daily_llm_call_budget = Number(form.budget);
     if ('enabled' in patch) {
@@ -136,7 +134,7 @@ function PolicyCard({ project, canAlign, onUnauthorized, onDenied }: Props) {
     actions={<Button size="sm" disabled={busy} onClick={() => { setSaved(''); void request.refresh(); }}>刷新策略</Button>}>
     {readOnly && <Notice tone="warning">项目只读，无法修改治理设置。</Notice>}
     <RequestFeedback request={request}>
-      {policy && <p>服务端策略 v{policy.policy_version} · {policy.approval_mode === 'tiered_auto' ? '分级自动' : '全人工'} · L0 {policy.tier0_auto_enabled ? '开' : '关'} · 预算 {policy.daily_llm_call_budget} · 外部 MCP 知识贡献 {policy.allow_mcp_knowledge_contributions === true ? '开' : '关'} · 自动对齐 {policy.auto_alignment_enabled ? '开' : '关'} · 执行人 {policy.auto_alignment_actor_user_id ?? '无'} · 上限 {policy.auto_alignment_daily_cap}</p>}
+      {policy && <p>服务端策略 v{policy.policy_version} · 外部交互回传 {policy.allow_interaction_upload ? '开' : '关'} · 预算 {policy.daily_llm_call_budget} · 外部 MCP 知识贡献 {policy.allow_mcp_knowledge_contributions === true ? '开' : '关'} · 自动对齐 {policy.auto_alignment_enabled ? '开' : '关'} · 执行人 {policy.auto_alignment_actor_user_id ?? '无'} · 上限 {policy.auto_alignment_daily_cap}</p>}
     </RequestFeedback>
     {serverChanged && base && draft && (conflicts.length > 0 ? (
       <Notice role="alert" tone="warning">
@@ -153,15 +151,18 @@ function PolicyCard({ project, canAlign, onUnauthorized, onDenied }: Props) {
     {form && <form onSubmit={e => { e.preventDefault(); void save(); }}>
       <fieldset disabled={readOnly || locked} className="grid min-w-0 gap-4">
         <h3 className="font-semibold">审批影响范围</h3>
-        <SelectField id="approval-mode" label="审批模式" value={form.tiered ? 'tiered_auto' : 'manual_all'} onChange={e => change({ tiered: e.target.value === 'tiered_auto' })}>
-          <option value="manual_all">全人工</option><option value="tiered_auto">分级自动（仅 L0）</option>
-        </SelectField>
-        <label><input type="checkbox" checked={form.tier0} onChange={e => change({ tier0: e.target.checked })} /> 允许 L0 自动审批</label>
-        {form.tiered && form.tier0 && <Notice role="alert" tone="warning">请再次确认，L0 补证范围仅限零歧义纯证据补证。当前服务端仍要求人工审批此类补证，仅允许既有概念描述的空白调整自动通过。高风险口径和用户纠错绝不自动批准。</Notice>}
+        <p className="text-[13px] text-[var(--sub)]">{policy?.approval_mode === 'manual_all'
+          ? '平台已开启全人工审批，所有提案均需人工确认。'
+          : '仅独立核验通过、无冲突且未经人工处理的文档迁移可自动批准。其他提案均需人工确认。'}</p>
         <section className={group}>
           <h3 className="font-semibold">外部 MCP 贡献授权</h3>
           <label className="block"><input type="checkbox" checked={form.contributions} onChange={e => change({ contributions: e.target.checked })} /> 允许外部 MCP 主动提交知识纠错与补充（需配合用户 SA 显式授权，提交内容强制人工审校）</label>
           <p className="text-[13px] text-[var(--sub)]">此开关独立于 CLI 演化线索授权。关闭后停止接收新的主动贡献，有权用户仍可查询本人历史回执。</p>
+        </section>
+        <section className={group}>
+          <h3 className="font-semibold">外部交互回传</h3>
+          <label className="block"><input type="checkbox" checked={form.upload} onChange={e => change({ upload: e.target.checked })} /> 允许本地 Agent 回传完整交互</label>
+          <p className="text-[13px] text-[var(--sub)]">还需用户单独授权 SA 并确认本轮回传。内容包括提问、回答和 SQL，供项目授权人员审阅。此权限与知识贡献分开管理。</p>
         </section>
         {warehouse && <section className={group}>
           <h3 className="font-semibold">受控 B 漂移自动对齐</h3>
@@ -172,7 +173,7 @@ function PolicyCard({ project, canAlign, onUnauthorized, onDenied }: Props) {
         </section>}
         <section className={group}>
           <h3 className="font-semibold">每日预算与上限</h3>
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 grid-cols-2">
             <TextField id="llm-budget" label="每日 LLM 调用预算" type="number" required min={0} max={1000000} value={form.budget} onValue={budget => change({ budget })} />
             {warehouse && <TextField id="alignment-cap" label="每日自动对齐上限" type="number" required min={0} max={10000} value={form.cap} onValue={cap => change({ cap })} />}
           </div>

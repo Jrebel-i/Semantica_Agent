@@ -261,7 +261,25 @@ def _compute_impact_summary(
         else:
             continue
         scoped.append(dict(ref=ref, scope=scope, detail=detail))
+    retirements = []
+    for change in changed_keys:
+        ref = change["ref"]
+        if change["kind"] != "metric" or ref not in old:
+            continue
+        retirement = new[ref].payload.get("deprecated") if ref in new else None
+        if not retirement and ref in new:
+            continue
+        retirements.append(
+            dict(
+                ref=ref,
+                action="deprecate" if retirement else "delete",
+                reason=retirement["reason"] if retirement else "从模型移除，发布后停止提供该指标",
+                replacement_ref=retirement.get("replacement_ref") if retirement else None,
+                affected_refs=sorted(downstream(old, [ref]) - {ref}),
+            )
+        )
     return {
+        **({"retirements": retirements} if retirements else {}),
         "promotions": {
             ref: old[ref].payload
             for ref in sorted(old.keys() & new.keys())
@@ -310,8 +328,8 @@ def _parse_change(
             return BatchValidationIssue(
                 path, "$", "SEMANTIC_INVALID_MARKDOWN", "专题仅接受原始 Markdown"
             )
-        if op == "delete" and path in baseline and text in (None, ""):
-            return path, op, {}
+    if op == "delete" and path in baseline and text in (None, "") and structured is None:
+        return path, op, {}
 
     operation = field + ".operation"
     if op not in {"create", "update"}:
@@ -416,7 +434,11 @@ def validate_zone_c_batch_overlay(
         old_yaml = baseline_rec.yaml_content if baseline_rec else ""
         base_commit = baseline_rec.commit_sha if baseline_rec else None
         canonical_yaml = (
-            doc.get("markdown", "") if norm_path.endswith(".md") else render_canonical_yaml(doc)
+            ""
+            if op == "delete"
+            else doc["markdown"]
+            if norm_path.endswith(".md")
+            else render_canonical_yaml(doc)
         )
         content_sha = hashlib.sha256(canonical_yaml.encode("utf-8")).hexdigest()
         diff_text = (
