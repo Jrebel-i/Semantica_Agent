@@ -8,8 +8,9 @@ from sqlalchemy import Engine, select
 
 from semantica_agent.core.envelope import PaginatedData
 from semantica_agent.core.errors import AppError
-from semantica_agent.modules.builds.impacts import commit_blocks, impact_snapshot
+from semantica_agent.db.engine import read_snapshot
 from semantica_agent.modules.builds.models import Build, CurrentRelease
+from semantica_agent.modules.builds.visibility import clean_links, visible_commit_topics
 from semantica_agent.modules.documents.snapshots import resolve_snapshot_ref
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import SessionData
@@ -164,7 +165,7 @@ def browse(
     page_size: int,
 ) -> ScenarioCatalog:
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    with impact_snapshot(engine) as session:
+    with read_snapshot(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
         head = project.git_head or "empty_tree"
         sha = commit_sha or head
@@ -242,18 +243,18 @@ def browse(
         published = bool(
             current and session.scalar(builds.where(Build.release_id == current.release_id))
         )
-        manifest, disabled, hidden = commit_blocks(session, project_id, sha, assets)
+        manifest, disabled, hidden = visible_commit_topics(session, project_id, sha, assets)
         if manifest and published and project.status == "active":
             for node in manifest["graph"]:
                 ref = node["id"]
                 if ref in assets and ref not in disabled and node["kind"] == "metric":
                     assets[ref].sql_eligible = node["sql_eligible"]
+            for ref in disabled:
+                if ref in assets and assets[ref].kind == "metric":
+                    assets[ref].sql_eligible = False
         if target_ref in hidden:
             matches = window = []
-        for entry in window:
-            entry["knowledge_refs"] = [
-                r for r in entry.get("knowledge_refs", []) if r["ref"] not in hidden
-            ]
+        clean_links(window, hidden)
         rows = [_detail(entry, assets, project.project_type == "warehouse") for entry in window]
         state = session.scalar(
             builds.join(BackgroundJob)

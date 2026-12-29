@@ -28,7 +28,9 @@ from semantica_agent.modules.warehouse.parser import (
 PROJECT_PULL_SECRET = "dtb-pull-proj-dw-key-2026"
 
 
-def test_catalog_and_detail_share_live_coverage_after_physical_drift(warehouse, monkeypatch):
+def test_catalog_and_detail_share_live_coverage_after_physical_drift(warehouse):
+    from sqlalchemy import event
+    from test_alignment import SCAN, data
     from test_build_sources import prepare_warehouse
     from test_join_proofs import release
     from test_zone_b_publication import CATALOG
@@ -42,6 +44,18 @@ def test_catalog_and_detail_share_live_coverage_after_physical_drift(warehouse, 
     row = next(r for r in gateway.tables_rows if r["column_name"] == "refund_ticket_cnt")
     row["column_name"] = "new_refund"
     _next(warehouse)
+    statements = []
+
+    @event.listens_for(client.app.state.engine, "before_cursor_execute")
+    def record_sql(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement.lower())
+
+    detail = data(client.get(path))
+    assert detail["declared_coverage"] is True and detail["live_risk_codes"] is None
+    assert not any("knowledge_disables" in sql or "table_diff" in sql for sql in statements)
+    event.remove(client.app.state.engine, "before_cursor_execute", record_sql)
+    report = data(client.post(SCAN, json={"reconcile_side": "c_live"}))
+    assert report["coverage_complete"]
     detail = client.get(path).json()["data"]
     tree = client.get(CATALOG, params={"q": SALES}).json()["data"]
     entry = tree["catalogs"][0]["databases"][0]["tables"][0]
@@ -49,16 +63,9 @@ def test_catalog_and_detail_share_live_coverage_after_physical_drift(warehouse, 
     assert entry["live_risk_codes"] == detail["live_risk_codes"]
     assert "b1_missing_column" in detail["live_risk_codes"]
 
-    from semantica_agent.modules.builds import views
-
-    risks = {
-        f"table:{SALES}": [
-            dict(cause_code="b1_missing_column", recovery_basis="reviewed"),
-            dict(cause_code="unresolved", recovery_basis="   "),
-        ]
-    }
-    monkeypatch.setattr(views, "runtime_impacts", lambda *args, **kwargs: risks)
-    assert client.get(path).json()["data"]["live_risk_codes"] == ["unresolved"]
+    _next(warehouse)
+    refreshed = data(client.get(path))
+    assert refreshed["declared_coverage"] is True and refreshed["live_risk_codes"] is None
 
 
 def test_header_mapping_normalization_policy_and_b1_determinism() -> None:

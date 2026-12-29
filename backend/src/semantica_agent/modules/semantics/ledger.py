@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from semantica_agent.core.envelope import page_count
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import read_snapshot
-from semantica_agent.modules.builds.impacts import commit_blocks, impact_snapshot
+from semantica_agent.modules.builds.visibility import clean_links, visible_commit_topics
 from semantica_agent.modules.distillation.models import DistillationDecision, DistillationRevision
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import SessionData
@@ -340,7 +340,7 @@ def read_ledger(
 ) -> MappingLedger:
     require_permission(actor, "knowledge:assets", project_id=project_id)
     is_paginated = page is not None or page_size is not None
-    with impact_snapshot(engine) as session:
+    with read_snapshot(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
         if project.project_type != "warehouse":
             raise AppError.invalid("PROJECT_NO_WAREHOUSE_ZONE", "纯知识项目没有物理映射")
@@ -386,21 +386,22 @@ def read_ledger(
             actor_user_id=actor.user.user_id,
             grain_permission="knowledge:assets",
         )
-        from ..builds.visibility import clean_links
-
-        _, blocked, hidden = commit_blocks(session, project_id, target, items)
+        _, blocked, hidden = visible_commit_topics(session, project_id, target, items)
         for ref in hidden:
             items.pop(ref, None)
-        for ref, asset in items.items():
+        for ref, reasons in blocked.items():
+            if ref in items and items[ref].kind != "knowledge":
+                items[ref].sql_eligible = False
+                for reason in reasons:
+                    if reason not in items[ref].issues:
+                        items[ref].issues.append(reason)
+        for asset in items.values():
             if hidden and asset.kind != "knowledge":
                 clean_links(asset.payload, hidden)
                 asset.sources = [ref for ref in asset.sources if ref not in hidden]
                 asset.reverse_refs = [ref for ref in asset.reverse_refs if ref not in hidden]
                 if include_yaml and not is_paginated:
                     asset.yaml_content = render_canonical_yaml(asset.payload)
-            if ref in blocked:
-                asset.sql_eligible = False
-                asset.issues.extend(blocked[ref])
         if (
             entity_ref
             and entity_ref not in items

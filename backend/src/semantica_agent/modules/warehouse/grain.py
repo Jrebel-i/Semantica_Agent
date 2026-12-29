@@ -173,8 +173,6 @@ def _audit(db, row, actor, reason=None):
 
 
 def _terminate(db, row, actor, reason=None):
-    from ..builds.impacts import grain_invalidated
-
     if reason is None:
         row.state = "SUPERSEDED"
     else:
@@ -183,7 +181,6 @@ def _terminate(db, row, actor, reason=None):
         row.revoked_at = _utc_now()
     _audit(db, row, actor, reason)
     db.flush()
-    grain_invalidated(db, row)
 
 
 def _result(row):
@@ -703,7 +700,7 @@ def _native_proof(manifest, name, proof, nodes, snapshots):
 
 
 def _grain_dependencies(manifest):
-    from ..builds.diff import _walk
+    from ..builds.graph_utils import walk_graph
 
     edges = defaultdict(set)
 
@@ -723,7 +720,7 @@ def _grain_dependencies(manifest):
         connect(ref, item)
     for node in manifest.get("graph", []):
         connect(node["id"], node)
-    return lambda name: _walk(edges, ["table:" + name])
+    return lambda name: walk_graph(edges, ["table:" + name])
 
 
 def _valid_affected_refs(refs):
