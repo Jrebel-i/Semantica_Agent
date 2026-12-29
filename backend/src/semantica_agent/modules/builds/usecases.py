@@ -9,8 +9,9 @@ from semantica_agent.config import Settings
 from semantica_agent.core.envelope import project_row
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory, read_snapshot
+from semantica_agent.modules.builds.delivery_identity import verify_equivalent_receipt
 from semantica_agent.modules.builds.models import Build, CurrentRelease
-from semantica_agent.modules.builds.policy import assess, baseline, digest
+from semantica_agent.modules.builds.policy import assess, baseline, digest, verified_manifest
 from semantica_agent.modules.builds.schemas import BuildInput, BuildItem, BuildPage
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import SessionData, _format_utc, _record_audit, _utc_now
@@ -19,7 +20,7 @@ from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.warehouse.delivery import latest_delivered_batch
 from semantica_agent.modules.warehouse.models import DtbPullConfig
-from semantica_agent.modules.warehouse.publication import lock_project
+from semantica_agent.modules.warehouse.publication import delivered_snapshot, lock_project
 
 
 def project_for(session: Session, pid: str, actor: SessionData, *, write=False) -> Project:
@@ -49,6 +50,43 @@ def check_scope(session: Session, settings: Settings, pid: str, inputs: dict) ->
 
 def current_id(session: Session, pid: str) -> str | None:
     return session.scalar(select(CurrentRelease.release_id).where(CurrentRelease.project_id == pid))
+
+
+def check_locked_inputs(session, settings, project, base, inputs, verified_batch, *, actor_id=None):
+    """Fence compiled inputs under the project lock after resolving the live actor."""
+    from semantica_agent.modules.documents.snapshots import current_snapshot_ref
+
+    from .events import check_approvals, project_group
+    from .indexes import lock_versions
+
+    pid = project.project_id
+    if (
+        current_id(session, pid) != base
+        or (project.git_head or "empty_tree") != inputs["c_commit"]
+        or current_snapshot_ref(session, pid) != inputs["a_version"]
+        or project.default_dialect != inputs["policy"]["dialect"]
+    ):
+        raise AppError.conflict("BUILD_BASE_CHANGED", "构建基准已变更")
+    if project.project_type == "warehouse":
+        latest = latest_delivered_batch(session, pid)
+        if inputs["b_version"]:
+            config = check_scope(session, settings, pid, inputs)
+            if (
+                not latest
+                or (latest.batch_id, latest.manifest_sha256) != verified_batch
+                or latest.snapshot_status != "imported"
+                or json.loads(latest.scope_snapshot_json).get("scope_epoch", 1)
+                != config.scope_epoch
+            ):
+                raise AppError.conflict("BUILD_SCOPE_CHANGED", "数仓范围已变更")
+        elif latest is not None:
+            raise AppError.conflict("BUILD_INPUT_CHANGED", "构建输入已变更")
+    live = dict(inputs)
+    project_group(session, pid, live, actor_user_id=actor_id)
+    if live != inputs:
+        raise AppError.conflict("BUILD_INPUT_CHANGED", "组审批已变更")
+    check_approvals(session, pid, inputs)
+    lock_versions(session, inputs["index_config"])
 
 
 def active_job(session: Session, pid: str) -> str | None:
@@ -89,11 +127,25 @@ def _history(pid: str):
     )
 
 
-def list_builds(engine: Engine, pid: str, actor: SessionData, page: int, size: int) -> BuildPage:
+def _pending_evidence(session: Session, pid: str, build: Build) -> bool:
+    from .events import approvals
+
+    live = approvals(session, pid)
+    if not live:
+        return False
+    view = verified_manifest(build)
+    return live != view.get("evidence_approvals", [])
+
+
+def list_builds(
+    engine: Engine, pid: str, actor: SessionData, page: int, size: int, job_id: str | None = None
+) -> BuildPage:
     with read_snapshot(engine) as session:
         project = project_for(session, pid, actor)
         batch = (
-            latest_delivered_batch(session, pid) if project.project_type == "warehouse" else None
+            delivered_snapshot(session, pid, summary=True)
+            if project.project_type == "warehouse"
+            else None
         )
         current = session.execute(
             _history(pid).join(
@@ -109,18 +161,21 @@ def list_builds(engine: Engine, pid: str, actor: SessionData, page: int, size: i
         offset = (page - 1) * size
         query = _history(pid).order_by(BackgroundJob.created_at.desc(), Build.job_id.desc())
         rows = session.execute(query.offset(offset).limit(size)).all() if offset < total else []
-        equivalent = False
-        if current and batch and current[0].b_version != batch.batch_id:
-            receipt = session.scalar(
-                select(BackgroundJob.result_json).filter_by(
-                    project_id=pid, job_id=batch.build_job_id, kind="s07_build", state="succeeded"
-                )
-            )
-            equivalent = json.loads(receipt or "{}").get("equivalent_to") == current[0].job_id
+        focused = (
+            session.execute(_history(pid).where(Build.job_id == job_id)).one_or_none()
+            if job_id is not None
+            else None
+        )
+        head = project.git_head or "empty_tree"
         return BuildPage.page_of(
             latest_b_version=batch.batch_id if batch else None,
-            b_index_equivalent=equivalent,
-            latest_c_commit=project.git_head or "empty_tree",
+            b_index_equivalent=current is not None
+            and verify_equivalent_receipt(session, pid, current[0], batch),
+            latest_c_commit=head,
+            latest_c_evidence_pending=current is not None
+            and head == (current[0].c_commit or "empty_tree")
+            and _pending_evidence(session, pid, current[0]),
+            focused_job=_item(*focused) if focused else None,
             items=[_item(*row) for row in rows],
             page=page,
             page_size=size,
@@ -273,7 +328,7 @@ def submit_build(
     )
     with factory.begin() as session:
         lock_project(session, pid)
-        if change or coldstart:
+        if change or coldstart or equivalent:
             from semantica_agent.modules.iam.usecases import resolve_job_actor
 
             actor = resolve_job_actor(
@@ -308,7 +363,28 @@ def submit_build(
             # B_latest excludes unauthorized batches. Preserve the scope error on revocation.
             check_scope(session, settings, pid, inputs)
             require_coldstart_event(session, live, inputs)
-        check_approvals(session, pid, inputs)
+        if equivalent:
+            try:
+                check_locked_inputs(
+                    session,
+                    settings,
+                    live,
+                    base,
+                    inputs,
+                    (inputs["b_version"], inputs["manifest_sha256"]),
+                    actor_id=actor.user.user_id,
+                )
+            except AppError as exc:
+                # Dispatch retries changed inputs, but treats worker scope/config errors as final.
+                if exc.code in {
+                    "BUILD_SCOPE_CHANGED",
+                    "BUILD_CONFIG_CHANGED",
+                    "BUILD_INPUT_INVALID",
+                }:
+                    raise AppError.conflict("BUILD_INPUT_CHANGED", "构建输入已变更") from exc
+                raise
+        else:
+            check_approvals(session, pid, inputs)
         job = None
         if event_ids:
             from .events import bind

@@ -8,6 +8,7 @@ from sqlalchemy import select
 from test_build_sources import compile_project, prepare_warehouse
 from test_document_snapshots import ZONE, confirm, publish_version, stage
 from test_document_snapshots import kb as kb
+from test_native_knowledge_topics import sources as sources
 from test_snapshot_approval import anchor, proposal
 from test_zone_b_publication import BASE, CONFIG
 from test_zone_b_publication import warehouse as warehouse
@@ -46,6 +47,46 @@ def test_incremental_add_retains_old_chunks_and_reuses_same_full_result(kb):
     assert page["current"]["chunk_total"] > old["chunk_total"] > 0
     assert page["current"]["reused_chunks"] == old["chunk_total"]
     assert submit(client, "full") == job
+
+
+def test_jobs_focus_outside_page_is_project_scoped(kb):
+    client, settings = kb
+    publish_version(client, settings)
+    first = submit(client, "full")
+    execute(client, first)
+    confirm(client, settings, stage(client, "新增", filename="hotel.md"))
+    second = submit(client)
+    execute(client, second)
+    page = client.get(URL, params={"page_size": 1, "job_id": first}).json()["data"]
+    assert [item["job_id"] for item in page["items"]] == [second]
+    assert page["focused_job"]["job_id"] == first
+    assert client.post(
+        "/api/v1/projects",
+        json=dict(id="proj_other", name="其他项目", type="knowledge_only", initial_members=[]),
+    ).is_success
+    other = URL.replace("proj_kb", "proj_other")
+    assert client.get(other, params={"job_id": first}).json()["data"]["focused_job"] is None
+    assert client.get(URL, params={"job_id": "unknown"}).json()["data"]["focused_job"] is None
+
+
+def test_evidence_only_approval_is_pending_until_publication(warehouse, sources):
+    from native_adp_helpers import JOBS, REVIEW, build_release, data
+    from test_evidence_only_release import approve as approve_evidence
+    from test_evidence_only_release import read, run, workbench
+    from test_native_knowledge_topics import bind, commit, propose, topic
+
+    client = warehouse[0]
+    original, revised = sources("初版"), sources("修订")
+    commit(client, propose(client, [topic()], bind([original])))
+    release = build_release(client)
+    catalog = read(client, release)
+    draft = data(client.post(REVIEW + "/proposals", json=workbench(catalog, revised)))
+    approve_evidence(client, draft)
+    page = data(client.get(JOBS))
+    assert page["latest_c_commit"] == page["current"]["c_commit"]
+    assert page["latest_c_evidence_pending"]
+    assert run(client) != release
+    assert not data(client.get(JOBS))["latest_c_evidence_pending"]
 
 
 def test_authenticated_delivery_events_coalesce_behind_active_job(warehouse):
