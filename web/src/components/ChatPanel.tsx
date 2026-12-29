@@ -163,7 +163,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     </Toolbar>}
     {readOnly && <Notice>已归档，只能查看历史配置。</Notice>}
     {current?.shared_summary && !runs.blocked && <div className="space-y-2"><h3>已克隆的问答摘要</h3><SummaryText summary={current.shared_summary}/></div>}
-    <ChatTranscript key={current?.session_id} receipts={receipts} showEvidence={showEvidence} archived={project.status!=='active'} turns={runs.turns} live={runs.live} warehouse={warehouse} readOnly={readOnly} bound={!!session.credential_status?.dtb_dev_key_bound} />
+    <ChatTranscript key={current?.session_id} projectId={projectId} receipts={receipts} showEvidence={showEvidence} archived={project.status!=='active'} turns={runs.turns} live={runs.live} warehouse={warehouse} readOnly={readOnly} bound={!!session.credential_status?.dtb_dev_key_bound} />
     {runs.busy && !runs.active && !runs.problem && <p role="status">正在发送问题…</p>}
     {current && runs.active && <Button loading={runs.stopping}
       disabled={chat.pending} onClick={()=>void runs.stop(current.session_id)}>

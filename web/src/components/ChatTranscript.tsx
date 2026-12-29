@@ -10,9 +10,11 @@ import {TicketVote} from './TicketVote';
 import {ChatCorrection, useChatCorrection} from './ChatCorrection';
 import {ChatCorrectionReceipts, type useCorrectionReceipts} from './ChatCorrectionReceipts';
 import type {PersonalCorrection} from '../lib/evolutionChatApi';
+import { isPhysicalCheckTurn } from './ChatSessions';
 import {ShareMessage} from './ChatShares';
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { TextFeed } from './useChatRuns';
+import { buildWorkbenchPath } from '../lib/routes';
 import { isPaused, type Turn } from '../lib/chatRun';
 import { ChatMarkdownView } from './ChatMarkdownView';
 import { AccessibleModal } from './AccessibleModal';
@@ -25,7 +27,50 @@ const failures = new Map([
   ['RUN_INTERRUPTED','本轮已中断，请重新提问。'],
 ]);
 
-type QueryAccess={live?:TextFeed; showEvidence:(id:string,trigger:HTMLButtonElement)=>void; warehouse:boolean; readOnly:boolean; bound:boolean; archived:boolean};
+function lineageSummary(edge:Record<string,string|null>) {
+  const source=edge.source_table_fqn ?? edge.source_table ?? edge.source_fqn ?? edge.upstream_table ?? edge.upstream_fqn;
+  const target=edge.target_table_fqn ?? edge.target_table ?? edge.target_fqn ?? edge.downstream_table ?? edge.downstream_fqn;
+  const from=[source,edge.source_column].filter(Boolean).join('.');
+  const to=[target,edge.target_column].filter(Boolean).join('.');
+  if(from && to) return `${from} → ${to}`;
+  if(from) return `上游 ${from}`;
+  if(to) return `下游 ${to}`;
+  return edge.table_fqn;
+}
+
+function AnswerSource({turn,projectId,warehouse}:{turn:Turn;projectId?:string;warehouse:boolean}) {
+  const {answer_mode:mode,metadata_context:context,execution_notice:notice,mapping_unavailable:isolated}=turn;
+  return <>
+    {mode && <div className="flex flex-wrap items-center gap-2 text-sm">
+      {mode==='semantic_query' && <StatusBadge tone="green">已审语义口径</StatusBadge>}
+      {mode==='metadata_discovery' && <><StatusBadge tone="amber">数仓物理元数据</StatusBadge><span>仅供发现与解释，不生成 SQL</span></>}
+      {mode==='physical_check' && <StatusBadge tone="info">物理核查</StatusBadge>}
+      {mode==='explanation_only' && <StatusBadge tone={isolated?'amber':'neutral'}>{isolated?'口径解释（物理映射已隔离）':'已审业务口径'}</StatusBadge>}
+    </div>}
+    {notice && <Notice tone="warning"><span>{notice}</span>{projectId && warehouse && isolated && <a className="ml-2 underline" href={buildWorkbenchPath({projectId,view:'distillation',subView:'alignment'})}>B-C 对齐工作台</a>}</Notice>}
+    {context?.tables?.map((table,i)=><section key={`${table.table_fqn}-${i}`} aria-label={table.table_fqn}
+      className="space-y-2 rounded-xl border border-[var(--line)] p-3 text-sm">
+      <div className="flex flex-wrap items-center gap-2">
+        <code className="font-semibold">{table.table_fqn}</code>
+        {table.declared_coverage!=null && <StatusBadge tone={table.declared_coverage?'green':'neutral'}>
+          {table.declared_coverage?'已有 C 区声明':'未沉淀 C 区口径'}
+        </StatusBadge>}
+      </div>
+      {table.comment && <p>{table.comment}</p>}
+      {!!table.partition_columns?.length && <p>分区字段 · {table.partition_columns.join('、')}</p>}
+      {!!table.columns?.length && <ul className="max-h-48 overflow-y-auto">
+        {table.columns.map((column,j)=><li key={j} className="flex flex-wrap gap-x-3 py-0.5">
+          <code>{column.name}</code><code className="text-[var(--muted)]">{column.data_type}</code><span>{column.comment}</span>
+        </li>)}
+      </ul>}
+      {!!table.lineage?.length && <p>血缘 · {table.lineage.slice(0,3).map(lineageSummary).join('、')}
+        {table.lineage.length>3 && ` 等 ${table.lineage.length} 条`}</p>}
+      {table.truncated && <p className="text-[var(--muted)]">仅展示部分元数据</p>}
+    </section>)}
+  </>;
+}
+
+type QueryAccess={projectId?:string; live?:TextFeed; showEvidence:(id:string,trigger:HTMLButtonElement)=>void; warehouse:boolean; readOnly:boolean; bound:boolean; archived:boolean};
 export function ChatTranscript({turns,live,receipts,...access}: {turns: Turn[];receipts:ReturnType<typeof useCorrectionReceipts>} & QueryAccess) {
   return turns.map((turn,index)=><ChatTurn key={turn.run_id} turn={turn} round={index+1}
     rows={receipts.byMessage.get(turn.message_id)} refresh={receipts.refresh}
@@ -42,7 +87,7 @@ function StreamingText({feed}:{feed:TextFeed}) {
   return <ChatMarkdownView content={answer} />;
 }
 
-const ChatTurn=memo(function ChatTurn({turn,live,warehouse,readOnly,bound,archived,showEvidence,round,rows,refresh}:
+const ChatTurn=memo(function ChatTurn({turn,projectId,live,warehouse,readOnly,bound,archived,showEvidence,round,rows,refresh}:
   {turn:Turn;round:number;rows?:PersonalCorrection[];refresh:()=>void} & QueryAccess) {
   return <article className="mx-auto max-w-3xl space-y-4 border-[var(--line)] [&+article]:border-t [&+article]:pt-6 [overflow-wrap:anywhere]">
     <p className="ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-[var(--tint)] px-4 py-3 text-base leading-7">{turn.content}</p>
@@ -54,6 +99,7 @@ const ChatTurn=memo(function ChatTurn({turn,live,warehouse,readOnly,bound,archiv
       </span>
       <strong>Semantica</strong>
     </div>
+    <AnswerSource turn={turn} projectId={projectId} warehouse={warehouse}/>
     <details className="text-sm text-[var(--muted)]">
       <summary className="inline-flex w-fit cursor-pointer items-center gap-1 rounded-md py-0.5 transition-colors hover:text-[var(--sub)]">
         运行过程 · {turn.tools.size} 次工具调用
@@ -82,10 +128,10 @@ const ChatTurn=memo(function ChatTurn({turn,live,warehouse,readOnly,bound,archiv
         </Button>
         {turn.status==='completed' && !archived && <TicketVote turn={turn}/>}
         {turn.status==='completed' && !readOnly && <ChatCorrection turn={turn} refresh={refresh}/>}
-        {!readOnly && turn.status==='completed' && !turn.is_evaluation && turn.release && turn.sql?.original?.request_type!=='physical_check' && !turn.content.trim().startsWith('独立物理核查') && <ShareMessage messageId={turn.message_id}/>}
+        {!readOnly && turn.status==='completed' && !turn.is_evaluation && turn.release && turn.answer_mode!=='physical_check' && !isPhysicalCheckTurn(turn) && <ShareMessage messageId={turn.message_id}/>}
       </Toolbar>
     )}
-    {rows && turn.status==='completed' && <ChatCorrectionReceipts rows={rows} turn={turn} round={round} readOnly={readOnly}/>}
+    {rows && turn.status==='completed' && <ChatCorrectionReceipts rows={rows} turn={turn} round={round} readOnly={readOnly || (turn.answer_mode==='physical_check' && !isPhysicalCheckTurn(turn))}/>}
   </article>;
 });
 
