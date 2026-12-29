@@ -172,6 +172,12 @@ export RUN_ID="$(python3 -c 'import json; print(json.load(open("./release-report
 
 ## 8. B 区批次只读交付
 
+**自动流程（Phase 1–3 目标）**　先核对部署版本是否支持自动交付、对账与轻量发布。完成下方存储准备和第 9 节构建配置后，按 [DTB 定时拉取](DTB-SCHEDULE.md)核验全量清单完整性，以及表数、总列数、单表列数相对同范围上次成功交付的比例。任一低于配置下限即熔断。保留旧交付和发布，排查授权、分页、附件及上游异常，核实后重拉。不得用手动确认跳过熔断。
+
+通过检查后独立作业自动交付，只读端核验清单。核对 `B_latest` 与 `C_head`、`C_live` 的扫描记录，重试应幂等 upsert，同指纹保持忽略，完整扫描才自动关闭已消失的问题。随后检查自动轻量构建及实际生效的 `release_id`。扫描中断时按同一输入续扫，发布失败按第 9 节处理，无需重复导入。
+
+**存储准备与异常恢复**　自动流程只需预置第 1 步并按第 4 步验证。导入中断时按第 2 步重放，已交付但确认遗漏时按第 3 步恢复。尚未部署自动流程的版本仍按第 1 至 4 步操作。
+
 1. 沿用第 7 节的共享 PVC 和 `ZONE_A_STORAGE=pvc`。带外预建卷内 `zone_b` 子目录，属主 10003、组 10001、权限 0750。存储须支持同目录原子重命名与目录 fsync。预建禁用令牌挂载的 `semantica-zone-b-importer` ServiceAccount，及只含 `SEMANTICA_DATABASE_URL` 的 `semantica-zone-b-reader` Secret。数据库账号仅授予 `projects`、`dtb_pull_configs`、`dtb_pull_batches`、`zone_b_table_snapshots` 的查询权。限制可创建 Job 的身份。B 区导入作业仅以可写方式挂载该子目录，API 和 worker 保持全卷只读。
 2. 从本次发布渲染的 `k8s/zone-b-import-job.yaml` 复制一份，核对命名空间、镜像摘要。将 args 依次替换为成功且处于 `staged_readonly` 的项目编号、批次编号和 `manifest_sha256`。由发布身份执行 `kubectl --context "$CLUSTER_CONTEXT" -n "$APP_NAMESPACE" create -f "$IMPORT_JOB_FILE"`，留存作业输出的批次和摘要。等价独立入口为 `python -m semantica_agent.modules.warehouse.snapshot_store PROJECT_ID BATCH_ID MANIFEST_SHA256`。作业不执行 B3，不持有拉取凭据，也不修改数据库。
 3. 核对作业成功且摘要相同后，具备 `builds:manage` 权限的维护者向 `POST /api/v1/builds/{project_id}/dtb-pull/batches/{batch_id}/confirm-import` 发送空请求。检查只读端核验结果、候选构建状态和任务编号。另在 S07 确认生效版本。旧批次无清单时需重新拉取。
@@ -185,8 +191,8 @@ export RUN_ID="$(python3 -c 'import json; print(json.load(open("./release-report
 4. 启动 Celery worker 后，使用 [构建调度模板](k8s/build-dispatch.yaml) 配置命名空间、镜像摘要和 Git 卷 `semantica-zone-c`，核对只读挂载的仓库和 `semantica-zone-a` 与 worker 一致。模板默认暂停且独立于基础部署。核对数据库及 Redis 连接后解除暂停，每分钟合并已确认的数仓导入及审批提交请求，扫描全量和增量构建、本人已确认的查询及过期租约。也可单次运行 `python -m semantica_agent.modules.builds.dispatch`。只向队列传递作业编号。
 
    启用前对照 worker 核查快照子目录、只读 Git 卷、构建所需的配置引用和信任目录，并按下文将同一结果卷读写挂载到派发器。派发器会清理过期结果，目录不一致可能留下无法访问的文件。每次发布同步更新独立 CronJob 的镜像摘要。检查最近一次 Job 的完成状态，再用已确认的单行测试计划验证自动派发。若任务持续处于 `pending_dispatch`，先核对 CronJob 的存在、暂停状态和最近一次日志，避免重新提交取数。
-5. 有基线后可手动增量构建。范围、解析器或索引配置变化时重新全量构建。数仓项目从作业进入「查看快照差异」，按风险等级核对证据与影响路径。来源未核验时不得推断删除。
-6. 默认允许隔离已定位的受损引用。严格模式下在 API、调度器和 worker 统一设置 `SEMANTICA_BUILD_STRICT_ISOLATION=true`。若出现 `BUILD_POLICY_BLOCKED`，检查影响范围和隔离清单，修复来源并重建。旧发布仍受运行时禁用约束。
+5. 有基线后可手动增量构建。范围、解析器或索引配置变化时重新全量构建。数仓项目在 B-C 持续对齐工作台按根因核对受影响资产、证据和路径，区分已提交修复与当前线上影响。
+6. 若出现 `BUILD_POLICY_BLOCKED`，检查发布策略、来源完整性和受损路径，修复后重建。严格模式配置 `SEMANTICA_BUILD_STRICT_ISOLATION=true` 须在 API、调度器和 worker 保持一致。未知血缘不触发项目级隔离。B 物理问题按当前依赖重验，无需手工解除历史禁用。`knowledge_disables` 仅承载非 B 治理，旧发布与回滚仍受其约束。
 7. 在隔离环境记录提交前后生效版本、检索条目数、阶段、耗时和资源峰值。候选写入后、发布前中断 worker 时旧指针应保留，租约过期后接管应使用全新版本。发布事务提交后重启不得重复发布。若输入已变更或核验失败，检查授权、来源交付和平台配置，再提交全量。失败的候选不参与检索，保留现场待排查。
 
 ### 恢复历史发布
@@ -297,7 +303,7 @@ K8s 测试部署通过 `SEMANTICA_ZONE_A_MODEL_BUDGETS` 单独配置迁移。两
 
 ### S11 批量审校与恢复
 
-迁移至 0048 后同步更新 API、周期派发器与 worker。周期派发包含 feedback.draft、distillation.regenerate 与 zone_c_commit。重生成失败保留原稿，先核对权限、原反馈及当前发布，再从待审修订重新申请。对齐扫描单批最多 100 个目标，按剩余数继续同一范围。仅持有审校与资产权限的成员可扫描。
+迁移至 0048 后同步更新 API、周期派发器与 worker。周期派发包含 feedback.draft、distillation.regenerate 与 zone_c_commit。重生成失败保留原稿，先核对权限、原反馈及当前发布，再从待审修订重新申请。人工补扫单批最多 100 个目标，按剩余数继续同一范围。仅持有审校与资产权限的成员可发起人工补扫。
 
 提交中断时按提案号和修订号核对 Git 提交尾注、提交作业与 S07 构建请求，恢复原作业。避免手工重复提交。以当前发布对应的 C 提交核验生效，构建失败或回滚后重新核对线上引用。
 
