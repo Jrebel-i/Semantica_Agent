@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from identity_helpers import bootstrap_admin_headers as _bootstrap_admin_headers
 from identity_helpers import create_project as _create_project
 from identity_helpers import seed_user_headers as _seed_user_headers
-from native_air import MAPPING, MODEL, ONTOLOGY, reviewed
+from native_air import MAPPING, MODEL, ONTOLOGY
 from native_air import air_docs as _air_docs
 from sqlalchemy import event, select
 
@@ -50,6 +50,13 @@ from semantica_agent.modules.semantics.usecases import (
 
 ZONE = "/api/v1/knowledge/proj_air/zone-c"
 ITEMS = "/api/v1/distillation/proj_air/items"
+
+
+def reviewed(client, project, docs, operation="create"):
+    from native_adp_helpers import commit_adp
+
+    files = [dict(file_path=p, operation=operation, yaml_content=t) for p, t in docs.items()]
+    return commit_adp(client, files, project=project)
 
 
 @contextmanager
@@ -94,6 +101,7 @@ def _approve(client, proposal, revision=1):
             action="approve",
             expected_revision=revision,
             expected_manifest_sha256=proposal["manifest_sha256"],
+            expected_evidence_sha256=proposal["evidence_sha256"],
         ),
     )
     assert result.status_code == 200, result.text
@@ -1203,6 +1211,7 @@ def test_manual_frozen_content_drift_rejected(manual_revision, mode):
                     "action": "approve",
                     "expected_revision": 1,
                     "expected_manifest_sha256": detail["manifest_sha256"],
+                    "expected_evidence_sha256": detail["evidence_sha256"],
                 },
             )
         else:
@@ -1518,11 +1527,17 @@ def test_broken_path_baseline_rejects_approval(manual_revision, baseline):
     with create_session_factory(client.app.state.engine)() as db:
         rev = db.query(DistillationRevision).filter_by(proposal_id=draft["proposal_id"]).one()
         manifest = rev.manifest_sha256
+        evidence = rev.evidence_sha256
         rev.base_commits_json = baseline
         db.commit()
     result = client.post(
         f"{ITEMS}/{draft['proposal_id']}/decide",
-        json=dict(action="approve", expected_revision=1, expected_manifest_sha256=manifest),
+        json=dict(
+            action="approve",
+            expected_revision=1,
+            expected_manifest_sha256=manifest,
+            expected_evidence_sha256=evidence,
+        ),
     )
     assert result.status_code == 409, result.text
     assert result.json()["code"] == "MANIFEST_HASH_MISMATCH"

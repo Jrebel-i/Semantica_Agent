@@ -140,7 +140,7 @@ def post_distillation_proposal(
     project_id: str,
     payload: CreateProposalRequest,
 ) -> ApiEnvelope[DistillationProposalDetail]:
-    """Create a manual or b_zone_alignment review proposal."""
+    """Register a review proposal. B-C alignment drafts originate from scans."""
     actor = require_actor(request)
     detail = create_distillation_proposal(
         request.app.state.engine,

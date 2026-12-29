@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 from native_adp_helpers import REVIEW, data
@@ -11,6 +12,7 @@ from test_chat_sessions import chat as chat
 from test_document_snapshots import kb as kb
 from test_native_knowledge_topics import decide
 from test_native_knowledge_topics import sources as sources
+from test_postgres_projects import pg as pg
 from test_semantic_pipeline import Local, prepare
 from test_snapshot_approval import QUEUE
 from test_sql_variant_integration import DOCUMENT, propose, setup_release
@@ -32,6 +34,9 @@ from semantica_agent.modules.distillation.usecases import (
     EvidenceAnchorInput,
     _has_uncommitted_path_overlap,
     _maybe_auto_approve_in_session,
+    _revision_digest,
+    manifest_digest,
+    manifest_version,
 )
 from semantica_agent.modules.iam.usecases import _utc_now, resolve_job_actor
 from semantica_agent.modules.jobs.models import BackgroundJob
@@ -56,6 +61,30 @@ def test_migrated_settings_factory_defaults_to_manual_and_can_disable(
         db_name="disabled.sqlite3", distillation_require_manual_approval=False
     )
     assert disabled.distillation_require_manual_approval is False
+
+
+@pytest.mark.parametrize(
+    "raw, commit_run",
+    [
+        (None, False),
+        ("{}", False),
+        ("[{}]", False),
+        ('[{"file_path": 7}]', False),
+        ('[{"file_path": " "}]', False),
+        ('[{"file_path": "../air.ontology.yaml"}]', False),
+        ('["ontology/air.ontology.yaml", null]', True),
+        ("[broken", True),
+    ],
+)
+def test_unverifiable_peer_paths_are_not_empty(raw, commit_run):
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.distillation.usecases import strict_revision_paths
+
+    if not commit_run and raw is not None:
+        raw = DistillationRevision(files_json=raw, base_commits_json="{}")
+    with pytest.raises(AppError) as error:
+        strict_revision_paths(raw, commit_run=commit_run)
+    assert error.value.code == "OVERLAP_CHECK_UNAVAILABLE"
 
 
 def test_migration_auto_approves_ontology_and_commits_to_zone_c(kb):
@@ -529,7 +558,17 @@ def test_unbound_fallback_and_precision_variants_auto_approve_and_commit(warehou
 
 
 @pytest.mark.parametrize(
-    "problem", ["missing_verification", "different_rule", "prior_conflict", "pending_manual"]
+    "problem",
+    [
+        "missing_verification",
+        "different_rule",
+        "prior_conflict",
+        "pending_manual",
+        "corrupt_peer",
+        "empty_peer",
+        "swapped_peer",
+        "review_only_peer",
+    ],
 )
 def test_only_independently_verified_uncontested_migration_can_auto_approve(kb, problem):
     from semantica_agent.modules.distillation.evidence_ledger import Decision
@@ -540,7 +579,7 @@ def test_only_independently_verified_uncontested_migration_can_auto_approve(kb, 
     result = analyze(engine, settings, run.run_id, client=Local(), job=job)
     pid = result.proposal_id
     original = data(client.get(f"{QUEUE}/items/{pid}"))
-    if problem == "pending_manual":
+    if problem == "pending_manual" or problem.endswith("_peer"):
         files = [
             dict(
                 file_path=f["file_path"],
@@ -556,7 +595,25 @@ def test_only_independently_verified_uncontested_migration_can_auto_approve(kb, 
         )
         assert duplicate["proposal_id"] != pid
     with create_session_factory(engine).begin() as db:
-        if problem != "pending_manual":
+        if problem.endswith("_peer"):
+            peer = db.scalar(
+                select(DistillationRevision).filter_by(proposal_id=duplicate["proposal_id"])
+            )
+            if problem == "swapped_peer":
+                (entry,) = json.loads(peer.files_json)
+                swapped = "ontology/air.ontology.yaml"
+                peer.files_json = json.dumps([dict(entry, file_path=swapped)])
+                peer.base_commits_json = json.dumps({swapped: entry["base_commit"]})
+            elif problem == "review_only_peer":
+                peer.files_json, peer.base_commits_json = "[]", "{}"
+                peer.manifest_version = manifest_version([])
+                peer.manifest_sha256 = manifest_digest([])
+                impact = dict(changed_keys=[], review_only_blocker=True)
+                peer.impact_summary_json = json.dumps(impact)
+                peer.evidence_sha256 = _revision_digest(peer, impact)
+            else:
+                peer.files_json = "[]" if problem == "empty_peer" else "[broken"
+        elif problem != "pending_manual":
             verification = db.scalar(
                 select(Decision).filter_by(run_id=run.run_id, status="VERIFIED")
             )
@@ -573,7 +630,7 @@ def test_only_independently_verified_uncontested_migration_can_auto_approve(kb, 
         project = db.get(Project, proposal.project_id)
         actor = resolve_job_actor(db, user_id=run.user_id, job_id=run.run_id)
         settings.distillation_require_manual_approval = False
-        assert not _maybe_auto_approve_in_session(
+        approved = _maybe_auto_approve_in_session(
             db,
             project=project,
             actor=actor,
@@ -582,7 +639,11 @@ def test_only_independently_verified_uncontested_migration_can_auto_approve(kb, 
             settings=settings,
             ts=_utc_now(),
         )
-        assert proposal.status == "pending_review" and proposal.commit_job_id is None
+        if problem == "review_only_peer":
+            assert approved and proposal.status == "approved"
+        else:
+            assert not approved
+            assert proposal.status == "pending_review" and proposal.commit_job_id is None
 
 
 def test_exact_manual_migration_aggregates_evidence_on_new_human_revision(kb):
@@ -620,8 +681,11 @@ def test_exact_manual_migration_aggregates_evidence_on_new_human_revision(kb):
     assert merged["current_revision"] == 2 and merged["status"] == "pending_review"
     assert merged["evidence_sha256"] != original["evidence_sha256"]
     assert merged["manifest_sha256"] == original["manifest_sha256"]
-    assert merged["evidence_items"] == original["evidence_items"]
+    assert merged["evidence_items"][:-1] == original["evidence_items"]
+    manual = merged["evidence_items"][-1]
+    assert manual["source_type"] == "manual" and manual["excerpt"] == "与文档一致"
     assert "manual_ref" in merged["evidence_refs"]
+    assert {s["source_channel"] for s in merged["revision_sources"]} >= {"manual", "migration"}
     assert [s["source"] for s in merged["impact_summary"]["merged_sources"]] == [
         "migration",
         "manual",
@@ -635,16 +699,164 @@ def test_exact_manual_migration_aggregates_evidence_on_new_human_revision(kb):
     assert run_claimed_job(engine, approved["commit_job_id"], settings=settings) == "succeeded"
 
 
-def test_manual_metric_deprecation_delete_and_invalid_replacement(warehouse):
+@pytest.mark.skipif(
+    not os.environ.get("SEMANTICA_TEST_PG_BIN"),
+    reason="PostgreSQL runtime test requires SEMANTICA_TEST_PG_BIN",
+)
+def test_postgres_runtime_filters_merged_revision_sources(pg):
+    from native_air import ONTOLOGY, air_docs
+    from sqlalchemy import text
+    from test_project_pg import BASE, PAYLOAD
+
+    from semantica_agent.modules.distillation.evolution import clustering
+    from semantica_agent.modules.distillation.evolution_models import EvolutionRevisionSource
+
+    client = pg[0]
+    pid = "merged_queue"
+    data(client.post(BASE, json=dict(PAYLOAD, id=pid)))
+    queue = f"/api/v1/distillation/{pid}"
+    file = dict(file_path=ONTOLOGY, operation="create", yaml_content=air_docs()[ONTOLOGY])
+    item = data(client.post(queue + "/proposals", json=dict(title="机票", files=[file])))
+    with Session(client.app.state.engine) as db, db.begin():
+        assert db.scalar(text("select current_user")) == "semantica_runtime"
+        assert db.scalar(
+            text("select row_security_active('semantica_evolution.evolution_revision_sources')")
+        )
+        proposal = db.get(DistillationProposal, item["proposal_id"])
+        proposal.source = "migration"
+        clustering.authorize(db, pid, proposal.created_by_user_id)
+        rev = db.scalar(select(DistillationRevision).filter_by(proposal_id=proposal.proposal_id))
+        for source in ("manual", "gaps"):
+            db.add(
+                EvolutionRevisionSource(
+                    id=source,
+                    project_id=pid,
+                    proposal_id=proposal.proposal_id,
+                    revision_id=rev.revision_id,
+                    source_type=source,
+                    source_id=source,
+                    source_version="1",
+                    evidence_role="BUSINESS_DEFINITION",
+                    frozen_at=_utc_now(),
+                )
+            )
+    for source in ("manual", "gaps"):
+        page = data(client.get(f"{queue}/items?source={source}"))
+        assert page["total"] == 1
+        (row,) = page["items"]
+        assert row["source"] == "migration" and row["proposal_id"] == item["proposal_id"]
+
+
+@pytest.mark.parametrize(
+    "dimensions, expected",
+    [
+        ({"scope": "不同"}, "separate"),
+        ({"effective_from": "2025-01-01"}, "separate"),
+        ({"effective_to": "2026-01-01"}, "separate"),
+        ({"scope": "运营订单"}, "merged"),
+        ({"scope": "运营订单"}, "legacy"),
+    ],
+)
+def test_manual_evidence_dimensions_and_merged_reset(kb, dimensions, expected):
+    client, settings = kb
+    engine, _, run = prepare(kb, 2)
+    job = dispatch(client, run, "manual-dimensions")
+    result = analyze(engine, settings, run.run_id, client=Local(), job=job)
+    path = f"{QUEUE}/items/{result.proposal_id}"
+    original = data(client.get(path))
+    (file,) = original["files"]
+    body = dict(
+        title="人工核对",
+        files=[{k: file[k] for k in ("file_path", "operation", "yaml_content")}],
+        evidence_items=[dict(source_type="manual", excerpt="口径说明", **dimensions)],
+    )
+    item = data(client.post(f"{QUEUE}/proposals", json=body))
+    if expected == "separate":
+        assert item["proposal_id"] != result.proposal_id
+        return
+    assert item["proposal_id"] == result.proposal_id
+    anchor = item["evidence_items"][-1]
+    if expected == "legacy":
+        with create_session_factory(engine).begin() as db:
+            rev = db.scalar(
+                select(DistillationRevision).filter_by(proposal_id=result.proposal_id, revision=2)
+            )
+            impact = json.loads(rev.impact_summary_json)
+            del impact["merged_sources"][1]["source_id"]
+            rev.impact_summary_json = json.dumps(impact)
+            rev.evidence_sha256 = _revision_digest(rev, impact)
+    reset = data(client.post(path + "/reset-draft", json=dict(expected_revision=2)))
+    assert reset["current_revision"] == 3
+    anchors = [] if expected == "legacy" else [anchor]
+    assert reset["evidence_items"] == [*original["evidence_items"], *anchors]
+
+
+def test_warehouse_migration_arrives_second_and_freezes_both_targets(warehouse, sources):
+    from test_sql_variant_integration import _new_run, add_document
+
+    from semantica_agent.modules.distillation.evolution_models import EvolutionRevisionSource
+    from semantica_agent.modules.distillation.synthesis_draft import materialize
+
+    client, _, factory, _ = warehouse
+    definitions = {"订单": "订单是已提交的购买请求", "机票": "机票是乘机凭证"}
+    frozen, user, version = setup_release(warehouse, "\n".join(definitions.values()), formula="")
+
+    def migrate(db):
+        runs = []
+        for target, definition in definitions.items():
+            run = _new_run(db, user, "shared", frozen, target=target)
+            run.phase = "merged"
+            add_document(db, run, version, extra=[("definition", definition, "rule")])
+            runs.append(run)
+        item = materialize(db, runs[0], settings=client.app.state.settings, user_id=user)
+        return item, runs
+
+    # Generate the exact single-file draft, then roll back so the manual draft arrives first.
+    with factory() as db:
+        draft, _ = migrate(db)
+        (file,) = draft.model_dump()["files"]
+        assert file["file_path"].startswith("ontology/")
+        db.rollback()
+    body = dict(
+        title="人工核对", files=[{k: file[k] for k in ("file_path", "operation", "yaml_content")}]
+    )
+    manual = data(client.post(f"{REVIEW}/proposals", json=body))
+    with factory.begin() as db:
+        merged, runs = migrate(db)
+        assert merged.proposal_id == manual["proposal_id"] and merged.current_revision == 2
+        frozen_runs = db.scalars(
+            select(EvolutionRevisionSource).filter_by(
+                proposal_id=merged.proposal_id, source_type="migration"
+            )
+        )
+        assert {r.source_id: r.source_version for r in frozen_runs} == {
+            run.run_id: str(run.version) for run in runs
+        }
+
+
+def test_manual_metric_deprecation_delete_and_invalid_replacement(warehouse, monkeypatch):
+    from unittest.mock import Mock
+
     import yaml
-    from native_adp_helpers import MODEL, build_release, commit_adp, native_files
+    from native_adp_helpers import MODEL, ZONE, build_release, native_files
     from native_adp_helpers import prepare as seed
     from test_review_batch import decision
+    from test_zone_c_git_commit import reviewed as commit_files
+
+    from semantica_agent.modules.documents.migrator import HttpPlatformDualModelClient
 
     client = warehouse[0]
     seed(warehouse)
     files = native_files()
-    commit_adp(client, files)
+    model_call = Mock(side_effect=AssertionError("Manual proposals must not call the LLM"))
+    for method in ("call_semantic_stage", "call_protocol_stage"):
+        monkeypatch.setattr(HttpPlatformDualModelClient, method, model_call)
+    commit = commit_files(client, "proj_dw", {f["file_path"]: f["yaml_content"] for f in files})
+    model_call.assert_not_called()
+    release = build_release(client)
+    catalog = data(client.get(f"{ZONE}/published"))
+    assert catalog["release_id"] == release and catalog["commit_sha"] == commit["commit_sha"]
+    assert any(item["file_path"] == MODEL for item in catalog["items"])
     model = yaml.safe_load(next(f["yaml_content"] for f in files if f["file_path"] == MODEL))
     dataset = model["datasets"][0]
     metric = dataset["metrics"][0]["nonportable_extensions"][0]["data"]
@@ -689,8 +901,30 @@ def test_manual_metric_deprecation_delete_and_invalid_replacement(warehouse):
                 assert view["quarantine"][ref] == ["已废弃：旧口径停用"]
 
 
-@pytest.mark.parametrize("scope, expected_same", [("运营订单", True), ("国际订单", False)])
-def test_same_diff_mcp_supplement_must_match_scope_and_receive_a_verdict(kb, scope, expected_same):
+def test_merge_dimensions_require_the_same_scope_domain_and_validity():
+    from semantica_agent.modules.distillation.proposal_merge import _same_dimensions
+
+    rule = dict(
+        applicable_scope="运营订单", business_domain="机票",
+        effective_from="2025-01-01", effective_to="2025-12-31",
+    )
+    fields = dict(
+        scope=" 运营订单 ", domain_key="机票",
+        effective_from="2025-01-01", effective_to="2025-12-31",
+    )
+    assert _same_dimensions(fields, rule)
+    assert _same_dimensions(dict.fromkeys(fields, " "), {})
+    for key in fields:
+        assert not _same_dimensions(fields | {key: None}, rule)
+        assert not _same_dimensions(fields | {key: "不同"}, rule)
+    for key in rule:
+        assert not _same_dimensions(fields, rule | {key: None})
+
+
+@pytest.mark.parametrize(
+    "difference", [None, "scope", "missing_scope", "domain", "from", "to", "claim"]
+)
+def test_same_diff_mcp_supplement_must_match_scope_and_receive_a_verdict(kb, difference):
     from test_review_batch import decision
 
     from semantica_agent.modules.distillation.evidence_ledger import Evidence
@@ -718,8 +952,11 @@ def test_same_diff_mcp_supplement_must_match_scope_and_receive_a_verdict(kb, sco
             missing=["有效订单"],
             source_kind="mcp_supplement",
             contribution_kind="concept",
-            expected=rule["assertion"],
-            scope_context=scope,
+            expected="订单不计入有效订单" if difference == "claim" else rule["assertion"],
+            scope_context={"missing_scope": None, "scope": "国际订单"}.get(difference, "运营订单"),
+            domain_key=None if difference == "domain" else rule["business_domain"],
+            effective_from="2025-01-01" if difference == "from" else rule.get("effective_from"),
+            effective_to="2025-12-31" if difference == "to" else rule.get("effective_to"),
         )
         actor = resolve_job_actor(db, user_id=run.user_id, job_id=row.job_id)
         request = CreateProposalRequest(
@@ -738,14 +975,19 @@ def test_same_diff_mcp_supplement_must_match_scope_and_receive_a_verdict(kb, sco
         proposal = _register_draft(db, project, actor, request, row.job_id, _utc_now())
         row.details = dict(row.details, proposal_id=proposal.proposal_id)
         row.status = "RESOLVED"
-        assert (proposal.proposal_id == result.proposal_id) == expected_same, (
-            row.details["frozen"].keys(),
-            run.frozen.keys(),
-        )
-    if not expected_same:
-        return
+        assert (proposal.proposal_id == result.proposal_id) == (difference is None)
+        receipt_id = receipt.receipt_id
     path = f"{QUEUE}/items/{result.proposal_id}"
     merged = data(client.get(path))
+    if difference:
+        assert merged["current_revision"] == 1
+        assert merged["evidence_sha256"] == original["evidence_sha256"]
+        assert proposal.current_revision == 1 and proposal.status == "pending_review"
+        assert proposal.personal_verification.remaining_count == 1
+        return
+    sources = {(s["source_channel"], s["source_id"]): s for s in merged["revision_sources"]}
+    assert ("migration", run.run_id) in sources
+    assert sources["gaps", receipt_id]["requires_personal_verification"]
     assert merged["status"] == "pending_review" and merged["current_revision"] == 2
     assert merged["personal_verification"]["remaining_count"] == 1
     assert (
