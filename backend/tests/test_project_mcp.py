@@ -178,7 +178,7 @@ def test_real_release_cross_file_paths_and_historical_anchors(kb):
     assert "初版" not in str(read(fresh, new))
 
 
-def test_warehouse_projections_preserve_definition_during_drift(warehouse):
+def test_warehouse_projections_preserve_definition_during_drift(warehouse, monkeypatch):
     import yaml
     from native_search_helpers import SALES, prepare_search
     from test_build_incremental import URL as JOBS
@@ -227,16 +227,41 @@ def test_warehouse_projections_preserve_definition_during_drift(warehouse):
     assert not original["isError"]
     assert yaml.safe_load(original["content"][0]["text"])["ref"] == NET
     assert REFUND not in str(original)
-    next(
+    column = next(
         r
         for r in gateway.tables_rows
         if r["column_name"] == "paid_cny" and r["table_name"] == "other_orders"
-    )["column_name"] = "refund_new"
+    )
+    column["column_name"] = "refund_new"
     _next(warehouse)
     assert read() == original
     latest = call(client, headers, url=url, query=REFUND, top_k=1)
     hit = next(h for h in latest["structuredContent"]["c_zone_hits"] if h["entity_ref"] == REFUND)
     assert hit["anchor"] == REFUND and hit["source_path"] == net["source_path"]
+    assert "base_table_refs" not in hit
+    assert "paid_cny" in str(latest) and "refund_new" in str(latest)
+
+    from semantica_agent.modules.retrieval import ranking
+
+    # Force the healthy peer into the only initial slot. Choice resolution adds REFUND.
+    rank = ranking.rank
+
+    def peer_only(engine, settings, release, request, **kwargs):
+        return rank(engine, settings, release, request.model_copy(update={"query": NET}), **kwargs)
+
+    monkeypatch.setattr(ranking, "rank", peer_only)
+    supplemented = call(client, headers, url=url, query=REFUND, zones=["C"], top_k=1)
+    by_ref = {h["entity_ref"]: h for h in supplemented["structuredContent"]["c_zone_hits"]}
+    assert by_ref[NET]["base_table_refs"] == [SALES]
+    assert "dialect_expressions" not in by_ref[REFUND]
+    assert "refund_new" in str(supplemented) and "paid_cny" in str(supplemented)
+
+    column["column_name"] = "paid_cny"
+    _next(warehouse)
+    recovered = call(client, headers, url=url, query=REFUND, zones=["C"], top_k=1)
+    by_ref = {h["entity_ref"]: h for h in recovered["structuredContent"]["c_zone_hits"]}
+    assert "dialect_expressions" in by_ref[REFUND] and "仅供解释" not in str(recovered)
+    assert read() == original
 
 
 def test_rejects_schema_violations_restricted_and_unavailable_tools(kb):

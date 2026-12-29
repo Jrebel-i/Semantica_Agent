@@ -204,7 +204,7 @@ def test_default_delivery_and_alignment(auto_warehouse):
     assert policy.is_success, policy.text
     gateway.tables_rows.append(dict(gateway.tables_rows[0], column_name="extra"))
     batch = pull(client)
-    assert batch["snapshot_status"] == "imported" and batch["build_status"] == "queued"
+    assert batch["snapshot_status"] == "imported" and batch["build_status"] == "pending_dispatch"
     assert config(client)["current_batch_id"] == batch["batch_id"]
     directory = root / batch["manifest_sha256"]
     assert json.loads((directory / "manifest.json").read_text())["batch_id"] == batch["batch_id"]
@@ -327,3 +327,38 @@ def test_small_removal_at_threshold_and_optional_alignment_failure(auto_warehous
     assert pull(client)["error_code"] == "CIRCUIT_BREAKER_TRIGGERED"
     assert pull(client)["error_code"] == "CIRCUIT_BREAKER_TRIGGERED"
     assert config(client)["current_batch_id"] == batch["batch_id"]
+
+
+def test_batch_history_validates_reused_release_and_reports_paused_event(auto_warehouse):
+    from test_build_incremental import execute, submit
+
+    from semantica_agent.modules.builds.events import drain
+
+    client, _, sessions, _ = auto_warehouse
+    url = "/api/v1/builds/proj_dw/jobs"
+    original = pull(client)
+    job = submit(client, "full", url)
+    execute(client, job)
+    current = client.get(url).json()["data"]["current"]
+    reused = pull(client)
+    drain(client.app.state.engine, client.app.state.settings)
+    paused = pull(client)
+    invalid = pull(client)
+    with sessions.begin() as db:
+        event = db.get(BackgroundJob, paused["build_job_id"])
+        event.state = "needs_reconcile"
+        event.error_code = "ROLLBACK_PAUSED"
+        event = db.get(BackgroundJob, invalid["build_job_id"])
+        event.state = "succeeded"
+        event.result_json = json.dumps({"equivalent_to": paused["build_job_id"]})
+    items = {item["batch_id"]: item for item in client.get(BASE).json()["data"]["items"]}
+    assert items[original["batch_id"]]["build_status"] == "published"
+    alias = items[reused["batch_id"]]
+    assert alias["build_status"] == "unchanged" and alias["build_is_current"]
+    assert alias["build_job_id"] == reused["build_job_id"] != job
+    assert alias["build_task_id"] == job and alias["build_release_id"] == current["release_id"]
+    held = items[paused["batch_id"]]
+    assert held["build_status"] == "paused" and held["build_error_code"] == "ROLLBACK_PAUSED"
+    broken = items[invalid["batch_id"]]
+    assert broken["build_status"] == "failed"
+    assert not broken["build_is_current"] and not broken["build_task_id"]

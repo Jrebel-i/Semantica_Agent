@@ -107,7 +107,6 @@ class DtbPullBatch(Base):
     raw_tasks_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     integrity_checks_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     snapshot_status: Mapped[str] = mapped_column(String(24), nullable=False, default="not_staged")
-    build_status: Mapped[str] = mapped_column(String(24), nullable=False, default="not_triggered")
     deadline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

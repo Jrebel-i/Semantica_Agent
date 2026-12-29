@@ -3,7 +3,7 @@
 import json
 import re
 
-from sqlalchemy import Engine, func, select, text
+from sqlalchemy import Engine, func, select, text, tuple_
 from sqlalchemy.orm import Session
 
 from semantica_agent.config import Settings
@@ -22,7 +22,8 @@ from semantica_agent.modules.projects.pg_scope import (
 )
 from semantica_agent.modules.semantics.models import ZoneCCommitRun
 from semantica_agent.modules.warehouse.delivery import latest_delivered_batch
-from semantica_agent.modules.warehouse.models import DtbPullBatch
+from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig
+from semantica_agent.modules.warehouse.publication import VERSION as B_EVENT_VERSION
 
 from .models import Build, CurrentRelease
 from .schemas import BuildInput
@@ -234,15 +235,22 @@ def _owned(session: Session, row: BackgroundJob, approved=None) -> bool:
             approved = approvals(session, row.project_id)
         return any(matches_approval(row, data, a) for a in approved)
     if isinstance(data.get("batch_id"), str):
-        batch = session.get(DtbPullBatch, data["batch_id"])
-        return bool(
-            batch
-            and batch.project_id == row.project_id
-            and batch.build_job_id == row.job_id
-            and batch.status == "succeeded"
-            and batch.snapshot_status == "imported"
-            and batch.scope_hash == data.get("scope_hash")
-            and batch.manifest_sha256 == data.get("manifest_sha256")
+        if not all(isinstance(data.get(k), str) for k in ("scope_hash", "manifest_sha256")):
+            return False
+        batch = DtbPullBatch
+        return (
+            session.scalar(
+                select(batch.batch_id).where(
+                    batch.batch_id == data["batch_id"],
+                    batch.project_id == row.project_id,
+                    batch.build_job_id == row.job_id,
+                    batch.status == "succeeded",
+                    batch.snapshot_status == "imported",
+                    batch.scope_hash == data.get("scope_hash"),
+                    batch.manifest_sha256 == data.get("manifest_sha256"),
+                )
+            )
+            is not None
         )
     if not isinstance(data.get("commit_sha"), str) or not _has_revision(data):
         return False
@@ -439,20 +447,41 @@ def require_coldstart_event(session, project, inputs):
         raise AppError.conflict("COLDSTART_NOT_READY", "需要已获批且已导入的可查询 B1、空 A 和空 C")
 
 
-def _pending():
-    return select(BackgroundJob).where(
+def _pending(*, actionable_only=False, pid=None):
+    query = select(BackgroundJob).where(
         BackgroundJob.state == "pending_dispatch",
         BackgroundJob.kind == "s07_build",
         BackgroundJob.job_id.not_in(select(Build.job_id)),
         BackgroundJob.project_id.in_(select(CurrentRelease.project_id)),
     )
 
+    if pid is not None:
+        query = query.where(BackgroundJob.project_id == pid)
+    if not actionable_only:
+        return query
+    # Old delivery events remain auditable and participate in rollback fencing.
+    # Remove them before enumerating projects and loading any event payloads.
+    batch, cfg = DtbPullBatch, DtbPullConfig
+    current = select(cfg.project_id, batch.build_job_id).join_from(
+        cfg, batch, (batch.project_id == cfg.project_id) & (batch.batch_id == cfg.current_batch_id)
+    )
+    # Before migration 0071 a delivered batch may still have no explicit pointer.
+    legacy = select(cfg.project_id).where(cfg.scope_epoch == 1, cfg.current_batch_id.is_(None))
+    if pid is not None:
+        current = current.where(cfg.project_id == pid)
+        legacy = legacy.where(cfg.project_id == pid)
+    return query.where(
+        (BackgroundJob.input_version != B_EVENT_VERSION)
+        | tuple_(BackgroundJob.project_id, BackgroundJob.job_id).in_(current)
+        | BackgroundJob.project_id.in_(legacy)
+    )
 
-def pending(session: Session, pid: str) -> list[BackgroundJob]:
+
+def pending(session: Session, pid: str, *, actionable_only=False) -> list[BackgroundJob]:
     rows = session.scalars(
-        _pending()
-        .where(BackgroundJob.project_id == pid)
-        .order_by(BackgroundJob.created_at.desc(), BackgroundJob.job_id.desc())
+        _pending(actionable_only=actionable_only, pid=pid).order_by(
+            BackgroundJob.created_at.desc(), BackgroundJob.job_id.desc()
+        )
     )
     approved = approvals(session, pid)
     return [row for row in rows if _owned(session, row, approved)]
@@ -465,13 +494,13 @@ def actionable(session, pid):
     from .policy import baseline
     from .usecases import current_id
 
-    events = pending(session, pid)
+    events = pending(session, pid, actionable_only=True)
     if not events:
         return []
     head = session.get(Project, pid).git_head
     batch = latest_delivered_batch(session, pid)
-    current = baseline(session, pid, current_id(session, pid))
-    known = {a["build_job_id"] for a in current.get("evidence_approvals", [])}
+    current = None
+    known = set()
     result = []
     for event in events:
         data = json.loads(event.payload_json)
@@ -481,8 +510,12 @@ def actionable(session, pid):
             continue
         if "commit_sha" in data and data["commit_sha"] != head:
             continue
-        if event.job_id in known and not covered(data, current):
-            continue
+        if "base_commit_sha" in data:
+            if current is None:
+                current = baseline(session, pid, current_id(session, pid))
+                known = {a["build_job_id"] for a in current.get("evidence_approvals", [])}
+            if event.job_id in known and not covered(data, current):
+                continue
         result.append(event)
     return result
 
@@ -518,7 +551,7 @@ def bind(
 def complete_covered(session: Session, build: Build):
     """Under publication lock, acknowledge pre-baseline events already included in the release."""
     inputs = json.loads(build.manifest)
-    for event in pending(session, build.project_id):
+    for event in pending(session, build.project_id, actionable_only=True):
         data = json.loads(event.payload_json)
         if covered(data, inputs):
             event.state = "succeeded"
@@ -566,7 +599,11 @@ def drain(engine: Engine, settings: Settings) -> None:
     with factory.begin() as session:
         _reconcile(session)
         projects = list(
-            session.scalars(_pending().with_only_columns(BackgroundJob.project_id).distinct())
+            session.scalars(
+                _pending(actionable_only=True)
+                .with_only_columns(BackgroundJob.project_id)
+                .distinct()
+            )
         )
     for pid in projects:
         trigger = None

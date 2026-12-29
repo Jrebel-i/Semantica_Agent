@@ -17,6 +17,7 @@ from semantica_agent.modules.iam.usecases import SessionData, _format_utc, _reco
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_session
 from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.warehouse.delivery import latest_delivered_batch
 from semantica_agent.modules.warehouse.models import DtbPullConfig
 from semantica_agent.modules.warehouse.publication import lock_project
 
@@ -60,9 +61,17 @@ def active_job(session: Session, pid: str) -> str | None:
 
 def _item(build: Build, job: BackgroundJob) -> BuildItem:
     failed = job.state == "failed" or build.stage == "missing_index"
+    published = build.stage == "published" and job.state == "succeeded"
+    result = json.loads(job.result_json or "{}") if published else {}
     return project_row(
         BuildItem,
         build,
+        published_at=_format_utc(job.updated_at) if published else None,
+        index_zones=result.get("index_zones")
+        if result.get("release_id") == build.release_id
+        else None,
+        retry_pending=job.state == "pending_dispatch"
+        and job.error_code == "BUILD_EMBEDDING_UNAVAILABLE",
         integrity="failed" if failed else "verified" if build.stage == "published" else "pending",
         status=job.state,
         stage="failed" if job.state == "failed" else build.stage,
@@ -75,14 +84,17 @@ def _history(pid: str):
     return (
         select(Build, BackgroundJob)
         .join(BackgroundJob)
-        .options(defer(BackgroundJob.payload_json), defer(BackgroundJob.result_json))
+        .options(defer(BackgroundJob.payload_json))
         .where(Build.project_id == pid)
     )
 
 
 def list_builds(engine: Engine, pid: str, actor: SessionData, page: int, size: int) -> BuildPage:
     with read_snapshot(engine) as session:
-        project_for(session, pid, actor)
+        project = project_for(session, pid, actor)
+        batch = (
+            latest_delivered_batch(session, pid) if project.project_type == "warehouse" else None
+        )
         current = session.execute(
             _history(pid).join(
                 CurrentRelease,
@@ -97,7 +109,18 @@ def list_builds(engine: Engine, pid: str, actor: SessionData, page: int, size: i
         offset = (page - 1) * size
         query = _history(pid).order_by(BackgroundJob.created_at.desc(), Build.job_id.desc())
         rows = session.execute(query.offset(offset).limit(size)).all() if offset < total else []
+        equivalent = False
+        if current and batch and current[0].b_version != batch.batch_id:
+            receipt = session.scalar(
+                select(BackgroundJob.result_json).filter_by(
+                    project_id=pid, job_id=batch.build_job_id, kind="s07_build", state="succeeded"
+                )
+            )
+            equivalent = json.loads(receipt or "{}").get("equivalent_to") == current[0].job_id
         return BuildPage.page_of(
+            latest_b_version=batch.batch_id if batch else None,
+            b_index_equivalent=equivalent,
+            latest_c_commit=project.git_head or "empty_tree",
             items=[_item(*row) for row in rows],
             page=page,
             page_size=size,
@@ -121,17 +144,25 @@ def compile_manifest(
     mode: str,
     change=None,
     actor_id=None,
+    *,
+    previous=None,
 ) -> str:
     from .indexes import index_config
     from .sources import compile_sources
 
     try:
-        previous = baseline(session, project.project_id, base) if base else None
+        if base and previous is None:
+            previous = baseline(session, project.project_id, base)
         inputs = compile_sources(
             session,
             settings,
             project,
             allow_stale=bool(previous),
+            include_document_chunks=(
+                change.online_recall
+                if change
+                else (previous or {}).get("a_policy", {}).get("online_recall", True)
+            ),
             actor_user_id=actor_id,
             grain_permission="builds:manage",
         )
@@ -204,6 +235,7 @@ def submit_build(
 
             authorize(actor, pid)
             validate(session, project, change)
+        previous = baseline(session, pid, base) if base else None
         manifest = compile_manifest(
             session,
             settings,
@@ -213,8 +245,18 @@ def submit_build(
             payload.mode,
             change,
             actor.user.user_id,
+            previous=previous,
         )
         fingerprint = digest(manifest)
+        inputs = json.loads(manifest)
+        equivalent = None
+        if base and event_ids and len(event_ids) == 1 and inputs.get("b_content_sha256"):
+            from .delivery_identity import equivalent_release
+
+            batch = latest_delivered_batch(session, pid)
+            if batch and batch.build_job_id == event_ids[0]:
+                equivalent = equivalent_release(session, base, previous, inputs)
+        del previous
         prior = (
             session.scalar(
                 select(Build.release_id).where(
@@ -224,7 +266,6 @@ def submit_build(
             if base and payload.mode == "full"
             else None
         )
-    inputs = json.loads(manifest)
     rebuild = (
         prior
         and prior != base
@@ -283,6 +324,19 @@ def submit_build(
             )
         if existing:
             return _item(*existing)
+        if equivalent and job is not None:
+            # bind() authorized the one latest B event against its own exact batch.
+            # Keep that receipt separate from a publication of the pinned batch.
+            current = session.execute(
+                _history(pid).where(Build.release_id == base, Build.stage == "published")
+            ).one()
+            if equivalent == base:
+                job.state = "succeeded"
+                job.result_json = json.dumps({"equivalent_to": current[0].job_id})
+            else:
+                job.state = "needs_reconcile"
+                job.error_code = "ROLLBACK_PAUSED"
+            return _item(*current)
         if job is None:
             job = submit_job_in_session(
                 session,

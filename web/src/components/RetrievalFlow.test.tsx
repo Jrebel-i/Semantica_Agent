@@ -89,6 +89,32 @@ async function submit(user: ReturnType<typeof userEvent.setup>) {
   await user.type(screen.getByLabelText('检索内容'), '销售额{Enter}');
 }
 
+it('keeps the executed debug request distinct from the next pinned search', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(results([metric])).mockResolvedValueOnce(results([metric]));
+  vi.stubGlobal('fetch', fetch);
+  render(view('sales', true, 'warehouse'));
+  const user = userEvent.setup();
+  await submit(user);
+  await user.click(await screen.findByRole('button', { name: '固定此发布' }));
+  await user.click(screen.getByLabelText(/B 区/));
+  await user.click(screen.getByLabelText('重排'));
+  await user.click(screen.getByLabelText('语义向量'));
+  const summary = screen.getByLabelText('本次调试请求');
+  expect(summary).toHaveTextContent('来源 · C、A、B');
+  expect(summary).toHaveTextContent('语义向量');
+  expect(summary).toHaveTextContent('请求重排 · 开启');
+  expect(summary).toHaveTextContent('req_search');
+  expect(screen.getByText(/检索时生效发布 ·/)).toBeVisible();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await user.click(screen.getByRole('button', { name: '检索' }));
+  expect(await screen.findByText(/指定发布 · 123456/)).toBeVisible();
+  const next = screen.getByLabelText('本次调试请求');
+  expect(next).not.toHaveTextContent('语义向量');
+  expect(next).toHaveTextContent('请求重排 · 关闭');
+  expect(next).not.toHaveTextContent('C、A、B');
+  expect(JSON.parse(fetch.mock.calls[1][1].body).release_id).toBe('1234567890abcdef1234567890abcdef');
+});
+
 it('opens the selected chapter in the pinned release and keeps the other chapter separate', async () => {
   const hits = ['p1','p2'].map((anchor,i)=>({...metric, ref:'knowledge:air__flow#'+anchor, kind:'knowledge',
     title:'结算说明', reasons:[], source_path:'c_zone/knowledge/air/flow.md', anchor, start_line:3+i*4,end_line:4+i*4}));
@@ -121,7 +147,7 @@ it('flags binding issues for live schema checks and opens supplemental evidence 
   expect(within(first).getByText(/已审业务定义.*待核验.*问数时按最新表结构校验/)).toBeVisible();
   expect(within(first).getByText(/绑定字段已移除/)).toBeVisible();
   expect(within(second).getByText('总销售额')).toBeVisible();
-  expect(within(second).getByText(/有效绑定/)).toBeVisible();
+  expect(within(second).getByText(/发布时有绑定.*问数时按最新表结构校验/)).toBeVisible();
   expect(screen.getAllByText(/直接命中/)).toHaveLength(2);
   expect(screen.getByText(/补充出处/)).toBeVisible();
   expect(screen.getByText('实际后端 · PostgreSQL')).toBeVisible();
@@ -160,7 +186,8 @@ it('recovers from an expired anchor via a new search and distinguishes index fai
   expect(screen.queryByText('退款通知')).toBeNull();
   await user.click(screen.getByRole('button', { name: '重新检索' }));
   expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual(JSON.parse(fetch.mock.calls[0][1].body));
-  expect(await screen.findByRole('alert')).toHaveTextContent(/来源不可用/);
+  expect(await screen.findByRole('alert')).toHaveTextContent(/来源不可用.*req_debug/);
+  expect(screen.queryByText(/req_search/)).toBeNull();
   expect(screen.queryByText(/未命中|知识缺口/)).toBeNull();
   await user.click(screen.getByRole('button', { name: '重新检索' }));
   expect(await screen.findByText(/未命中/)).toBeVisible();

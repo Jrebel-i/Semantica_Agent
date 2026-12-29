@@ -219,10 +219,14 @@ def check_active_physical_drift(view, selected_refs, live_schema, *, dialect=Non
     return list(findings.values())
 
 
-def format_drift_notice(findings, *, quarantine=None):
+def format_drift_notice(
+    findings,
+    *,
+    quarantine=None,
+    header="最新数仓快照与业务定义不一致，仅解释业务口径，不生成 SQL。",
+):
     """Build a bounded, visibility-safe physical drift notice and list exposed tables."""
     blocked = quarantine or {}
-    header = "最新数仓快照与业务定义不一致，仅解释业务口径，不生成 SQL。"
     footer = "请前往 B-C 对齐工作台核对映射。"
     details = []
     tables = {}

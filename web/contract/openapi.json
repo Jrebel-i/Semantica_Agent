@@ -8737,6 +8737,20 @@
             "title": "Graph Total",
             "type": "integer"
           },
+          "index_zones": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/IndexZone"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Index Zones"
+          },
           "integrity": {
             "anyOf": [
               {
@@ -8772,6 +8786,17 @@
             ],
             "title": "Online Recall"
           },
+          "published_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Published At"
+          },
           "release_id": {
             "anyOf": [
               {
@@ -8782,6 +8807,11 @@
               }
             ],
             "title": "Release Id"
+          },
+          "retry_pending": {
+            "default": false,
+            "title": "Retry Pending",
+            "type": "boolean"
           },
           "reused_chunks": {
             "title": "Reused Chunks",
@@ -8840,6 +8870,11 @@
             ],
             "title": "Active Job Id"
           },
+          "b_index_equivalent": {
+            "default": false,
+            "title": "B Index Equivalent",
+            "type": "boolean"
+          },
           "current": {
             "anyOf": [
               {
@@ -8856,6 +8891,28 @@
             },
             "title": "Items",
             "type": "array"
+          },
+          "latest_b_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest B Version"
+          },
+          "latest_c_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest C Commit"
           },
           "page": {
             "title": "Page",
@@ -13731,6 +13788,22 @@
             "title": "Batch Id",
             "type": "string"
           },
+          "build_error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Build Error Code"
+          },
+          "build_is_current": {
+            "default": false,
+            "title": "Build Is Current",
+            "type": "boolean"
+          },
           "build_job_id": {
             "anyOf": [
               {
@@ -13742,9 +13815,42 @@
             ],
             "title": "Build Job Id"
           },
+          "build_release_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Build Release Id"
+          },
           "build_status": {
+            "enum": [
+              "not_triggered",
+              "pending_dispatch",
+              "queued",
+              "running",
+              "published",
+              "failed",
+              "superseded",
+              "paused",
+              "unchanged"
+            ],
             "title": "Build Status",
             "type": "string"
+          },
+          "build_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Build Task Id"
           },
           "catalog_whitelist": {
             "items": {
@@ -16884,6 +16990,36 @@
           "by_source"
         ],
         "title": "InboxSummary",
+        "type": "object"
+      },
+      "IndexZone": {
+        "properties": {
+          "chunk_count": {
+            "minimum": 0.0,
+            "title": "Chunk Count",
+            "type": "integer"
+          },
+          "graph_count": {
+            "minimum": 0.0,
+            "title": "Graph Count",
+            "type": "integer"
+          },
+          "zone": {
+            "enum": [
+              "A",
+              "B",
+              "C"
+            ],
+            "title": "Zone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "zone",
+          "graph_count",
+          "chunk_count"
+        ],
+        "title": "IndexZone",
         "type": "object"
       },
       "InfraServiceItem": {

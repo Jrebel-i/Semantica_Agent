@@ -116,7 +116,9 @@ function Panel(props: Props) {
       canReadBuilds={canAccessView(session, 'builds', projectId)} platformAdmin={isPlatformAdmin(session)} subView={subView} canAlign={knowledge} canRetryFeedback={ask} />;
     case 'builds':
       if (subView === 'dtb-pull') return <DtbPullPanel {...shared} />;
-      return <BuildPanel {...shared} canDebug={canAccessView(session, 'retrieval', projectId)}
+      return <BuildPanel {...shared} canReview={canAccessView(session, 'distillation', projectId)}
+        canAlign={knowledge && canAccessView(session, 'distillation', projectId)}
+        canDebug={canAccessView(session, 'retrieval', projectId)}
         canGovernDocuments={knowledge && hasAnyPermission(session, ['iam:grant_users'], projectId)} />;
     case 'knowledge':
       if (subView === 'documents' || !subView) return <ZoneADocumentsPanel {...shared} platformAdmin={isPlatformAdmin(session)} canMigrate={ask && canAccessView(session, 'distillation', projectId)} />;

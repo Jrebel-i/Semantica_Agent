@@ -9,6 +9,7 @@ const stages: Record<string, string> = {
 };
 
 export function BuildStage({ job }: { job: BuildItem }) {
+  if (job.retry_pending) return <StatusBadge tone="amber" dot>向量服务暂不可用，等待重试</StatusBadge>;
   const failed = job.status === 'failed' || job.stage === 'missing_index';
   const published = job.status === 'succeeded' && job.stage === 'published';
   return <StatusBadge tone={failed ? 'danger' : published ? 'green' : 'info'} dot>

@@ -56,7 +56,7 @@ export function RetrievalPanel({ project, canReadAssets, onUnauthorized }: {
   const [release, setRelease] = useState(params.get('release_id') ?? '');
   const [limit, setLimit] = useState('8');
   const [query, setQuery] = useState('');
-  const [results, setResults] = useState<(Results & { request: DebugSearch }) | null>(null);
+  const [results, setResults] = useState<(Results & { request: DebugSearch; requestId: string | null }) | null>(null);
   const [source, setSource] = useState<{ ref: string; text: string | null } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<{ message: string; retry?: DebugSearch } | null>(null);
@@ -138,7 +138,7 @@ export function RetrievalPanel({ project, canReadAssets, onUnauthorized }: {
     if (response.ok && data && !mismatched && data.release_id && data.storage_backend === 'postgresql' &&
         data.hits.every(hit => body.zones.includes(hit.zone) && !(hit.zone === 'A' && data.a_recall_enabled === false))) {
       if (!ref) {
-        setResults({ ...data, request: body });
+        setResults({ ...data, request: body, requestId: response.requestId });
         return;
       }
       const hit = data.hits[0];
@@ -162,7 +162,8 @@ export function RetrievalPanel({ project, canReadAssets, onUnauthorized }: {
         : response.ok && mismatched ? '无法核对发布版本，请重新检索。'
         : response.ok ? '无法核对版本或出处，请重新检索。'
         : '检索失败，请核对条件后重试。';
-      setError({ message, retry: ref ? results?.request : body });
+      setError({ message: response.requestId ? `${message} 调试请求号 · ${response.requestId}` : message,
+        retry: ref ? results?.request : body });
     }
   }
 
@@ -224,11 +225,17 @@ export function RetrievalPanel({ project, canReadAssets, onUnauthorized }: {
             <h2 className="text-base font-semibold">「{results.request.query}」· {results.hits.length} 条结果</h2>
             <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--muted)]">
               <span className="font-mono">{results.request.release_id ? '指定发布' : '检索时生效发布'} · {results.release_id}</span>
-              {!results.request.release_id && <Button size="sm" onClick={() => {
-                setRelease(results.release_id);
-                setResults(prev => prev ? { ...prev, request: { ...prev.request, release_id: prev.release_id } } : prev);
-              }}>固定此发布</Button>}
+              {release !== results.release_id && (
+                <Button size="sm" onClick={() => setRelease(results.release_id)}>固定此发布</Button>
+              )}
             </div>
+          </div>
+          <div role="group" aria-label="本次调试请求" className="flex flex-wrap gap-x-4 gap-y-1 text-[13px] text-[var(--sub)]">
+            <span>来源 · {results.request.zones.join('、')}</span>
+            <span>请求通道 · {results.request.channels.map(key => channelLabels.get(key)).join('、')}</span>
+            <span>请求重排 · {results.request.rerank_enabled ? '开启' : '关闭'}</span>
+            <span>上限 · {results.request.top_k} 条</span>
+            {results.requestId && <span className="font-mono">调试请求号 · {results.requestId}</span>}
           </div>
           <Toolbar className="text-[13px] text-[var(--sub)]">
             <StatusBadge tone="green">实际后端 · {results.storage_backend === 'postgresql' ? 'PostgreSQL' : '未提供'}</StatusBadge>
@@ -253,7 +260,7 @@ export function RetrievalPanel({ project, canReadAssets, onUnauthorized }: {
               {hit.zone === 'C' && (
                 <p className="text-[13px] font-medium text-[var(--accent)]">
                   已审业务定义{project.type === 'warehouse' && (hit.sql_eligible
-                    ? ' · 有效绑定'
+                    ? ' · 发布时有绑定，问数时按最新表结构校验'
                     : hit.kind === 'pending_metric'
                       ? ' · 待绑定'
                       : ['dataset', 'field', 'binding', 'segment', 'join', 'metric'].includes(hit.kind)

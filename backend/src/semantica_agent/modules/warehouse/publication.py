@@ -384,6 +384,14 @@ def checked_manifest(session, config, batch):
 
 
 def check_delivery(session: Session, root: Path, config: DtbPullConfig, batch: DtbPullBatch) -> str:
+    verified_delivery_tables(session, root, config, batch)
+    return batch.manifest_sha256
+
+
+def verified_delivery_tables(
+    session: Session, root: Path, config: DtbPullConfig, batch: DtbPullBatch
+) -> list[ZoneBTableSnapshot]:
+    """Return the same rows verified against the manifest and the read-only delivery."""
     from .snapshot_store import verify
 
     manifest, tables = checked_manifest(session, config, batch)
@@ -393,7 +401,7 @@ def check_delivery(session: Session, root: Path, config: DtbPullConfig, batch: D
         raise AppError.conflict("SNAPSHOT_NOT_DELIVERED", "只读快照尚未交付") from exc
     except (ValueError, OSError, KeyError, TypeError) as exc:
         raise AppError.conflict("SNAPSHOT_INVALID", "只读快照与清单不符") from exc
-    return batch.manifest_sha256
+    return tables
 
 
 def enqueue_verified(
@@ -450,7 +458,6 @@ def enqueue_verified(
     config.current_batch_id = batch.batch_id
     session.get(Project, batch.project_id).b_table_count = len(json.loads(batch.table_fqns_json))
     batch.snapshot_status = "imported"
-    batch.build_status = "queued"
     batch.updated_at = ts
     from ..jobs.dispatch import register
 

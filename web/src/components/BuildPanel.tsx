@@ -16,6 +16,7 @@ import { DocumentPolicy, policyLabel } from './DocumentPolicy';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView, type RequestViewState } from './RequestStateView';
 
+import { BuildSources } from './BuildSources';
 import { BuildHistoryTable, BuildStage } from './BuildHistoryTable';
 import { Button } from './ui/Button';
 import { TextField } from './ui/FormControls';
@@ -41,7 +42,11 @@ function ReleaseChecks({ release }: { release: BuildItem | RollbackPreview['targ
   );
 }
 
-function BuildDiagram({ job, warehouse }: { job: BuildItem; warehouse: boolean }) {
+function BuildDiagram({ job, warehouse, current, unverified }: {
+  job: BuildItem; warehouse: boolean; current: boolean; unverified: boolean;
+}) {
+  const label = !job.release_id ? '候选未发布' : unverified ? '生效状态待核对'
+    : current ? '生效发布' : '历史发布';
   const card = 'min-w-0 space-y-1 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-[var(--sub)]';
   const heading = 'mb-2 flex items-center gap-2 text-sm font-semibold text-[var(--ink)]';
   const arrow = 'size-4 place-self-center text-[var(--muted)]';
@@ -50,7 +55,7 @@ function BuildDiagram({ job, warehouse }: { job: BuildItem; warehouse: boolean }
       <div className={card}>
         <p className={heading}><Files size={16} aria-hidden />来源快照</p>
         <p>A 区文档 · {job.a_version ?? '无快照'}</p>
-        {warehouse && <p>B 区 · {job.b_version ? `已拉取 ${job.b_version}` : '无快照'}</p>}
+        {warehouse && <p>B 区 · {job.b_version ? `采用批次 ${job.b_version}` : '无快照'}</p>}
         <p>C 区 · {job.c_commit ? `已提交 ${job.c_commit}` : '无提交'}</p>
       </div>
       <ArrowRight aria-hidden className={arrow} />
@@ -58,11 +63,11 @@ function BuildDiagram({ job, warehouse }: { job: BuildItem; warehouse: boolean }
         <p className={heading}><Layers size={16} aria-hidden />索引构建</p>
         <p>图索引 {job.graph_count} / {job.graph_total}</p>
         <p>向量索引 {job.chunk_count} / {job.chunk_total}</p>
-        <p>维值索引 · 随构建状态未单独上报</p>
+        {job.integrity === 'verified' && <p>新增向量分块 {job.chunk_total - job.reused_chunks}</p>}
       </div>
       <ArrowRight aria-hidden className={arrow} />
       <div className={card}>
-        <p className={heading}><Send size={16} aria-hidden />生效发布</p>
+        <p className={heading}><Send size={16} aria-hidden />{label}</p>
         <p>发布版本 · {job.release_id ?? '尚未发布'}</p>
         <ReleaseChecks release={job} />
       </div>
@@ -99,6 +104,8 @@ interface Props {
   project: ProjectItem;
   canGovernDocuments: boolean;
   canDebug: boolean;
+  canReview: boolean;
+  canAlign: boolean;
   onUnauthorized?: ApiRequestOptions['onUnauthorized'];
 }
 
@@ -106,7 +113,7 @@ export function BuildPanel(props: Props) {
   return <ProjectBuildPanel key={props.project.project_id} {...props} />;
 }
 
-function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthorized }: Props) {
+function ProjectBuildPanel({ project, canGovernDocuments, canDebug, canReview, canAlign, onUnauthorized }: Props) {
   const [history, setHistory] = useState<BuildPage | null>(null);
   const [problem, setProblem] = useState<RequestViewState | null>(null);
   const [checking, setChecking] = useState(false);
@@ -323,18 +330,26 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
   const active = history.items.find(item => item.job_id === history.active_job_id);
   const currentUnverified = !!rollbackCheck.current || rollbackUnverified;
   const job = history.items.find(item => item.job_id === (focusId ?? selectedId)) ?? active ?? history.items[0];
+  const online = history.current;
+  const selectedLive = !!job?.release_id && job.release_id === online?.release_id;
+  const retrievalPath = (release: string) => buildWorkbenchPath({ projectId: project.project_id, view: 'retrieval' }) + '?release_id=' + encodeURIComponent(release);
   return (
     <section className="min-w-0 space-y-5 text-[13px] [overflow-wrap:anywhere]">
       <PageHeader title="双轨构建" subtitle="将知识编译为图索引和向量索引。完整性校验通过后原子切换生效版本，失败时保留原版本。"
         actions={<Button leadingIcon={<RefreshCw size={16} aria-hidden />} disabled={submitting} loading={checking}
           onClick={() => { setChecking(true); setRequest({ page: history.page }); }}>刷新构建记录</Button>} />
       <Panel className="space-y-4">
-        <div className="grid gap-4 grid-cols-[2fr_1fr_1fr]">
+        <div className="grid items-start gap-4 grid-cols-[2fr_1fr_1fr]">
           <div>
             <h2 className="text-base font-semibold text-[var(--accent)]">
               {currentUnverified ? '回滚前版本' : '当前生效版本'} · {history.current?.release_id ?? '尚未发布'}
             </h2>
-            {!history.current && <p>暂无生效版本，首次发布请先全量构建。</p>}
+            {!online && <p>暂无生效版本，首次发布请先全量构建。</p>}
+            {online && !currentUnverified && <div className="mt-1 flex flex-wrap items-center gap-x-3 text-xs text-[var(--sub)]">
+              {online.published_at && <span>发布于 {new Date(online.published_at).toLocaleString()}</span>}
+              {canDebug && online.release_id && online.integrity === 'verified' &&
+                <Link className="text-[var(--accent)] underline underline-offset-4" to={retrievalPath(online.release_id)}>核对线上检索</Link>}
+            </div>}
           </div>
           <div><p className="mb-1 text-[var(--sub)]">在途任务</p>
             {history.active_job_id ? <Button size="sm" className="max-w-full whitespace-normal" onClick={() => {
@@ -346,9 +361,18 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
             {active ? <BuildStage job={active} /> : <StatusBadge tone="neutral">
               {history.active_job_id ? '请查看在途任务' : '暂无在途候选'}
             </StatusBadge>}
+            {active && !active.retry_pending && <p className="mt-1 text-xs tabular-nums text-[var(--sub)]">
+              图节点 {active.graph_count}/{active.graph_total} · 分块 {active.chunk_count}/{active.chunk_total}
+            </p>}
           </div>
         </div>
-        {history.current && <BuildDiagram job={history.current} warehouse={warehouse} />}
+        {!currentUnverified && <>
+          <BuildSources history={history} projectId={project.project_id} {...{ warehouse, canReview, canAlign }} />
+          {online && <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-[var(--sub)]">
+            <ReleaseChecks release={online} />
+            <span>图节点 {online.graph_count} · 向量分块 {online.chunk_count}</span>
+          </div>}
+        </>}
       </Panel>
       <div className={`grid gap-4 ${history.current ? 'grid-cols-2' : ''}`}>
         <Panel title={history.current ? '常规更新' : '首次发布'} description={history.current ? '更新图索引和向量索引，复用未变内容的向量。' : '首次全量构建将生成图索引和向量索引。'}>
@@ -393,16 +417,12 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
             <h3 className="font-semibold">构建详情 · <span>{job.job_id}</span></h3>
             <BuildStage job={job} />
           </Toolbar>
-          <BuildDiagram job={job} warehouse={warehouse} />
-          {canDebug && job.release_id && job.status === 'succeeded' && job.integrity === 'verified' && (
+          <BuildDiagram job={job} warehouse={warehouse} current={selectedLive} unverified={currentUnverified} />
+          {canDebug && !selectedLive && !currentUnverified && job.release_id && job.status === 'succeeded' && job.integrity === 'verified' && (
             <Link className="mr-4 inline-block text-[var(--accent)] underline underline-offset-4"
-              to={buildWorkbenchPath({ projectId: project.project_id, view: 'retrieval' }) + '?release_id=' + encodeURIComponent(job.release_id)}>
-              按此发布核对维值与检索
+              to={retrievalPath(job.release_id)}>
+              {warehouse ? '按此发布核对维值与检索' : '核对历史发布的检索结果'}
             </Link>
-          )}
-          {warehouse && (
-            <Link className="inline-block text-[var(--accent)] underline underline-offset-4"
-              to={buildWorkbenchPath({ projectId: project.project_id, view: 'distillation', subView: 'alignment' })}>前往 B-C 对齐工作台</Link>
           )}
           {job.status === 'failed' && (
             <Notice role="note" tone="danger" action={
@@ -411,7 +431,8 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
                 {job.mode === 'incremental' ? '重试增量构建' : '重试全量构建'}
               </Button>
             }>
-              <p>{job.failure || '未提供失败原因'}</p>
+              <p>{job.failure === 'BUILD_EMBEDDING_UNAVAILABLE' ? '向量服务多次未响应，请检查服务后重试。' : job.failure || '未提供失败原因'}</p>
+              {online && !currentUnverified && <p>检索仍使用发布 {online.release_id}。</p>}
               {job.document_mode && <p>重试沿用当前生效策略。策略变更需重新进入 A 区治理。</p>}
             </Notice>
           )}

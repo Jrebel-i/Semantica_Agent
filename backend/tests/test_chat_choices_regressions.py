@@ -386,6 +386,19 @@ def test_active_physical_drift_ignores_unused_optional_dimensions(snapshot):
     findings = check_active_physical_drift(view, [metric["id"], "binding:dim_terminal"], schema)
     assert findings and findings[0]["kind"] == "table_missing"
 
+    # The CLI must ground the same active scope, even if the metric was
+    # supplemented after ranking. Missing non-published tables stay unnamed.
+    def project(*extra):
+        hit = dict(entity_ref=metric["id"], entity_kind="metric")
+        notice = evidence.project_metrics(None, current, [hit], [metric["id"], *extra])
+        return hit, notice
+
+    plain, notice = project()
+    assert not notice and "dialect_expressions" in plain
+    grouped, notice = project("binding:dim_terminal")
+    assert "仅供解释" in notice and dim_table not in notice
+    assert "dialect_expressions" not in grouped
+
     wide_cols = [f"col_{i:04d}" for i in range(1500)]
     notice, exposed = format_drift_notice(
         [

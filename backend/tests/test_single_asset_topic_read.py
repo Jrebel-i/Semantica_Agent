@@ -75,6 +75,15 @@ def test_compact_topic_grant_for_three_hundred_paragraphs(warehouse, sources):
         ),
     )
     build_release(client)
+    graph = data(
+        client.post(
+            "/api/v1/retrieval/proj_dw/debug-search",
+            json=dict(query=GMV, channels=["c_graph"], zones=["C"], rerank_enabled=False, top_k=20),
+        )
+    )
+    chapters = [h for h in graph["hits"] if h["kind"] == "knowledge"]
+    assert [h["ref"] for h in chapters] == [REF + "#p1"]
+    assert GMV + " → " + REF + "#p1" in next(h["paths"] for h in graph["hits"] if h["ref"] == GMV)
     token, _ = account(client, project="proj_dw")
     h = initialize(client, token, URL)
     search(client, h, GMV)

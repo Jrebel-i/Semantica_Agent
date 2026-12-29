@@ -36,12 +36,12 @@ from semantica_agent.modules.semantics.validator import (
     load_zone_c,
     validate_zone_c_path,
 )
-from semantica_agent.modules.warehouse.models import DtbPullConfig, ZoneBTableSnapshot
+from semantica_agent.modules.warehouse.models import DtbPullConfig
 from semantica_agent.modules.warehouse.parser import b1_column
 from semantica_agent.modules.warehouse.publication import (
     VERSION,
-    check_delivery,
     latest_success,
+    verified_delivery_tables,
 )
 from semantica_agent.modules.warehouse.usecases import _scope
 
@@ -73,7 +73,7 @@ def _line_groups(lines):
         yield lines[start:]
 
 
-def _documents(session, project_id, view, nodes):
+def _documents(session, project_id, view, nodes, *, include_document_chunks):
     # Require a matching publication event even if a broken FK or missing digest
     # would otherwise remove a document from S04's active inner join.
     active = snapshots._active(session, project_id)
@@ -137,18 +137,19 @@ def _documents(session, project_id, view, nodes):
             end = sec["end_line"]
             if not previous < sec["start_line"] <= end <= len(data["lines"]):
                 raise ValueError("Invalid section")
-            for lines in _line_groups(data["lines"][previous:end]):
-                _chunks(
-                    view,
-                    key,
-                    "A",
-                    "\n".join(line["text"] for line in lines),
-                    doc_id=doc,
-                    version_id=version,
-                    section_id=sec["section_id"],
-                    start_line=lines[0]["line_no"],
-                    end_line=lines[-1]["line_no"],
-                )
+            if include_document_chunks:
+                for lines in _line_groups(data["lines"][previous:end]):
+                    _chunks(
+                        view,
+                        key,
+                        "A",
+                        "\n".join(line["text"] for line in lines),
+                        doc_id=doc,
+                        version_id=version,
+                        section_id=sec["section_id"],
+                        start_line=lines[0]["line_no"],
+                        end_line=lines[-1]["line_no"],
+                    )
             previous = end
         if previous != len(data["lines"]):
             raise ValueError("Incomplete sections")
@@ -240,6 +241,8 @@ def _table_cards(view, table, data, visible):
 def _warehouse(session, settings, project_id, view, nodes):
     from semantica_agent.modules.warehouse.publication import delivered_snapshot
 
+    from .delivery_identity import content_digest
+
     config = session.get(DtbPullConfig, project_id)
     if config and config.baseline_pending:
         raise AppError.conflict("SNAPSHOT_STALE", "授权范围已变化，请先交付新基线")
@@ -249,32 +252,23 @@ def _warehouse(session, settings, project_id, view, nodes):
     scope, valid = _scope(config, settings)
     if not valid or scope != json.loads(batch.scope_snapshot_json)["catalog_whitelist"]:
         raise ValueError("Invalid warehouse scope")
-    digest = check_delivery(
+    tables = verified_delivery_tables(
         session, settings.resolved_zone_a_snapshot_root / "zone_b", config, batch
     )
     view.update(
-        b_version=batch.batch_id, scope_hash=batch.scope_hash, scope=scope, manifest_sha256=digest
-    )
-    tables = session.scalars(
-        select(ZoneBTableSnapshot)
-        .where(
-            ZoneBTableSnapshot.project_id == project_id,
-            ZoneBTableSnapshot.batch_id == batch.batch_id,
-        )
-        .order_by(ZoneBTableSnapshot.table_fqn)
+        b_version=batch.batch_id,
+        b_content_sha256=content_digest(batch),
+        scope_hash=batch.scope_hash,
+        scope=scope,
+        manifest_sha256=batch.manifest_sha256,
     )
     visible = {
-        name
-        for name in session.scalars(
-            select(ZoneBTableSnapshot.table_fqn).where(
-                ZoneBTableSnapshot.project_id == project_id,
-                ZoneBTableSnapshot.batch_id == batch.batch_id,
-                ZoneBTableSnapshot.query_policy.in_(["queryable", "lineage_only"]),
-            )
-        )
-        if any(name.startswith(prefix + ".") for prefix in scope)
+        table.table_fqn
+        for table in tables
+        if table.query_policy in {"queryable", "lineage_only"}
+        and any(table.table_fqn.startswith(prefix + ".") for prefix in scope)
     }
-    for table in tables:
+    for table in sorted(tables, key=lambda table: table.table_fqn):
         b1 = load_strict_yaml(table.b1_ossie_yaml)
         # Derived columns must describe the delivered B1 exactly.
         columns = [b1_column(c) for c in json.loads(table.columns_json)]
@@ -762,6 +756,7 @@ def compile_sources(
     project: Project,
     *,
     allow_stale: bool = False,
+    include_document_chunks: bool = True,
     actor_user_id: str | None = None,
     grain_permission: str = "builds:manage",
 ) -> dict:
@@ -798,7 +793,13 @@ def compile_sources(
     )
     nodes = {}
     try:
-        _documents(session, project.project_id, view, nodes)
+        _documents(
+            session,
+            project.project_id,
+            view,
+            nodes,
+            include_document_chunks=include_document_chunks,
+        )
         files = current_files(session, project.project_id)
         if project.project_type == "warehouse":
             if not (

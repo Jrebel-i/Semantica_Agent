@@ -157,6 +157,9 @@ def _hint(tree, dialect, manifest, mode):
     if not analysis.columns or manifest["policy"]["project_type"] != "warehouse":
         raise PatternError("SQL_COLUMN_NOT_FOUND")
     if mode == "mapped":
+        # An R0 release has no semantic mappings to validate, even for a self-join.
+        if not manifest["evidence"]:
+            raise PatternError("SQL_MAPPING_UNMAPPED_OR_AMBIGUOUS")
         try:
             joins = check_grain(tree, analysis, manifest)
         except (AppError, ValueError):

@@ -185,7 +185,10 @@ def test_history_pages_preserve_scope_and_global_status_without_loading_raw_expo
         for batch in [*snapshots[1:], pending]:
             path = f"{BASE}/batches/{batch['batch_id']}/resume"
             resumed = client.post(path, json={}).raise_for_status().json()["data"]
-            assert resumed == batch
+            if batch == snapshots[1]:
+                assert resumed == {**batch, "build_status": "superseded"}
+            else:
+                assert resumed == batch
         for page, size in product((1, 2, 3, 4), (1, 2)):
             params = dict(page=page, page_size=size)
             data = client.get(BASE, params=params).raise_for_status().json()["data"]
@@ -290,7 +293,7 @@ def test_only_verified_delivery_can_queue_a_candidate(warehouse):
     confirmed = client.post(path)
     assert confirmed.status_code == 200, confirmed.text
     item = confirmed.json()["data"]
-    assert item["snapshot_status"] == "imported" and item["build_status"] == "queued"
+    assert item["snapshot_status"] == "imported" and item["build_status"] == "pending_dispatch"
     assert client.post(path).json()["data"]["build_job_id"] == item["build_job_id"]
     with factory() as s:
         job = s.scalars(select(BackgroundJob).where(BackgroundJob.kind == "s07_build")).one()

@@ -3715,6 +3715,8 @@ export interface components {
             graph_count: number;
             /** Graph Total */
             graph_total: number;
+            /** Index Zones */
+            index_zones?: components["schemas"]["IndexZone"][] | null;
             /** Integrity */
             integrity?: ("verified" | "pending" | "failed") | null;
             /** Job Id */
@@ -3723,8 +3725,15 @@ export interface components {
             mode: string;
             /** Online Recall */
             online_recall?: boolean | null;
+            /** Published At */
+            published_at?: string | null;
             /** Release Id */
             release_id: string | null;
+            /**
+             * Retry Pending
+             * @default false
+             */
+            retry_pending: boolean;
             /** Reused Chunks */
             reused_chunks: number;
             /** Stage */
@@ -3743,9 +3752,18 @@ export interface components {
         BuildPage: {
             /** Active Job Id */
             active_job_id: string | null;
+            /**
+             * B Index Equivalent
+             * @default false
+             */
+            b_index_equivalent: boolean;
             current: components["schemas"]["BuildItem"] | null;
             /** Items */
             items: components["schemas"]["BuildItem"][];
+            /** Latest B Version */
+            latest_b_version?: string | null;
+            /** Latest C Commit */
+            latest_c_commit?: string | null;
             /** Page */
             page: number;
             /** Page Size */
@@ -5425,10 +5443,24 @@ export interface components {
         DtbPullBatchItem: {
             /** Batch Id */
             batch_id: string;
+            /** Build Error Code */
+            build_error_code?: string | null;
+            /**
+             * Build Is Current
+             * @default false
+             */
+            build_is_current: boolean;
             /** Build Job Id */
             build_job_id?: string | null;
-            /** Build Status */
-            build_status: string;
+            /** Build Release Id */
+            build_release_id?: string | null;
+            /**
+             * Build Status
+             * @enum {string}
+             */
+            build_status: "not_triggered" | "pending_dispatch" | "queued" | "running" | "published" | "failed" | "superseded" | "paused" | "unchanged";
+            /** Build Task Id */
+            build_task_id?: string | null;
             /** Catalog Whitelist */
             catalog_whitelist?: string[];
             /** Changed Table Count */
@@ -6543,6 +6575,18 @@ export interface components {
             };
             /** Outstanding Total */
             outstanding_total: number;
+        };
+        /** IndexZone */
+        IndexZone: {
+            /** Chunk Count */
+            chunk_count: number;
+            /** Graph Count */
+            graph_count: number;
+            /**
+             * Zone
+             * @enum {string}
+             */
+            zone: "A" | "B" | "C";
         };
         /**
          * InfraServiceItem

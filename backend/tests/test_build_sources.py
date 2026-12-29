@@ -5,7 +5,7 @@ import json
 import pytest
 import yaml
 from native_adp_helpers import ZONE, commit_adp, native_files, prepare
-from sqlalchemy import select
+from sqlalchemy import event, select
 from test_document_migration import _FakeDualModelClient
 from test_document_snapshots import confirm, publish_version, stage
 from test_document_snapshots import kb as kb
@@ -144,6 +144,26 @@ def prepare_warehouse(warehouse, *, ticket_grain=None, without_grain=False):
         [dict(file_path=p, operation="create", yaml_content=text) for p, text in docs.items()],
     )
     return batch
+
+
+def test_compile_reads_each_delivered_table_once(warehouse):
+    client = warehouse[0]
+    batch = prepare(warehouse)
+    engine = client.app.state.engine
+    queries = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if "FROM zone_b_table_snapshots" in statement:
+            queries.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        view = compile_project(client, "proj_dw")
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert view["b_version"] == batch["batch_id"]
+    assert any(chunk["zone"] == "B" for chunk in view["chunks"])
+    assert len(queries) == 1
 
 
 def test_structural_index_and_pg_projection_without_grain_or_join_proofs(warehouse):

@@ -160,7 +160,6 @@ def search(state, actor, context, args):
     chunks = {c["id"]: c for c in view["chunks"] if c["zone"] == "A"} if "A" in zones else {}
     nodes = visible_nodes(view) if "B" in zones or "C" in zones else {}
     evidence = dict(context.evidence)
-    drift = metric_drift(state, release, hits) if actor.project_type == "warehouse" else {}
     for hit in hits:
         if hit.zone not in zones:
             continue
@@ -198,12 +197,8 @@ def search(state, actor, context, args):
                 start_line=hit.start_line,
                 end_line=hit.end_line,
             )
-            extra = {}
-            if hit.kind == "metric" and actor.project_type == "warehouse" and ref not in drift:
-                extra = metric_fields(node, nodes, view["policy"]["dialect"])
             data["c_zone_hits"].append(
                 dict(
-                    **extra,
                     entity_ref=ref,
                     entity_kind=hit.kind,
                     display_name=hit.title,
@@ -232,8 +227,6 @@ def search(state, actor, context, args):
         )
     context.evidence = evidence
     notices = ["仅展示有限候选。未命中或来源关闭不能证明知识不存在。"]
-    for ref, reason in drift.items():
-        notices.append(f"{ref} 仅供解释，{reason}。")
     if release.a_frozen:
         notices.append("A 区已冻结，在线问答不读取历史文档或相似工单。")
     elif "A" in zones and not release.a_recall_enabled:
@@ -669,42 +662,61 @@ def read(state, context, args, *, structured=False, prior_usage=0):
     return "\n".join(line["text"] for line in lines)
 
 
-def metric_drift(state, release, hits):
-    """Check only the physical dependencies of returned metrics in one B_latest read."""
-    from semantica_agent.modules.query.live_schema import (
-        check_physical_drift,
-        referenced_tables_for_refs,
-        resolve_live_schema,
+def project_metrics(state, release, hits, selected_refs):
+    """Check the final MCP page, including citations added by choice resolution."""
+    from semantica_agent.modules.chat.grounding import (
+        active_physical_tables,
+        check_active_physical_drift,
+        format_drift_notice,
+        schema_for_turn,
     )
 
-    refs = sorted({hit.ref for hit in hits if hit.zone == "C" and hit.kind == "metric"})
-    if not refs:
-        return {}
+    metrics = {h["entity_ref"]: h for h in hits if h["entity_kind"] == "metric"}
+    if not metrics:
+        return ""
     view = release.manifest
-    tables = referenced_tables_for_refs(view, refs)
+    dialect = view["policy"]["dialect"]
+    nodes = visible_nodes(view)
+    selected = set(selected_refs or ())
+    dimensions = {ref for ref in selected if not ref.startswith("metric:")}
+    scopes = {ref: {ref, *dimensions} if ref in selected else {ref} for ref in metrics}
+    active = {
+        ref: active_physical_tables(view, scope, dialect=dialect) for ref, scope in scopes.items()
+    }
+    tables = set().union(*active.values())
     if not tables:
-        return {}
+        return ""
+    # A new B batch must never introduce a previously invisible table into MCP.
+    visible = {
+        t
+        for t in tables
+        if "table:" + t in nodes
+        and nodes["table:" + t]["payload"].get("query_policy") == "queryable"
+    }
     try:
-        with Session(state.engine) as db:
-            schema = resolve_live_schema(
-                db,
-                state.settings,
-                release.project_id,
-                tables,
-                expected_scope_hash=view["scope_hash"],
-            )
+        schema = schema_for_turn(state, release, visible)
     except AppError as exc:
         if exc.code != "SNAPSHOT_STALE":
             raise
-        return dict.fromkeys(refs, "最新物理快照无法核验")
-    return {
-        ref: findings[0]["message"]
-        for ref in refs
-        if (findings := check_physical_drift(view, [ref], schema))
-    }
+        return "最新物理快照无法核验，指标仅供解释。"
+    blocked = set(view.get("quarantine", {})) | {"table:" + t for t in tables - visible}
+    damaged = []
+    findings = {}
+    for ref, scope in scopes.items():
+        errors = check_active_physical_drift(view, scope, schema, dialect=dialect)
+        if errors:
+            damaged.append(ref)
+            for error in errors:
+                findings[error["table_fqn"], error["column"]] = error
+        else:
+            metrics[ref].update(metric_fields(nodes[ref], nodes, dialect, active=active[ref]))
+    if not damaged:
+        return ""
+    notice, _ = format_drift_notice(findings.values(), quarantine=blocked)
+    return "、".join(damaged) + " 仅供解释。" + notice
 
 
-def metric_fields(node, nodes, dialect):
+def metric_fields(node, nodes, dialect, *, active=None):
     """Follow visible structural dependencies to queryable table cards."""
     pending = [node["id"]]
     seen = set()
@@ -724,6 +736,8 @@ def metric_fields(node, nodes, dialect):
             and dependency.get("sql_eligible") is not False
         ):
             pending.extend(dependency["sources"])
+    if active is not None:
+        tables.intersection_update(active)
     if not tables:
         return {}
     payload = node["payload"]

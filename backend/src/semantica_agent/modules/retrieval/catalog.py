@@ -2,7 +2,7 @@
 
 import json
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 
 from semantica_agent.modules.builds.dimensions import binding_literal
@@ -86,6 +86,16 @@ def catalog(view, zones, *, candidates=None):
                 table_refs.update(node.get("sources", ()))
                 table_refs.update(node["reverse_refs"])
     units = {item.ref: item for item in _assets(view, zones, table_refs)}
+    # Graph edges name whole topics, while search units name chapters. Project
+    # each visible topic to its first published chapter to bound one-hop expansion.
+    topics = {}
+    for ref, unit in units.items():
+        if unit.zone == "C" and unit.kind == "knowledge":
+            topics.setdefault(ref.partition("#")[0], ref)
+    if topics:
+        for ref, unit in units.items():
+            if unit.zone == "C" and any(link in topics for link in unit.links):
+                units[ref] = replace(unit, links=tuple(topics.get(k, k) for k in unit.links))
     if "A" in zones:
         for c in view["chunks"]:
             if c["zone"] == "A":

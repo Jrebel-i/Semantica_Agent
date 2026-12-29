@@ -11,6 +11,10 @@ from semantica_agent.modules.operations.models import InfraService
 _MAX_RESPONSE = 64 * 1024 * 1024
 
 
+class TransientIndexError(ValueError):
+    """A retryable transport or service failure. Invalid embedding data is permanent."""
+
+
 def _endpoint(endpoint, kind):
     url = urlsplit(endpoint)
     if (
@@ -57,7 +61,11 @@ class ModelClient:
                 headers,
                 body,
             )
-        except (HTTPException, OSError, ValueError):
+        except TransientIndexError:
+            raise
+        except (TimeoutError, ConnectionError, HTTPException):
+            raise TransientIndexError("Index service unavailable") from None
+        except (OSError, ValueError):
             raise ValueError("Index request failed") from None
 
     def rerank(self, query: str, texts: list[str]):
@@ -78,6 +86,8 @@ def _post_json(connection, path: str, headers: dict, body: dict) -> dict:
             headers=headers,
         )
         with client.getresponse() as response:
+            if response.status in (408, 429, 500, 502, 503, 504):
+                raise TransientIndexError("Index service unavailable")
             if response.status != 200:
                 raise ValueError("Index request failed")
             data = response.read(_MAX_RESPONSE + 1)

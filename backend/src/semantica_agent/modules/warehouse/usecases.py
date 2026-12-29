@@ -7,7 +7,7 @@ import json
 import logging
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from itertools import batched, product
@@ -47,6 +47,7 @@ from semantica_agent.modules.iam.usecases import (
 )
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.warehouse import publication
+from semantica_agent.modules.warehouse.build_history import BuildStatus, build_history
 from semantica_agent.modules.warehouse.gateway import (
     DownloadedArtifact,
     DtbGatewayClient,
@@ -420,11 +421,25 @@ class DtbPullBatchItem(BaseModel):
     changed_tables: list[str] = Field(default_factory=list)
     deletion_candidates: list[str] = Field(default_factory=list)
     build_job_id: str | None = None
+    build_task_id: str | None = None
+    build_release_id: str | None = None
+    build_is_current: bool = False
+    build_error_code: str | None = None
     changed_table_count: int
     table_fqns: list[str] = Field(default_factory=list)
     integrity_checks: DtbIntegrityChecks
     snapshot_status: str
-    build_status: str
+    build_status: Literal[
+        "not_triggered",
+        "pending_dispatch",
+        "queued",
+        "running",
+        "published",
+        "failed",
+        "superseded",
+        "paused",
+        "unchanged",
+    ]
     deadline_at_utc: str
     started_at_utc: str
     finished_at_utc: str | None = None
@@ -568,8 +583,11 @@ def _serialize_config(
 
 
 def _serialize_batch(
-    row: DtbPullBatch, *, cfg=None, latest=None, settings=None
+    row: DtbPullBatch, *, cfg=None, latest=None, settings=None, build=None, session=None
 ) -> DtbPullBatchItem:
+    if row.build_job_id and build is None:
+        cfg = cfg or session.get(DtbPullConfig, row.project_id)
+        build = build_history(session, cfg, [row])[row.batch_id]
     scope_obj = _safe_json_loads(row.scope_snapshot_json, {})
     checks_obj = _safe_json_loads(row.integrity_checks_json, {})
     fqns = _safe_json_loads(row.table_fqns_json, [])
@@ -589,6 +607,7 @@ def _serialize_batch(
     return project_row(
         DtbPullBatchItem,
         row,
+        **asdict(build or BuildStatus()),
         manual_recovery_allowed=bool(
             cfg
             and row.batch_id == latest
@@ -684,6 +703,7 @@ def get_dtb_pull_overview(
             proj = _require_warehouse_project(session, project_id)
             cfg = _ensure_default_config(session, project_id, settings=settings, ts=ts)
         rows = _history_page(session, cfg, page, page_size)
+        builds = build_history(session, cfg, [row[-1] for row in rows])
         session.commit()
 
     total, active_batch, latest_ok, pull_masked, _ = rows[0]
@@ -700,7 +720,13 @@ def get_dtb_pull_overview(
             archived=proj.status != "active",
         ),
         items=[
-            _serialize_batch(batch, cfg=cfg, latest=latest_ok, settings=settings)
+            _serialize_batch(
+                batch,
+                cfg=cfg,
+                latest=latest_ok,
+                settings=settings,
+                build=builds.get(batch.batch_id),
+            )
             for *_, batch in rows
             if batch is not None
         ],
@@ -983,7 +1009,7 @@ def _advance_dtb_pull_batch(
             batch = session.get(DtbPullBatch, batch_id, options=publication.BATCH_SUMMARY)
             if not batch:
                 raise _batch_not_found()
-            return _serialize_batch(batch)
+            return _serialize_batch(batch, session=session)
     try:
         return _execute_pull(
             engine,
@@ -1572,7 +1598,7 @@ def trigger_dtb_pull(
             )
         if active:
             session.commit()
-            return _serialize_batch(active)
+            return _serialize_batch(active, session=session)
         resolved_key = _project_pull_key(engine, settings, project_id)
 
         prev_succeeded = publication.latest_pull(session, project_id, summary=True)
@@ -1669,7 +1695,7 @@ def resume_dtb_pull_batch(
         if batch.scope_hash != cfg.scope_hash and batch.status != "needs_reconcile":
             raise _batch_not_found("当前授权范围内无该批次")
         if batch.status in {"succeeded", "failed"}:
-            return _serialize_batch(batch)
+            return _serialize_batch(batch, session=session)
 
         if batch.status == "needs_reconcile":
             if payload.reconcile_action != "mark_failed_to_retry":
@@ -2617,7 +2643,7 @@ def confirm_import(
         _check_source(cfg, settings)
         publication.require_clean(batch)
         if automatic and not cfg.auto_deliver_and_publish:
-            return _serialize_batch(batch)
+            return _serialize_batch(batch, session=session)
         verified = publication.check_delivery(
             session, settings.resolved_zone_a_snapshot_root / "zone_b", cfg, batch
         )
@@ -2640,7 +2666,7 @@ def confirm_import(
             raise _batch_not_found()
         publication.require_clean(batch)
         if automatic and not cfg.auto_deliver_and_publish:
-            return _serialize_batch(batch)
+            return _serialize_batch(batch, session=session)
         replay = bool(batch.build_job_id)
         try:
             publication.enqueue_verified(session, cfg, batch, verified, actor.user.user_id, ts)
@@ -2659,7 +2685,7 @@ def confirm_import(
                 now=ts,
                 reason_code=f"project={project_id};batch={batch_id};automatic={automatic}",
             )
-        return _serialize_batch(batch)
+        return _serialize_batch(batch, session=session)
 
 
 def migration_columns(session, settings, project_id, tables, words):

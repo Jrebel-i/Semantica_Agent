@@ -12,6 +12,7 @@ import { WorkbenchView } from './WorkbenchView';
 type BuildItem = components['schemas']['BuildItem'];
 const created = '2026-12-15T02:00:00Z';
 const running: BuildItem = {
+  retry_pending: false,
   storage_backend: 'postgresql',
   job_id: 'job_a', mode: 'full', trigger_reason: '更新口径', status: 'running',
   stage: 'vectors', created_at: created, graph_count: 4, graph_total: 4, chunk_count: 2,
@@ -29,7 +30,7 @@ function response(data: unknown, status = 200, code = 'OK') {
 
 function page(items: BuildItem[] = [], current: BuildItem | null = null) {
   return response({
-    items, page: 1, page_size: 20, total: items.length, total_pages: items.length ? 1 : 0,
+    items, b_index_equivalent: false, page: 1, page_size: 20, total: items.length, total_pages: items.length ? 1 : 0,
     active_job_id: items.find(job => job.status === 'running')?.job_id ?? null, current,
   } satisfies BuildPage);
 }
@@ -285,9 +286,9 @@ it('links to the exact release for dimension checks only while debug is granted'
   const job = { ...published, release_id: 'a'.repeat(32) };
   vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([job], job)));
   const { rerender } = render(view('kb', 'active', true, 'pipeline', 'knowledge_only', ['builds:manage', 'retrieval:debug']));
-  expect(await screen.findByRole('link', { name: /核对维值与检索/ })).toHaveAttribute('href', '/p/kb/retrieval?release_id=' + job.release_id);
+  expect(await screen.findByRole('link', { name: /核对线上检索/ })).toHaveAttribute('href', '/p/kb/retrieval?release_id=' + job.release_id);
   rerender(view());
-  expect(screen.queryByRole('link', { name: /核对维值与检索/ })).toBeNull();
+  expect(screen.queryByRole('link', { name: /核对线上检索/ })).toBeNull();
 });
 
 it('reports the actual active release if the rollback target has been superseded', async () => {
@@ -464,7 +465,7 @@ it('reports storage, integrity and vector reuse per release, including a full bu
   expect(oldBuild).toHaveTextContent('检索后端 · PostgreSQL');
   expect(oldBuild).toHaveTextContent('复用向量 6');
   expect(oldBuild).toHaveTextContent('完整性 · 已通过');
-  expect(oldBuild).toHaveTextContent('维值索引 · 随构建状态未单独上报');
+  expect(oldBuild).toHaveTextContent('历史发布');
   await userEvent.click(screen.getByRole('button', { name: '增量构建' }));
   expect(screen.getByRole('dialog')).not.toHaveTextContent(/双库|两库/);
 });
@@ -722,4 +723,42 @@ it('discards a late policy preview after a project change', async () => {
   await act(async () => complete(response(policy)));
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(screen.queryByText(/规则.md/)).toBeNull();
+});
+
+it('compares delivered B and committed C with the actual online release and never calls a historical build current', async () => {
+  const live = { ...current, index_zones: [
+    { zone: 'B', graph_count: 3, chunk_count: 5 },
+    { zone: 'C', graph_count: 1, chunk_count: 2 },
+  ], published_at: created };
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(response({
+    items: [previous, live], current: live, page: 1, page_size: 20, total: 2, total_pages: 1,
+    latest_b_version: 'snapshot_delivered', latest_c_commit: 'commit_newer', active_job_id: null,
+    b_index_equivalent: true,
+  })));
+  render(view('dw', 'active', true, 'pipeline', 'warehouse', ['builds:manage', 'retrieval:debug']));
+  const comparison = await screen.findByRole('table', { name: '线上检索与最新来源' });
+  expect(comparison).toHaveTextContent(/snapshot_new.*snapshot_delivered.*内容一致/);
+  expect(comparison).toHaveTextContent(/commit_new.*commit_newer.*提交不同/);
+  expect(comparison).toHaveTextContent(/3 个节点.*5 个分块/);
+  expect(comparison).toHaveTextContent(/1 个节点.*2 个分块/);
+  expect(screen.getByRole('link', { name: '核对线上检索' })).toHaveAttribute('href', '/p/dw/retrieval?release_id=release_new');
+  expect(screen.getByRole('article')).toHaveTextContent('历史发布');
+  expect(screen.getByRole('article')).not.toHaveTextContent('生效发布');
+  expect(screen.queryByRole('link', { name: /对齐工作台/ })).toBeNull();
+  expect(screen.queryByRole('link', { name: /查看知识提案/ })).toBeNull();
+});
+
+it('distinguishes retry from ordinary queuing without implying an unpublished job has gone live', async () => {
+  const retry = { ...running, retry_pending: true, status: 'pending_dispatch' };
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(response({
+    items: [retry], current, page: 1, page_size: 20, total: 1, total_pages: 1,
+    latest_b_version: 'next', latest_c_commit: 'commit_new', active_job_id: retry.job_id,
+  })));
+  render(view('dw', 'active', true, 'pipeline', 'warehouse', ['builds:manage', 'distill:manage']));
+  const details = await screen.findByRole('article');
+  expect(details).toHaveTextContent('向量服务暂不可用，等待重试');
+  expect(details).toHaveTextContent('候选未发布');
+  expect(details).not.toHaveTextContent('生效发布');
+  expect(screen.queryByRole('link', { name: /对齐工作台/ })).toBeNull();
+  expect(screen.getByRole('link', { name: '查看知识提案' })).toHaveAttribute('href', '/p/dw/distillation/all');
 });

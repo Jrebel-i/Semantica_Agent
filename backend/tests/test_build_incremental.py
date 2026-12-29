@@ -87,14 +87,24 @@ def test_authenticated_delivery_events_coalesce_behind_active_job(warehouse):
             engine.dispose()
         return client.get(url).json()["data"]
 
-    deliver()
+    def history():
+        return {item["batch_id"]: item for item in client.get(BASE).json()["data"]["items"]}
+
+    first = deliver()
     assert scan()["total"] == 0
-    execute(client, submit(client, "full", url))
+    full = submit(client, "full", url)
+    assert history()[first["batch_id"]]["build_task_id"] == full
+    execute(client, full)
+    published = history()[first["batch_id"]]
+    assert published["build_status"] == "published" and published["build_is_current"]
+    assert published["build_task_id"] == full != published["build_job_id"]
+    assert published["build_release_id"] == scan()["current"]["release_id"]
     assert scan()["total"] == 1
     gateway.tables_rows[0]["table_comment"] = "变更一"
     queued = deliver()
     job = scan()["active_job_id"]
     assert job == queued["build_job_id"]
+    assert history()[queued["batch_id"]]["build_status"] == "queued"
     gateway.tables_rows[0]["table_comment"] = "变更二"
     second = deliver()
     gateway.tables_rows[0]["table_comment"] = "变更三"
@@ -107,6 +117,29 @@ def test_authenticated_delivery_events_coalesce_behind_active_job(warehouse):
     final = scan()
     assert final["current"]["b_version"] == last["batch_id"]
     assert final["current"]["mode"] == "incremental"
+    items = history()
+    assert not items[first["batch_id"]]["build_is_current"]
+    failed = items[queued["batch_id"]]
+    assert failed["build_status"] == "failed" and failed["build_error_code"]
+    assert items[second["batch_id"]]["build_status"] == "superseded"
+    assert items[last["batch_id"]]["build_is_current"]
+    assert items[last["batch_id"]]["build_release_id"] == final["current"]["release_id"]
+
+    from sqlalchemy import event
+
+    reads = []
+
+    def capture(conn, cursor, statement, params, context, many):
+        if "dtb_pull_batches" in statement:
+            reads.append(statement)
+
+    event.listen(state.engine, "before_cursor_execute", capture)
+    try:
+        drain(state.engine, state.settings)
+    finally:
+        event.remove(state.engine, "before_cursor_execute", capture)
+    assert len(reads) <= 1  # No per-event ownership or baseline reads for an idle project.
+    assert not any("raw_tables_json" in sql or "manifest_json" in sql for sql in reads)
     assert scan()["total"] == 3
     with factory() as session:
         merged = session.get(BackgroundJob, second["build_job_id"])

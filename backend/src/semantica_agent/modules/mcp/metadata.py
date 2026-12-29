@@ -241,6 +241,75 @@ def _lookup(view, tables, args, knowledge):
     return dict(matches=matches[:limit]), notice
 
 
+def _describe_live(state, release, tables, names):
+    """Keep the pinned projection and check only its requested tables and join endpoints."""
+    from semantica_agent.modules.chat.grounding import format_drift_notice, schema_for_turn
+
+    data, notice = _describe(release.manifest, tables, names)
+    rows = data["tables"]
+    targets = {hint["to"] for row in rows for hint in row["recommended_join_keys"]}
+    try:
+        schema = schema_for_turn(state, release, set(names) | targets)
+    except AppError as exc:
+        if exc.code != "SNAPSHOT_STALE":
+            raise
+        for row in rows:
+            row["recommended_join_keys"] = []
+        return data, notice + "仅展示固定发布结构，最新物理快照无法核验。"
+
+    def valid_side(name, keys):
+        target = schema.get_table(name)
+        pinned = tables[name]
+        if not target or tuple(pinned["partition_columns"]) != target.partition_columns:
+            return False
+        types = {c["name"]: c["data_type"] for c in pinned["columns"]}
+        return all(target.column_types.get(k) == types[k] for k in keys)
+
+    findings = []
+    skipped_join = False
+    for row in rows:
+        name = row["table_fqn"]
+        valid = []
+        for hint in row["recommended_join_keys"]:
+            pairs = list(hint["keys"])
+            if hint["partition_alignment"]:
+                pairs.append(hint["partition_alignment"])
+            if valid_side(name, (a for a, _ in pairs)) and valid_side(
+                hint["to"], (b for _, b in pairs)
+            ):
+                valid.append(hint)
+        if len(valid) != len(row["recommended_join_keys"]):
+            skipped_join = True
+        row["recommended_join_keys"] = valid
+        live = schema.get_table(name)
+        pinned = {c["name"]: c["data_type"] for c in row["columns"]}
+        if not live:
+            message = f"{name} 已不在最新可查询快照中。"
+        elif (
+            pinned != live.column_types
+            or tuple(tables[name]["partition_columns"]) != live.partition_columns
+        ):
+            changed = sorted(k for k, v in pinned.items() if live.column_types.get(k) != v)
+            message = f"{name} 的列或分区结构已变化。"
+            if changed:
+                message += "已移除或类型变化的列包括 " + "、".join(changed[:10]) + "。"
+        else:
+            continue
+        findings.append(
+            dict(
+                table_fqn=name,
+                message=message,
+                available_columns=sorted(live.column_names) if live else [],
+            )
+        )
+    if findings:
+        detail, _ = format_drift_notice(findings, header="表结构来自固定发布，请核对最新数仓快照。")
+        notice += detail
+    if skipped_join:
+        notice += "最新快照无法核验的关联键已省略。"
+    return data, notice
+
+
 def query(state, context, project_type, name, args):
     release = read_release(
         state.engine,
@@ -271,4 +340,4 @@ def query(state, context, project_type, name, args):
     }
     if name == "lookup_dim_values":
         return _lookup(view, tables, args, False)
-    return _describe(view, tables, args["table_fqns"])
+    return _describe_live(state, release, tables, args["table_fqns"])

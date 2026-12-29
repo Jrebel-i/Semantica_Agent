@@ -130,6 +130,7 @@ _RETRIEVAL_NOTICES = (
     "A 区已冻结，在线问答不读取历史文档或相似工单。",
     "A 区在线召回已关闭，仅能核对已获准的历史锚点。",
     "工单仅供参考，不能替代知识证据或作为可执行 SQL。",
+    "精读剩余预算不足，请分段读取",
 )
 
 
@@ -286,8 +287,13 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
                 if not isinstance(opt, dict):
                     redacted_options.append(opt)
                     continue
-                if allowed and allowed.a_frozen and (
-                    document_option(opt) or document_option(card_options.get(opt.get("key"), {}))
+                if (
+                    allowed
+                    and allowed.a_frozen
+                    and (
+                        document_option(opt)
+                        or document_option(card_options.get(opt.get("key"), {}))
+                    )
                 ):
                     event.data["question"] = "原候选依据当前不可见。"
                     continue
@@ -327,7 +333,8 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
             text = event.data.get(field) or ""
             blocked_tables = (
                 {r.removeprefix("table:") for r in allowed.blocked if r.startswith("table:")}
-                if allowed else set()
+                if allowed
+                else set()
             )
             if (
                 not allowed

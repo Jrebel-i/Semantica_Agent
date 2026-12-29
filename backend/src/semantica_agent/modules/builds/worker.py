@@ -2,6 +2,7 @@
 
 import json
 import logging
+from collections import Counter
 from uuid import uuid4
 
 from sqlalchemy import Engine, update
@@ -25,7 +26,9 @@ from semantica_agent.modules.projects.pg_scope import authorize_evolution_scope
 from semantica_agent.modules.warehouse.delivery import latest_delivered_batch
 from semantica_agent.modules.warehouse.publication import lock_project
 
+from .delivery_identity import same_delivery
 from .events import check_approvals, complete_covered, project_group
+from .index_http import TransientIndexError
 from .indexes import open_embedder, open_indexes
 from .models import Build, CurrentRelease
 from .policy import baseline, digest
@@ -63,8 +66,26 @@ def _build_actor(session, job):
     )
 
 
-def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settings: Settings):
+def _publication_summary(inputs, version):
+    zones = {node["id"]: node["zone"] for node in inputs["graph"]}
+    graph = Counter(zones.values())
+    chunks = Counter(zones[item["source"]] for item in inputs["chunks"])
+    return json.dumps(
+        {
+            "release_id": version,
+            "index_zones": [
+                {"zone": zone, "graph_count": graph[zone], "chunk_count": chunks[zone]}
+                for zone in sorted(graph.keys() | chunks.keys())
+            ],
+        }
+    )
+
+
+def _publish(
+    engine: Engine, job: ClaimedJob, version: str, inputs: dict, settings: Settings, verified_batch
+):
     pid = job.project_id
+    summary = _publication_summary(inputs, version)
     with create_session_factory(engine).begin() as session:
         lock_project(session, pid)
         actor = _build_actor(session, job)
@@ -93,7 +114,8 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
             latest = latest_delivered_batch(session, pid)
             if (
                 not latest
-                or latest.batch_id != build.b_version
+                or build.b_version != inputs["b_version"]
+                or (latest.batch_id, latest.manifest_sha256) != verified_batch
                 or latest.snapshot_status != "imported"
             ):
                 raise AppError.conflict("BUILD_SCOPE_CHANGED", "数仓范围已变更")
@@ -114,7 +136,7 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
             state="succeeded",
             lease_token=None,
             lease_until=None,
-            result_json=json.dumps({"release_id": version}),
+            result_json=summary,
             error_code=None,
             error_message=None,
         )
@@ -162,7 +184,7 @@ def _transition(session, project, build, job, actor):
     return change
 
 
-def _check_inputs(session, settings, engine, project, job):
+def _check_inputs(session, settings, engine, project, job, *, previous=None):
     build = session.get(Build, job.job_id)
     if current_id(session, job.project_id) != build.base_release:
         raise AppError.conflict("BUILD_BASE_CHANGED", "生效基准已变化")
@@ -177,11 +199,15 @@ def _check_inputs(session, settings, engine, project, job):
         build.mode,
         transition,
         job.user_id,
+        previous=previous,
     )
     candidate = json.loads(manifest)
     check_approvals(session, job.project_id, candidate)
-    if digest(manifest) != job.input_version:
+    if digest(manifest) != job.input_version and not same_delivery(
+        json.loads(build.manifest), candidate
+    ):
         raise AppError.conflict("BUILD_INPUT_CHANGED", "构建输入已变更")
+    return candidate["b_version"], candidate["manifest_sha256"]
 
 
 def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExecutionOutcome:
@@ -199,13 +225,13 @@ def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExe
                     or digest(build.manifest) != job.input_version
                 ):
                     raise ValueError("Invalid build input")
-                _check_inputs(session, settings, engine, project, job)
-                inputs = json.loads(build.manifest)
                 previous = (
                     baseline(session, job.project_id, build.base_release)
                     if build.mode == "incremental"
                     else None
                 )
+                _check_inputs(session, settings, engine, project, job, previous=previous)
+                inputs = json.loads(build.manifest)
             if inputs["index_config"]["backend"] == "postgresql":
                 _execute_pg(
                     engine, settings, job, version, project, inputs, previous, build.base_release
@@ -226,9 +252,13 @@ def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExe
             stores.verify(version, inputs["graph"], inputs["chunks"])
             with database_session(engine) as session:
                 project = project_for(session, job.project_id, actor, write=True)
-                _check_inputs(session, settings, engine, project, job)
-            _publish(engine, job, version, inputs, settings)
+                verified = _check_inputs(session, settings, engine, project, job)
+            _publish(engine, job, version, inputs, settings, verified)
         return JobExecutionOutcome(status="succeeded", result={"release_id": version})
+    except TransientIndexError:
+        return JobExecutionOutcome(
+            status="failed", error_code="BUILD_EMBEDDING_UNAVAILABLE", retryable=True
+        )
     except AppError as exc:
         return JobExecutionOutcome(status="failed", error_code=exc.code)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, SQLAlchemyError):
@@ -266,8 +296,8 @@ def _execute_pg(engine, settings, job, version, project, inputs, previous, base_
         with database_session(engine) as session:
             actor = _build_actor(session, job)
             live = project_for(session, job.project_id, actor, write=True)
-            _check_inputs(session, settings, engine, live, job)
-        _publish(builder, job, version, inputs, settings)
+            verified = _check_inputs(session, settings, engine, live, job)
+        _publish(builder, job, version, inputs, settings, verified)
         # Only the runtime role may write evolution records. Re-read current inputs
         # under the project lock once the builder has committed its pointer.
         try:

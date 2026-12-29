@@ -97,8 +97,13 @@ def remember(state, ctx, result, kind, query):
     from .feedback_context import project_evidence
 
     decision = assess(state, ctx, result, kind, query)
+    drift = ""
+    if kind == "warehouse" and hasattr(ctx, "_choice_search"):
+        drift = evidence.project_metrics(
+            state, ctx._choice_search[0], result["c_zone_hits"], decision.selected_refs
+        )
     if (ctx.decision or {}).get("gap_id"):
-        return "本次已登记缺口，不能继续编写 SQL。"
+        return "本次已登记缺口，不能继续编写 SQL。" + drift
     previous = ctx.decision or {}
     # Issued document access is session-wide. A new card can use only this search's anchors.
     anchors = sorted(
@@ -135,10 +140,11 @@ def remember(state, ctx, result, kind, query):
     if decision.options:
         ids = [{"key": o["key"], "evidence_ref": o["evidence_ref"]} for o in decision.options]
         return (
-            "请以这些 key 和 evidence_ref 调用 request_clarification，等待本人选择。"
+            drift
+            + "请以这些 key 和 evidence_ref 调用 request_clarification，等待本人选择。"
             + json.dumps(ids, ensure_ascii=False)
         )
-    return decision.reason or decision.execution_notice or ""
+    return (decision.reason or decision.execution_notice or "") + drift
 
 
 def _verify_sources(state, ctx, options):

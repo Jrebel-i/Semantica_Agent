@@ -3,7 +3,8 @@ import { apiRequest } from './apiClient';
 
 export type BuildItem = components['schemas']['BuildItem'];
 export type BuildPage = Pick<components['schemas']['BuildPage'],
-  'items' | 'page' | 'page_size' | 'total' | 'total_pages' | 'current' | 'active_job_id'>;
+  'items' | 'page' | 'page_size' | 'total' | 'total_pages' | 'current' | 'active_job_id' |
+  'latest_b_version' | 'latest_c_commit' | 'b_index_equivalent'>;
 
 function jobs(projectId: string) {
   return `/api/v1/builds/${encodeURIComponent(projectId)}/jobs`;

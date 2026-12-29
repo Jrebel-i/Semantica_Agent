@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 import test_postgres_projects as sandbox
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_project_pg import BASE, PAYLOAD
@@ -222,8 +222,20 @@ def test_candidate_hidden_until_published_and_reusable_only_for_same_model(store
         assert not s.scalar(text("SELECT count(*) FROM semantica_search.knowledge_embeddings"))
     _publish(stores, job, version, inputs)
     verify_release(reader, owner, pid, version, inputs)
-    same = _build(stores)
-    assert write_candidate(builder, *same, lambda _: pytest.fail("unexpected inference")) == 1
+    same = _build(stores, overlay={"b_version": "new-delivery"})
+    card_writes = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if "INSERT INTO semantica_search.knowledge_search_cards" in statement:
+            card_writes.append(statement)
+
+    event.listen(builder, "before_cursor_execute", record)
+    try:
+        assert write_candidate(builder, *same, lambda _: pytest.fail("unexpected inference")) == 1
+    finally:
+        event.remove(builder, "before_cursor_execute", record)
+    assert not card_writes
+    verify_candidate(builder, *same)
     newer = _build(stores, model="v2")
     assert write_candidate(builder, *newer, embed) == 0
     _publish(stores, *newer)

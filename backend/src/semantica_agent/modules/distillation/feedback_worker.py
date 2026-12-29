@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
+from semantica_agent.modules.builds.delivery_identity import matches_snapshot
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now, resolve_job_actor
 from semantica_agent.modules.jobs.models import BackgroundJob
@@ -113,7 +114,13 @@ def _draft(db, project, job, row, result, shared):
     current = _resolve_frozen_project_context(db, project)
     frozen = row.details["frozen"]
     if any(
-        current[key] != frozen[key] for key in ("base_c_commit", "a_snapshot_ref", "b_snapshot_ref")
+        current[key] != frozen[key] for key in ("base_c_commit", "a_snapshot_ref")
+    ) or not matches_snapshot(
+        db,
+        project.project_id,
+        frozen["b_snapshot_ref"],
+        current["b_snapshot_ref"],
+        release_id=frozen.get("release_id"),
     ):
         raise invalid()
     draft = result.proposal
@@ -258,8 +265,13 @@ def execute_feedback(engine, settings, job):
         if channel == "gaps":
             with Session(engine) as db:
                 row = db.get(Feedback, key)
-                if row and is_traditional_gap(row.channel, row.details) and (
-                    not job.payload.get("retry") or not row.details.get("expert_hint", "").strip()
+                if (
+                    row
+                    and is_traditional_gap(row.channel, row.details)
+                    and (
+                        not job.payload.get("retry")
+                        or not row.details.get("expert_hint", "").strip()
+                    )
                 ):
                     needs_triage = True
         if not needs_triage:

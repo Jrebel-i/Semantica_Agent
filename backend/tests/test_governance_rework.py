@@ -517,3 +517,43 @@ def test_new_release_reanalysis_approves_and_commits_for_scan_channels(
         )
     )
     assert commit["commit_sha"]
+
+
+def redeliver_same_snapshot(warehouse):
+    from warehouse_build_helpers import _next
+
+    from semantica_agent.modules.builds.events import drain
+
+    client = warehouse[0]
+    latest = _next(warehouse)["b_version"]
+    drain(client.app.state.engine, client.app.state.settings)
+    page = ok(client.get("/api/v1/builds/proj_dw/jobs"))
+    assert page["current"]["b_version"] != latest and page["b_index_equivalent"]
+    return latest
+
+
+def test_coldstart_after_equivalent_delivery_keeps_latest_review_snapshot(warehouse, monkeypatch):
+    client = warehouse[0]
+    baseline(warehouse, "coldstart")
+    latest = redeliver_same_snapshot(warehouse)
+    draft = scanned(warehouse, "coldstart", monkeypatch, unedited=True)
+    assert draft["b_snapshot_ref"] == latest
+    preview, _, _ = synthesize(warehouse, draft, adopt=False, original=True)
+    path = ROOT + "/items/" + draft["proposal_id"]
+    assert ok(adopt(client, path, preview))["b_snapshot_ref"] == latest
+
+
+def test_feedback_regeneration_accepts_only_verified_equivalent_delivery(warehouse, monkeypatch):
+    from warehouse_build_helpers import _next
+
+    client, gateway, _, _ = warehouse
+    baseline(warehouse, "coldstart")
+    draft = scanned(warehouse, "coldstart", monkeypatch, unedited=True)
+    path = ROOT + "/items/" + draft["proposal_id"] + "/re-reason"
+    body = {"expected_revision": draft["current_revision"]}
+    assert redeliver_same_snapshot(warehouse) != draft["b_snapshot_ref"]
+    assert ok(client.post(path, json=body))["status"] == "queued"
+    gateway.tables_rows[0]["table_comment"] = "已更新的业务定义"
+    _next(warehouse)
+    rejected = client.post(path, json=body)
+    assert rejected.status_code == 409 and rejected.json()["code"] == "REGENERATION_STALE"

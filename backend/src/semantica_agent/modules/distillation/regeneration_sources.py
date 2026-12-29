@@ -4,6 +4,7 @@ import json
 
 from sqlalchemy import func, select
 
+from semantica_agent.modules.builds.delivery_identity import matches_snapshot
 from semantica_agent.modules.builds.models import Build
 from semantica_agent.modules.builds.policy import verified_release
 from semantica_agent.modules.builds.usecases import current_id
@@ -146,6 +147,16 @@ def verified_inputs(
     return sources, list(rows.values())
 
 
+def matches_review_base(db, revision, frozen):
+    return revision.base_c_commit == frozen["base_c_commit"] and matches_snapshot(
+        db,
+        revision.project_id,
+        frozen["b_snapshot_ref"],
+        revision.b_snapshot_ref,
+        release_id=frozen.get("release_id"),
+    )
+
+
 def verify_link(db, proposal, frozen, user_id, *, provenance_only=False, refreshed=False):
     """Only the original feedback or scan can authorize a linked synthesis."""
     from semantica_agent.modules.iam.usecases import resolve_job_actor
@@ -165,9 +176,9 @@ def verify_link(db, proposal, frozen, user_id, *, provenance_only=False, refresh
         or proposal.status != "pending_review"
         or (
             not provenance_only
-            and any(
-                getattr(rev, k) != frozen[k]
-                for k in ("a_snapshot_ref", "b_snapshot_ref", "base_c_commit")
+            and (
+                rev.a_snapshot_ref != frozen["a_snapshot_ref"]
+                or not matches_review_base(db, rev, frozen)
             )
         )
     ):
@@ -247,10 +258,17 @@ def source(db, project, proposal, rev):
         or frozen["project_id"] != pid
         or frozen["project_type"] != project.project_type
         or frozen["release_id"] != feedback.release_id
-        or any(
-            frozen[k] != current[k] for k in ("base_c_commit", "a_snapshot_ref", "b_snapshot_ref")
+        or any(frozen[k] != current[k] for k in ("base_c_commit", "a_snapshot_ref"))
+        or any(getattr(rev, k) != v for k, v in current.items() if k != "b_snapshot_ref")
+        or not matches_snapshot(
+            db,
+            pid,
+            frozen["b_snapshot_ref"],
+            current["b_snapshot_ref"],
+            release_id=frozen.get("release_id"),
         )
-        or any(getattr(rev, k) != v for k, v in current.items())
+        # The validated pair covers both a pre-delivery and a post-delivery draft.
+        or rev.b_snapshot_ref not in (frozen["b_snapshot_ref"], current["b_snapshot_ref"])
     ):
         raise stale()
     verify_documents(db, pid, rev)

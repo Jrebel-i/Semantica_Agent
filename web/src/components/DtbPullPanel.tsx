@@ -68,6 +68,79 @@ const STATUS_META: Record<
   failed: { label: '失败', tone: 'danger' },
 };
 
+function isCircuitBreaker(batch: DtbPullBatchItem) {
+  return batch.failure_category === 'circuit_breaker' || batch.error_code === 'CIRCUIT_BREAKER_TRIGGERED' ||
+    !!batch.integrity_checks?.circuit_breaker_reason;
+}
+
+function collectionStatus(batch: DtbPullBatchItem) {
+  if (isCircuitBreaker(batch)) return { tone: 'amber', label: '采集完成，交付暂停' } as const;
+  if (batch.failure_category === 'truncated_or_count_mismatch') {
+    return { tone: 'danger', label: '采集不完整' } as const;
+  }
+  return STATUS_META[batch.status];
+}
+
+function pullFeedback(batch: DtbPullBatchItem) {
+  const prefix = `批次 ${batch.batch_id}`;
+  if (isCircuitBreaker(batch)) return { kind: 'error', text: `${prefix} 触发熔断，暂停交付。请核对批次详情与采集范围。` } as const;
+  if (batch.failure_category === 'truncated_or_count_mismatch') {
+    return { kind: 'error', text: `${prefix} 来源截断或总数不一致，暂停交付。` } as const;
+  }
+  const failed = batch.status === 'failed' || batch.status === 'needs_reconcile' || batch.failure_category || batch.error_code;
+  if (failed) return { kind: 'error', text: `${prefix} 需核对，详见批次记录。` } as const;
+  const status = batch.status === 'succeeded'
+    ? batch.snapshot_status === 'imported' ? '只读快照已交付，检索版本请核对构建结果' : '已完成采集，请核对交付状态'
+    : STATUS_META[batch.status]?.label ?? '状态待核对';
+  return { kind: 'ok', text: `${prefix} · ${status}` } as const;
+}
+
+export function dropSummary(reason?: string | null) {
+  // Only display the structured warehouse drop comparison. Raw gateway errors may contain private details.
+  if (reason === 'tables=0') return '快照未包含任何表';
+  const match = /^baseline=(dtb_\w+) (tables|columns|[\w-]+\.[\w-]+\.[\w-]+)=(\d+)->(\d+) max_drop=(0(?:\.\d+)?|1(?:\.0+)?)$/.exec(reason ?? '');
+  if (!match) return null;
+  const [, id, metric, before, after, ratio] = match;
+  const label = metric === 'tables' ? '表数' : metric === 'columns' ? '总列数' : `${metric} 列数`;
+  return `基准批次 ${id} · ${label} ${before} → ${after} · 跌落上限 ${Number(ratio).toLocaleString('zh-CN', { style: 'percent', maximumFractionDigits: 6 })}`;
+}
+
+function scheduleTime(utc: string, timeZone: string) {
+  if (!timeZone || timeZone === 'UTC') return null;
+  try {
+    return new Intl.DateTimeFormat('zh-CN', { timeZone, dateStyle: 'short', timeStyle: 'short', hour12: false }).format(new Date(utc));
+  } catch {
+    return null;
+  }
+}
+
+function BuildDelivery({ batch, projectId }: { batch: DtbPullBatchItem; projectId: string }) {
+  const state = batch.build_status;
+  const labels: Record<DtbPullBatchItem['build_status'], string> = {
+    not_triggered: '候选构建未触发', pending_dispatch: '等待调度',
+    queued: batch.build_task_id ? '构建已排队' : '构建结果待核对', running: '正在构建',
+    failed: '构建失败', paused: '构建已暂停', superseded: '构建已被替代', unchanged: '快照内容未变，复用发布',
+    published: '已发布',
+  };
+  const publication = (state === 'published' || state === 'unchanged') && batch.build_release_id;
+  const current = publication && batch.build_is_current === true;
+  const label = current ? '当前生效发布' : publication && batch.build_is_current === false ? '历史发布' : '发布号';
+  return <>
+    <StatusBadge tone={state === 'failed' ? 'danger' : state === 'paused' ? 'amber'
+      : state === 'not_triggered' || state === 'superseded' ? 'neutral' : 'info'}>
+      {labels[state] ?? '构建状态待核对'}
+    </StatusBadge>
+    {publication && <StatusBadge className="whitespace-normal" tone={current ? 'green' : 'neutral'}>
+      {label} · {publication}
+    </StatusBadge>}
+    {batch.build_job_id && <span className="font-mono">构建事件 · {batch.build_job_id}</span>}
+    {batch.build_task_id && <span className="font-mono">执行任务 · {batch.build_task_id}</span>}
+    {batch.build_error_code && <span>构建错误码 · {batch.build_error_code}</span>}
+    {batch.build_job_id && <Link className="text-[var(--accent)] underline"
+      to={buildWorkbenchPath({ projectId, view: 'builds', subView: 'pipeline' })}>生效版本请查看双轨构建。</Link>}
+  </>;
+}
+
 export function DtbPullPanel(props: DtbPullPanelProps) {
   if (props.project.type !== 'warehouse') return null;
   return <ProjectPullPanel key={props.project.project_id} {...props} />;
@@ -96,6 +169,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
   const [editingConfig, setEditingConfig] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
   const [triggering, setTriggering] = useState(false);
+  const [terminateId, setTerminateId] = useState<string | null>(null);
   const [pendingBatchId, setPendingBatchId] = useState<string | null>(null);
 
   const guardRef = useRef(new RequestGenerationGuard());
@@ -115,6 +189,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
     if (res.kind !== 'unauthorized' && res.kind !== 'forbidden') return false;
     setUncertain(null);
     setSuperseded(null);
+    setTerminateId(null);
     setWhitelistText('');
     setDimIndexSource('');
     setCronExpr('');
@@ -286,16 +361,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
       await loadOverview();
       return;
     }
-    const batch = res.data;
-    setBanner({
-      kind: batch.status === 'failed' || batch.status === 'needs_reconcile' ? 'error' : 'ok',
-      text:
-        batch.status === 'succeeded'
-          ? `拉取批次 ${batch.batch_id} 已通过全部完整性与范围校验（表字段行数 ${batch.table_row_count}）。`
-          : batch.status === 'polling'
-            ? `拉取批次 ${batch.batch_id} 已提交，等待继续轮询完成。`
-            : `拉取未完成，请核对批次状态。(${batch.error_code ?? batch.status})`,
-    });
+    setBanner(pullFeedback(res.data));
     if (page !== 1) setPage(1);
     else await loadOverview();
   };
@@ -327,20 +393,9 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
       } else if (reconcileAction !== 'confirm_import' || res.httpStatus < 400 || res.httpStatus >= 500) await loadOverview();
       return;
     }
-    const updated = res.data;
-    if (reconcileAction === 'confirm_import') {
-      await loadOverview();
-      return;
-    }
-    setBanner({
-      kind: updated.status === 'failed' || updated.status === 'needs_reconcile' ? 'error' : 'ok',
-      text:
-        updated.status === 'succeeded'
-          ? `恢复轮询成功：批次 ${updated.batch_id} 已就绪（表字段行数 ${updated.table_row_count}）。`
-          : updated.status === 'polling'
-            ? `批次 ${updated.batch_id} 仍在轮询中。`
-            : `批次 ${updated.batch_id} · ${STATUS_META[updated.status]?.label ?? '状态待确认'}`,
-    });
+    setBanner(reconcileAction === 'mark_failed_to_retry' && res.data.status === 'failed'
+      ? { kind: 'ok', text: `已终止批次 ${batch.batch_id}，可重新发起全量拉取。` }
+      : pullFeedback(res.data));
     await loadOverview();
   };
 
@@ -363,11 +418,15 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
   </div>;
 
   const batches = overview?.items ?? [];
-  const latest = overview?.page === 1 ? batches[0] : undefined;
+  const latest = !loadError && overview?.page === 1 ? batches[0] : undefined;
+  const terminate = batches.find(batch => batch.batch_id === terminateId && batch.status === 'needs_reconcile');
+  const localSchedule = config?.next_trigger_at_utc && scheduleTime(config.next_trigger_at_utc, config.timezone);
+  const blocked = latest && isCircuitBreaker(latest);
   const checks = latest?.integrity_checks;
   const truncated = latest?.failure_category === 'truncated_or_count_mismatch';
   const complete = latest?.status === 'succeeded' && checks?.attachment_complete &&
-    checks.pagination_contiguous && checks.total_count_matched;
+    checks.pagination_contiguous && checks.total_count_matched && checks.business_status_ok &&
+    checks.scope_authorized && checks.snapshot_immutable_staged;
   const total = overview?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const approvedSources = config?.approved_dim_index_sources ?? [];
@@ -378,13 +437,13 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
 
   return (
     <div data-testid="dtb-pull-panel" className="min-w-0 space-y-5 [overflow-wrap:anywhere]">
-      <PageHeader title="DTB 定时拉取" subtitle={project.name} actions={
+      <PageHeader title="DTB 定时拉取" subtitle={`${project.name} · 定时和手动拉取均采集授权范围内的全量元数据。`} actions={
         <Button data-testid="btn-refresh-dtb-overview" disabled={busy} loading={loading}
           leadingIcon={<RefreshCw size={16} aria-hidden />} onClick={() => void loadOverview()}>刷新批次</Button>
       } />
       <Panel className="space-y-4">
       <dl className="grid gap-4 grid-cols-3 [&_dt]:mb-1 [&_dt]:text-[13px] [&_dt]:text-[var(--muted)]">
-        <div><dt>当前在线 B_latest</dt><dd aria-label="当前在线 B_latest" className="font-mono text-sm">
+        <div><dt>最新已交付批次 · B_latest</dt><dd aria-label="当前在线 B_latest" className="font-mono text-sm">
           {loadError ? '待核对' : config?.current_batch_id === null ? '尚未交付' : config?.current_batch_id ?? '未知'}
         </dd></div>
         <div><dt>授权代次</dt><dd aria-label="授权代次">{config?.scope_epoch ?? '未知'}</dd></div>
@@ -396,19 +455,22 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
             {archived ? '归档项目已暂停调度'
               : config?.scope_approval_required ? '等待范围核准'
               : config?.enabled === false ? '定时未开启'
-              : config?.next_trigger_at_utc ? `下次计划：${config.next_trigger_at_utc}`
+              : config?.next_trigger_at_utc ? <>
+                {localSchedule && <span className="block">下次计划 · {localSchedule} {config.timezone}</span>}
+                {localSchedule ? 'UTC · ' : '下次计划：'}{config.next_trigger_at_utc}
+              </>
               : '下次计划待确认'}
           </dd>
         </div>
         <div>
           <dt>最近批次</dt>
           <dd className="font-mono text-sm">{latest?.batch_id ?? '未知'}</dd>
-          {latest && <dd className="mt-1"><StatusBadge tone={STATUS_META[latest.status]?.tone ?? 'neutral'}>{STATUS_META[latest.status]?.label ?? '未知'}</StatusBadge></dd>}
+          {latest && <dd className="mt-1"><StatusBadge tone={collectionStatus(latest)?.tone ?? 'neutral'}>{collectionStatus(latest)?.label ?? '未知'}</StatusBadge></dd>}
         </div>
         <div>
           <dt>拉取完整性</dt>
-          <dd><StatusBadge tone={truncated ? 'danger' : complete ? 'green' : 'neutral'}>
-            {truncated ? '截断或总数不一致' : complete ? '完整' : '未知'}
+          <dd><StatusBadge tone={truncated || blocked ? 'danger' : complete ? 'green' : 'neutral'}>
+            {blocked ? '采集触发熔断，暂停交付' : truncated ? '截断或总数不一致' : complete ? '完整' : '未知'}
           </StatusBadge></dd>
         </div>
       </dl>
@@ -433,8 +495,9 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
         {overview?.active_batch_id && <span>在途批次 · {overview.active_batch_id}</span>}
       </Toolbar>
       <div className="space-y-1 text-[13px] text-[var(--sub)]">
-        <p>授权范围：{config?.catalog_whitelist?.join('、') || '未知'} · 删除候选上限：{config?.max_deletions ?? '未知'}</p>
-        <p>定时和手动拉取仅使用项目凭据同步元数据。个人取样需单独授权。
+        <p>授权范围：{config?.catalog_whitelist?.join('、') || '未知'} · 删除候选上限：{config?.max_deletions === 0 ? '未启用' : config?.max_deletions ?? '未知'}</p>
+        <p>问数按 B_latest 核验表列。检索使用已生效发布中的快照，构建失败时保留原发布。</p>
+        <p>拉取只使用项目凭据。个人取样需单独授权。
           维值索引 · {config?.sync_dim_index ? '同步已批准的枚举' : '未开启同步'}</p>
       </div>
       </Panel>
@@ -549,7 +612,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                 <input type="checkbox" checked={autoDeliver} onChange={event => setAutoDeliver(event.target.checked)} />
                 自动交付并发布
               </label>
-              <p className="text-xs text-[var(--sub)]">仅在同一授权范围内核对。触发熔断后保留原批次，请核实来源和范围后再放行。</p>
+              <p className="text-xs text-[var(--sub)]">仅对比相同授权范围。熔断后无法手动放行，请核实来源和范围后重新拉取。</p>
             </fieldset>
             <TextField id="dtb-deletions" label="删除候选表数上限" type="number" min={0} required
               value={maxDeletions} onValue={setMaxDeletions} className="max-w-40" />
@@ -565,7 +628,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
             )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[12px] text-[var(--muted)]">
-                仅对相同范围的完整快照推断删除候选。超过上限时暂停交付，保留旧批次。
+                仅对相同范围的完整快照推断删除候选。填 0 关闭删除数量上限，三项比例熔断仍生效。
               </span>
               <Button className="ml-auto" onClick={editor.dismiss}>取消</Button>
               <Button type="submit" variant="primary" loading={savingConfig} data-testid="btn-save-dtb-config"
@@ -577,6 +640,17 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
         </form>
       </AccessibleModal>
       {editor.confirmation}
+      <AccessibleModal open={!!terminate} tone="danger" title="终止拉取批次" onClose={() => setTerminateId(null)}>
+        <p>批次 {terminateId} 的提交结果仍待核对。确认后将标记为失败并解锁重新拉取，请先核对上游任务状态。</p>
+        <div className="mt-4 flex justify-end gap-2">
+          <Button onClick={() => setTerminateId(null)}>取消</Button>
+          <Button variant="danger" disabled={busy || archived || !!loadError || !terminate} onClick={() => {
+            if (!terminate) return;
+            setTerminateId(null);
+            void handleBatchAction(terminate, 'mark_failed_to_retry');
+          }}>确认终止</Button>
+        </div>
+      </AccessibleModal>
 
       <Panel variant="section" title="元数据拉取批次流水" badge={<StatusBadge tone="neutral">共 {total} 条批次</StatusBadge>}>
 
@@ -589,13 +663,15 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
         ) : (
           <div data-testid="dtb-batches-list" className="space-y-3">
             {batches.map((batch) => {
-              const meta = STATUS_META[batch.status];
+              const meta = collectionStatus(batch);
               const checks = batch.integrity_checks;
               const truncated = batch.failure_category === 'truncated_or_count_mismatch';
-              const fuseTripped = batch.failure_category === 'circuit_breaker' || batch.error_code === 'CIRCUIT_BREAKER_TRIGGERED';
+              const fuseTripped = isCircuitBreaker(batch);
+              const drop = fuseTripped && dropSummary(checks?.circuit_breaker_reason);
               const current = batch.batch_id === config?.current_batch_id && batch.scope_hash === config?.scope_hash;
-              const recoveryEligible = config?.auto_deliver_and_publish !== true || batch.manual_recovery_allowed === true;
-              const canImport = !current && !fuseTripped && recoveryEligible && batch.batch_id !== superseded && !truncated && batch.failure_category !== 'deletion_limit_exceeded' &&
+              const recoveryEligible = batch.manual_recovery_allowed ?? (config?.auto_deliver_and_publish === false);
+              const canImport = !current && !fuseTripped && recoveryEligible && batch.batch_id !== superseded &&
+                !batch.failure_category && !batch.error_code &&
                 batch.status === 'succeeded' &&
                 batch.snapshot_status === 'staged_readonly' &&
                 !!batch.manifest_sha256 &&
@@ -640,27 +716,30 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                       )}
                       {batch.status === 'needs_reconcile' && (
                         <Button variant="danger" data-testid={`btn-reconcile-dtb-batch-${batch.batch_id}`}
-                          disabled={busy || archived} onClick={() => void handleBatchAction(batch, 'mark_failed_to_retry')}>
-                          确认终止并解锁重拉
+                          disabled={busy || archived} onClick={() => setTerminateId(batch.batch_id)}>
+                          终止并解锁重拉
                         </Button>
                       )}
                     </div>
                   </div>
 
-                  <div className="grid gap-3 rounded-lg bg-[var(--tint2)] p-3 tabular-nums text-[var(--sub)] grid-cols-2 xl:grid-cols-4">
+                  <div className="grid gap-3 rounded-lg bg-[var(--tint2)] p-3 tabular-nums text-[var(--sub)] grid-cols-3 xl:grid-cols-5">
                     <span>
                       表字段行数：<strong className="text-[var(--ink)]">{batch.table_row_count}</strong>
-                      {batch.table_expected_total !== null && ` / 预期 ${batch.table_expected_total}`}
+                      {batch.table_expected_total != null && ` / 预期 ${batch.table_expected_total}`}
                       （页数 {batch.table_pages_received}
-                      {batch.table_pages_expected !== null ? `/${batch.table_pages_expected}` : ''}）
+                      {batch.table_pages_expected != null ? `/${batch.table_pages_expected}` : ''}）
                     </span>
                     {batch.include_lineage && (
                       <span>
-                        任务行数：<strong className="text-[var(--ink)]">{batch.task_row_count}</strong>
-                        {batch.task_expected_total !== null && ` / 预期 ${batch.task_expected_total}`}
+                        任务行数：<strong className="text-[var(--ink)]">{batch.task_row_count ?? '未知'}</strong>
+                        {batch.task_expected_total != null && ` / 预期 ${batch.task_expected_total}`}
                       </span>
                     )}
                     {!batch.include_lineage && <span>血缘未采集</span>}
+                    {batch.status === 'succeeded' && <span>
+                      <span>快照规模</span> · {batch.table_fqns?.length ?? '未知'} 张表 · {checks?.total_columns ?? '未知'} 列
+                    </span>}
                     <span>变更表数：{batch.changed_table_count}</span>
                     <span>{batch.trigger_mode === 'scheduled' ? '定时拉取' : '手动拉取'} · {batch.started_at_utc}</span>
                   </div>
@@ -669,26 +748,26 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                     <Toolbar>
                     {batch.snapshot_status === 'staged_readonly' && <StatusBadge tone={fuseTripped ? 'danger' : 'amber'}>
                       {fuseTripped ? '已触发熔断，暂停交付' : canImport ? '只读暂存，待核验交付'
-                        : config?.auto_deliver_and_publish === true && !batch.error_code && !batch.failure_category
+                        : config?.auto_deliver_and_publish === true && !batch.error_code && !batch.failure_category &&
+                          batch.batch_id === overview?.latest_succeeded_batch_id && batch.batch_id !== superseded &&
+                          batch.scope_hash === config.scope_hash && !config.scope_approval_required
                           ? '只读暂存，等待自动交付' : '只读暂存，当前不可交付'}
                     </StatusBadge>}
                     {batch.snapshot_status === 'imported' && <StatusBadge tone="green">
                       {current ? '已交付（B_latest）' : '只读快照已交付'}
                     </StatusBadge>}
                     {batch.snapshot_status === 'rejected' && <StatusBadge tone="danger">快照已拒绝</StatusBadge>}
-                    {batch.build_status === 'queued' ? (
-                      <>
-                        <StatusBadge className="whitespace-normal" tone="info">候选构建已排队 · {batch.build_job_id}</StatusBadge>
-                        <Link className="text-[var(--accent)] underline" to={buildWorkbenchPath({ projectId: project.project_id, view: 'builds', subView: 'pipeline' })}>生效版本请查看双轨构建。</Link>
-                      </>
-                    ) : <StatusBadge tone="neutral">候选构建未触发</StatusBadge>}
+                    <BuildDelivery batch={batch} projectId={project.project_id} />
                     </Toolbar>
                     {batch.manifest_sha256 && (
                       <p className="font-mono text-[12px] text-[var(--muted)]">清单 SHA-256 · {batch.manifest_sha256}</p>
                     )}
                     {truncated && <Notice tone="danger">来源截断或总数不一致，禁止推断删表和交付。请核对分页与预期总数后重新拉取。</Notice>}
                     {fuseTripped && (
-                      <Notice tone="warning">触发跌落比例熔断，已保留旧 B_latest，禁止手动放行。请核实上游来源、授权范围或阈值后重新拉取。</Notice>
+                      <Notice tone="warning">
+                        <p>触发跌落比例熔断，本批次未交付，禁止手动放行。请核实上游来源、授权范围或阈值后重新拉取。</p>
+                        {drop && <p>{drop}</p>}
+                      </Notice>
                     )}
                     {batch.failure_category === 'deletion_limit_exceeded' && (
                       <Notice tone="warning">删除候选表数超过上限，已暂停交付。请核对范围和清单。</Notice>
