@@ -278,10 +278,6 @@ def grain_invalidated(db, declaration):
     db.flush()
 
 
-def imported_batch(db, batch):
-    """Import hook retained for S05. Live physical checks require no ledger write."""
-
-
 def changes(previous, candidate, delta):
     for ref, reasons in delta["disabled"].items():
         # Only independent governance decisions and proof failures are durable.

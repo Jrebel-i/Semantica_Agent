@@ -288,6 +288,17 @@ def _require_promotions(session, inputs, promotions):
             raise ValueError("待绑定指标转正缺少物理资格或业务依赖变化")
 
 
+def _deletions_blocked(counts, policy):
+    removed = counts["REMOVED"]
+    if limit := policy.get("max_deletions", 0):
+        return removed > limit
+    prior = removed + counts["MODIFIED"] + counts["UNCHANGED"]
+    current = counts["ADDED"] + counts["MODIFIED"] + counts["UNCHANGED"]
+    return prior > 0 and (
+        current == 0 or (prior - current) / prior > policy.get("max_table_drop_ratio", 0.10)
+    )
+
+
 def assess(
     session: Session, project: Project, previous: dict | None, inputs: dict, mode: str, strict: bool
 ) -> dict | None:
@@ -334,7 +345,7 @@ def assess(
                 for review in inputs["reviews"].values()
             )
         )
-        or delta["counts"]["REMOVED"] > inputs["policy"].get("max_deletions", 0)
+        or _deletions_blocked(delta["counts"], inputs["policy"])
         # Only actual candidate failures count. L2/L3 paths and lineage are diagnostics.
         or (strict and inputs["quarantine"])
         else "ready"

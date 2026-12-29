@@ -1,0 +1,66 @@
+# Optional. Render namespace and image, pre-provision zone_b PVC/SA/Secret, then unsuspend.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: semantica-zone-b-auto-import
+  namespace: __APP_NAMESPACE__
+spec:
+  suspend: true
+  schedule: "* * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 60
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 300
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: semantica-zone-b-auto-import
+            app.kubernetes.io/part-of: semantica-agent
+        spec:
+          restartPolicy: Never
+          serviceAccountName: semantica-zone-b-importer
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10003
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: importer
+              image: __APP_IMAGE_DIGEST__
+              command: ["python", "-m", "semantica_agent.modules.warehouse.snapshot_store"]
+              args: ["--sync-pending"]
+              env:
+                - name: SEMANTICA_DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: semantica-zone-b-reader
+                      key: SEMANTICA_DATABASE_URL
+                - name: SEMANTICA_ZONE_A_SNAPSHOT_ROOT
+                  value: /snapshots/zone-a
+              securityContext:
+                runAsNonRoot: true
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: zone-b
+                  mountPath: /snapshots/zone-a/zone_b
+                  subPath: zone_b
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 256Mi
+                limits:
+                  cpu: "1"
+                  memory: 1Gi
+          volumes:
+            - name: zone-b
+              persistentVolumeClaim:
+                claimName: semantica-zone-a

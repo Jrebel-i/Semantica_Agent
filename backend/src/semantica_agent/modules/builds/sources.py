@@ -39,7 +39,12 @@ from semantica_agent.modules.semantics.validator import (
 )
 from semantica_agent.modules.warehouse.models import DtbPullConfig, ZoneBTableSnapshot
 from semantica_agent.modules.warehouse.parser import b1_column
-from semantica_agent.modules.warehouse.publication import VERSION, check_delivery, latest_success
+from semantica_agent.modules.warehouse.publication import (
+    VERSION,
+    check_delivery,
+    drop_policy,
+    latest_success,
+)
 from semantica_agent.modules.warehouse.usecases import _scope
 
 _CHUNK_SIZE = 1500
@@ -235,8 +240,12 @@ def _table_cards(view, table, data, visible):
 
 
 def _warehouse(session, settings, project_id, view, nodes):
-    batch = latest_success(session, project_id)
+    from semantica_agent.modules.warehouse.publication import delivered_snapshot
+
     config = session.get(DtbPullConfig, project_id)
+    if config and config.baseline_pending:
+        raise AppError.conflict("SNAPSHOT_STALE", "授权范围已变化，请先交付新基线")
+    batch = delivered_snapshot(session, project_id)
     if not batch or batch.snapshot_status != "imported" or not config:
         raise ValueError("Missing verified warehouse snapshot")
     scope, valid = _scope(config, settings)
@@ -248,7 +257,7 @@ def _warehouse(session, settings, project_id, view, nodes):
     view.update(
         b_version=batch.batch_id, scope_hash=batch.scope_hash, scope=scope, manifest_sha256=digest
     )
-    view["policy"]["max_deletions"] = config.max_deletions
+    view["policy"].update(drop_policy(config))
     tables = session.scalars(
         select(ZoneBTableSnapshot)
         .where(

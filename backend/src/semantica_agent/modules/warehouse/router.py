@@ -220,6 +220,7 @@ def get_project_zone_b_catalog_tree(
     data = get_zone_b_catalog_tree(
         request.app.state.engine,
         project_id,
+        settings=request.app.state.settings,
         actor=actor,
         q=q,
         batch_id=batch_id,

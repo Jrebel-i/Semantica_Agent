@@ -26,7 +26,7 @@ from semantica_agent.modules.projects.pg_scope import (
 )
 from semantica_agent.modules.warehouse.delivery import latest_delivered_batch
 from semantica_agent.modules.warehouse.grain import active_grain_blocks
-from semantica_agent.modules.warehouse.publication import lock_project
+from semantica_agent.modules.warehouse.publication import drop_policy, lock_project
 
 from .events import check_approvals, complete_covered, project_group
 from .indexes import open_embedder, open_indexes
@@ -98,7 +98,7 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
                 not latest
                 or latest.batch_id != build.b_version
                 or latest.snapshot_status != "imported"
-                or cfg.max_deletions != inputs["policy"]["max_deletions"]
+                or any(inputs["policy"].get(k) != v for k, v in drop_policy(cfg).items())
             ):
                 raise AppError.conflict("BUILD_SCOPE_CHANGED", "数仓范围已变更")
             if inputs.get("grain_proofs"):

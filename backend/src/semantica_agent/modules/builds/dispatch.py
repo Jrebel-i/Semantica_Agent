@@ -14,7 +14,9 @@ from .models import Build
 
 def dispatch(engine: Engine, settings: Settings):
     from semantica_agent.modules.query.result_export import expire
+    from semantica_agent.modules.warehouse.usecases import reconcile_delivered_batches
 
+    reconcile_delivered_batches(engine, settings)
     expire(engine, settings)
     drain(engine.execution_options(outbox_draining=True), settings)
     business_filter = (

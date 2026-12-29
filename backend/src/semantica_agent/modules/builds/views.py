@@ -390,6 +390,7 @@ def _reviewed_field_types(session, pid, inputs):
                         ZoneBTableSnapshot.project_id == pid,
                         ZoneBTableSnapshot.table_fqn == table_fqn,
                         DtbPullBatch.status == "succeeded",
+                        DtbPullBatch.snapshot_status == "imported",
                         DtbPullBatch.scope_hash == inputs.get("scope_hash"),
                     )
                     .order_by(DtbPullBatch.created_at.asc(), DtbPullBatch.batch_id.asc())

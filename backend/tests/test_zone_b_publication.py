@@ -30,6 +30,16 @@ CATALOG = "/api/v1/knowledge/proj_dw/zone-b/catalog-tree"
 
 @pytest.fixture
 def warehouse(migrated_settings_factory, tmp_path):
+    # Shared build tests explicitly exercise the interval before manual import.
+    yield from _warehouse(migrated_settings_factory, tmp_path, auto_deliver_and_publish=False)
+
+
+@pytest.fixture
+def auto_warehouse(migrated_settings_factory, tmp_path):
+    yield from _warehouse(migrated_settings_factory, tmp_path)
+
+
+def _warehouse(migrated_settings_factory, tmp_path, *, configure=True, **options):
     base, _ = migrated_settings_factory()
     settings = base.model_copy(
         update={
@@ -70,7 +80,8 @@ def warehouse(migrated_settings_factory, tmp_path):
             ).status_code
             == 200
         )
-        assert client.put(BASE + "/config", json=CONFIG).status_code == 200
+        if configure:
+            assert client.put(BASE + "/config", json={**CONFIG, **options}).status_code == 200
         yield (
             client,
             gateway,
@@ -79,14 +90,20 @@ def warehouse(migrated_settings_factory, tmp_path):
         )
 
 
-def pull(client, base=BASE):
+def trigger(client, base=BASE):
     res = client.post(base + "/trigger")
     assert res.status_code == 201, res.text
     return res.json()["data"]
 
 
-def test_static_change_detection_and_deletion_pause(warehouse):
-    client, gw, factory, _ = warehouse
+def pull(client, base=BASE):
+    from warehouse_gateway_helpers import sync_delivery
+
+    return sync_delivery(client, trigger(client, base), base)
+
+
+def test_static_change_detection_and_deletion_pause(auto_warehouse):
+    client, gw, factory, _ = auto_warehouse
     gw.tables_rows[0].update(grain=["b", "a"], row_count=123)
     first = pull(client)
     assert first["manifest_sha256"] and first["changed_table_count"] == 2
@@ -108,10 +125,11 @@ def test_static_change_detection_and_deletion_pause(warehouse):
         assert "row_count" not in str(manifest["tables"])
     gw.tables_rows.pop()
     rejected = pull(client)
-    assert rejected["failure_category"] == "deletion_limit_exceeded"
-    assert not rejected["deletion_inference_allowed"] and not rejected["manifest_sha256"]
-    assert client.get(BASE).json()["data"]["latest_succeeded_batch_id"] == changed["batch_id"]
-    assert client.put(BASE + "/config", json={**CONFIG, "max_deletions": 1}).status_code == 200
+    assert rejected["error_code"] == "CIRCUIT_BREAKER_TRIGGERED"
+    assert not rejected["deletion_inference_allowed"] and rejected["manifest_sha256"]
+    assert client.get(BASE).json()["data"]["config"]["current_batch_id"] == changed["batch_id"]
+    relaxed = dict(CONFIG, max_deletions=1, max_table_drop_ratio=0.5, max_column_drop_ratio=0.5)
+    assert client.put(BASE + "/config", json=relaxed).is_success
     assert pull(client)["deletion_candidates"] == ["hive.hotel_dw.dwd_hotel_order_di"]
 
 
@@ -141,10 +159,10 @@ def test_concurrent_trigger_reuses_pending_query(warehouse):
     assert len(gw.submit_calls) == 1
 
 
-def test_history_pages_preserve_scope_and_global_status_without_loading_raw_exports(warehouse):
+def test_history_pages_preserve_scope_and_global_status_without_loading_raw_exports(auto_warehouse):
     from sqlalchemy import event
 
-    client, gateway, factory, _ = warehouse
+    client, gateway, factory, _ = auto_warehouse
     snapshots = [pull(client) for _ in range(3)]
     gateway.mode = "poll_pending"
     pending = pull(client)
@@ -252,7 +270,6 @@ def test_only_verified_delivery_can_queue_a_candidate(warehouse):
     client, _, factory, root = warehouse
     batch = pull(client)
     path = BASE + "/batches/" + batch["batch_id"] + "/confirm-import"
-    assert client.post(path).status_code == 409
     from semantica_agent.modules.warehouse.snapshot_store import publish
 
     with factory() as s:
@@ -262,6 +279,14 @@ def test_only_verified_delivery_can_queue_a_candidate(warehouse):
             s.scalars(select(ZoneBTableSnapshot).where(ZoneBTableSnapshot.batch_id == row.batch_id))
         )
         publish(root, json.loads(row.manifest_json), tables)
+    manifest = root / batch["manifest_sha256"] / "manifest.json"
+    original = manifest.read_bytes()
+    manifest.chmod(0o640)
+    manifest.write_bytes(b"{}")
+    assert client.post(path).json()["code"] == "SNAPSHOT_INVALID"
+    assert client.get(BASE).json()["data"]["config"]["current_batch_id"] is None
+    manifest.write_bytes(original)
+    manifest.chmod(0o440)
     confirmed = client.post(path)
     assert confirmed.status_code == 200, confirmed.text
     item = confirmed.json()["data"]
@@ -418,9 +443,10 @@ def test_unreconciled_submit_remains_visible_until_resolved(warehouse):
     assert client.get(BASE).json()["data"]["active_batch_id"] == pending["batch_id"]
 
 
-def test_deletions_accumulate_until_release(warehouse):
-    client, gw, _, _ = warehouse
-    assert client.put(BASE + "/config", json={**CONFIG, "max_deletions": 1}).status_code == 200
+def test_deletions_accumulate_until_release(auto_warehouse):
+    client, gw, _, _ = auto_warehouse
+    relaxed = dict(CONFIG, max_deletions=1, max_table_drop_ratio=1, max_column_drop_ratio=1)
+    assert client.put(BASE + "/config", json=relaxed).is_success
     rows = [*gw.tables_rows, {**gw.tables_rows[0], "table_name": "third"}]
     names = [f"hive.{r['database_name']}.{r['table_name']}" for r in rows]
     # #41. A restored table no longer contributes to the cumulative deletion count.
@@ -520,8 +546,8 @@ def test_single_attachment_requires_every_ordinal_and_both_totals_before_publish
     assert client.get(BASE).json()["data"]["latest_succeeded_batch_id"] == restored["batch_id"]
 
 
-def test_migration_facts_require_unique_scope_current_batch_and_resolved_columns(warehouse):
-    client, gateway, factory, _ = warehouse
+def test_migration_facts_require_unique_scope_current_batch_and_resolved_columns(auto_warehouse):
+    client, gateway, factory, _ = auto_warehouse
     settings = client.app.state.settings
     for row in gateway.tables_rows:
         row.update(table_name="sales", column_name="amount")

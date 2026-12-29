@@ -246,7 +246,8 @@ def test_dtb_pull_gates_scope_isolation_and_restart_resume(
         assert first_data["status"] == "succeeded"
         assert first_data["table_row_count"] == 2
         assert first_data["task_row_count"] == 1
-        assert first_data["snapshot_status"] == "staged_readonly"
+        assert first_data["snapshot_status"] == "imported"
+        assert first_data["build_status"] == "queued"
         # First pull has no baseline -> deletion_inference_allowed is False
         assert first_data["deletion_inference_allowed"] is False
         assert len(fake_gw.submit_calls) == 2
