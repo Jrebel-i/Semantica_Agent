@@ -195,6 +195,7 @@ def test_history_pages_preserve_scope_and_global_status_without_loading_raw_expo
             assert data["total"] == len(ordered)
             assert data["active_batch_id"] == pending["batch_id"]
             assert data["latest_succeeded_batch_id"] == max(succeeded)
+            assert data.get("latest_collection_batch", {}).get("batch_id") == ordered[0]
             expected = ordered[(page - 1) * size : page * size]
             assert [item["batch_id"] for item in data["items"]] == expected
         assert client.get(CATALOG).raise_for_status().json()["data"]["total_tables"] == 2
