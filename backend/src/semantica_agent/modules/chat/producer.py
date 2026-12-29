@@ -499,6 +499,24 @@ def _ground(ctx, result, decision, question, dialect):
         result["b_zone_tables"] = [dict(table_fqn=table) for table in sorted(tables)]
 
 
+def _source_projection(decision, result):
+    pure_zone_a = (
+        decision.answer_mode == "explanation_only"
+        and not result.get("c_zone_hits")
+        and not result.get("b_zone_tables")
+        and result.get("metadata_context") is None
+        and not decision.mapping_unavailable
+    )
+    fields = {} if pure_zone_a else {"answer_mode": decision.answer_mode}
+    if decision.mapping_unavailable:
+        fields["mapping_unavailable"] = True
+    if decision.execution_notice:
+        fields["execution_notice"] = decision.execution_notice
+    if result.get("metadata_context") is not None:
+        fields["metadata_context"] = result["metadata_context"]
+    return fields
+
+
 def produce(state, req, kind, trace=None):
     if trace:
         trace.bind("web", req.session_id)
@@ -653,16 +671,22 @@ def produce(state, req, kind, trace=None):
                 context["conversation_summary"] = history
             if shared_summary:
                 context["shared_summary"] = shared_summary
+            source = _source_projection(decision, result)
+            restricted = bool(
+                decision.answer_mode in ("metadata_discovery", "explanation_only")
+                or decision.mapping_unavailable
+                or decision.execution_notice
+            )
             has_plan = False
             for frame, answer_length in _answer_frames(
                 stream, context, factory, authorized, cancel=cancel_sandbox
             ):
-                if frame["type"] == "sql" and decision.execution_notice:
+                if frame["type"] == "sql" and restricted:
                     # Discard unsolicited SQL. Preserve only the authorized definition.
                     if not answer_length:
                         for hit in result["c_zone_hits"]:
                             emit("message.delta", delta=hit["description"])
-                    emit("run.completed", execution_restricted=True)
+                    emit("run.completed", execution_restricted=True, **source)
                     return
                 elif (
                     frame["type"] == "sql"
@@ -704,7 +728,7 @@ def produce(state, req, kind, trace=None):
                                     + " · "
                                     + "；".join(checked["errors"]),
                                 )
-                                emit("run.completed", execution_restricted=True)
+                                emit("run.completed", execution_restricted=True, **source)
                                 return
                             raise ValueError
                     with factory.begin() as db:
@@ -731,7 +755,7 @@ def produce(state, req, kind, trace=None):
                         if card:
                             run.resolved_clarification = clarifications.selected(card)["title"]
                         flags = {"execution_restricted": True} if decision.execution_notice else {}
-                        append(db, run, "run.completed", **flags)
+                        append(db, run, "run.completed", **source, **flags)
                     return
                 else:
                     raise ValueError

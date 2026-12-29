@@ -381,10 +381,15 @@ def metadata_context(session, view, hits, question, *, source_columns=None):
     rows = []
     for table in described["tables"]:
         name = table["table_fqn"]
+        partitions = [
+            c["name"] if isinstance(c, dict) else str(c)
+            for c in (table.get("partition_columns") or ())
+            if (isinstance(c, dict) and c.get("name")) or isinstance(c, str)
+        ]
         row = dict(
             table_fqn=name,
             comment=(table["comment"] or "")[:512],
-            partition_columns=table["partition_columns"],
+            partition_columns=partitions,
             columns=[],
             lineage=None,
             declared_coverage=view.get("coverage_index", {}).get(name, {}).get("declared_coverage"),
@@ -394,7 +399,7 @@ def metadata_context(session, view, hits, question, *, source_columns=None):
         if source_columns is not None:
             allowed = source_columns.get(name, set())
             columns = [c for c in columns if c["name"] in allowed]
-            row["partition_columns"] = [c for c in row["partition_columns"] if c["name"] in allowed]
+            row["partition_columns"] = [col for col in row["partition_columns"] if col in allowed]
         column = columns[0]["name"] if columns and columns[0]["name"].casefold() in terms else None
         lineage = None
         if direction:

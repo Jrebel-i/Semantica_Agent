@@ -487,10 +487,12 @@ def test_validated_sql_uses_persisted_answer_slot(warehouse):
     digest, proof = approved(client)
     release(warehouse)
 
+    statements = iter([SQL, "SELECT 1"])
+
     def generate(req):
         yield {"type": "ready"}
         yield {"type": "search"}
-        yield {"type": "sql", "sql": SQL}
+        yield {"type": "sql", "sql": next(statements)}
         yield {"type": "completed"}
 
     state.chat_sandbox.stream = generate
@@ -500,6 +502,8 @@ def test_validated_sql_uses_persisted_answer_slot(warehouse):
     )
     frames = events(response)
     assert "sql.validated" in response.text, response.text
+    assert frames[-1]["answer_mode"] == "semantic_query"
+    assert "sql_context" not in frames[-1]
     url = path + "/messages/" + frames[0]["message_id"] + "/revalidate-sql"
     assert data(client.post(url, json=dict(sql=SQL, dialect="Presto")))["valid"]
     vote = path + "/messages/" + frames[0]["message_id"] + "/upvote-ticket"
@@ -524,6 +528,19 @@ def test_validated_sql_uses_persisted_answer_slot(warehouse):
             db.flush()
             (run,) = history(db, frames[0]["session_id"], settings=state.settings)
             assert run.run_id == frames[0]["run_id"] and run.ticket is None
+    rejected = client.post(
+        path + "/messages",
+        json=dict(
+            BODY,
+            content="按安卓端统计 metric:air__ticket_count",
+            dialect="Presto",
+            client_request_id="invalid-sql",
+        ),
+    )
+    terminal = events(rejected)[-1]
+    assert "取数已阻断" in rejected.text and "sql.validated" not in rejected.text
+    assert terminal["answer_mode"] == "semantic_query" and terminal["execution_restricted"]
+    assert data(client.get(path))["runs"][-1]["execution_restricted"] is True
     ticket = data(client.post("/api/v1/tickets/proj_dw/" + receipt["ticket_id"] + "/approve"))
     assert ticket["verified_dialect"] == "Presto" and ticket["verified_sql"].startswith(
         "【仅展示】"
