@@ -9,7 +9,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 from sqlalchemy import JSON, DateTime, Index, String, func, select, update
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -94,11 +94,46 @@ class ScanReport(BaseModel):
     release_id: str
     scanned: int = 0
     deduplicated: int = 0
+    registered: int = 0
+    budget_blocked: int = 0
     queued: int = 0
     drafted: int = 0
     failed: int = 0
     skipped: int = 0
     failures: list[str] = Field(default_factory=list)
+
+    _admission_errors: dict[str, str] = PrivateAttr(default_factory=dict)
+    _prior_versions: dict[str, int] = PrivateAttr(default_factory=dict)
+
+    def register(self, row, receipt):
+        """Return whether this item needs live outcome tracking, even if blocked."""
+        if receipt.registration_kind == "created":
+            self.registered += 1
+        if receipt.auto_draft_triggered:
+            self.queued += 1
+            return True
+        if receipt.registration_kind != "created" and (
+            row.status != "BUDGET_EXHAUSTED"
+            or (
+                row.item_id in self._prior_versions
+                and row.content_version == self._prior_versions[row.item_id]
+            )
+        ):
+            self.deduplicated += 1
+            return False
+        if row.status == "open":
+            return True
+        if row.item_id not in self._admission_errors:
+            self._admission_errors[row.item_id] = row.status
+            self.record_failure(row.item_id, row.status)
+        return True
+
+    def record_failure(self, item_id, status):
+        self.failed += 1
+        if status == "BUDGET_EXHAUSTED":
+            self.budget_blocked += 1
+        self.error_buckets[status] = self.error_buckets.get(status, 0) + 1
+        self.failures.append(f"{item_id} 来源已失效或补证未完成（{status}）")
 
     def reject(self, index, code="SQL_OUT_OF_WINDOW_OR_DUPLICATE"):
         self.error_buckets[code] = self.error_buckets.get(code, 0) + 1
@@ -203,7 +238,7 @@ def _sql(db, scope, payload, groups, report, existing, origin):
             if len(issued) >= payload.limit and template not in issued:
                 report.skipped += 1
                 continue
-            row = feedback.record(
+            row, receipt = feedback.register(
                 db,
                 **scope,
                 ref=ref,
@@ -223,11 +258,10 @@ def _sql(db, scope, payload, groups, report, existing, origin):
                 source_refs=sorted(refs),
                 requires_manual_review=True,
             )
-            if row.trigger_count == 1:
+            if receipt.registration_kind == "created":
                 issued.add(template)
+            if report.register(row, receipt):
                 yield row.item_id
-            else:
-                report.deduplicated += 1
 
 
 def _conversation(db, scope, payload, report, existing):
@@ -255,7 +289,7 @@ def _conversation(db, scope, payload, report, existing):
         if accepted >= payload.limit:
             report.skipped += 1
             continue
-        row = feedback.record(
+        row, receipt = feedback.register(
             db,
             **scope,
             ref=clue.source_ref,
@@ -268,11 +302,10 @@ def _conversation(db, scope, payload, report, existing):
         refs = sorted(set(row.details.get("source_refs", []) + clue.references))[:40]
         row.details = dict(row.details, source_refs=refs, source_kind=clue.kind)
         seen.add(key)
-        if row.trigger_count == 1:
+        if receipt.registration_kind == "created":
             accepted += 1
+        if report.register(row, receipt):
             yield row.item_id
-        else:
-            report.deduplicated += 1
 
 
 def scan(request, pid, payload, channel):
@@ -323,6 +356,16 @@ def run_scan(engine, settings, pid, uid, payload, channel, *, origin=None):
             feedback.Feedback.release_id == view.release_id,
             feedback.Feedback.channel == channel,
         )
+        report._prior_versions = {
+            item_id: version
+            for item_id, version in db.execute(
+                select(feedback.Feedback.item_id, feedback.Feedback.content_version).where(
+                    feedback.Feedback.project_id == pid,
+                    feedback.Feedback.release_id == view.release_id,
+                    feedback.Feedback.channel == channel,
+                )
+            ).all()
+        }
         refs = select(feedback.Mention.source_ref).where(feedback.Mention.item_id.in_(cases))
         if groups is not None:
             refs = refs.where(
@@ -344,7 +387,6 @@ def run_scan(engine, settings, pid, uid, payload, channel, *, origin=None):
                 if groups is not None
                 else _conversation(db, scope, payload, report, existing)
             )
-        report.queued = len(created)
         db.add(
             Scan(
                 scan_id=report.scan_id,
@@ -352,7 +394,12 @@ def run_scan(engine, settings, pid, uid, payload, channel, *, origin=None):
                 user_id=uid,
                 channel=channel,
                 created_at=report.created_at,
-                receipt=dict(report=report.model_dump(mode="json"), ids=created, origin=origin),
+                receipt=dict(
+                    report=report.model_dump(mode="json"),
+                    ids=list(dict.fromkeys(created)),
+                    admission_errors=report._admission_errors,
+                    origin=origin,
+                ),
             )
         )
     return report
@@ -549,12 +596,22 @@ def scans(request: Request, project_id: str, channel: ScanChannel) -> ApiEnvelop
         reports = []
         for row in rows:
             outcome = ScanReport.model_validate(row.receipt["report"])
+            # Admission errors are appended after input validation. Preserve input
+            # failures and the original queue count while replacing live outcomes.
+            admission = row.receipt.get("admission_errors", {})
+            if admission:
+                outcome.failed -= len(admission)
+                outcome.budget_blocked = 0
+                del outcome.failures[-len(admission) :]
+                for status in admission.values():
+                    outcome.error_buckets[status] -= 1
+                    if not outcome.error_buckets[status]:
+                        del outcome.error_buckets[status]
             for key in row.receipt["ids"]:
                 item = items.get(key)
                 if item and item.details.get("proposal_id"):
                     outcome.drafted += 1
                 elif not item or item.status != "open":
-                    outcome.failed += 1
-                    outcome.failures.append(f"{key} 来源已失效或补证未完成")
+                    outcome.record_failure(key, item.status if item else "SOURCE_UNAVAILABLE")
             reports.append(outcome)
     return reply(request, reports)

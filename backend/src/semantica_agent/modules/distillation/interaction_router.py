@@ -9,14 +9,18 @@ from sqlalchemy import select
 from sqlalchemy.orm import load_only
 
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData, as_utc, utc_now
-from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import get_request_id, reply
 from semantica_agent.db.engine import create_session_factory, scalar_page
 from semantica_agent.modules.iam.usecases import _record_audit
 from semantica_agent.modules.projects.pg_scope import evolution_read_scope
 
 from .feedback_router import authorized
-from .interaction_traces import InteractionTrace, bind_trace_scope, purge_expired_traces
+from .interaction_traces import (
+    InteractionTrace,
+    bind_trace_scope,
+    purge_expired_traces,
+    read_trace_body,
+)
 
 router = APIRouter(prefix="/traces")
 
@@ -39,6 +43,7 @@ class TraceSummary(BaseModel):
 
 
 class TraceAttempt(BaseModel):
+    attempt_seq: int | None = None
     status: str
     verified_status: str | None
     sql: str | None
@@ -54,16 +59,15 @@ class TraceDetail(TraceSummary):
     session_id: str
 
 
-def _audit(db, request, project_id, uid, trace_id=None):
+def _audit(db, request, project_id, uid):
     _record_audit(
         db,
-        action="interaction_trace_read" if trace_id else "interaction_trace_list",
+        action="interaction_trace_list",
         outcome="succeeded",
         request_id=get_request_id(request),
         now=utc_now(),
         actor_user_id=uid,
         project_id=project_id,
-        target_id=trace_id,
     )
 
 
@@ -110,17 +114,5 @@ def trace_detail(
     uid = authorized(request, project_id).user.user_id
     response.headers["Cache-Control"] = "private, no-store"
     with create_session_factory(request.app.state.engine).begin() as db:
-        with evolution_read_scope(
-            db, project_id=project_id, actor_user_id=uid, permission="distill:manage"
-        ):
-            bind_trace_scope(db, project_id, mode="review")
-            row = db.scalar(
-                select(InteractionTrace)
-                .filter_by(project_id=project_id, trace_id=trace_id)
-                .where(InteractionTrace.expires_at > utc_now())
-            )
-            if not row:
-                raise AppError.not_found("TRACE_NOT_FOUND", "未找到记录或记录已到期")
-            detail = TraceDetail.model_validate(row)
-        _audit(db, request, project_id, uid, trace_id)
-        return reply(request, detail)
+        row = read_trace_body(db, project_id, trace_id, uid=uid, request_id=get_request_id(request))
+        return reply(request, TraceDetail.model_validate(row))
