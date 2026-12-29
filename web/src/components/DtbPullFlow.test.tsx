@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { activeSessionResponse, jsonResponse, okResponse } from '../test/httpFixtures';
@@ -53,7 +53,7 @@ describe('DtbPullFlow integration', () => {
     vi.unstubAllGlobals();
   });
 
-  function openPullPanel() {
+  function openPullPanel({ legacy = false } = {}) {
     const user = userEvent.setup();
     window.history.pushState({}, '', '/p/proj_dw/builds/dtb-pull');
 
@@ -112,6 +112,7 @@ describe('DtbPullFlow integration', () => {
 
     function emptyArtifacts() {
       return {
+        manual_recovery_allowed: false, build_is_current: false,
         task_query_key: null,
         table_row_count: 0, table_expected_total: null, table_pages_received: 0, table_pages_expected: null,
         task_row_count: 0, task_expected_total: null, task_pages_received: 0, task_pages_expected: null,
@@ -220,6 +221,7 @@ describe('DtbPullFlow integration', () => {
           project_name: '数仓甲',
           project_type: 'warehouse',
           config,
+          latest_collection_batch: legacy ? undefined : allowed[0] ?? null,
           items: allowed.slice((page - 1) * 5, page * 5),
           total: allowed.length,
           page,
@@ -315,6 +317,7 @@ describe('DtbPullFlow integration', () => {
         target.manifest_sha256 = 'f'.repeat(64);
         target.table_artifact_sha256 = 'abc123def456';
         target.snapshot_status = 'staged_readonly';
+        target.manual_recovery_allowed = !config.auto_deliver_and_publish;
         target.integrity_checks = integrityChecks(true);
         return okResponse('req_res', target, 'resumed');
       }
@@ -326,6 +329,7 @@ describe('DtbPullFlow integration', () => {
           }, 409);
         }
         const batch = batches[0];
+        batch.manual_recovery_allowed = false;
         batch.snapshot_status = 'imported';
         Object.assign(config, { current_batch_id: batch.batch_id });
         batch.build_status = 'queued';
@@ -387,7 +391,7 @@ describe('DtbPullFlow integration', () => {
   });
 
   it.each(['trigger', 'resume'])('distinguishes successful collection from a blocked delivery on %s', async action => {
-    const { user, config, batches, fetchMock } = openPullPanel();
+    const { user, config, batches, fetchMock } = openPullPanel({ legacy: true });
     Object.assign(config, { current_batch_id: 'dtb_live', timezone: 'Asia/Shanghai' });
     const trigger = await screen.findByTestId('btn-trigger-dtb-pull');
     if (action === 'resume') await user.click(trigger);
@@ -407,18 +411,73 @@ describe('DtbPullFlow integration', () => {
     expect(screen.getByText('最近批次').parentElement).toHaveTextContent('采集完成，交付暂停');
     expect(screen.queryByText('拉取完成')).toBeNull();
     expect(screen.getByLabelText('当前在线 B_latest')).toHaveTextContent('dtb_live');
-    expect(screen.getByText(/基准批次 dtb_live/)).toHaveTextContent('表数 10 → 1');
+    expect(within(screen.getByTestId('dtb-batches-list')).getByText(/基准批次 dtb_live/)).toHaveTextContent('表数 10 → 1');
     expect(screen.getByText('快照规模').parentElement).toHaveTextContent('1 张表 · 12 列');
     expect(screen.getByText(/2026.*12.*15.*10:00.*Asia\/Shanghai/)).toBeVisible();
     expect(screen.queryByText(/private-value/)).toBeNull();
   });
 
-  it('honors explicit denial of manual recovery in manual delivery mode', async () => {
+  it.each([false, undefined])('requires explicit manual recovery permission in manual mode, allowed=%s', async allowed => {
     const { config, batches } = openPullPanel();
     config.auto_deliver_and_publish = false;
     Object.assign(batches[0], { status: 'succeeded', snapshot_status: 'staged_readonly',
-      error_code: null, failure_category: null, manifest_sha256: 'f'.repeat(64), manual_recovery_allowed: false });
+      error_code: null, failure_category: null, manifest_sha256: 'f'.repeat(64), manual_recovery_allowed: allowed });
     expect(await screen.findByText('只读暂存，当前不可交付')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '人工核对并放行导入' })).toBeNull();
+  });
+
+  it.each([true, false])('keeps the latest collection and its build on page two, blocked=%s', async blocked => {
+    const { batches, user, config } = openPullPanel();
+    for (let i = 1; i <= 5; i++) batches.push({ ...batches[0], batch_id: `older_${i}` });
+    config.current_batch_id = 'dtb_delivered';
+    await user.click(await screen.findByTestId('btn-dtb-next-page'));
+    expect(await screen.findByTestId('dtb-batch-card-older_5')).toBeVisible();
+    expect(screen.getByRole('region', { name: '最近采集' })).toHaveTextContent('dtb_fail_old');
+    Object.assign(batches[0], {
+      batch_id: 'dtb_new', status: 'succeeded', failure_category: null, error_code: null,
+      integrity_checks: {
+        business_status_ok: true, attachment_complete: true, pagination_contiguous: true,
+        total_count_matched: true, scope_authorized: true, snapshot_immutable_staged: true,
+        circuit_breaker_detail: blocked ? { metric: 'tables', before: 10, after: 0, baseline_batch_id: 'dtb_base', max_drop_ratio: 0.1 } : null,
+      },
+      build_status: blocked ? 'not_triggered' : 'unchanged', build_is_current: !blocked,
+      build_release_id: blocked ? null : 'release_live', build_task_id: blocked ? null : 'task/a +b',
+    });
+    await user.click(screen.getByTestId('btn-refresh-dtb-overview'));
+    const latest = screen.getByRole('region', { name: '最近采集' });
+    expect(latest).toHaveTextContent('dtb_new');
+    expect(latest).toHaveTextContent(blocked ? '采集完成，交付暂停' : '拉取完成');
+    expect(within(latest).getByTestId('dtb-latest-integrity-badge')).toHaveTextContent(
+      blocked ? '采集触发熔断，暂停交付' : '完整',
+    );
+    expect(screen.getByLabelText('当前在线 B_latest')).toHaveTextContent('dtb_delivered');
+    const build = screen.getByRole('region', { name: '关联构建与生效发布' });
+    expect(build).toHaveTextContent(blocked ? '候选构建未触发' : '快照内容未变，复用发布');
+    if (blocked) expect(latest).toHaveTextContent('基准批次 dtb_base · 表数 10 → 0 · 跌落上限 10%');
+    else {
+      expect(build).toHaveTextContent('当前生效发布 · release_live');
+      expect(within(build).getByRole('link')).toHaveAttribute('href', '/p/proj_dw/builds/pipeline?job_id=task%2Fa%20%2Bb');
+    }
+  });
+
+  it.each([
+    [{ metric: 'tables', before: 20, after: 3, baseline_batch_id: 'dtb_base', max_drop_ratio: 0.125 }, '基准批次 dtb_base · 表数 20 → 3 · 跌落上限 12.5%'],
+    [{ metric: 'columns', before: 200, after: 100, baseline_batch_id: 'dtb_base', max_drop_ratio: 0 }, '基准批次 dtb_base · 总列数 200 → 100 · 跌落上限 0%'],
+    [{ metric: 'single_table_columns', table_fqn: 'hive.dw.orders', before: 9, after: 1, baseline_batch_id: 'dtb_base', max_drop_ratio: 0.5 }, '基准批次 dtb_base · hive.dw.orders 列数 9 → 1 · 跌落上限 50%'],
+    [{ metric: 'tables', before: 0, after: 0 }, '快照未包含任何表'],
+  ] as const)('prefers structured circuit breaker data for %j and blocks recovery', async (detail, expected) => {
+    const { batches, config } = openPullPanel();
+    config.auto_deliver_and_publish = false;
+    Object.assign(batches[0], {
+      status: 'succeeded', snapshot_status: 'staged_readonly', manifest_sha256: 'a'.repeat(64),
+      manual_recovery_allowed: true, failure_category: null, error_code: null, error_message: 'private-value',
+      integrity_checks: { circuit_breaker_detail: detail, circuit_breaker_reason: 'baseline=dtb_old tables=10->2 max_drop=0.1' },
+    });
+    const card = await screen.findByTestId('dtb-batch-card-dtb_fail_old');
+    expect(card).toHaveTextContent(expected);
+    expect(card).toHaveTextContent('禁止手动放行，请核实上游来源、授权范围或阈值后重新拉取');
+    if (detail.before === 0) expect(card).not.toHaveTextContent(/基准批次|跌落上限/);
+    expect(screen.getByTestId('dtb-pull-panel')).not.toHaveTextContent(/private-value|dtb_old/);
     expect(screen.queryByRole('button', { name: '人工核对并放行导入' })).toBeNull();
   });
 
@@ -429,7 +488,9 @@ describe('DtbPullFlow integration', () => {
     await user.click(start);
     expect(screen.getByRole('dialog')).toHaveTextContent('dtb_fail_old');
     await user.keyboard('{Escape}');
-    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(start).toHaveFocus();
+    expect(fetchMock.mock.calls.filter(([, init]) => (init?.method ?? 'GET') !== 'GET')).toHaveLength(0);
     await user.click(start);
     fetchMock.mockResolvedValueOnce(okResponse('req_end', { ...batches[0], status: 'failed' }));
     await user.click(screen.getByRole('button', { name: '确认终止' }));
@@ -456,6 +517,8 @@ describe('DtbPullFlow integration', () => {
     const card = await screen.findByTestId('dtb-batch-card-dtb_fail_old');
     expect(card).toHaveTextContent(label);
     expect(card).toHaveTextContent('构建事件 · job_event');
+    expect(within(card).getByRole('link')).toHaveAttribute('href', batches[0].build_task_id
+      ? '/p/proj_dw/builds/pipeline?job_id=job_actual' : '/p/proj_dw/builds/pipeline');
     if (batches[0].build_task_id) expect(card).toHaveTextContent('执行任务 · job_actual');
     else expect(card).not.toHaveTextContent('执行任务');
     if (current) expect(card).toHaveTextContent('当前生效发布');
@@ -673,7 +736,8 @@ describe('DtbPullFlow integration', () => {
     await user.click(await screen.findByTestId('btn-resume-dtb-batch-dtb_poll_01'));
     const confirm = await screen.findByRole('button', { name: '人工核对并放行导入' });
     expect(screen.getByText('hive.air_dw.routes')).toBeInTheDocument();
-    expect(screen.getByText(/清单 SHA-256 .*fff/)).toHaveTextContent('f'.repeat(64));
+    const staged = screen.getByTestId('dtb-batch-card-dtb_poll_01');
+    expect(within(staged).getByText(/清单 SHA-256/)).toHaveTextContent('f'.repeat(64));
     await user.click(confirm);
     expect(await screen.findByRole('alert')).toHaveTextContent('SNAPSHOT_NOT_DELIVERED');
     expect(screen.queryByText(/候选构建已排队/)).toBeNull();
@@ -751,4 +815,145 @@ describe('DtbPullFlow integration', () => {
     },
     15000,
   );
+
+  it('keeps overview marked unverified across refresh failure and in-flight retry without re-exposing stale state', async () => {
+    const { user, batches, config, fetchMock } = openPullPanel();
+    config.current_batch_id = 'dtb_live';
+    batches.unshift({
+      ...batches[0],
+      batch_id: 'dtb_poll_active',
+      status: 'polling',
+      failure_stage: null,
+      failure_category: null,
+      error_code: null,
+      error_message: null,
+    });
+    expect(await screen.findByText('在途批次 · dtb_poll_active')).toBeVisible();
+    expect(screen.getByLabelText('当前在线 B_latest')).toHaveTextContent('dtb_live');
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ code: 'SERVICE_UNAVAILABLE', message: 'db down', request_id: 'req_503' }, 503),
+    );
+    await user.click(screen.getByTestId('btn-refresh-dtb-overview'));
+    expect(await screen.findByText(/批次暂不可用/)).toBeVisible();
+    expect(screen.queryByText('在途批次 · dtb_poll_active')).toBeNull();
+    expect(screen.getByLabelText('当前在线 B_latest')).toHaveTextContent('待核对');
+    expect(screen.getByRole('region', { name: '最近采集' })).toHaveTextContent('待核对');
+    expect(screen.getByRole('region', { name: '关联构建与生效发布' })).toHaveTextContent('待核对');
+
+    let resolveRetry!: (resp: Response) => void;
+    fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => { resolveRetry = resolve; }));
+    await user.click(screen.getByRole('button', { name: '重试' }));
+    expect(screen.queryByText('在途批次 · dtb_poll_active')).toBeNull();
+    expect(screen.getByLabelText('当前在线 B_latest')).toHaveTextContent('正在重新核对…');
+    expect(screen.getByRole('region', { name: '关联构建与生效发布' })).toHaveTextContent('正在重新核对…');
+
+    resolveRetry(okResponse('req_recovered', {
+      project_id: 'proj_dw',
+      project_type: 'warehouse',
+      config,
+      items: batches.slice(0, 5),
+      total: batches.length,
+      page: 1,
+      page_size: 5,
+      latest_collection_batch: batches[0],
+      active_batch_id: 'dtb_poll_active',
+      latest_succeeded_batch_id: null,
+    }));
+    expect(await screen.findByText('在途批次 · dtb_poll_active')).toBeVisible();
+    expect(screen.getByLabelText('当前在线 B_latest')).toHaveTextContent('dtb_live');
+  });
+
+  it('reloads batch recovery eligibility immediately when auto-delivery mode changes under the same scope', async () => {
+    const { user, batches, config, fetchMock } = openPullPanel();
+    config.auto_deliver_and_publish = false;
+    Object.assign(batches[0], {
+      status: 'succeeded',
+      snapshot_status: 'staged_readonly',
+      manifest_sha256: 'd'.repeat(64),
+      manual_recovery_allowed: true,
+      failure_stage: null,
+      failure_category: null,
+      error_code: null,
+      error_message: null,
+    });
+    expect(await screen.findByRole('button', { name: '人工核对并放行导入' })).toBeVisible();
+
+    await user.click(screen.getByTestId('btn-edit-dtb-config'));
+    await user.click(screen.getByRole('checkbox', { name: '自动交付并发布' }));
+    const sameScopeSaved = { ...config, auto_deliver_and_publish: true };
+    fetchMock.mockResolvedValueOnce(okResponse('req_cfg_same_scope', sameScopeSaved, 'updated'));
+    batches[0].manual_recovery_allowed = false;
+    Object.assign(config, sameScopeSaved);
+    await user.click(screen.getByTestId('btn-save-dtb-config'));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '人工核对并放行导入' })).toBeNull();
+    });
+    expect(await screen.findByText('只读暂存，等待自动交付')).toBeVisible();
+  });
+
+  it('distinguishes out-of-range pagination from empty history and sanitizes malformed circuit breaker fields', async () => {
+    const { user, batches, config, fetchMock } = openPullPanel();
+    for (let i = 1; i <= 5; i++) batches.push({ ...batches[0], batch_id: `hist_${i}` });
+    await user.click(await screen.findByTestId('btn-dtb-next-page'));
+    expect(await screen.findByTestId('dtb-batch-card-hist_5')).toBeVisible();
+
+    fetchMock.mockResolvedValueOnce(okResponse('req_oob', {
+      project_id: 'proj_dw',
+      project_type: 'warehouse',
+      config,
+      items: [],
+      total: 1,
+      page: 2,
+      page_size: 5,
+      latest_collection_batch: null,
+      active_batch_id: null,
+      latest_succeeded_batch_id: null,
+    }));
+    await user.click(screen.getByTestId('btn-refresh-dtb-overview'));
+    expect(await screen.findByTestId('dtb-batches-empty-page')).toHaveTextContent('当前第 2 页暂无记录（共 1 条批次）');
+    expect(screen.queryByTestId('dtb-batches-empty')).toBeNull();
+    expect(screen.getByRole('region', { name: '关联构建与生效发布' })).toHaveTextContent('待核对');
+    await user.click(screen.getByRole('button', { name: '返回第 1 页' }));
+    expect(await screen.findByTestId('dtb-batch-card-dtb_fail_old')).toBeVisible();
+
+    cleanup();
+    const second = openPullPanel();
+    Object.assign(second.batches[0], {
+      status: 'succeeded',
+      snapshot_status: 'staged_readonly',
+      failure_category: 'circuit_breaker',
+      error_code: 'CIRCUIT_BREAKER_TRIGGERED',
+      integrity_checks: {
+        circuit_breaker_detail: {
+          metric: 'single_table_columns',
+          before: 10,
+          after: 2,
+          baseline_batch_id: 'SECRET_TOKEN_LEAK',
+          table_fqn: 'raw error with token',
+          max_drop_ratio: 0.5,
+        },
+      },
+    });
+    const card = await screen.findByTestId('dtb-batch-card-dtb_fail_old');
+    expect(card).toHaveTextContent('基准批次 未知 · 单表列数 10 → 2 · 跌落上限 50%');
+    expect(card).not.toHaveTextContent(/SECRET_TOKEN_LEAK|raw error/);
+
+    cleanup();
+    const third = openPullPanel();
+    Object.assign(third.batches[0], {
+      status: 'succeeded',
+      snapshot_status: 'staged_readonly',
+      failure_category: 'circuit_breaker',
+      error_code: 'CIRCUIT_BREAKER_TRIGGERED',
+      integrity_checks: {
+        circuit_breaker_detail: null,
+        circuit_breaker_reason: '删除候选 5 张，超过上限 2',
+      },
+    });
+    const delCard = await screen.findByTestId('dtb-batch-card-dtb_fail_old');
+    expect(delCard).toHaveTextContent('删除候选 5 张，超过上限 2 张');
+    expect(delCard).toHaveTextContent('触发删除数量上限熔断');
+  });
 });

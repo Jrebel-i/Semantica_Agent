@@ -2,26 +2,11 @@ import type { components } from '../api/schema.generated';
 import { apiGet, apiRequest, apiWrite, querySuffix, type ApiResult } from './apiClient';
 
 export type DtbIntegrityChecks = components['schemas']['DtbIntegrityChecks'];
-interface PullPolicyWrite {
-  max_table_drop_ratio?: number;
-  max_column_drop_ratio?: number;
-  max_single_table_column_drop_ratio?: number;
-  auto_deliver_and_publish?: boolean;
-}
-interface PullRuntimeState {
-  current_batch_id?: string | null;
-  scope_epoch?: number;
-}
-
-export type DtbPullConfigItem = components['schemas']['DtbPullConfigItem'] & PullPolicyWrite & PullRuntimeState;
-export type DtbPullBatchItem = components['schemas']['DtbPullBatchItem'] & {
-  manual_recovery_allowed?: boolean;
-};
-export type DtbPullOverviewData = Omit<components['schemas']['DtbPullOverviewData'], 'config' | 'items'> & {
-  config: DtbPullConfigItem;
-  items: DtbPullBatchItem[];
-};
-export type UpdateDtbPullConfigInput = components['schemas']['UpdateDtbPullConfigInput'] & PullPolicyWrite;
+export type CircuitBreakerDetail = components['schemas']['CircuitBreakerDetail'];
+export type DtbPullConfigItem = components['schemas']['DtbPullConfigItem'];
+export type DtbPullBatchItem = components['schemas']['DtbPullBatchItem'];
+export type DtbPullOverviewData = components['schemas']['DtbPullOverviewData'];
+export type UpdateDtbPullConfigInput = components['schemas']['UpdateDtbPullConfigInput'];
 
 export interface TableAlignment {
   grain_status?: string | null;
