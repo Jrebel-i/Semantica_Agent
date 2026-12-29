@@ -1,17 +1,22 @@
 import type { components } from '../api/schema.generated';
-import { apiRequest } from './apiClient';
+import { apiRequest, type ApiRequestOptions } from './apiClient';
 
 export type BuildItem = components['schemas']['BuildItem'];
-export type BuildPage = Pick<components['schemas']['BuildPage'],
-  'items' | 'page' | 'page_size' | 'total' | 'total_pages' | 'current' | 'active_job_id' |
-  'latest_b_version' | 'latest_c_commit' | 'b_index_equivalent'>;
+export type BuildPage = components['schemas']['BuildPage'];
 
 function jobs(projectId: string) {
   return `/api/v1/builds/${encodeURIComponent(projectId)}/jobs`;
 }
 
-export function listBuilds(projectId: string, page: number, signal: AbortSignal) {
-  return apiRequest<BuildPage>(`${jobs(projectId)}?page=${page}&page_size=20`, { signal, cache: 'no-store' });
+export function listBuilds(projectId: string, page: number, signal: AbortSignal, jobId?: string) {
+  const focus = jobId ? `&job_id=${encodeURIComponent(jobId)}` : '';
+  return apiRequest<BuildPage>(`${jobs(projectId)}?page=${page}&page_size=20${focus}`, { signal, cache: 'no-store' });
+}
+
+export function startColdstartBuild(projectId: string, signal: AbortSignal, options?: Pick<ApiRequestOptions, 'onUnauthorized'>) {
+  return apiRequest<BuildItem>(`/api/v1/builds/${encodeURIComponent(projectId)}/coldstart`, {
+    method: 'POST', signal, cache: 'no-store', ...options,
+  });
 }
 
 export type BuildMode = components['schemas']['BuildInput']['mode'];

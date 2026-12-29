@@ -1,7 +1,7 @@
 import { projectFixture } from '../test/projectFixtures';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { components } from '../api/schema.generated';
 import type { BuildPage } from '../lib/buildsApi';
@@ -28,10 +28,12 @@ function response(data: unknown, status = 200, code = 'OK') {
   return Response.json({ code, request_id: 'req_build', message: code, data }, { status });
 }
 
-function page(items: BuildItem[] = [], current: BuildItem | null = null) {
+function page(items: BuildItem[] = [], current: BuildItem | null = null, extra: Partial<BuildPage> = {}) {
   return response({
+    latest_c_evidence_pending: false,
     items, b_index_equivalent: false, page: 1, page_size: 20, total: items.length, total_pages: items.length ? 1 : 0,
     active_job_id: items.find(job => job.status === 'running')?.job_id ?? null, current,
+    ...extra,
   } satisfies BuildPage);
 }
 
@@ -39,9 +41,9 @@ function view(id = 'kb', status: ProjectItem['status'] = 'active', allowed = tru
   tab = 'pipeline', type: ProjectItem['type'] = 'knowledge_only', permissions = ['builds:manage'], path = `/p/${id}/builds/${tab}`) {
   const project = projectFixture({ project_id: id, type, status, name: id }, created);
   return (
-    <MemoryRouter>
+    <MemoryRouter initialEntries={[path]}>
       <WorkbenchView
-        route={parseWorkbenchPath(path)}
+        route={parseWorkbenchPath(path.split('?')[0])}
         activeProject={project}
         session={{
           session_id: 'session', expires_at_utc: created,
@@ -282,6 +284,52 @@ const preview = {
   dependencies: ['metric.sales → orders'], pending: true,
 } satisfies Pick<components['schemas']['RollbackPreview'], 'current' | 'target' | 'dependencies' | 'pending'>;
 
+it('distinguishes pending evidence and unrecorded zones from a recorded zero', async () => {
+  const live: BuildItem = { ...current, index_zones: [{ zone: 'B', graph_count: 0, chunk_count: 0 }] };
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([current], live, {
+    latest_c_commit: current.c_commit, latest_c_evidence_pending: true, latest_b_version: current.b_version,
+  })));
+  render(view('dw', 'active', true, 'pipeline', 'warehouse'));
+  const table = within(await screen.findByRole('table', { name: '线上检索与最新来源' }));
+  const row = table.getByRole('row', { name: /C 区/ });
+  expect(row).toHaveTextContent('证据待发布');
+  expect(row).not.toHaveTextContent('版本一致');
+  expect(row).toHaveTextContent('未记录');
+  expect(table.getByRole('row', { name: /B 区/ })).toHaveTextContent('0 个节点 · 0 个分块');
+});
+
+it('focuses a paused job outside the current page without adding it to the list', async () => {
+  const paused = { ...running, job_id: 'job_old', status: 'needs_reconcile', trigger_reason: '等待核对交付' };
+  const fetch = vi.fn().mockResolvedValueOnce(page([current], current, {
+    total: 25, total_pages: 2, focused_job: paused,
+  }));
+  vi.stubGlobal('fetch', fetch);
+  render(view('kb', 'active', true, 'pipeline', 'knowledge_only', ['builds:manage'], '/p/kb/builds/pipeline?job_id=job_old'));
+  const detail = await screen.findByRole('article');
+  expect(fetch.mock.calls[0][0]).toBe('/api/v1/builds/kb/jobs?page=1&page_size=20&job_id=job_old');
+  expect(detail).toHaveFocus();
+  expect(detail).toHaveTextContent('已暂停 / 待核对');
+  expect(detail).toHaveTextContent('等待核对交付');
+  expect(screen.queryByRole('rowheader', { name: /job_old/ })).toBeNull();
+  expect(screen.getByRole('button', { name: '查看详情 · job_new' })).toHaveAttribute('aria-pressed', 'false');
+});
+
+it('keeps manual selection and keyboard focus while polling a linked build', async () => {
+  const updated = { ...running, chunk_count: 5 };
+  const fetch = vi.fn().mockResolvedValueOnce(page([running, previous], previous, { focused_job: running }))
+    .mockResolvedValueOnce(page([updated, previous], previous, { focused_job: updated }));
+  vi.stubGlobal('fetch', fetch);
+  render(view('kb', 'active', true, 'pipeline', 'knowledge_only', ['builds:manage'], '/p/kb/builds/pipeline?job_id=job_a'));
+  const select = await screen.findByRole('button', { name: '查看详情 · job_previous' });
+  await userEvent.click(select);
+  select.focus();
+  await screen.findByText(/分块 5\/7/, {}, { timeout: 3500 });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(select).toHaveFocus();
+  expect(select).toHaveAttribute('aria-pressed', 'true');
+  expect(screen.getByRole('article')).toHaveTextContent('commit_previous');
+});
+
 it('links to the exact release for dimension checks only while debug is granted', async () => {
   const job = { ...published, release_id: 'a'.repeat(32) };
   vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([job], job)));
@@ -350,7 +398,10 @@ it('opens the latest B-C queue from warehouse build details and reviews and igno
   expect(JSON.parse(String(write?.[1]?.body))).toEqual({ ...target, expected_scope_epoch: 3, reason: record.reason });
 });
 
-it('compares both complete releases before rollback and refreshes the current release without dropping pending work', async () => {
+it('compares both complete releases before rollback and refreshes the current release without dropping pending work', async ({ onTestFinished }) => {
+  const refresh = vi.fn();
+  window.addEventListener('semantica:review-summary-refresh', refresh);
+  onTestFinished(() => window.removeEventListener('semantica:review-summary-refresh', refresh));
   const fetch = vi.fn().mockResolvedValueOnce(page([current, previous], current))
     .mockResolvedValueOnce(response(preview)).mockResolvedValueOnce(response(preview))
     .mockResolvedValueOnce(page([current, previous], previous));
@@ -376,8 +427,26 @@ it('compares both complete releases before rollback and refreshes the current re
   })]);
   expect(await screen.findByText('当前生效版本 · release_previous')).toBeVisible();
   expect(fetch.mock.calls[3][0]).toBe('/api/v1/builds/dw/jobs?page=1&page_size=20');
+  expect(refresh).toHaveBeenCalledTimes(1);
+  expect(refresh).toHaveBeenCalledWith(expect.objectContaining({ detail: { projectId: 'dw' } }));
   expect(screen.getByRole('status')).toHaveTextContent('待发布');
   expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it('returns focus to the comparison button after dismissing an asynchronous preview', async () => {
+  let finish!: (result: Response) => void;
+  const pending = new Promise<Response>(resolve => { finish = resolve; });
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([current, previous], current)).mockReturnValueOnce(pending));
+  render(view());
+  const trigger = await screen.findByRole('button', { name: '对比并回滚' });
+  await userEvent.click(trigger);
+  // Browsers drop focus when the pending request disables the button. jsdom keeps it.
+  trigger.blur();
+  finish(response(preview));
+  await screen.findByRole('dialog');
+  await userEvent.keyboard('{Escape}');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(trigger).toHaveFocus();
 });
 
 it('discards a stale rollback preview and reloads the baseline before another comparison', async () => {
@@ -761,4 +830,78 @@ it('distinguishes retry from ordinary queuing without implying an unpublished jo
   expect(details).not.toHaveTextContent('生效发布');
   expect(screen.queryByRole('link', { name: /对齐工作台/ })).toBeNull();
   expect(screen.getByRole('link', { name: '查看知识提案' })).toHaveAttribute('href', '/p/dw/distillation/all');
+});
+
+it('completes rollback without locking the dialog when URL job_id changes mid-request and restores focus', async () => {
+  let finishRollback!: (resp: Response) => void;
+  let rollbackCompleted = false;
+  const rollbackDone = new Promise<Response>(resolve => {
+    finishRollback = resp => {
+      rollbackCompleted = true;
+      resolve(resp);
+    };
+  });
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.includes('/rollback') && init?.method === 'POST') return rollbackDone;
+    if (url.includes('/rollback')) return response(preview);
+    if (rollbackCompleted && url.includes('/jobs')) {
+      return page([current, previous], previous);
+    }
+    return page([current, previous], current);
+  });
+  vi.stubGlobal('fetch', fetch);
+  const user = userEvent.setup();
+  const project = projectFixture({ project_id: 'kb', type: 'knowledge_only', status: 'active', name: 'kb' }, created);
+  const NavLinks = () => (
+    <>
+      <Link to="/p/kb/builds/pipeline?job_id=job_previous">切换至历史任务</Link>
+      <WorkbenchView
+        route={parseWorkbenchPath('/p/kb/builds/pipeline')}
+        activeProject={project}
+        session={{
+          session_id: 'session', expires_at_utc: created,
+          user: {
+            user_id: 'user', username: 'user', display_name: '维护者', auth_method: 'sso',
+            status: 'active', role_id: 'maintainer', role_name: '维护者', permissions: ['builds:manage'],
+          },
+          authorized_projects: [{ project_id: 'kb', effective_permissions: ['builds:manage'] }],
+        }}
+        clientBuild={null} versionState={null} readinessState={null}
+        isRefreshingStatus={false} onRefreshStatus={() => {}}
+      />
+    </>
+  );
+  render(<MemoryRouter initialEntries={['/p/kb/builds/pipeline?job_id=job_new']}><NavLinks /></MemoryRouter>);
+  await user.click(await screen.findByRole('button', { name: '对比并回滚' }));
+  await user.click(await screen.findByRole('button', { name: '确认回滚' }));
+  await user.click(screen.getByRole('link', { name: '切换至历史任务' }));
+  const postCall = fetch.mock.calls.find(([u, i]) => String(u).includes('/rollback') && i?.method === 'POST');
+  expect(postCall?.[1]?.signal?.aborted).toBe(false);
+  await act(async () => { finishRollback(response(preview)); });
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(await screen.findByText(/已回滚/)).toBeVisible();
+  expect(screen.getByRole('heading', { name: /当前生效版本 · release_previous/ })).toHaveFocus();
+});
+
+it('rejects overlong job_id without 422, clears stale locate notice on selection, and handles copy feedback', async () => {
+  const longRelease = 'a'.repeat(32);
+  const live = { ...current, release_id: longRelease, b_version: 'dtb_20261229_longbatch', c_commit: 'c'.repeat(40) };
+  const fetch = vi.fn().mockResolvedValue(page([live, previous], live, {
+    latest_b_version: 'dtb_20261229_longbatch', latest_c_commit: 'c'.repeat(40),
+  }));
+  vi.stubGlobal('fetch', fetch);
+  const user = userEvent.setup();
+  const overlong = 'j'.repeat(65);
+  render(view('dw', 'active', true, 'pipeline', 'warehouse', ['builds:manage'], `/p/dw/builds/pipeline?job_id=${overlong}`));
+  expect(await screen.findByText(/任务编号无效/)).toBeVisible();
+  expect(fetch.mock.calls[0][0]).toBe('/api/v1/builds/dw/jobs?page=1&page_size=20');
+  await user.click(screen.getByRole('button', { name: '查看详情 · job_previous' }));
+  expect(screen.queryByText(/任务编号无效/)).toBeNull();
+  const copyBtn = screen.getByRole('button', { name: '复制发布号' });
+  await user.click(copyBtn);
+  expect(await navigator.clipboard.readText()).toBe(longRelease);
+  expect(screen.getByText('已复制发布号')).toBeVisible();
+  vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValueOnce(new Error('denied'));
+  await user.click(copyBtn);
+  expect(await screen.findByText(/复制失败/)).toBeVisible();
 });
