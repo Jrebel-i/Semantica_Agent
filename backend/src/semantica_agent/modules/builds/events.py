@@ -558,7 +558,7 @@ def _reconcile(session: Session):
 
 
 def drain(engine: Engine, settings: Settings) -> None:
-    """Each tick recompiles latest sources once per idle project, never on an old payload."""
+    """Submit the latest sources for each idle project, upgrading incompatible baselines."""
     from .usecases import active_job, submit_build
 
     engine = engine.execution_options(zone_a_root=settings.resolved_zone_a_snapshot_root)
@@ -582,17 +582,24 @@ def drain(engine: Engine, settings: Settings) -> None:
                     session, user_id=trigger.user_id, job_id=trigger.job_id, project_id=pid
                 )
                 require_permission(actor, "builds:manage", project_id=pid)
-            submit_build(
-                engine,
-                settings,
-                pid,
-                actor,
-                BuildInput(
-                    mode="incremental", trigger_reason=f"来源更新 · 合并 {len(events)} 项请求"
-                ),
-                trigger.job_id,
-                event_ids=[row.job_id for row in events],
-            )
+            event_ids = [row.job_id for row in events]
+            reason = f"来源更新 · 合并 {len(events)} 项请求"
+            for mode in ("incremental", "full"):
+                try:
+                    submit_build(
+                        engine,
+                        settings,
+                        pid,
+                        actor,
+                        BuildInput(mode=mode, trigger_reason=reason),
+                        trigger.job_id,
+                        event_ids=event_ids,
+                    )
+                except AppError as exc:
+                    if mode == "incremental" and exc.code == "FULL_BUILD_REQUIRED":
+                        continue
+                    raise
+                break
         except AppError as exc:
             if (
                 trigger is None

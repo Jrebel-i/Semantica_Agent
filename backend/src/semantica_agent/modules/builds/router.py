@@ -33,24 +33,11 @@ def history(
     project_id: str,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
-    job_id: Annotated[str | None, Query(max_length=64)] = None,
-    cause_version: Annotated[int, Query(ge=1, le=2)] = 1,
-    include_details: bool = True,
 ) -> ApiEnvelope[BuildPage]:
 
     return reply(
         request,
-        list_builds(
-            request.app.state.engine,
-            project_id,
-            require_actor(request),
-            page,
-            page_size,
-            settings=request.app.state.settings,
-            job_id=job_id,
-            cause_version=cause_version,
-            include_details=include_details,
-        ),
+        list_builds(request.app.state.engine, project_id, require_actor(request), page, page_size),
     )
 
 

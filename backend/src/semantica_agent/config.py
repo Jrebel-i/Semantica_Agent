@@ -98,7 +98,6 @@ class Settings(BaseSettings):
     redis_url: str = DEV_DEFAULT_REDIS_URL
     job_lease_seconds: int = Field(default=30, ge=5, le=3600)
     job_default_max_attempts: int = Field(default=3, ge=1, le=10)
-    build_strict_isolation: bool = False
     distillation_require_manual_approval: bool = False
     zone_a_partial_quarantine_enabled: bool = False
     stage2_partial_quarantine_enabled: bool = False
