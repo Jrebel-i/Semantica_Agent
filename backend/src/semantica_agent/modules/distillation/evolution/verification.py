@@ -177,6 +177,46 @@ def enqueue_auto_alignment(db, *, project_id, actor_user_id, b_version=None):
     return _enqueue(db, policy, actor_user_id, batch.batch_id, manual=True)
 
 
+def reconcile_due_alignments(engine):
+    """Use the dispatch tick to catch missed deliveries, changed inputs and deferred budgets."""
+    from semantica_agent.modules.warehouse.delivery import delivered_query
+    from semantica_agent.modules.warehouse.models import DtbPullBatch
+
+    sessions = create_session_factory(engine)
+    with sessions() as db:
+        projects = db.scalars(
+            select(Project.project_id).where(
+                Project.project_type == "warehouse",
+                Project.status == "active",
+                delivered_query(Project.project_id, DtbPullBatch.batch_id).exists(),
+            )
+        ).all()
+    for pid in projects:
+        try:
+            with sessions.begin() as db:
+                lock_project(db, pid)
+                batch = delivered_snapshot(db, pid, summary=True)
+                if not batch:
+                    continue
+                # Dispatch handles active leases. Failed jobs require explicit recovery.
+                last = db.scalar(
+                    select(Job)
+                    .filter_by(project_id=pid, kind=_KIND, input_version=batch.batch_id)
+                    .order_by(Job.created_at.desc(), Job.job_id.desc())
+                    .limit(1)
+                )
+                if last and (
+                    last.state != "succeeded"
+                    or json.loads(last.result_json or "{}").get("failed_recovery_required")
+                ):
+                    continue
+                enqueue_import_alignment(db, batch)
+        except AppError as exc:
+            logger.info("Periodic alignment skipped project=%s code=%s", pid, exc.code)
+        except (SQLAlchemyError, ValueError, TypeError, KeyError, OSError) as exc:
+            logger.warning("Periodic alignment failed project=%s code=%s", pid, type(exc).__name__)
+
+
 def refresh_project_alignment(db, project_id):
     """Call under the project lock, without entering the manual IAM write path."""
     db.flush()

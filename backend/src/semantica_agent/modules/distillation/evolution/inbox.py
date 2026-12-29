@@ -7,11 +7,11 @@ import json
 import math
 import re
 import zlib
-from collections import Counter, defaultdict
+from collections import Counter
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from math import ceil
 from time import time
-from types import SimpleNamespace
 from typing import Literal
 
 from fastapi import APIRouter, Query, Request
@@ -22,6 +22,7 @@ from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import get_request_id, reply
 from semantica_agent.db.engine import create_session_factory, read_snapshot
+from semantica_agent.modules.iam.authz import get_project_effective_permissions
 from semantica_agent.modules.iam.models import AuthAuditLog
 from semantica_agent.modules.iam.usecases import _as_utc
 
@@ -31,6 +32,15 @@ from ..feedback_router import authorized
 from ..models import DistillationProposal as Proposal
 from ..models import DistillationRevision as Revision
 from . import clustering as c
+from .review_work import (
+    Stage,
+    WorkKind,
+    feedback_links,
+    link_feedback,
+    proposal_rows,
+    stage_for,
+    unlinked_rows,
+)
 from .verification import _published
 
 router = APIRouter()
@@ -81,6 +91,11 @@ _TARGET_LAYER = {
 
 
 class InboxRow(BaseModel):
+    stage: Stage | None = None
+    work_kind: WorkKind | None = None
+    work_id: str | None = None
+    feedback_channel: Literal["gaps", "correction"] | None = None
+    alignment_side: Literal["c_head", "c_live"] | None = None
     case_id: str | None
     generation: int | None
     proposal_id: str | None
@@ -105,6 +120,8 @@ class InboxPageData(BaseModel):
     page_size: int
     total: int
     total_pages: int
+    actionable_total: int = 0
+    by_stage: dict[str, int] = Field(default_factory=dict)
     outstanding_total: int
     by_source: dict[str, int]
     non_additive: Literal[True] = True
@@ -265,40 +282,9 @@ def _row(case, channels, proposal, uid, published, *, summary=None, hydrate_titl
     )
 
 
-def _snapshot(db, pid, uid):
-    labels = defaultdict(set)
-    for key, channel in db.execute(
-        select(c.Link.case_id, c.Signal.channel)
-        .join(c.Signal, (c.Signal.project_id == pid) & (c.Signal.signal_id == c.Link.signal_id))
-        .join(c.Case, (c.Case.project_id == pid) & (c.Case.case_id == c.Link.case_id))
-        .where(c.Link.project_id == pid, c.Case.state != "CLOSED")
-        .distinct()
-    ):
-        labels[key].add(channel)
-    proposal_rows = db.execute(
-        select(
-            Proposal.proposal_id,
-            Proposal.status,
-            Proposal.source,
-            Proposal.updated_at,
-            Proposal.title,
-            Proposal.commit_status,
-        ).where(
-            Proposal.project_id == pid,
-            Proposal.status.in_(["pending_review", "approved"]),
-        )
-    ).all()
-    proposals = {
-        r.proposal_id: SimpleNamespace(
-            proposal_id=r.proposal_id,
-            status=r.status,
-            source=r.source,
-            updated_at=r.updated_at,
-            title=r.title,
-            commit_status=r.commit_status,
-        )
-        for r in proposal_rows
-    }
+def _snapshot(db, pid, uid, permissions, *, counts_only=False):
+    labels, links = feedback_links(db, pid)
+    proposals, stages, origins = proposal_rows(db, pid)
     rows = []
     linked_proposal_ids = set()
     has_published_candidates = any(
@@ -342,15 +328,26 @@ def _snapshot(db, pid, uid):
         for key, p in proposals.items()
         if key not in linked_proposal_ids
     )
+    titles = {pid_key: p.title for pid_key, p in proposals.items()}
+    for row in rows:
+        if sources := origins.get(row["proposal_id"]):
+            row["source_channels"] = sorted(set(row["source_channels"]) | sources)
+        link_feedback(row, links.get(row["case_id"]))
+        row["stage"] = stage_for(row, stages)
+    for row, title in unlinked_rows(db, pid, uid, permissions):
+        rows.append(row)
+        titles[row["work_id"]] = title
+    if counts_only:
+        return rows, {}
     sorted_rows = sorted(
         rows,
         key=lambda row: (
             row["priority"],
             -row["updated_at"].timestamp(),
-            row["case_id"] or row["proposal_id"],
+            row["case_id"] or row["proposal_id"] or row["work_id"],
         ),
     )
-    return sorted_rows, {pid_key: p.title for pid_key, p in proposals.items()}
+    return sorted_rows, titles
 
 
 def expired():
@@ -485,6 +482,8 @@ def _page(
     known_proposal_titles=None,
     preloaded_summaries=None,
     verify_membership=True,
+    uid=None,
+    permissions=(),
 ):
     # Membership is frozen in the snapshot token; deleted or foreign rows invalidate the page.
     # Titles are hydrated per page so business text never inflates or leaks through snapshot_id.
@@ -502,6 +501,15 @@ def _page(
             if existing_cases != case_ids:
                 raise expired()
         proposal_titles = {}
+        work_ids = {r["work_id"] for r in entries if not r["case_id"] and not r["proposal_id"]}
+        if work_ids:
+            current = {
+                r["work_id"]: title
+                for r, title in unlinked_rows(db, pid, uid, permissions, ids=work_ids)
+            }
+            if current.keys() != work_ids:
+                raise expired()
+            proposal_titles.update(current)
         if proposal_ids:
             found = list(
                 db.execute(
@@ -512,7 +520,7 @@ def _page(
             )
             if len(found) != len(proposal_ids):
                 raise expired()
-            proposal_titles = dict(found)
+            proposal_titles.update(found)
     else:
         proposal_titles = known_proposal_titles or {}
 
@@ -529,7 +537,7 @@ def _page(
         {
             **row,
             "title": _inbox_title(
-                proposal_titles.get(row["proposal_id"]) if row["proposal_id"] else None,
+                proposal_titles.get(row["proposal_id"] or row.get("work_id")),
                 summaries.get(row["case_id"]) if row["case_id"] else None,
                 row["target_ref"],
                 has_proposal=bool(row["proposal_id"]),
@@ -602,6 +610,48 @@ def _parse_updated_since(raw: str | None) -> float | None:
         raise AppError.invalid("INVALID_INBOX_FILTER", "updated_since 时间参数无效") from exc
 
 
+def _counts(rows):
+    outstanding = [r for r in rows if r["status"] != "VERIFIED_RESOLVED"]
+    return dict(
+        actionable_total=sum(r["requires_action"] for r in rows),
+        by_stage=dict(Counter(r["stage"] for r in rows)),
+        outstanding_total=len(outstanding),
+        by_source=dict(Counter(label for row in outstanding for label in row["source_channels"])),
+    )
+
+
+@contextmanager
+def _read_synced(engine, project_id, uid):
+    with read_snapshot(engine) as db:
+        c.authorize(db, project_id, uid)
+        if not c._has_pending_sync(db, project_id):
+            yield db
+            return
+    with create_session_factory(engine).begin() as write_db:
+        c.synchronize(write_db, project_id, uid)
+    with read_snapshot(engine) as db:
+        c.authorize(db, project_id, uid)
+        yield db
+
+
+class InboxSummary(BaseModel):
+    actionable_total: int
+    outstanding_total: int
+    by_stage: dict[str, int]
+    by_source: dict[str, int]
+
+
+@router.get("/inbox/summary")
+def inbox_summary(request: Request, project_id: str) -> ApiEnvelope[InboxSummary]:
+    """Same scope and counts as /inbox without serializing pages, titles or snapshots."""
+    actor = authorized(request, project_id)
+    uid = actor.user.user_id
+    permissions = get_project_effective_permissions(actor, project_id)
+    with _read_synced(request.app.state.engine, project_id, uid) as db:
+        rows, _ = _snapshot(db, project_id, uid, permissions, counts_only=True)
+        return reply(request, InboxSummary(**_counts(rows)))
+
+
 def _build_initial_page(
     db,
     *,
@@ -616,6 +666,8 @@ def _build_initial_page(
     next_action_filter: str | None,
     requires_action: bool | None,
     ts_sec: float | None,
+    stage: Stage | None,
+    permissions: list[str],
     use_pending_metric: bool,
     binding: dict,
     key: bytes,
@@ -623,12 +675,12 @@ def _build_initial_page(
     page_size: int,
 ):
     cutoff = time()
-    rows, proposal_titles = _snapshot(db, project_id, uid)
-    outstanding = [r for r in rows if r["status"] != "VERIFIED_RESOLVED"]
+    rows, proposal_titles = _snapshot(db, project_id, uid, permissions)
     matches = [
         r
         for r in rows
-        if _matches(
+        if (stage is None or r["stage"] == stage)
+        and _matches(
             r,
             selected,
             view,
@@ -667,7 +719,7 @@ def _build_initial_page(
         filtered = []
         for r in matches:
             title = _inbox_title(
-                proposal_titles.get(r["proposal_id"]) if r["proposal_id"] else None,
+                proposal_titles.get(r["proposal_id"] or r.get("work_id")),
                 preloaded_summaries.get(r["case_id"]) if r["case_id"] else None,
                 r["target_ref"],
                 has_proposal=bool(r["proposal_id"]),
@@ -678,7 +730,7 @@ def _build_initial_page(
                 continue
             if term and not any(
                 term in (v or "").lower()
-                for v in (title, r["target_ref"], r["proposal_id"], r["case_id"])
+                for v in (title, r["target_ref"], r["proposal_id"], r["case_id"], r.get("work_id"))
             ):
                 continue
             filtered.append(r)
@@ -688,8 +740,7 @@ def _build_initial_page(
         binding=binding,
         cutoff_ts=cutoff,
         exp=cutoff + 300,
-        outstanding_total=len(outstanding),
-        by_source=dict(Counter(label for row in outstanding for label in row["source_channels"])),
+        **_counts(rows),
         rows=[_serialize_snapshot_row(r) for r in matches[:500]],
     )
     while True:
@@ -716,6 +767,7 @@ def inbox(
     request: Request,
     project_id: str,
     view: Literal["actionable", "waiting_others", "waiting_system", "all"] = "all",
+    stage: Stage | None = None,
     source: str | None = None,
     channel: str | None = None,
     status: str | None = None,
@@ -731,7 +783,9 @@ def inbox(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
 ) -> ApiEnvelope[InboxPageData]:
-    uid = authorized(request, project_id).user.user_id
+    actor = authorized(request, project_id)
+    uid = actor.user.user_id
+    permissions = get_project_effective_permissions(actor, project_id)
     engine = request.app.state.engine
     selected = (source or "").strip() or (channel or "").strip() or "all"
     status_filter = _parse_status(status)
@@ -746,6 +800,8 @@ def inbox(
         project_id=project_id, user_id=uid, view=view, source_filter=selected, page_size=page_size
     )
     filter_payload = {
+        "permissions": sorted(permissions),
+        "stage": stage,
         "status": status_filter,
         "layer": normalized_layer,
         "search": term or None,
@@ -771,13 +827,19 @@ def inbox(
         with read_snapshot(engine) as db:
             c.authorize(db, project_id, uid)
             page_rows = _page(
-                db, project_id, payload["rows"][(page - 1) * page_size : page * page_size]
+                db,
+                project_id,
+                payload["rows"][(page - 1) * page_size : page * page_size],
+                uid=uid,
+                permissions=permissions,
             )
     else:
         build_kwargs = dict(
             project_id=project_id,
             uid=uid,
             selected=selected,
+            stage=stage,
+            permissions=permissions,
             view=view,
             status_filter=status_filter,
             normalized_layer=normalized_layer,
@@ -792,17 +854,8 @@ def inbox(
             page=page,
             page_size=page_size,
         )
-        with read_snapshot(engine) as db:
-            c.authorize(db, project_id, uid)
-            needs_sync = c._has_pending_sync(db, project_id)
-            if not needs_sync:
-                payload, snapshot_id, page_rows = _build_initial_page(db, **build_kwargs)
-        if needs_sync:
-            with create_session_factory(engine).begin() as write_db:
-                c.synchronize(write_db, project_id, uid)
-            with read_snapshot(engine) as db:
-                c.authorize(db, project_id, uid)
-                payload, snapshot_id, page_rows = _build_initial_page(db, **build_kwargs)
+        with _read_synced(engine, project_id, uid) as db:
+            payload, snapshot_id, page_rows = _build_initial_page(db, **build_kwargs)
 
     total = len(payload["rows"])
     return reply(
@@ -813,6 +866,8 @@ def inbox(
             page_size=page_size,
             total=total,
             total_pages=ceil(total / page_size),
+            actionable_total=payload["actionable_total"],
+            by_stage=payload["by_stage"],
             outstanding_total=payload["outstanding_total"],
             by_source=payload["by_source"],
             snapshot_id=snapshot_id,

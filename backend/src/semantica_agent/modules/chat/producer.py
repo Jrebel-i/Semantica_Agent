@@ -574,9 +574,7 @@ def produce(state, req, kind, trace=None):
                 result, notice = evidence.search(
                     state, SimpleNamespace(project_type=kind), ctx, dict(query=req.question)
                 )
-                decision = choices.assess(
-                    state, ctx, result, kind, req.question, dialect=dialect
-                )
+                decision = choices.assess(state, ctx, result, kind, req.question, dialect=dialect)
                 if card:
                     clarifications.scope_answer(result, decision, card)
                     choices.restore_metadata(ctx, result, decision)
@@ -695,7 +693,9 @@ def produce(state, req, kind, trace=None):
                     and result.get("sql_context")
                     and not has_plan
                 ):
-                    with factory() as db:
+                    from ..distillation.interaction_traces import record_web_sql
+
+                    with factory.begin() as db:
                         run = authorized(db)
                         dialect = run.dialect
                         plan = message_plan(
@@ -704,6 +704,8 @@ def produce(state, req, kind, trace=None):
                             req.release_id,
                             decision.selected_refs or set(),
                         )
+                        if not is_evaluation:
+                            record_web_sql(db, plan, frame["sql"], "draft")
                     with trace.tool("validate_sql") if trace else nullcontext():
                         checked = evaluate(state, plan, frame["sql"], dialect)
                         if not checked["valid"]:
@@ -721,6 +723,15 @@ def produce(state, req, kind, trace=None):
                                 emit("run.failed", code=JOIN_FANOUT)
                                 return
                             if not is_evaluation:
+                                with factory.begin() as db:
+                                    authorized(db)
+                                    record_web_sql(
+                                        db,
+                                        plan,
+                                        frame["sql"],
+                                        "validation_failed",
+                                        replace_draft=True,
+                                    )
                                 emit(
                                     "message.delta",
                                     delta="取数已阻断 · "
@@ -735,6 +746,8 @@ def produce(state, req, kind, trace=None):
                         run = authorized(db)
                         require_active(db, plan)
                         db.add(plan)
+                        if not is_evaluation:
+                            record_web_sql(db, plan, frame["sql"], "validated", replace_draft=True)
                         append(
                             db,
                             run,

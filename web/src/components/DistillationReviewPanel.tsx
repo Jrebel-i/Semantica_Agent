@@ -1,3 +1,6 @@
+import { ReviewSummary, ReviewOverview, ReviewSources, STAGES } from './ReviewOverview';
+import { MigrationRun } from './MigrationRun';
+import { InteractionTraceViewer } from './InteractionTraceViewer';
 import { Button } from './ui/Button';
 import { EmptyState } from './ui/EmptyState';
 import { TextField } from './ui/FormControls';
@@ -48,7 +51,7 @@ import { AlignmentReview } from './AlignmentReview';
 import { ReviewRegenerate } from './ReviewRegenerate';
 import { ReviewWorkspace, emptySide, disclosureReady, missingApprovalPermission, useReview, field, type Draft } from './ReviewBatch';
 import { FeedbackPanel } from './FeedbackPanel';
-import { useCallback, useEffect, useId, useMemo, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useId, useMemo, useLayoutEffect, useRef, useState } from 'react';
 import { AlertTriangle, ArrowLeft, Ellipsis, FileSearch, Plus, RefreshCw } from 'lucide-react';
 import type { components } from '../api/schema.generated';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
@@ -81,7 +84,7 @@ import { AssignOntology, JointRevision, ScenarioDelivery } from './ScenarioRevie
 import { commitApprovedRevision, reconcileZoneCCommit, type BatchChange } from '../lib/semanticsApi';
 import { AccessibleModal } from './AccessibleModal';
 import { FrozenEvidence, QuarantinedSources } from './ReviewEvidence';
-import { DecisionHistory, ReviewImpact } from './ReviewImpact';
+import { DecisionHistory, ReviewImpact, ProposalContext } from './ReviewImpact';
 import {
   isVerifiableSource,
   detectBlockingGate,
@@ -190,8 +193,14 @@ function ProposalReviewPanel({
     key === 'all' && window.location.pathname === '/p/' + encodeURIComponent(project.project_id) + '/distillation/all'
       ? new URLSearchParams(window.location.search).get('proposal')
       : null;
-  const cached = deepId ? undefined : queues.get(key);
-  const [tab, setTab] = useState<ReviewQueueTab>(cached?.tab ?? 'pending');
+  const summary = useContext(ReviewSummary);
+  const deepLink = key === 'all' && !fixedId ? new URLSearchParams(window.location.search) : null;
+  const migration = deepLink?.get('migration');
+  const showInbox = !!migration || deepLink?.get('view') === 'actionable' ||
+    (!!summary && !!deepLink && !deepId && !queues.has(key));
+  const restoredWork = useRef(migration);
+  const cached = deepId || showInbox ? undefined : queues.get(key);
+  const [tab, setTab] = useState<ReviewQueueTab>(showInbox ? 'clues' : cached?.tab ?? 'pending');
   const [pendingTotal, setPendingTotal] = useState<number | null>(null);
   const [menu, setMenu] = useState(false);
   const [batchMode, setBatchMode] = useState(false);
@@ -219,7 +228,11 @@ function ProposalReviewPanel({
   }
   const [tool, setTool] = useState<'治理策略' | '演进漏斗' | null>(null);
   const [inbox, setInbox] = useState<InboxPage>();
-  const [inboxFilter, setInboxFilter] = useState<QueueFilter>(() => (deepId ? {} : (inboxFilters.get(key) ?? {})));
+  const [inboxFilter, setInboxFilter] = useState<QueueFilter>(() => {
+    if (migration) return {source:'migration', keyword:migration};
+    if (showInbox) return { view: 'actionable' };
+    return deepId ? {} : (inboxFilters.get(key) ?? {});
+  });
   const [expired, setExpired] = useState(false);
   const [focus, setFocus] = useState(false);
   const [currentRow, setCurrentRow] = useState<InboxRow>();
@@ -477,7 +490,7 @@ function ProposalReviewPanel({
         const data = result.data;
 
         snapshot.current = data.snapshot_id;
-        const rows = [...new Map(data.items.filter((row) => row.case_id || row.proposal_id).map((row) => [rowKey(row), row])).values()];
+        const rows = [...new Map(data.items.filter((row) => row.case_id || row.proposal_id || row.work_id).map((row) => [rowKey(row), row])).values()];
         const active = activeRow.current;
         const startSeq = selectionSeq.current;
         const match = active && rows.find((item) => rowKey(item) === rowKey(active));
@@ -506,8 +519,10 @@ function ProposalReviewPanel({
         const prior = restoredId.current;
         restoredId.current = undefined;
         const restored = rows.find((item) =>
+          restoredWork.current ? item.work_id === restoredWork.current :
           restoredCase.current ? item.case_id === restoredCase.current : prior && item.proposal_id === prior
         );
+        restoredWork.current = null;
         restoredCase.current = undefined;
         if (restored && !active) {
           setCurrentRow(restored);
@@ -676,6 +691,7 @@ function ProposalReviewPanel({
   );
 
   function refreshQueue(reloadDetail = false) {
+    summary?.refresh();
     snapshot.current = undefined;
     if (tab === 'clues' && inbox && inboxFilter.page !== 1) setInboxFilter({ ...inboxFilter, page: 1 });
     else void loadQueue();
@@ -683,7 +699,8 @@ function ProposalReviewPanel({
   }
   useEffect(() => {
     snapshot.current = undefined;
-  }, [refreshed]);
+    if (refreshed.length) summary?.refresh();
+  }, [refreshed, summary?.refresh]);
   useEffect(() => {
     void loadQueue();
   }, [loadQueue, refreshed]);
@@ -1150,7 +1167,7 @@ function ProposalReviewPanel({
   useLayoutEffect(() => {
     activeRow.current = row;
   }, [row]);
-  const selectedCase = !!row?.case_id && !row.proposal_id;
+  const selectedCase = !!(row?.case_id || row?.work_id) && !row.proposal_id;
   const writable = scopedDetail?.status === 'pending_review' && !isHistoricalView && !older && !conflictStale && project.status === 'active' && !submitting;
   const related = scopedDetail?.related_cases ?? [];
   const linkedCase = row?.case_id ? row : related[0];
@@ -1236,6 +1253,19 @@ function ProposalReviewPanel({
       choose(prior.proposal_id);
     else if (reviewed.comment !== reviewComment) choose(prior.proposal_id, { ...reviewed, comment: reviewComment });
   }, [reviewed, scopedDetail, canBatch, disclosed, choose, reviewComment]);
+  function openInbox(next: QueueFilter) {
+    selectRow();
+    setTab('clues');
+    snapshot.current = undefined;
+    setExpired(false);
+    setInbox(undefined);
+    setInboxFilter({ ...next, page:1 });
+  }
+  function workDone() {
+    if (migration) openInbox({ view: 'actionable' });
+    else selectRow();
+    refreshQueue();
+  }
   function selectProposal(id?: string) {
     const focused = focus;
     selectRow();
@@ -1512,12 +1542,13 @@ function ProposalReviewPanel({
                 )}
               </div>
           </>}>
-            <h2 className="text-xl font-semibold">知识审校</h2>
+            <h2 className="text-xl font-semibold">演进工作台</h2>
             {!!pendingTotal && <StatusBadge tone="amber">{pendingTotal} 条待审批</StatusBadge>}
             <Button size="sm" variant="ghost" aria-pressed={focus} className="max-[720px]:hidden" onClick={() => setFocus(!focus)}>
               {focus ? '展开队列' : '专注模式'}
             </Button>
           </Toolbar>
+          {!focus && <ReviewOverview disabled={submitting} active={tab==='clues' ? inboxFilter : undefined} change={openInbox} />}
           {governanceOpened && (
             <div hidden={tool !== '治理策略'}>
               <EvolutionGovernancePanel project={project} canAlign={!!canAlign} onUnauthorized={onUnauthorized} onDenied={denyReview} />
@@ -1546,7 +1577,7 @@ function ProposalReviewPanel({
               activeTab={tab}
               pendingCount={pendingTotal}
               allCount={tab === 'all' ? total : null}
-              cluesCount={inbox?.total ?? null}
+              cluesCount={inbox?.total ?? summary?.counts?.actionable_total ?? null}
               onTabChange={(value) => {
                 if (value === tab) return;
                 if (!deepId || selectedId !== deepId) selectRow();
@@ -1602,7 +1633,7 @@ function ProposalReviewPanel({
                       data={inbox}
                       filter={inboxFilter}
                       current={row && rowKey(row)}
-                      sources={SOURCE_CHANNEL_LABELS}
+                      sources={{...SOURCE_CHANNEL_LABELS, mcp_supplement:'用户主动补充'}}
                       warehouse={project.type === 'warehouse'}
                       select={selectRow}
                       expired={expired}
@@ -1638,10 +1669,27 @@ function ProposalReviewPanel({
           )}
           {selectedCase ? (
             <>
-              <h3 className="font-semibold">{row.title}</h3>
-              <p>此事项暂无提案，可直接处置。</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-lg font-semibold">{row.title}</h3>
+                {row.stage && <StatusBadge tone={STAGES[row.stage].tone}>{STAGES[row.stage].title}</StatusBadge>}
+              </div>
+              {row.work_kind==='feedback' && row.work_id && row.feedback_channel && (
+                <FeedbackPanel key={row.work_id} initialItemId={row.work_id} channel={row.feedback_channel}
+                  project={project} canRetry={!!canRetryFeedback} onUnauthorized={onUnauthorized}
+                  canReadKnowledge={canAlign} canReadBuilds={canReadBuilds} onDone={workDone} />
+              )}
+              {row.work_kind==='migration' && row.work_id && (
+                <MigrationRun key={row.work_id} access={{projectId:project.project_id,onDenied:denyReview,onUnauthorized}}
+                  id={row.work_id} onResolved={workDone} workbench
+                  onChange={id=>{restoredWork.current=id; openInbox({source:'migration',keyword:id});}} />
+              )}
+              {row.work_kind==='alignment' && row.work_id && <div className="wb-card space-y-4 p-5">
+                <p className="leading-6 text-[var(--sub)]">{row.alignment_side==='c_live'?'线上版本':'已提交版本'}的物理引用与最新 B 区存在差异。请查看前后字段和影响范围，确认修复方案。</p>
+                <a className="wb-btn wb-btn-primary min-h-11" href={`/p/${encodeURIComponent(project.project_id)}/distillation/alignment?reconcile_side=${row.alignment_side ?? 'c_head'}&alignment_id=${encodeURIComponent(row.work_id)}`}>核对 B-C 差异</a>
+              </div>}
+              {!row.work_kind && <p>此事项暂无提案，可直接处置。</p>}
               {verification}
-              <ClaimGroupsBar
+              {row.case_id && <ClaimGroupsBar
                 key={sideKey}
                 row={row}
                 detail={scopedDetail}
@@ -1668,10 +1716,20 @@ function ProposalReviewPanel({
                   refreshQueue();
                 }}
                 resolve={(op) => void saveChange(op)}
-              />
+              />}
             </>
           ) : !selectedId ? (
-            <EmptyState icon={<FileSearch size={22} />} title="请从左侧队列选择提案或线索。" />
+            <>
+              {summary?.counts ? <ReviewSources change={openInbox} disabled={submitting} warehouse={project.type==='warehouse'} /> :
+                <EmptyState icon={<FileSearch size={22} />} title="请从左侧队列选择提案或线索。" />}
+              {canRetryFeedback && project.status === 'active' && (
+                <a className="inline-flex min-h-11 items-center gap-2 px-1 font-medium text-[var(--accent)] hover:underline"
+                  href={`/p/${encodeURIComponent(project.project_id)}/distillation/conversation`}>
+                  <FileSearch aria-hidden size={16}/>从完整问答和 SQL 提取知识
+                </a>
+              )}
+              <InteractionTraceViewer projectId={project.project_id} />
+            </>
           ) : (
             <>
               {actionNotice && (
@@ -1821,6 +1879,7 @@ function ProposalReviewPanel({
                     }}
                     risks={summarizeBusinessRisks(activeView)}
                   />
+                  <ProposalContext impact={activeView.impact_summary}/>
                   {!isHistoricalView && !!detail.impact_summary?.unassigned_metric && (
                     <AssignOntology
                       key={detail.proposal_id + detail.current_revision}

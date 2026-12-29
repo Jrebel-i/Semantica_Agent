@@ -21,6 +21,7 @@ from .usecases import check_scope, current_id
 from .visibility import (
     effective_recall,
     hide_topics,
+    online_policy,
     source_failures,
     withdrawals,
     withdrawn_anchor_docs,
@@ -39,6 +40,7 @@ class ReleaseView:
     member_count: int | None = None
     a_recall_enabled: bool = True
     withdrawn_sections: frozenset[str] = frozenset()
+    a_frozen: bool = False
 
 
 def require_native_release(project: Project, manifest: dict) -> None:
@@ -125,7 +127,7 @@ def _read(
             raise AppError.unavailable("RELEASE_INVALID", "发布清单无法核验")
         inputs = json.loads(build.manifest)
         require_native_release(project, inputs)
-        a_recall_enabled = effective_recall(session, inputs, version)
+        a_recall_enabled, a_frozen = online_policy(session, inputs, version)
         if inputs["b_version"]:
             check_scope(session, settings, pid, inputs)
         published = build.storage_backend
@@ -149,7 +151,9 @@ def _read(
         with create_session_factory(engine).begin() as session:
             if inputs["b_version"]:
                 check_scope(session, settings, pid, inputs)
-            a_recall_enabled = a_recall_enabled and effective_recall(session, inputs, version)
+            recall, frozen = online_policy(session, inputs, version)
+            a_recall_enabled = a_recall_enabled and recall
+            a_frozen = a_frozen or frozen
             docs, restricted = live_source_restrictions(
                 session,
                 pid,
@@ -177,6 +181,7 @@ def _read(
         member_count,
         a_recall_enabled,
         withdrawn,
+        a_frozen,
     )
 
 

@@ -170,6 +170,8 @@ def _check_ticket_scope(client, reader, pid, release_id, path, message_id):
         ):
             bind_recall(db, *other)
             assert not db.scalar(select(Recall))
+            # Release scopes are transaction-local, including a negative lookup.
+            db.rollback()
         bind_recall(db, pid, release_id, "postgresql")
         assert db.scalar(select(Recall)).ticket_id == first
         with pytest.raises(DBAPIError):

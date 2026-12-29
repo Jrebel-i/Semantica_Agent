@@ -98,7 +98,7 @@ from .evolution_models import (
 )
 from .evolution_models import ZoneCCommitGroup as Group
 from .evolution_models import ZoneCCommitGroupMember as Member
-from .feedback_receipts import is_personal_claim_feedback, mention_source_kind
+from .feedback_receipts import mention_source_kind
 from .topic_evidence import TopicBinding, freeze_topics, verify_topics
 
 ALLOWED_PROPOSAL_SOURCES = frozenset(
@@ -715,7 +715,9 @@ def verify_review_evidence(rev: DistillationRevision) -> dict:
         if isinstance(impact, dict) and _revision_digest(rev, impact) == rev.evidence_sha256:
             # Only the overlay fields recur in S06's live dependency comparison.
             return {
-                k: v for k, v in impact.items() if k not in FROZEN_KEYS and k != "dataset_contracts"
+                k: v
+                for k, v in impact.items()
+                if k not in FROZEN_KEYS and k not in ("dataset_contracts", "merged_sources")
             }
     except (ValueError, TypeError, AttributeError):
         pass
@@ -873,17 +875,13 @@ def _normalize_ambiguities_and_clarifications(
     return normalized_items, clean_clarifications, unresolved
 
 
-def _compute_blocking_counts(
-    *,
-    source: str,
-    evidence_refs: list[str],
-    evidence_items: list[dict[str, Any]],
+def explicit_review_counts(
     pending_items: list[dict[str, Any]],
     conflicts: list[dict[str, Any]],
     ambiguities: list[dict[str, Any]],
     clarifications: dict[str, str],
-) -> tuple[int, int, int, int, int]:
-    """Return (blocking_total, open_conflicts, unresolved_pending, unresolved_ambs, missing_ev)."""
+) -> tuple[int, int, int]:
+    """Count outstanding decisions without hydrating evidence or file contents."""
     open_conflicts = 0
     for c in conflicts:
         if not isinstance(c, dict):
@@ -912,6 +910,23 @@ def _compute_blocking_counts(
         if len(candidates) > 1 and (not isinstance(selected, str) or selected not in candidates):
             unresolved_ambs += 1
 
+    return open_conflicts, unresolved_pending, unresolved_ambs
+
+
+def _compute_blocking_counts(
+    *,
+    source: str,
+    evidence_refs: list[str],
+    evidence_items: list[dict[str, Any]],
+    pending_items: list[dict[str, Any]],
+    conflicts: list[dict[str, Any]],
+    ambiguities: list[dict[str, Any]],
+    clarifications: dict[str, str],
+) -> tuple[int, int, int, int, int]:
+    """Return (blocking_total, open_conflicts, unresolved_pending, unresolved_ambs, missing_ev)."""
+    open_conflicts, unresolved_pending, unresolved_ambs = explicit_review_counts(
+        pending_items, conflicts, ambiguities, clarifications
+    )
     missing_ev = (
         1
         if (source in EVIDENCE_REQUIRED_SOURCES and not evidence_refs and not evidence_items)
@@ -940,6 +955,8 @@ def _validate_and_prepare_files(
     if not manual:
         for item in file_inputs:
             require_writable_zone_c_path(item.file_path)
+            if item.operation == "delete" and not item.file_path.endswith(".md"):
+                raise AppError.invalid("SEMANTIC_INVALID_OPERATION", "删除模型文件请手工送审")
     baseline = _load_baseline_file_records(session, project.project_id)
 
     res = validate_zone_c_batch_overlay(
@@ -1232,6 +1249,8 @@ def _page_sources(session, pid, rows):
     for proposal, rev, fields in rows:
         key = proposal.proposal_id
         revisions[key] = rev.revision_id
+        for origin in fields["impact_summary"].get("merged_sources", []):
+            collect(key, origin["source"], origin["user_id"])
         for ref in fields["evidence_refs"]:
             items[ref].add(key)
         for anchor in fields["evidence_items"]:
@@ -2198,9 +2217,7 @@ def _page_delivery(session, pid, actor, rows):
                     covered(payload, view)
                     if payload.get("group_id")
                     else bool(
-                        release
-                        and build.release_id == release
-                        and result.state == "succeeded"
+                        release and build.release_id == release and result.state == "succeeded"
                     )
                 )
         result.stage = build.stage if build else None
@@ -2257,7 +2274,13 @@ def list_distillation_items(
                 raise AppError.invalid(
                     "DISTILL_INVALID_SOURCE", f"Unsupported proposal source '{source}'"
                 )
-            stmt = stmt.where(p.source == source)
+            stmt = stmt.where(
+                (p.source == source)
+                | (
+                    r.impact_summary_json.contains('"merged_sources":')
+                    & r.impact_summary_json.contains(f'"source": "{source}"')
+                )
+            )
         if status is not None:
             stmt = stmt.where(p.status == status)
         stmt = stmt.join(
@@ -2415,6 +2438,61 @@ def _create_frozen_proposal_record(
             session, project, prepared_files
         )
     ctx = _resolve_frozen_project_context(session, project, source=source)
+    if (
+        not previous
+        and source in ("migration", "manual", "gaps", "correction")
+        and len(prepared_files) == 1
+        and prepared_files[0]["operation"] != "delete"
+        and impact_summary.get("changed_keys")
+        and not impact_summary.get("topic_evidence")
+        and not (conflicts or ambiguities or clarifications or decision_rationale)
+        and all(p["status"] == "RESOLVED" for p in pending_items)
+        and clustering.can_manage(actor, project.project_id)
+    ):
+        from .proposal_merge import distinct, matching_migration
+
+        match = matching_migration(
+            session,
+            project.project_id,
+            source,
+            request_id,
+            ctx,
+            manifest_sha256,
+            impact_summary,
+            evidence_refs,
+        )
+        if match:
+            previous, prior = match
+            impact_summary["merged_sources"] = [
+                dict(
+                    source=previous.source,
+                    title=previous.title,
+                    summary=previous.summary,
+                    user_id=previous.created_by_user_id,
+                    revision=1,
+                ),
+                dict(
+                    source=source,
+                    title=title,
+                    summary=summary,
+                    user_id=actor.user.user_id,
+                    revision=2,
+                ),
+            ]
+            evidence_refs = distinct(json.loads(prior.evidence_refs_json) + evidence_refs)
+            evidence_items = distinct(json.loads(prior.evidence_items_json) + evidence_items)
+            pending_items = distinct(json.loads(prior.pending_items_json) + pending_items)
+            field_pairs = distinct(json.loads(prior.field_pairs_json) + field_pairs)
+            summary_note = "跨来源合并相同变更，保留双方证据，待人工审校"
+            if previous.source == "migration":
+                from .synthesis_preview import advance_review
+
+                advance_review(session, previous, 1)
+            previous.source = source = "migration"
+            previous.summary = summary_note
+            previous.field_pairs_json = json.dumps(field_pairs, ensure_ascii=False)
+    if source != "migration" and prepared_files:
+        _check_active_metric_conflicts(session, project.project_id, impact_summary)
     _freeze_contracts(session, project.project_id, ctx, prepared_files, impact_summary)
     freeze_diff(session, project.project_id, prepared_files, impact_summary)
     frozen = _freeze_evidence(
@@ -3004,7 +3082,6 @@ def _register_draft(
         )
     if payload.evidence_release_id and not impact_summary.get("evidence_only"):
         raise approved_evidence.stale()
-    _check_active_metric_conflicts(session, project.project_id, impact_summary)
     if (
         payload.preview_manifest_sha256 is not None
         and payload.preview_manifest_sha256 != manifest_sha256
@@ -3381,6 +3458,8 @@ def patch_distillation_draft(
             proposal.current_revision + 1,
             current_rev,
         )
+        if merged := json.loads(current_rev.impact_summary_json).get("merged_sources"):
+            impact_summary["merged_sources"] = merged
         old_refs = _revision_evidence_refs(current_rev, proposal)
         old_items = _json_objects(current_rev.evidence_items_json)
         old_conflicts = _json_objects(current_rev.conflicts_json)
@@ -4154,7 +4233,7 @@ def _has_uncommitted_path_overlap(session, *, project_id, exclude_proposal_id, c
         .where(
             DistillationProposal.project_id == project_id,
             DistillationProposal.proposal_id != exclude_proposal_id,
-            DistillationProposal.status == "approved",
+            DistillationProposal.status.in_(("pending_review", "approved")),
             (
                 DistillationProposal.commit_status.is_(None)
                 | (DistillationProposal.commit_status != "evidence_only")
@@ -4163,7 +4242,7 @@ def _has_uncommitted_path_overlap(session, *, project_id, exclude_proposal_id, c
                 DistillationProposal.committed_sha.is_(None)
                 | DistillationProposal.commit_status.in_(("queued", "running", "needs_reconcile"))
             ),
-            DistillationRevision.revision == DistillationProposal.approved_revision,
+            DistillationRevision.revision == DistillationProposal.current_revision,
         )
     )
     paths = set()
@@ -4197,7 +4276,6 @@ def _maybe_auto_approve_in_session(
 ):
     if settings is None or settings.distillation_require_manual_approval:
         return False
-    from semantica_agent.semantic_audit.quarantine import blocks_auto_approval
 
     session.flush()
     proposal = session.scalar(
@@ -4224,7 +4302,7 @@ def _maybe_auto_approve_in_session(
         proposal is None
         or proposal.status != "pending_review"
         or proposal.current_revision != 1
-        or proposal.source == "manual"
+        or proposal.source != "migration"
         or current_rev is None
         or not current_rev.base_c_commit
         or not current_rev.evidence_sha256
@@ -4237,40 +4315,24 @@ def _maybe_auto_approve_in_session(
         return False
     from . import evolution_policy
 
-    if proposal.source == "migration":
-        # Migration otherwise bypasses tiered approval. Never bypass frozen user claims.
-        try:
-            with session.begin_nested():
-                clustering.authorize(session, project.project_id, actor.user.user_id)
-                if evolution_policy.requires_manual_review(session, current_rev):
-                    return False
-        except Exception:
-            # A missing scope or unreadable source must leave the draft pending.
-            return False
-    else:
-        try:
-            # L0 is only a candidate. The policy verifies the frozen source, dependencies
-            # and the actual before/after description before it can authorize this edit.
-            with session.begin_nested():
-                allowed, mode = evolution_policy.resolve_effective_approval_mode(
-                    session,
-                    settings,
-                    project.project_id,
-                    proposal_source=proposal.source,
-                    has_topic_disclosure=bool(reviewed.get("topic_evidence")),
-                    is_user_correction_claim=(
-                        is_personal_claim_feedback(proposal.source, reviewed.get("source_kind", ""))
-                        or bool(reviewed.get("is_user_correction_claim"))
-                    ),
-                    is_evidence_only=bool(reviewed.get("evidence_only")),
-                    risk_level=reviewed.get("risk_level"),
-                    revision_id=current_rev.revision_id,
-                    actor_user_id=actor.user.user_id,
-                )
-                if allowed is not True or mode != "tiered_auto":
-                    return False
-        except Exception:
-            return False
+    try:
+        with session.begin_nested():
+            clustering.authorize(session, project.project_id, actor.user.user_id)
+            changes = {item["ref"] for item in reviewed.get("changed_keys", [])}
+            if (
+                not changes
+                or reviewed.get("retirements")
+                or any(f.get("operation") == "delete" for f in raw_files)
+                or reviewed.get("requires_manual_review")
+                or reviewed.get("is_user_correction_claim")
+                or reviewed.get("source_kind") in ("mcp_correction", "mcp_supplement")
+                or evolution_policy.requires_manual_review(session, current_rev)
+                or not evolution_policy.verified_migration(session, current_rev, changes)
+            ):
+                return False
+    except Exception:
+        # Scope failures and unreadable history must leave the draft pending.
+        return False
     if (
         not raw_files
         or reviewed.get("review_only_blocker")
@@ -4279,14 +4341,14 @@ def _maybe_auto_approve_in_session(
     ):
         return False
     pending_items = _json_objects(current_rev.pending_items_json)
-    if blocks_auto_approval(pending_items):
-        return False
     fields = _review_requirements(current_rev, proposal, pending=pending_items)
     total, *_ = _review_counts(proposal, fields)
     if (
         fields["conflicts"]
         or fields["ambiguous_candidates"]
-        or any(str(item.get("status", "")).upper() != "RESOLVED" for item in pending_items)
+        or fields["clarifications"]
+        or current_rev.decision_rationale
+        or pending_items
         or total != 0
     ):
         return False

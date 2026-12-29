@@ -26,6 +26,11 @@ def test_renamed_physical_field_is_only_a_reviewable_patch(warehouse):
     stale = client.post(SCAN, json={"expected_b_version": "superseded"})
     assert stale.status_code == 409 and stale.json()["code"] == "ALIGNMENT_STALE"
     first = report["items"][0]
+    assert (
+        first["alignment_id"]
+        and first["alignment_id"]
+        == data(client.get(ROOT + "/alignment"))["items"][0]["alignment_id"]
+    )
     assert first["target"] == "field:air_order.orders.refunded" and first["direction"] == "b_to_c"
     detail = data(client.get(ROOT + "/items/" + first["proposal_id"]))
     assert detail["source"] == "b_zone_alignment" and detail["status"] == "pending_review"
@@ -232,3 +237,51 @@ def test_ambiguous_term_is_not_bound_by_rank(warehouse):
     term = next(i for i in items if i["target"] == "concept:air__carrier_code")
     assert len(term["evidence"]) == 2 and not term["proposal_id"]
     assert "澄清" in term["reason"]
+
+
+def test_periodic_reconciliation_recovers_missed_delivery_once(warehouse, monkeypatch):
+    from test_wave4_governance_funnel import LATEST, drift_job, run_alignment
+
+    from semantica_agent.modules.distillation.evolution import verification
+
+    client, _, _, _ = warehouse
+    engine = client.app.state.engine
+    prepare_warehouse(warehouse)
+    with monkeypatch.context() as patch:
+        patch.setattr(verification, "enqueue_import_alignment", lambda *_: None)
+        drift_job(warehouse)
+    verification.reconcile_due_alignments(engine)
+    job = data(client.get(LATEST))
+    assert job["state"] == "pending_dispatch"
+    verification.reconcile_due_alignments(engine)
+    assert data(client.get(LATEST))["job_id"] == job["job_id"]
+    run_alignment(client, job)
+    verification.reconcile_due_alignments(engine)
+    assert data(client.get(LATEST))["job_id"] == job["job_id"]
+    assert data(client.get(ROOT + "/alignment"))["items"]
+
+
+def test_periodic_reconciliation_waits_for_policy_and_budget(warehouse):
+    from test_wave4_governance_funnel import LATEST, drift_job, run_alignment
+
+    from semantica_agent.modules.distillation.evolution.verification import (
+        reconcile_due_alignments,
+    )
+
+    client, gateway, _, _ = warehouse
+    prepare_warehouse(warehouse)
+    engine = client.app.state.engine
+    _, _, first = drift_job(warehouse, cap=1)
+    run_alignment(client, first)
+    gateway.tables_rows[0]["column_comment"] = "核对新交付"
+    second = _next(warehouse)
+    assert second["b_version"] != first["b_version"]
+    reconcile_due_alignments(engine)
+    assert data(client.get(LATEST))["job_id"] == first["job_id"]
+    policy = ROOT + "/governance/policy"
+    data(client.put(policy, json={"auto_alignment_enabled": False, "auto_alignment_daily_cap": 2}))
+    reconcile_due_alignments(engine)
+    assert data(client.get(LATEST))["job_id"] == first["job_id"]
+    data(client.put(policy, json={"auto_alignment_enabled": True}))
+    reconcile_due_alignments(engine)
+    assert data(client.get(LATEST))["b_version"] == second["b_version"]

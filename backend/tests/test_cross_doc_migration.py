@@ -1147,9 +1147,13 @@ def test_three_documents_one_topic_two_scenarios_and_one_pending_metric(warehous
     )
     from test_native_knowledge_topics import commit
 
+    assert {r["outcome"] for r in runs} == {"pending_review"}
     commit(client, item)
+    assert data(client.get(TASKS))["items"][0]["outcomes"] == {"committed": len(runs)}
     build_release(client)
+    assert data(client.get(TASKS))["items"][0]["outcomes"] == {"published": len(runs)}
     published = migrate(client, "published")
+    assert {r["outcome"] for r in published} == {"reused"}
     assert all(
         not r["proposal_id"] and r["coverage"]["destinations"] == {"reuse": 1} for r in published
     ), published
@@ -1205,6 +1209,7 @@ def test_disagreement_preserves_both_originals(warehouse, sources, a, b):
     build_release(client)
     (run,) = migrate(client, "review")
     assert run["phase"] == "blocked" and run["blocker"].startswith("业务分歧"), run
+    assert run["review_kind"] == "conflict"
     evidence = data(client.get(REVIEW + "/synthesis-runs/" + run["synthesis_run_id"] + "/evidence"))
     assert {r["rules"][0]["conflict_quote"] for r in evidence["items"]} == {a, b}
     assert len({r["anchor"]["doc_id"] for r in evidence["items"]}) == 2
@@ -1251,6 +1256,43 @@ def test_verified_logical_mapping_and_pending_precision_change_together(warehous
     data(decide(client, item))
 
 
+def test_gmv_review_retains_original_comparison_when_existing_definition_is_kept(
+    warehouse, sources
+):
+    from native_adp_helpers import commit_adp, native_files
+
+    client = warehouse[0]
+    prepare(warehouse)
+    upload(client, "新口径", [("GMV", "formula", "GMV=订单净额。")])
+    commit_adp(client, native_files())
+    build_release(client)
+    (run,) = migrate(client, "different")
+    assert run["phase"] == "blocked" and run["review_kind"] == "conflict"
+    assert data(client.get(TASKS))["items"][0]["outcomes"] == {"conflict": 1}
+    path = REVIEW + "/synthesis-runs/" + run["synthesis_run_id"]
+    body = dict(
+        decision="keep",
+        reason="原文未说明退款归属日，保留原支付金额定义",
+        expected_version=run["version"],
+        idempotency_key="gmv-keep",
+    )
+    assert data(client.post(path + "/review", json=body))["phase"] == "kept"
+    current = data(client.get(path))
+    assert (
+        current["review_kind"] is None and current["review_history"][0]["reason"] == body["reason"]
+    )
+    assert not current["proposal_id"]
+    assert data(client.get(TASKS))["items"][0]["outcomes"] == {"kept": 1}
+    assert (
+        data(client.get(TASKS + "/" + run["task_id"]))["items"][0]["review_history"]
+        == current["review_history"]
+    )
+    (item,) = data(client.get(path + "/evidence"))["items"]
+    (link,) = item["rules"]
+    assert link["conflict_quote"] == "GMV=订单净额。"
+    assert "订单支付金额" in link["alternatives"][0]["definition"]
+
+
 def test_published_synonym_is_reviewed_when_basis_changes(warehouse, sources):
     from native_adp_helpers import commit_adp, native_files
 
@@ -1268,35 +1310,20 @@ def test_published_synonym_is_reviewed_when_basis_changes(warehouse, sources):
     assert link["conflict_quote"] == "GMV=订单净额。"
     assert link["alternatives"][0]["ref"] == "metric:air__gmv"
     assert "订单支付金额" in link["alternatives"][0]["definition"]
-    from native_adp_helpers import JOBS
-
     path = REVIEW + "/synthesis-runs/" + run["synthesis_run_id"]
-    version = data(client.get(path + "/evidence"))["version"]
+    work = data(client.get(REVIEW + "/inbox", params={"stage": "conflict", "source": "migration"}))
+    assert [r["work_id"] for r in work["items"]] == [run["synthesis_run_id"]]
+    assert client.post(path + "/metric-impact", json={}).status_code == 404
     decision = dict(
-        release_id=rid,
-        ref="metric:air__gmv",
-        version=version,
-        fingerprint=link["fingerprint"],
-        cause_code="business_conflict",
+        expected_version=run["version"] + 1,
+        decision="keep",
+        reason="待退款口径确认后再修订",
+        idempotency_key="gmv-old-version",
     )
-    stale = dict(
-        version=version + 1,
-        release_id=rid + "-old",
-        ref="metric:air__other",
-        fingerprint=("1" if link["fingerprint"][0] == "0" else "0") + link["fingerprint"][1:],
-    )
-    url = path + "/metric-impact"
-    for mask in product((True, False), repeat=len(stale)):
-        changes = {k: stale[k] for k, change in zip(stale, mask, strict=True) if change}
-        if changes:
-            denied = client.post(url, json=decision | changes)
-            assert denied.status_code == 409 and denied.json()["code"] == "IMPACT_BASE_CHANGED"
-            assert not data(client.get(JOBS))["impacts"]
-    key = data(client.post(url, json=decision))
-    assert data(client.post(url, json=decision)) == key
-    (impact,) = data(client.get(JOBS))["impacts"]
-    assert impact["status"] == "quarantine" and impact["ref"] == decision["ref"]
-    assert [cause["id"] for cause in impact["causes"]] == [key]
+    assert client.post(path + "/review", json=decision).status_code == 409
+    current = data(client.get(path))
+    assert current["release_id"] == rid and current["review_kind"] == "conflict"
+    assert not current["review_history"]
 
 
 def test_seven_sources_resume_and_retry_with_one_topic(warehouse, sources):
@@ -1802,6 +1829,17 @@ def test_manual_metric_with_uncompiled_precision_blocks_scenario_but_reuses_rule
     by_target = {r["target"]: r for r in runs}
     assert "METRIC_CONFLICT" in by_target["GMV"]["blocker"]
     assert "依赖指标" in by_target["大盘"]["blocker"]
+    assert by_target["GMV"]["review_kind"] == "conflict"
+    assert by_target["大盘"]["review_kind"] == "evidence"
+    assert by_target["订单编号"]["review_kind"] is None
+    from semantica_agent.modules.distillation.evidence_ledger import Run
+    from semantica_agent.modules.distillation.synthesis_review import pending_migration_review
+
+    with warehouse[2]() as db:
+        assert set(db.scalars(select(Run.target).where(pending_migration_review()))) == {
+            "GMV",
+            "大盘",
+        }
     assert not any(r["proposal_id"] for r in runs)
     reused = by_target["订单编号"]
     assert reused["coverage"]["destinations"] == {"reuse": 1}

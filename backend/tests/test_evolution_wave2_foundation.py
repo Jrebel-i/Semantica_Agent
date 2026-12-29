@@ -16,7 +16,7 @@ from test_chat_sessions import data
 from test_document_snapshots import kb as kb
 from test_document_snapshots import publish_version
 from test_evolution_foundation import _revision
-from test_feedback import GAP, MCP
+from test_feedback import GAP, MCP, ROOT
 from test_frozen_sources import publish
 from test_investigation import worker as worker
 from test_postgres_projects import evolution_pg as evolution_pg
@@ -54,7 +54,7 @@ from semantica_agent.modules.projects.pg_scope import (
     authorize_job_budget_scope,
 )
 
-LATEST = "0071_zone_bc_reconcile_schema"
+LATEST = "0073_fixed_review_policy"
 HEAD = "0068_commit_groups_and_coldstart"
 CASES = "0067_evolution_cases_and_clues"
 GRAIN = "0066_grain_declaration_rls"
@@ -275,6 +275,7 @@ def test_worker_budget_and_write_lock_order(chat, monkeypatch, scenario):
     # published sentence for the resolved path, without bypassing evidence checks.
     gap = dict(GAP, missing_concepts=["订单"])
     key = call(client, headers, "report_knowledge_gap", MCP, **gap)["structuredContent"]["gap_id"]
+    data(client.post(ROOT + "/gaps/items/" + key + "/retry", json={"expert_hint": "核对订单口径"}))
     if scenario == "chat_only":
         _seed_user(settings, user_id="viewer", username="viewer", role_id="user")
         assert client.put(
@@ -371,7 +372,8 @@ def test_worker_budget_and_write_lock_order(chat, monkeypatch, scenario):
     assert [entity for session, entity in locks if session is writer] == [
         Project,
         Feedback,
-        *([EvolutionCase, DistillationRevision, DistillationProposal] if drafted else []),
+        # Drafting now ends before the approval-stage proposal lock.
+        *([EvolutionCase, DistillationRevision] if drafted else []),
         BackgroundJob,
     ]
     with Session(engine) as db:
@@ -394,16 +396,15 @@ def test_worker_budget_and_write_lock_order(chat, monkeypatch, scenario):
         elif drafted:
             assert row.status == "RESOLVED" and row.details["proposal_id"]
         elif scenario == "chat_only":
-            assert row.status == "UNRESOLVED" and not row.details.get("proposal_id")
-            assert row.details["remaining"] == ["blocked: 待维护者确认业务域归属"]
+            assert row.status == "SOURCE_UNAVAILABLE" and not row.details.get("proposal_id")
+            assert not seen and budget is None
+            return
         elif scenario in ("floor", "timeout"):
             assert row.status == row.error_code == "BUDGET_EXHAUSTED"
             if scenario == "floor":
                 assert row.details["remaining"] == ["项目今日调查额度已用尽。"]
         else:
             assert row.status == "SOURCE_UNAVAILABLE"
-        if scenario == "chat_only":
-            assert seen == ["viewer"]
         assert len(seen) == (2 if scenario == "timeout" else 1)
         unknown = int(scenario in ("timeout", "transport", "missing_usage"))
         assert (budget.reserved_calls, budget.settled_calls, budget.unknown_calls) == (
@@ -762,6 +763,7 @@ def test_presend_timeout_and_project_reject_void_without_phantom_consumption(cha
     key = call(
         client, headers, "report_knowledge_gap", MCP, **dict(GAP, missing_concepts=["订单"])
     )["structuredContent"]["gap_id"]
+    data(client.post(ROOT + "/gaps/items/" + key + "/retry", json={"expert_hint": "核对订单口径"}))
     with Session(engine) as db, db.begin():
         row = db.get(Feedback, key)
         job = db.get(BackgroundJob, row.job_id)
@@ -921,7 +923,7 @@ def test_presend_timeout_and_project_reject_void_without_phantom_consumption(cha
         )
 
 
-def test_d1_gate_uses_verified_revision_and_fails_closed(kb, worker, monkeypatch):
+def test_legacy_tier_switches_never_approve_feedback(kb, worker):
     from test_investigation import CLAIM
 
     published = publish_version(*kb, text=CLAIM)
@@ -942,7 +944,7 @@ def test_d1_gate_uses_verified_revision_and_fails_closed(kb, worker, monkeypatch
     with Session(kb[0].app.state.engine) as db:
         project = db.get(Project, "proj_kb")
         owner = project.created_by
-        rev, _, _, feedback = _revision(db, owner, worker, release)
+        rev, _, freeze, feedback = _revision(db, owner, worker, release)
         actor = resolve_job_actor(
             db, user_id=owner, job_id=feedback.job_id, project_id=project.project_id
         )
@@ -960,39 +962,22 @@ def test_d1_gate_uses_verified_revision_and_fails_closed(kb, worker, monkeypatch
             )
 
         assert not approve()
-        db.add(
-            ProjectEvolutionPolicy(
-                project_id="proj_kb", approval_mode="tiered_auto", tier0_auto_enabled=True
-            )
-        )
-        seen = []
-
-        def unavailable(*args, **kwargs):
-            seen.append(kwargs)
-            raise RuntimeError("unavailable")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(evolution_policy, "resolve_effective_approval_mode", unavailable)
-            for source in (
-                "gaps",
-                "correction",
-                "coldstart",
-                "conversation",
-                "b_zone_alignment",
-                "evolution",
-            ):
-                proposal.source = source
+        db.add(ProjectEvolutionPolicy(project_id="proj_kb"))
+        for source in (
+            "gaps",
+            "correction",
+            "coldstart",
+            "conversation",
+            "b_zone_alignment",
+            "manual",
+            "migration",
+            "evolution",
+        ):
+            proposal.source = source
+            for risk_level in ("L0", "L1", "L2", "L3", None, "unknown"):
+                frozen = freeze(risk_level=risk_level)
+                rev.impact_summary_json = frozen["impact_summary_json"]
+                rev.evidence_sha256 = frozen["evidence_sha256"]
                 assert not approve()
-                assert seen[-1] == dict(
-                    proposal_source=source,
-                    actor_user_id=owner,
-                    revision_id=rev.revision_id,
-                    has_topic_disclosure=False,
-                    is_evidence_only=False,
-                    is_user_correction_claim=source == "correction",
-                    risk_level=None,
-                )
                 assert proposal.status == "pending_review"
-        proposal.source = "gaps"
-        assert approve()
-        assert proposal.status == "approved"
+                assert proposal.commit_job_id is None

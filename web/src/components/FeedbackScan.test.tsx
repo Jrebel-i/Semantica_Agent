@@ -32,7 +32,7 @@ function fields(){
 }
 afterEach(()=>{cleanup();vi.unstubAllGlobals();});
 
-it('scans an authorized conversation window once and separates queued from drafted',async()=>{
+it('scans summary clues on explicit selection and separates queued from drafted',async()=>{
   const user=userEvent.setup();
   const writes:unknown[]=[];
   const reads:string[]=[];
@@ -45,6 +45,7 @@ it('scans an authorized conversation window once and separates queued from draft
     return reply(path.endsWith('/scans')?[]:empty);
   }));
   render(<DistillationReviewPanel project={project} canRetryFeedback subView="conversation"/>);
+  await user.selectOptions(await screen.findByLabelText('对话扫描范围'),'summary');
   const submit=await screen.findByRole('button',{name:'扫描对话'});
   expect(submit).toBeDisabled();
   expect(screen.getByText(/本人已完成的澄清/)).toBeVisible();
@@ -60,6 +61,40 @@ it('scans an authorized conversation window once and separates queued from draft
   expect(writes).toEqual([[root+'conversation/extract',{start:report.start,end:report.end,authorized:true,limit:36}]]);
   expect(reads.filter(path=>path.includes('/conversation/items?'))).toHaveLength(2);
   expect(reads).toContain(root+'conversation/scans');
+});
+
+it('defaults to full interactions without granting consent and records the selected mode',async()=>{
+  const user=userEvent.setup();
+  const writes:unknown[]=[];
+  vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
+    if(init.method==='POST'){
+      writes.push([path,JSON.parse(String(init.body))]);
+      return reply({...report,mode:'interaction'});
+    }
+    return reply(path.endsWith('/scans')?[]:empty);
+  }));
+  render(<DistillationReviewPanel project={project} canRetryFeedback subView="conversation"/>);
+  const mode=await screen.findByLabelText('对话扫描范围');
+  expect(mode).toHaveValue('interaction');
+  expect(screen.getByLabelText(/我已获授权/)).not.toBeChecked();
+  expect(writes).toEqual([]);
+  fields();
+  const consent=screen.getByLabelText(/我已获授权/);
+  await user.click(consent);
+  await user.selectOptions(mode,'summary');
+  expect(consent).not.toBeChecked();
+  await user.click(consent);
+  await user.selectOptions(mode,'interaction');
+  expect(consent).not.toBeChecked();
+  expect(screen.getByLabelText('扫描范围预览')).toHaveTextContent('本项目已授权的完整交互');
+  expect(screen.getByText(/完整提问、用户看到的完整回答和每条 SQL 的正文与状态/)).toBeVisible();
+  const submit=screen.getByRole('button',{name:'提取完整交互'});
+  expect(submit).toBeDisabled();
+  await user.click(consent);
+  await user.click(submit);
+  expect(await screen.findByText('完整交互 · 扫描 8')).toBeVisible();
+  expect(consent).not.toBeChecked();
+  expect(writes).toEqual([[root+'conversation/extract',{start:report.start,end:report.end,authorized:true,limit:36,mode:'interaction'}]]);
 });
 
 const record={source_id:'log_22',occurred_at:'2026-12-01T13:00:00+08:00',dialect:'Presto',sql:'SELECT quantity FROM orders'};
@@ -122,6 +157,8 @@ it.each(['unauthorized','archived'])('allows viewing recent reports without scan
     canRetryFeedback={mode==='archived'} subView="conversation"/>);
   expect(await screen.findByText(/scan-1/)).toBeVisible();
   expect(screen.queryByRole('button',{name:'扫描对话'})).toBeNull();
+  expect(screen.queryByRole('button',{name:'提取完整交互'})).toBeNull();
+  expect(screen.queryByLabelText('对话扫描范围')).toBeNull();
   expect(screen.queryByRole('checkbox')).toBeNull();
   await user.click(screen.getByText(/更早的扫描/));
   expect(screen.getByText(/scan-0/)).toBeVisible();
@@ -286,6 +323,7 @@ it('keeps expert edits and the original candidate visible when new conversation 
   await user.click(await screen.findByText('订单线索'));
   expect(await screen.findByText('审定工单')).toBeVisible();
   await user.type(screen.getByLabelText('专家提示'),'核对日期');
+  await user.selectOptions(screen.getByLabelText('对话扫描范围'),'summary');
   await user.click(screen.getByLabelText(/我已获授权/));
   await user.click(screen.getByText('扫描对话'));
   expect(await screen.findByText('扫描 8')).toBeVisible();

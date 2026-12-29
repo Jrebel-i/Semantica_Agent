@@ -66,6 +66,7 @@ class AlignmentScan(BaseModel):
 
 
 class AlignmentItem(BaseModel):
+    alignment_id: str | None = None
     target_ref: str
     diff_fingerprint: str
     diff_kind: str
@@ -636,6 +637,7 @@ def _record(
     row.updated_at = now
     row.resolved_at = row.resolution_reason = None
     item = AlignmentItem(
+        alignment_id=row.fingerprint,
         target=target,
         target_ref=target,
         direction=c.direction,
@@ -885,7 +887,12 @@ def latest(
             query = query.where(Target.state != "resolved")
         report.items = [
             AlignmentItem.model_validate(
-                dict(row.item, state=row.state, coverage_complete=last.coverage_complete)
+                dict(
+                    row.item,
+                    alignment_id=row.fingerprint,
+                    state=row.state,
+                    coverage_complete=last.coverage_complete,
+                )
             )
             for row in db.scalars(query.order_by(Target.target_ref, Target.diff_fingerprint))
         ]

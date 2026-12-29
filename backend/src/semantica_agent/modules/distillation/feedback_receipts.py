@@ -41,8 +41,11 @@ def compute_personal_receipt(db, mention, row) -> dict:
 def _project_receipt(db, mention, row):
     from semantica_agent.modules.builds.delivery import revision_delivery
 
-    adoption = mention.personal_disposition or "undecided"
-    release = mention.adopted_release_id
+    source_kind = mention_source_kind(mention, row)
+    # A gap is a lead. A shared proposal can update the topic, never adopt a gap.
+    personal = is_personal_claim_feedback(row.channel, source_kind)
+    adoption = (mention.personal_disposition or "undecided") if personal else "undecided"
+    release = mention.adopted_release_id if personal else None
     pid = row.project_id
     proposal_id = (
         mention.fields.get("approved_proposal_id")
@@ -56,7 +59,9 @@ def _project_receipt(db, mention, row):
     if proposal and proposal.project_id != pid:
         raise _missing()
     status = "in_review" if proposal else "submitted"
-    if adoption in ("unrelated", "rejected"):
+    if not personal and (row.status == "closed" or (proposal and proposal.status == "rejected")):
+        status = "not_adopted"
+    elif adoption in ("unrelated", "rejected"):
         status = "not_adopted"
         release = None
     elif adoption in ("accepted", "partially_accepted"):
@@ -119,7 +124,7 @@ def _project_receipt(db, mention, row):
         receipt_id=mention.receipt_id or mention.fingerprint,
         item_id=row.item_id,
         channel=row.channel,
-        source_kind=mention_source_kind(mention, row),
+        source_kind=source_kind,
         target_entity_ref=mention.fields.get("target_entity_ref") or None,
         investigation_status=row.status,
         proposal_created=bool(proposal),

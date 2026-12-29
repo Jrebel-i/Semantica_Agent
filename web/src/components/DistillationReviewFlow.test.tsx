@@ -78,7 +78,7 @@ describe('DistillationReviewFlow', () => {
     expect(select).toHaveValue('approved');
     const tabs=within(screen.getByRole('tablist',{name:'审校范围'}));
     tabs.getByRole('tab',{name:/全部提案/}).focus();
-    for(const [key,label] of [['ArrowLeft','待审批'],['ArrowRight','全部提案'],['End','线索'],['Home','待审批']]){
+    for(const [key,label] of [['ArrowLeft','待审批'],['ArrowRight','全部提案'],['End','统一待办'],['Home','待审批']]){
       await user.keyboard(`{${key}}`);
       const tab=tabs.getByRole('tab',{name:new RegExp(label)});
       expect(tab).toHaveFocus();

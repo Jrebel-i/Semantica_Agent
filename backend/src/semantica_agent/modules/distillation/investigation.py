@@ -565,6 +565,9 @@ _SYSTEM = (
     '补证可请求 {"search":[{"zone":"A","query":"词语"}]}，仅对允许区域做字面搜索。'
     '完成返回 {"definition":"逐字引用的完整定义","citations":[1]}，来源从1编号。'
     '数仓 B 区可附加候选 "mapping":{"source":编号,"column":"实际列名"}，仅能使用已有列。'
+    "interaction 中的提问、回答、纠错和全部 SQL 仅供查找新增或修订线索，不能作为引用。"
+    "外部 status 为客户端声明，只有 verified_status 经服务端核对，执行成功不能证明业务定义。"
+    "历史模板按频次提示指标、场景和候选映射，频次不证明业务含义。"
     "禁止编造绑定、补全枚举、忽略否定或静默裁决。证据不足时定义留空，citations 为空数组。"
 )
 
@@ -883,6 +886,28 @@ def investigate(
             effective_to=effective_to,
         )
         data.update({k: v for k, v in context.items() if v})
+        if source == "conversation" and source_kind == "interaction":
+            from .conversations import interaction_context
+
+            if not require_management:
+                raise ValueError
+            with database_session(engine) as db:
+                data["interaction"] = interaction_context(db, project_id, release_id, source_id)
+        elif source == "coldstart" and source_kind == "sql":
+            from .feedback import Feedback
+
+            with database_session(engine) as db:
+                item = db.get(Feedback, source_id)
+                if (
+                    not item
+                    or item.channel != source
+                    or item.project_id != project_id
+                    or item.release_id != release_id
+                ):
+                    raise ValueError
+                data["history"] = dict(
+                    frequency=item.trigger_count, refs=item.details["source_refs"]
+                )
         _check_data(data, config.key)
         skip_physical_supplement = (
             source_kind == "mcp_supplement" and contribution_kind != "mapping" and not tables
@@ -990,6 +1015,13 @@ def investigate(
             if _platform(engine, settings) != config:
                 raise ValueError
             authorize()
+            if "interaction" in data:
+                with database_session(engine) as db:
+                    if (
+                        interaction_context(db, project_id, release_id, source_id)
+                        != data["interaction"]
+                    ):
+                        raise ValueError
             answer = _ask(client, config, budget, data, attempt, project_calls)
             if not isinstance(answer, dict):
                 raise ValueError

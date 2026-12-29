@@ -72,11 +72,17 @@ def revalidate(state, actor, sid, mid, payload, pid=None):
         checks["syntax"] = checks.pop("syntax_readonly")
         with factory.begin() as db:
             require_active(db, plan)
-            if not plan.validation:
-                raise AppError.invalid("SQL_VALIDATION_FAILED", "请核对查询检查结果", data=result)
+            from ..distillation.interaction_traces import record_web_sql
+
             if db.scalar(source.with_for_update()) != original:
                 raise stale()
-            db.add(plan)
+            record_web_sql(
+                db, plan, payload.sql, "validated" if plan.validation else "validation_failed"
+            )
+            if plan.validation:
+                db.add(plan)
+        if not plan.validation:
+            raise AppError.invalid("SQL_VALIDATION_FAILED", "请核对查询检查结果", data=result)
     except StaleDataError as exc:
         raise stale() from exc
     return result

@@ -30,7 +30,7 @@ function receipt(row:Report,channel:Report['channel']):Report|null {
     ![row.start,row.end,row.created_at].every(value=>typeof value==='string' && Number.isFinite(Date.parse(value)))) return null;
   const {scan_id,release_id,start,end,created_at,mode,scanned=0,deduplicated=0,queued=0,drafted=0,failed=0,skipped=0,
     discovered=0,qualified=0,failures=[],structured_failures=[],error_buckets={}}=row;
-  if(mode!==undefined && mode!==null && mode!=='discovery' && mode!=='mapped') return null;
+  if(mode!=null && (channel==='conversation'?mode!=='interaction':mode!=='discovery' && mode!=='mapped')) return null;
   if(!error_buckets || typeof error_buckets!=='object' || Array.isArray(error_buckets) ||
     ![scanned,deduplicated,queued,drafted,failed,skipped,discovered,qualified,...Object.values(error_buckets)]
       .every(n=>Number.isSafeInteger(n) && n>=0) ||
@@ -60,6 +60,7 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
   const batchText=useRef<HTMLTextAreaElement>(null);
   const guard=useRef(new RequestGenerationGuard());
   const [mode,setMode]=useState<components['schemas']['HistoryWindow']['mode']>('discovery');
+  const [interaction,setInteraction]=useState(true);
   const [reports,setReports]=useState<Report[]>([]);
   const [loading,setLoading]=useState(true);
   const [busy,setBusy]=useState(false);
@@ -131,7 +132,7 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
       return setProblem('请求超过 1 MiB，请减少记录。');
     }
     const result=body?await scanColdstart(project.project_id,body,signal,onUnauthorized)
-      :await apiRequest<Report>(base+'/extract',{method:'POST',body:range,signal,onUnauthorized});
+      :await apiRequest<Report>(base+'/extract',{method:'POST',body:interaction?{...range,mode:'interaction'}:range,signal,onUnauthorized});
     if(signal.aborted) return;
     setBusy(false);
     if([401,403].includes(result.httpStatus)) return onDenied();
@@ -139,16 +140,23 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
     if(sql && result.httpStatus===409) return setProblem('请核对当前 B 区基线及发布状态后重新扫描。');
     if(result.httpStatus===413) return setProblem('请求超过 1 MiB，请减少记录。');
     if(result.httpStatus===422) return setProblem('请检查时间窗、授权范围和扫描参数。');
-    if(!row || (sql && row.mode!==mode)) return setProblem('无法确认扫描结果，请先刷新记录。');
+    if(!row || (sql ? row.mode!==mode : (row.mode==='interaction')!==interaction)) return setProblem('无法确认扫描结果，请先刷新记录。');
     clearBatch();
     setReports(previous=>[row,...previous.filter(item=>item.scan_id!==row.scan_id)].slice(0,20));
     onScanned();
   }
 
-  return <Panel variant="section" title={sql?'历史 SQL 静态分析':'对话线索采集'} className="space-y-4 text-[14px] [overflow-wrap:anywhere]">
-    {sql?<p>仅静态分析获准且已脱敏的历史 SQL，不会执行 SQL。常量必须另有独立证据，成稿仍需审校。</p>:<p>仅扫描本人已完成的澄清、纠错，以及本项目已审定并转交的工单。排除评测、附件、凭据和结果行。澄清偏好仅作线索，成稿仍需审校。</p>}
+  return <Panel variant="section" title={sql?'历史 SQL 静态分析':'自主演化 · 对话采集'} className="space-y-4 text-[14px] [overflow-wrap:anywhere]">
+    {sql?<p>仅静态分析获准且已脱敏的历史 SQL，不会执行 SQL。常量必须另有独立证据，成稿仍需审校。</p>:interaction?
+      <p>仅提取当前发布版本中仍在保留期内的已授权轮次。平台模型将读取脱敏后的完整提问、用户看到的完整回答和每条 SQL 的正文与状态，并结合本轮纠错核对证据。回答和 SQL 执行成功都不能单独证明业务口径，成稿须人工审校。</p>:
+      <p>扫描本人已完成的澄清、纠错、本项目获授权的 CLI 线索，以及已审定并转交的工单。排除评测、附件、凭据和结果行。澄清偏好仅作线索，成稿仍需审校。</p>}
     {project.status==='active' && (canScan?<form onSubmit={e=>{e.preventDefault();void scan(e.currentTarget);}}>
       <fieldset disabled={busy} className="min-w-0 space-y-3">
+        {!sql && <SelectField id="conversation-mode" label="对话扫描范围" value={interaction?'interaction':'summary'}
+          onChange={e=>{setInteraction(e.target.value==='interaction');setAuthorized(false);setProblem('');}}>
+          <option value="interaction">完整交互 · 提问、回答与 SQL</option>
+          <option value="summary">摘要线索 · 澄清、纠错与转交工单</option>
+        </SelectField>}
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3 [&>div]:min-w-0" onChange={()=>setAuthorized(false)}>
           <TextField label="开始时间（UTC）" type="datetime-local" {...parameter('start')}/>
           <TextField label="结束时间（UTC）" type="datetime-local" {...parameter('end')}/>
@@ -177,10 +185,11 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
         <section aria-label="扫描范围预览" className="space-y-1 rounded-xl bg-[var(--tint2)] p-3 text-[13px] tabular-nums">
           <h3 className="font-semibold">扫描范围预览</h3>
           <p>{scope.start || '待填'} 至 {scope.end || '待填'}（UTC） · 上限 {scope.limit || '待填'} 条</p>
+          {!sql && <p>{interaction?'本项目已授权的完整交互 · 按完成时间提取，跳过已采集轮次':'仅提取摘要线索'}</p>}
           {sql && <p>{mode==='discovery'?'发现模式':'已映射模式'} · 最低频次 {scope.min_frequency || '待填'} · 仅分析本次提供的批次</p>}
         </section>
         <Toolbar actions={<Button type="submit" variant="primary" loading={busy} disabled={!authorized || loading}>
-          {busy?'扫描中…':sql?'扫描历史 SQL':'扫描对话'}
+          {busy?'扫描中…':sql?'扫描历史 SQL':interaction?'提取完整交互':'扫描对话'}
         </Button>}>
           <label className="flex items-center gap-2"><input type="checkbox" checked={authorized}
             onChange={e=>setAuthorized(e.target.checked)}/>我已获授权扫描上述范围</label>
@@ -209,7 +218,7 @@ function Summary({row}:{row:Report}){
     <p>{row.scan_id} · 发布版本 {row.release_id} · {row.created_at}</p>
     <p className="text-[12px] text-[var(--muted)]">{row.start} 至 {row.end}</p>
     <p className="flex flex-wrap gap-x-4 gap-y-1 font-medium" role="status">
-      <span>扫描 {row.scanned}</span><span>去重 {row.deduplicated}</span><span>入队 {row.queued}</span>
+      <span>{row.mode==='interaction'?'完整交互 · ':''}扫描 {row.scanned}</span><span>去重 {row.deduplicated}</span><span>入队 {row.queued}</span>
       <StatusBadge tone={row.drafted?'green':'neutral'}>成稿 {row.drafted}</StatusBadge><StatusBadge tone={row.failed?'danger':'neutral'}>失败 {row.failed}</StatusBadge><span>跳过 {row.skipped}</span>
       {row.channel==='coldstart' && <><span>{row.mode==='discovery'?'发现模式':row.mode==='mapped'?'已映射模式':'未记录扫描模式'}</span>
         <span>发现 {row.discovered??0}</span><StatusBadge tone="info">达标 {row.qualified??0}</StatusBadge></>}

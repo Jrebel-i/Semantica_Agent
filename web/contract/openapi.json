@@ -502,6 +502,17 @@
       },
       "AlignmentItem": {
         "properties": {
+          "alignment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Alignment Id"
+          },
           "coverage_complete": {
             "default": false,
             "title": "Coverage Complete",
@@ -3167,6 +3178,50 @@
         "title": "ApiEnvelope[InboxPageData]",
         "type": "object"
       },
+      "ApiEnvelope_InboxSummary_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InboxSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[InboxSummary]",
+        "type": "object"
+      },
       "ApiEnvelope_InfraServiceItem_": {
         "properties": {
           "code": {
@@ -3995,6 +4050,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[PaginatedData[TicketItem]]",
+        "type": "object"
+      },
+      "ApiEnvelope_PaginatedData_TraceSummary__": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PaginatedData_TraceSummary_"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PaginatedData[TraceSummary]]",
         "type": "object"
       },
       "ApiEnvelope_PaginatedData_ZoneAMigrationTaskItem__": {
@@ -6109,6 +6208,50 @@
         "title": "ApiEnvelope[TicketReceipt]",
         "type": "object"
       },
+      "ApiEnvelope_TraceDetail_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TraceDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[TraceDetail]",
+        "type": "object"
+      },
       "ApiEnvelope_Union_AlignmentJob__NoneType__": {
         "properties": {
           "code": {
@@ -7629,37 +7772,6 @@
         "title": "ApiEnvelope[str]",
         "type": "object"
       },
-      "AssetImpact": {
-        "properties": {
-          "causes": {
-            "items": {
-              "$ref": "#/components/schemas/ImpactReason"
-            },
-            "title": "Causes",
-            "type": "array"
-          },
-          "ref": {
-            "title": "Ref",
-            "type": "string"
-          },
-          "status": {
-            "enum": [
-              "hidden",
-              "quarantine",
-              "recovered"
-            ],
-            "title": "Status",
-            "type": "string"
-          }
-        },
-        "required": [
-          "ref",
-          "status",
-          "causes"
-        ],
-        "title": "AssetImpact",
-        "type": "object"
-      },
       "AttachmentItem": {
         "properties": {
           "attachment_id": {
@@ -8563,142 +8675,6 @@
         "title": "Body_upload_attachment_api_v1_chat_sessions__session_id__attachments_post",
         "type": "object"
       },
-      "BuildDiff": {
-        "properties": {
-          "a_snapshot": {
-            "title": "A Snapshot",
-            "type": "string"
-          },
-          "affected": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Affected",
-            "type": "array"
-          },
-          "base_release_id": {
-            "title": "Base Release Id",
-            "type": "string"
-          },
-          "base_snapshot_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Base Snapshot Id"
-          },
-          "c_commit": {
-            "title": "C Commit",
-            "type": "string"
-          },
-          "counts": {
-            "additionalProperties": {
-              "type": "integer"
-            },
-            "title": "Counts",
-            "type": "object"
-          },
-          "disabled": {
-            "additionalProperties": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "title": "Disabled",
-            "type": "object"
-          },
-          "documents": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Documents",
-            "type": "array"
-          },
-          "gate": {
-            "title": "Gate",
-            "type": "string"
-          },
-          "generated_at": {
-            "title": "Generated At",
-            "type": "string"
-          },
-          "impact_known": {
-            "title": "Impact Known",
-            "type": "boolean"
-          },
-          "job_id": {
-            "title": "Job Id",
-            "type": "string"
-          },
-          "policy_version": {
-            "title": "Policy Version",
-            "type": "string"
-          },
-          "rules_version": {
-            "title": "Rules Version",
-            "type": "string"
-          },
-          "scope_hash": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Scope Hash"
-          },
-          "stale": {
-            "title": "Stale",
-            "type": "boolean"
-          },
-          "target_snapshot_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Target Snapshot Id"
-          },
-          "unknown_lineage_tables": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Unknown Lineage Tables",
-            "type": "array"
-          }
-        },
-        "required": [
-          "job_id",
-          "base_release_id",
-          "base_snapshot_id",
-          "target_snapshot_id",
-          "scope_hash",
-          "c_commit",
-          "a_snapshot",
-          "rules_version",
-          "policy_version",
-          "generated_at",
-          "gate",
-          "counts",
-          "disabled",
-          "affected",
-          "impact_known",
-          "documents",
-          "stale"
-        ],
-        "title": "BuildDiff",
-        "type": "object"
-      },
       "BuildInput": {
         "additionalProperties": false,
         "properties": {
@@ -8919,18 +8895,6 @@
               }
             ]
           },
-          "impacts": {
-            "items": {
-              "$ref": "#/components/schemas/AssetImpact"
-            },
-            "title": "Impacts",
-            "type": "array"
-          },
-          "impacts_verified": {
-            "default": true,
-            "title": "Impacts Verified",
-            "type": "boolean"
-          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/BuildItem"
@@ -8945,28 +8909,6 @@
           "page_size": {
             "title": "Page Size",
             "type": "integer"
-          },
-          "report": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/BuildDiff"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "root_cause_count": {
-            "default": 0,
-            "title": "Root Cause Count",
-            "type": "integer"
-          },
-          "root_cause_groups": {
-            "items": {
-              "$ref": "#/components/schemas/RootCauseImpactGroup"
-            },
-            "title": "Root Cause Groups",
-            "type": "array"
           },
           "total": {
             "title": "Total",
@@ -8984,8 +8926,7 @@
           "total",
           "total_pages",
           "active_job_id",
-          "current",
-          "report"
+          "current"
         ],
         "title": "BuildPage",
         "type": "object"
@@ -9281,6 +9222,21 @@
             "title": "Actions",
             "type": "array"
           },
+          "alignment_side": {
+            "anyOf": [
+              {
+                "enum": [
+                  "c_head",
+                  "c_live"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Alignment Side"
+          },
           "case_id": {
             "anyOf": [
               {
@@ -9324,6 +9280,21 @@
               }
             ],
             "title": "Domain Key"
+          },
+          "feedback_channel": {
+            "anyOf": [
+              {
+                "enum": [
+                  "gaps",
+                  "correction"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Feedback Channel"
           },
           "generation": {
             "anyOf": [
@@ -9406,6 +9377,25 @@
             "title": "Source Channels",
             "type": "array"
           },
+          "stage": {
+            "anyOf": [
+              {
+                "enum": [
+                  "evidence",
+                  "conflict",
+                  "approval",
+                  "delivery",
+                  "waiting",
+                  "published"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
+          },
           "status": {
             "title": "Status",
             "type": "string"
@@ -9433,6 +9423,33 @@
             "format": "date-time",
             "title": "Updated At",
             "type": "string"
+          },
+          "work_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Work Id"
+          },
+          "work_kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "migration",
+                  "alignment",
+                  "feedback"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Work Kind"
           }
         },
         "required": [
@@ -10968,6 +10985,11 @@
       "CreateServiceAccountInput": {
         "description": "Payload for POST /api/v1/me/service-accounts.",
         "properties": {
+          "allow_interaction_upload": {
+            "default": false,
+            "title": "Allow Interaction Upload",
+            "type": "boolean"
+          },
           "allow_knowledge_contributions": {
             "default": false,
             "title": "Allow Knowledge Contributions",
@@ -16625,63 +16647,25 @@
         "title": "ImpactDecision",
         "type": "object"
       },
-      "ImpactReason": {
-        "properties": {
-          "cause_code": {
-            "title": "Cause Code",
-            "type": "string"
-          },
-          "definition_sha256": {
-            "title": "Definition Sha256",
-            "type": "string"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "reason": {
-            "title": "Reason",
-            "type": "string"
-          },
-          "recovery_basis": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Recovery Basis"
-          },
-          "ref": {
-            "title": "Ref",
-            "type": "string"
-          },
-          "trigger_evidence": {
-            "title": "Trigger Evidence",
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "ref",
-          "definition_sha256",
-          "cause_code",
-          "trigger_evidence",
-          "reason",
-          "recovery_basis"
-        ],
-        "title": "ImpactReason",
-        "type": "object"
-      },
       "InboxPageData": {
         "properties": {
+          "actionable_total": {
+            "default": 0,
+            "title": "Actionable Total",
+            "type": "integer"
+          },
           "by_source": {
             "additionalProperties": {
               "type": "integer"
             },
             "title": "By Source",
+            "type": "object"
+          },
+          "by_stage": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "By Stage",
             "type": "object"
           },
           "items": {
@@ -16742,6 +16726,21 @@
       },
       "InboxRow": {
         "properties": {
+          "alignment_side": {
+            "anyOf": [
+              {
+                "enum": [
+                  "c_head",
+                  "c_live"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Alignment Side"
+          },
           "case_id": {
             "anyOf": [
               {
@@ -16752,6 +16751,21 @@
               }
             ],
             "title": "Case Id"
+          },
+          "feedback_channel": {
+            "anyOf": [
+              {
+                "enum": [
+                  "gaps",
+                  "correction"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Feedback Channel"
           },
           "generation": {
             "anyOf": [
@@ -16816,6 +16830,25 @@
             "title": "Source Channels",
             "type": "array"
           },
+          "stage": {
+            "anyOf": [
+              {
+                "enum": [
+                  "evidence",
+                  "conflict",
+                  "approval",
+                  "delivery",
+                  "waiting",
+                  "published"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
+          },
           "status": {
             "title": "Status",
             "type": "string"
@@ -16843,6 +16876,33 @@
             "format": "date-time",
             "title": "Updated At",
             "type": "string"
+          },
+          "work_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Work Id"
+          },
+          "work_kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "migration",
+                  "alignment",
+                  "feedback"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Work Kind"
           }
         },
         "required": [
@@ -16862,6 +16922,40 @@
           "updated_at"
         ],
         "title": "InboxRow",
+        "type": "object"
+      },
+      "InboxSummary": {
+        "properties": {
+          "actionable_total": {
+            "title": "Actionable Total",
+            "type": "integer"
+          },
+          "by_source": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "By Source",
+            "type": "object"
+          },
+          "by_stage": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "By Stage",
+            "type": "object"
+          },
+          "outstanding_total": {
+            "title": "Outstanding Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "actionable_total",
+          "outstanding_total",
+          "by_stage",
+          "by_source"
+        ],
+        "title": "InboxSummary",
         "type": "object"
       },
       "InfraServiceItem": {
@@ -17886,6 +17980,95 @@
         "title": "MigrationReceipt",
         "type": "object"
       },
+      "MigrationReviewCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "decision": {
+            "enum": [
+              "supplement",
+              "keep"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "expected_version": {
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9._:-]+$",
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "retry_uncertain": {
+            "default": false,
+            "title": "Retry Uncertain",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "decision",
+          "reason",
+          "expected_version",
+          "idempotency_key"
+        ],
+        "title": "MigrationReviewCommand",
+        "type": "object"
+      },
+      "MigrationReviewRecord": {
+        "properties": {
+          "blocker": {
+            "title": "Blocker",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "decision": {
+            "enum": [
+              "supplement",
+              "keep"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "decision",
+          "reason",
+          "user_id",
+          "version",
+          "created_at",
+          "blocker"
+        ],
+        "title": "MigrationReviewRecord",
+        "type": "object"
+      },
       "MigrationScope": {
         "additionalProperties": false,
         "properties": {
@@ -17992,6 +18175,13 @@
           "mode": {
             "title": "Mode",
             "type": "string"
+          },
+          "outcomes": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Outcomes",
+            "type": "object"
           },
           "release_id": {
             "title": "Release Id",
@@ -18800,6 +18990,42 @@
           "total_pages"
         ],
         "title": "PaginatedData[TicketItem]",
+        "type": "object"
+      },
+      "PaginatedData_TraceSummary_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TraceSummary"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "title": "Total Pages",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "page",
+          "page_size",
+          "total",
+          "total_pages"
+        ],
+        "title": "PaginatedData[TraceSummary]",
         "type": "object"
       },
       "PaginatedData_ZoneAMigrationTaskItem_": {
@@ -20605,6 +20831,11 @@
       "PolicyData": {
         "additionalProperties": false,
         "properties": {
+          "allow_interaction_upload": {
+            "default": false,
+            "title": "Allow Interaction Upload",
+            "type": "boolean"
+          },
           "allow_mcp_knowledge_contributions": {
             "default": false,
             "title": "Allow Mcp Knowledge Contributions",
@@ -20614,7 +20845,7 @@
             "default": "manual_all",
             "enum": [
               "manual_all",
-              "tiered_auto"
+              "verified_migration"
             ],
             "title": "Approval Mode",
             "type": "string"
@@ -20656,11 +20887,6 @@
             "title": "Policy Version",
             "type": "integer"
           },
-          "tier0_auto_enabled": {
-            "default": false,
-            "title": "Tier0 Auto Enabled",
-            "type": "boolean"
-          },
           "updated_at": {
             "anyOf": [
               {
@@ -20691,19 +20917,15 @@
       "PolicyInput": {
         "additionalProperties": false,
         "properties": {
+          "allow_interaction_upload": {
+            "default": false,
+            "title": "Allow Interaction Upload",
+            "type": "boolean"
+          },
           "allow_mcp_knowledge_contributions": {
             "default": false,
             "title": "Allow Mcp Knowledge Contributions",
             "type": "boolean"
-          },
-          "approval_mode": {
-            "default": "manual_all",
-            "enum": [
-              "manual_all",
-              "tiered_auto"
-            ],
-            "title": "Approval Mode",
-            "type": "string"
           },
           "auto_alignment_actor_user_id": {
             "anyOf": [
@@ -20736,11 +20958,6 @@
             "minimum": 0.0,
             "title": "Daily Llm Call Budget",
             "type": "integer"
-          },
-          "tier0_auto_enabled": {
-            "default": false,
-            "title": "Tier0 Auto Enabled",
-            "type": "boolean"
           }
         },
         "title": "PolicyInput",
@@ -23521,13 +23738,6 @@
             "title": "Dependencies",
             "type": "array"
           },
-          "disabled": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Disabled",
-            "type": "array"
-          },
           "pending": {
             "title": "Pending",
             "type": "boolean"
@@ -23540,66 +23750,9 @@
           "current",
           "target",
           "dependencies",
-          "disabled",
           "pending"
         ],
         "title": "RollbackPreview",
-        "type": "object"
-      },
-      "RootCauseImpactGroup": {
-        "properties": {
-          "affected_count": {
-            "title": "Affected Count",
-            "type": "integer"
-          },
-          "affected_refs": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Affected Refs",
-            "type": "array"
-          },
-          "category": {
-            "enum": [
-              "physical",
-              "governance",
-              "proof"
-            ],
-            "title": "Category",
-            "type": "string"
-          },
-          "cause_code": {
-            "title": "Cause Code",
-            "type": "string"
-          },
-          "label": {
-            "title": "Label",
-            "type": "string"
-          },
-          "root_ref": {
-            "title": "Root Ref",
-            "type": "string"
-          },
-          "severity": {
-            "title": "Severity",
-            "type": "string"
-          },
-          "summary": {
-            "title": "Summary",
-            "type": "string"
-          }
-        },
-        "required": [
-          "cause_code",
-          "label",
-          "severity",
-          "category",
-          "root_ref",
-          "summary",
-          "affected_count",
-          "affected_refs"
-        ],
-        "title": "RootCauseImpactGroup",
         "type": "object"
       },
       "RotateCredentialsInput": {
@@ -24076,7 +24229,8 @@
               {
                 "enum": [
                   "mapped",
-                  "discovery"
+                  "discovery",
+                  "interaction"
                 ],
                 "type": "string"
               },
@@ -24898,6 +25052,10 @@
       "ServiceAccountItem": {
         "description": "Non-secret persisted view of an issued MCP Service Account.",
         "properties": {
+          "allow_interaction_upload": {
+            "title": "Allow Interaction Upload",
+            "type": "boolean"
+          },
           "allow_knowledge_contributions": {
             "title": "Allow Knowledge Contributions",
             "type": "boolean"
@@ -25008,6 +25166,7 @@
           "name_suffix",
           "scope",
           "scope_label",
+          "allow_interaction_upload",
           "allow_knowledge_contributions",
           "secret_prefix",
           "status",
@@ -26552,6 +26711,17 @@
             "title": "Manifest Digest",
             "type": "string"
           },
+          "outcome": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
+          },
           "phase": {
             "title": "Phase",
             "type": "string"
@@ -26585,6 +26755,28 @@
           "release_id": {
             "title": "Release Id",
             "type": "string"
+          },
+          "review_history": {
+            "items": {
+              "$ref": "#/components/schemas/MigrationReviewRecord"
+            },
+            "title": "Review History",
+            "type": "array"
+          },
+          "review_kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "conflict",
+                  "evidence"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Kind"
           },
           "revision": {
             "anyOf": [
@@ -27154,6 +27346,253 @@
           "needs_rebind"
         ],
         "title": "TopicComparison",
+        "type": "object"
+      },
+      "TraceAttempt": {
+        "properties": {
+          "query_exec_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Query Exec Id"
+          },
+          "sql": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sql"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "verified_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verified Status"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "required": [
+          "status",
+          "verified_status",
+          "sql"
+        ],
+        "title": "TraceAttempt",
+        "type": "object"
+      },
+      "TraceDetail": {
+        "properties": {
+          "answer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answer"
+          },
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "question": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Question"
+          },
+          "references_json": {
+            "items": {
+              "type": "string"
+            },
+            "title": "References Json",
+            "type": "array"
+          },
+          "release_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release Id"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "web",
+              "external"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "sql_attempts": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/TraceAttempt"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sql Attempts"
+          },
+          "trace_id": {
+            "title": "Trace Id",
+            "type": "string"
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "trace_id",
+          "source",
+          "turn_id",
+          "version",
+          "complete",
+          "release_id",
+          "completed_at",
+          "expires_at",
+          "question",
+          "answer",
+          "sql_attempts",
+          "references_json",
+          "session_id"
+        ],
+        "title": "TraceDetail",
+        "type": "object"
+      },
+      "TraceSummary": {
+        "properties": {
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "release_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release Id"
+          },
+          "source": {
+            "enum": [
+              "web",
+              "external"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "trace_id": {
+            "title": "Trace Id",
+            "type": "string"
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "trace_id",
+          "source",
+          "turn_id",
+          "version",
+          "complete",
+          "release_id",
+          "completed_at",
+          "expires_at"
+        ],
+        "title": "TraceSummary",
         "type": "object"
       },
       "Trigger": {
@@ -28330,6 +28769,11 @@
       "VerifiedMcpServiceAccount": {
         "description": "Verified caller identity and effective bounded scope returned to S08 MCP handlers.",
         "properties": {
+          "allow_interaction_upload": {
+            "default": false,
+            "title": "Allow Interaction Upload",
+            "type": "boolean"
+          },
           "allow_knowledge_contributions": {
             "default": false,
             "title": "Allow Knowledge Contributions",
@@ -28732,6 +29176,21 @@
             "minimum": 1.0,
             "title": "Limit",
             "type": "integer"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "summary",
+                  "interaction"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
           },
           "start": {
             "format": "date-time",
@@ -33921,45 +34380,6 @@
               "title": "Page Size",
               "type": "integer"
             }
-          },
-          {
-            "in": "query",
-            "name": "job_id",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 64,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Job Id"
-            }
-          },
-          {
-            "in": "query",
-            "name": "cause_version",
-            "required": false,
-            "schema": {
-              "default": 1,
-              "maximum": 2,
-              "minimum": 1,
-              "title": "Cause Version",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "include_details",
-            "required": false,
-            "schema": {
-              "default": true,
-              "title": "Include Details",
-              "type": "boolean"
-            }
           }
         ],
         "responses": {
@@ -37876,6 +38296,30 @@
           },
           {
             "in": "query",
+            "name": "stage",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "evidence",
+                    "conflict",
+                    "approval",
+                    "delivery",
+                    "waiting",
+                    "published"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Stage"
+            }
+          },
+          {
+            "in": "query",
             "name": "source",
             "required": false,
             "schema": {
@@ -38113,6 +38557,49 @@
           }
         },
         "summary": "Inbox",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/inbox/summary": {
+      "get": {
+        "description": "Same scope and counts as /inbox without serializing pages, titles or snapshots.",
+        "operationId": "inbox_summary_api_v1_distillation__project_id__inbox_summary_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_InboxSummary_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Inbox Summary",
         "tags": [
           "distillation"
         ]
@@ -39688,6 +40175,67 @@
         ]
       }
     },
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/review": {
+      "post": {
+        "operationId": "review_migration_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__review_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "synthesis_run_id",
+            "required": true,
+            "schema": {
+              "title": "Synthesis Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MigrationReviewCommand"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_SynthesisControlResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Review Migration Run",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
     "/api/v1/distillation/{project_id}/synthesis-tasks": {
       "get": {
         "operationId": "migration_tasks_api_v1_distillation__project_id__synthesis_tasks_get",
@@ -39981,6 +40529,123 @@
         ]
       }
     },
+    "/api/v1/distillation/{project_id}/traces": {
+      "get": {
+        "operationId": "list_traces_api_v1_distillation__project_id__traces_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "maximum": 1000000,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PaginatedData_TraceSummary__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Traces",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/traces/{trace_id}": {
+      "get": {
+        "operationId": "trace_detail_api_v1_distillation__project_id__traces__trace_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "trace_id",
+            "required": true,
+            "schema": {
+              "title": "Trace Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_TraceDetail_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Trace Detail",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
     "/api/v1/distillation/{project_id}/{channel}/items": {
       "get": {
         "operationId": "list_sources_api_v1_distillation__project_id___channel__items_get",
@@ -40034,6 +40699,27 @@
                 }
               ],
               "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "source_kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "mcp_supplement",
+                    "mcp_gap",
+                    "web_gap"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source Kind"
             }
           },
           {

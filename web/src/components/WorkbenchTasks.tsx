@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { apiRequest, RequestGenerationGuard } from '../lib/apiClient';
 import type { SessionData } from '../lib/authApi';
-import { listDistillationItems } from '../lib/distillationApi';
+import { getInboxSummary } from '../lib/distillationApi';
 import { listUsers } from '../lib/iamApi';
 import type { ProjectItem } from '../lib/projectsApi';
 import { hasAnyPermission } from '../lib/rbac';
@@ -73,15 +73,15 @@ export function WorkbenchTasks({ project, session, close }: Props) {
     setState({ kind: 'loading', label: '正在读取待办…' });
     async function load() {
       const results = await Promise.all([
-        ...(review && projectId ? [listDistillationItems(projectId, { status: 'pending_review', page: 1 }, signal)
-          .then(result => ({ label: '待审提案', result, path: buildWorkbenchPath({ projectId, view: 'distillation', subView: 'all' }) }))] : []),
+        ...(review && projectId ? [getInboxSummary(projectId, signal)
+          .then(result => ({ label: '知识待办', result, count: result.data?.actionable_total,
+            path: buildWorkbenchPath({ projectId, view: 'distillation', subView: 'all' }) + '?view=actionable' }))] : []),
         ...(admit ? [listUsers({ status: 'pending', pageSize: 1 }, signal)
-          .then(result => ({ label: '待准入用户', result, path: buildWorkbenchPath({ projectId, view: 'governance' }) + '?tab=rbac' }))] : []),
+          .then(result => ({ label: '待准入用户', result, count:result.data?.total, path: buildWorkbenchPath({ projectId, view: 'governance' }) + '?tab=rbac' }))] : []),
       ]);
       if (!requests.isCurrent(generation)) return;
       const items = [];
-      for (const { result, label, path } of results) {
-        const count = result.data?.total;
+      for (const { result, label, path, count } of results) {
         if (!result.ok || !validCount(count)) {
           setState({ kind: result.kind === 'forbidden' ? 'forbidden' : 'error',
             message: result.ok ? '无法确认待办数量。' : result.message, requestId: result.requestId,

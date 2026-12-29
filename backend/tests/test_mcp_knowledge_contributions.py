@@ -28,7 +28,13 @@ from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.mcp import feedback_context, rate_limit
 from semantica_agent.modules.mcp.models import McpSession
 
-sandbox_pg = store.sandbox_pg
+
+# Both workflows provision the same project and infrastructure identifiers.
+@pytest.fixture
+def sandbox_pg(tmp_path_factory):
+    yield from store.sandbox.isolated_postgres(tmp_path_factory)
+
+
 pg_warehouse = store.pg_warehouse
 
 PID = "proj_kb"
@@ -387,7 +393,7 @@ def test_m05_m08_zero_hits_and_distinct_scopes(kb):
 
 def test_m06_m07_m09_m13_opposing_claims_replay_and_manual_review(published):
     client, h = published
-    policy(client, approval_mode="tiered_auto", tier0_auto_enabled=True)
+    policy(client)
     before = snapshot(client, h)
     first = ok(client, h, CORR, **CORRECTION)
     assert first["registration_kind"] == "created" and first["auto_draft_triggered"]
@@ -840,6 +846,7 @@ def test_m21_gap_stays_terminal_except_receipts(published):
     before = snapshot(client, h)
     (item,) = ok(client, h, STATUS, item_id=gap["gap_id"])["items"]
     assert item["source_kind"] == "mcp_gap"
+    assert item["investigation_status"] == gap["status"] == "pending_triage"
     replay = ok(client, h, "report_knowledge_gap", **GAP)
     assert replay["gap_id"] == gap["gap_id"] and not replay["auto_draft_triggered"]
     denied(client, h, SUPP, "MCP_SESSION_CHANGED", **SUPPLEMENT)
@@ -887,3 +894,126 @@ def test_m22_waiting_writer_rechecks_live_context(published, monkeypatch, race):
             len(db.scalars(select(BackgroundJob).filter_by(kind="feedback.draft")).all())
             == expected
         )
+
+
+def test_external_guidance_for_clients_reading_initialize_or_only_tool_descriptions(kb):
+    client, _ = kb
+    policy(client)
+    headers, _ = account(client, contributions=True)
+    result = rpc(
+        client,
+        headers,
+        "initialize",
+        dict(
+            protocolVersion="2025-11-25", capabilities={}, clientInfo=dict(name="cli", version="1")
+        ),
+    ).json()["result"]
+    for key in (CORR, SUPP, STATUS, "report_knowledge_gap", "脱敏", "确认", "search_knowledge"):
+        assert key in result.get("instructions", "")
+    headers = initialize(client, headers)
+    tools = {t["name"]: t for t in rpc(client, headers, "tools/list").json()["result"]["tools"]}
+    for name, terms in (
+        (
+            CORR,
+            (
+                "search_knowledge",
+                "target_entity_ref",
+                "原回答",
+                "question",
+                "reason",
+                "expected_definition",
+                "scope_context",
+                "确认",
+                "脱敏",
+                "receipt_id",
+            ),
+        ),
+        (SUPP, ("search_knowledge", "查重", "candidate_b_tables", "确认", "脱敏", "receipt_id")),
+        (
+            "report_knowledge_gap",
+            (
+                "user_question",
+                "missing_concepts",
+                "searched_scope",
+                "确认",
+                "脱敏",
+                "gap_id",
+                "停止",
+                "执行",
+            ),
+        ),
+        (STATUS, ("本人", "receipt_id", "item_id", "gap_id", "topic_updated", "adopted_effective")),
+    ):
+        for term in terms:
+            assert term in tools[name]["description"]
+    for name in (CORR, SUPP):
+        props = tools[name]["inputSchema"]["properties"]
+        assert "用户" in props["expected_definition"]["description"]
+        assert "适用" in props["scope_context"]["description"]
+
+
+def test_completed_interaction_requires_independent_dual_grant_and_consent(kb):
+    from semantica_agent.core.envelope import utc_now
+    from semantica_agent.modules.distillation.interaction_traces import InteractionTrace
+
+    client, _ = kb
+    name = "submit_completed_interaction"
+    plain = initialize(client, account(client, contributions=True)[0])
+    uploader = initialize(client, account(client, "uploader", upload=True)[0])
+    body = dict(
+        client_turn_id="local-3",
+        version=1,
+        complete=True,
+        consent=True,
+        completed_at=utc_now().isoformat(),
+        question="订单数如何统计？",
+        answer="按订单号去重。",
+        sql_attempts=[],
+    )
+
+    def listed(headers):
+        return {t["name"]: t for t in rpc(client, headers, "tools/list").json()["result"]["tools"]}
+
+    policy(client, allow_interaction_upload=False)
+    for h in (plain, uploader):
+        assert name not in listed(h)
+        denied(client, h, name, "MCP_UPLOAD_DISABLED", **body)
+    policy(client, enabled=False, allow_interaction_upload=True)
+    assert name not in listed(plain) and CORR not in listed(uploader)
+    denied(client, plain, name, "MCP_UPLOAD_DISABLED", **body)
+    assert listed(uploader)[name] == json.loads(
+        CONTRACT.split("#### 工具 14：")[1].split("```json")[1].split("```")[0]
+    )
+    for invalid in (
+        dict(consent=False),
+        dict(consent=1),
+        dict(project_id=PID),
+        dict(user_id="other"),
+        dict(sql_attempts=[dict(sql="SELECT 1", status="executed", rows=["sensitive"])]),
+    ):
+        denied(client, uploader, name, "INVALID_TOOL_ARGUMENTS", **dict(body, **invalid))
+    denied(
+        client,
+        uploader,
+        name,
+        "INVALID_TOOL_ARGUMENTS",
+        **{k: v for k, v in body.items() if k != "consent"},
+    )
+    with Session(client.app.state.engine) as db:
+        assert db.scalar(select(InteractionTrace)) is None
+    before = snapshot(client, uploader)
+    first = ok(client, uploader, name, **body)
+    assert (
+        set(first) == {"trace_id", "complete", "duplicate"}
+        and first["complete"]
+        and not first["duplicate"]
+    )
+    assert ok(client, uploader, name, **body) == dict(first, duplicate=True)
+    denied(client, uploader, name, "TRACE_VERSION_CONFLICT", **dict(body, answer="另一口径"))
+    changed = ok(client, uploader, name, **dict(body, version=2, answer="按订单号去重。" * 3500))
+    assert changed["trace_id"] != first["trace_id"] and changed["complete"]
+    assert snapshot(client, uploader) == before
+    assert rpc(client, uploader, "ping", {"data": "x" * 65536}).status_code == 413
+    policy(client, allow_interaction_upload=False)
+    assert name not in listed(uploader)
+    denied(client, uploader, name, "MCP_UPLOAD_DISABLED", **body)

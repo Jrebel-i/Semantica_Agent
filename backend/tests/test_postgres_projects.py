@@ -29,6 +29,10 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(scope="module")
 def pg(tmp_path_factory):
+    yield from isolated_postgres(tmp_path_factory)
+
+
+def isolated_postgres(tmp_path_factory):
     with pytest.MonkeyPatch.context() as env:
         for key in list(os.environ):
             if key.startswith("PG"):
@@ -157,9 +161,6 @@ def test_evolution_roles_scope_and_savepoint(evolution_pg):
     from semantica_agent.modules.distillation.evolution_models import (
         ProjectEvolutionPolicy,
         ZoneBGrainDeclaration,
-    )
-    from semantica_agent.modules.distillation.evolution_policy import (
-        resolve_effective_approval_mode,
     )
     from semantica_agent.modules.projects.pg_scope import authorize_evolution_scope, authorize_scope
 
@@ -292,18 +293,10 @@ def test_evolution_roles_scope_and_savepoint(evolution_pg):
         )
     try:
         with Session(runtime) as db, db.begin():
-            assert resolve_effective_approval_mode(
-                db,
-                Settings(distillation_require_manual_approval=False),
-                left,
-                actor_user_id=owner,
-                revision_id="rev",
-                proposal_source="gaps",
-                risk_level="L0",
-                has_topic_disclosure=False,
-                is_user_correction_claim=False,
-                is_evidence_only=False,
-            ) == (False, "manual_all")
+            with pytest.raises(AppError):
+                bind(db, left)
+            with pytest.raises(DBAPIError), db.begin_nested():
+                db.get(ProjectEvolutionPolicy, left)
             assert db.scalar(text("SELECT 1")) == 1
     finally:
         with admin.begin() as db:

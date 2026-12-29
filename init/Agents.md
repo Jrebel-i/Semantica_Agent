@@ -6,7 +6,7 @@
 
 1. 对业务概念、指标、表、血缘和取数问题，先调用 `search_knowledge`。提取指标、主体、分组、筛选、时间窗口、粒度和排序要求。首次成功检索固定 CLI 会话的发布，工作台按轮固定。只用同项目、同版且当前仍获准的证据。切换项目或发布时新建上下文并重新检索。
 2. `knowledge_only` 只查 A/C 区知识，`lookup_dim_values` 仅查概念同义词，不传表列。禁止描述物理表、追溯血缘、取样、生成或校验 SQL、执行查询。`warehouse` 才可按需核对 B 区和取数资格。
-3. 业务定义按已审 C 区、获准 A 区原文、B 区物理注释的顺序核对。数仓项目在 `c_zone/ontology/` 查概念、规则、场景和待绑定指标，在 `c_zone/semantic_models/` 查数据集、关系与指标公式，在 `c_zone/mappings/` 查独立绑定和切片，在 `c_zone/knowledge/` 查 Markdown 专题。历史工单仅供参考，候选修订未发布前不得采用。
+3. 业务定义按已审 C 区、获准 A 区原文、B 区物理注释的顺序核对。数仓项目在 `c_zone/ontology/` 查概念、规则、场景和待绑定指标，在 `c_zone/semantic_models/` 查数据集、关系与指标公式，在 `c_zone/mappings/` 查独立绑定和切片，在 `c_zone/knowledge/` 查 Markdown 专题。A 区冻结后，在线只用已发布 C 区知识和获准 B 区物理信息。禁止凭旧锚点、工单、Trace 或未发布修订补足答案。
 4. 用 `read_knowledge_doc` 精读必要证据。A 区把命中的 `file_path`、C 区把命中或已登记引用的 `source_path` 原样传给 `path`。YAML 用稳定 `anchor` 读单资产，禁止传行号。章节按获准锚点读取，行号从 1 开始且包含首尾。仅摘要时不拼路径。遇到 `ANCHOR_REQUIRED` 回原命中选锚点，遇到 `READ_BUDGET_EXCEEDED` 停止重复全文精读，按剩余额度缩小范围。重复检索不会重置预算。
 
 ## 八种场景的处理方式
@@ -17,7 +17,7 @@
 | 2. 多个合理且互斥的口径 | 同时核对 `structuredContent` 与附加文本中本轮候选的 `key` 和 `evidence_ref`，调用 `request_clarification`，列明边界和出处。挂起期间不写或校验 SQL。本人在工作台选择后，CLI 在原会话重放同一问题与选项，按返回的选择继续。 |
 | 3. 单次搜索空命中 | 拆分词元，换用同义词、业务对象或调整 `zones`，核查其他授权来源。说明已查范围，不据此断言缺失。Web 轮次换词补充检索后，发起澄清或 `validate_sql` 前须重新检索本轮原问题。 |
 | 4. 核实后仍缺业务定义、公式或必要物理映射 | 说明已知证据和缺失项，停止编写 SQL。Agent 主动调用 `report_knowledge_gap` 须经用户确认并告知缺口编号；工作台默认编排已触发服务端自动登记并返回 `gap.reported` 时不得重复提交。CLI 后续独立问题新建 MCP 会话，Web 开启新轮次。 |
-| 5. 用户明确指出现有口径可能有误 | 对照出处列明争议。外部客户端有明确目标和期望定义时优先按下文提交纠错。未提供扩展工具时，沿用经用户确认的 `report_knowledge_gap` 争议线索流程。 |
+| 5. 用户明确指出现有口径可能有误 | 对照出处列明争议。外部客户端有明确目标和期望定义时优先按下文提交纠错。工具缺失时说明限制，不改报缺口。 |
 | 6. 网络、检索故障或撤权 | 明确告知失败来源或权限问题，停止依赖该来源的步骤。恢复连接或授权后重新核查，不报缺口。 |
 | 7. SQL 校验失败 | 按 `errors` 分类。语法、别名或分区边界有明确修正依据时修改后重验。映射、粒度或关联证据不足时回查，授权或版本失效时停止。相同错误再次出现且无新依据时报告阻断项，不循环重试。 |
 | 8. 用户个人偏好 | 单位、展示格式和个人 Skill 偏好仅用于本次选择，说明采用的约定。未经授权不写入共享知识，不能替代口径证据或本人确认。 |
@@ -26,13 +26,19 @@ Agent 主动调用 `report_knowledge_gap` 前须向用户展示脱敏后的问�
 
 ## 外部 MCP 知识贡献与回执
 
-按 `tools/list` 选择工具。在线 `TurnSession` 保持原 10 项，外部 `McpSession` 完整授权时有 13 项。主动提交须本人签发 SA 时勾选 `allow_knowledge_contributions`，且项目开启 `allow_mcp_knowledge_contributions`。两者默认关闭。遇到拒绝时说明原因，不把主动补充改报缺口。
+按 `tools/list` 选择工具。在线 `TurnSession` 保持原 10 项，外部 `McpSession` 完整授权时有 14 项。主动提交须本人签发 SA 时勾选 `allow_knowledge_contributions`，且项目开启 `allow_mcp_knowledge_contributions`。两者默认关闭。遇到拒绝时说明原因，不把主动补充改报缺口。
 
-- **纠正既有定义**　先 `search_knowledge`，从当前检索结果原样取 `concept:` 或 `metric:` 标识作为必填 `target_entity_ref`。有歧义先澄清，调用 `submit_knowledge_correction` 时附 `reason` 和 `expected_definition`。不得拼造目标或沿用旧轮次命中。
+- **纠正既有定义**　先 `search_knowledge`，从当前检索结果原样取 `concept:` 或 `metric:` 标识作为必填 `target_entity_ref`。调用 `submit_knowledge_correction` 前，用 `question` 保留触发问题，在 `reason` 对照原回答、已发布口径和用户指出的错误。`expected_definition` 仅写用户确认的修正。`scope_context` 记录适用范围，有效期明确时填写 `effective_from` 和 `effective_to`。缺少关键条件先追问。不得拼造目标或沿用旧轮次命中。
 - **补充新知识**　先 `search_knowledge` 覆盖 C 区查重，成功零命中也可提交。用 `submit_knowledge_supplement` 提供 `concept_name`、`reason`、`expected_definition` 和 `contribution_kind`（`concept`、`business_rule`、`metric`、`mapping`）。映射须带 `candidate_b_tables`，纯知识项目禁传映射和候选表。
-- **查询进度**　直接调用 `get_feedback_status`，无需首搜。优先单传 `receipt_id`，也可用 `item_id` 查事项下本人的回执，或不传编号查最近记录。查询纯只读。区分关联知识更新、本人采纳和实际生效，按回执说明回滚或替代。
+- **查询进度**　直接调用 `get_feedback_status`，无需首搜。优先单传 `receipt_id`，也可用 `item_id` 传事项编号或 `gap_id` 查本人回执，或不传编号查最近记录。查询纯只读。`topic_updated` 仅表示关联知识已更新。只有 `adopted_effective` 能证明本人建议已生效。按回执说明回滚或替代。
 
 两种主动提交都要先去除敏感标识、凭据和原始数据行，展示目标或名称、原因、期望定义和适用范围，说明调查用途并取得用户明确确认。收到成功回执才告知用户 `receipt_id`、`item_id` 和实际调查状态。两者均须人工审校，未发布的建议不能作为已审定义。会话可继续，新登记使未执行的 SQL 计划失效，包括已确认计划，取数前须重新校验和确认。重放、失败和查询不影响计划。
+
+## 本地交互回传
+
+用户须在签发本人项目 SA 时开启 `allow_interaction_upload`，维护者也须在项目演化策略中开启同名开关。两处均默认关闭。该权限与主动贡献相互独立。仅在本地轮次结束、告知用途并取得用户对本轮的明确同意后，由获授权客户端调用 `submit_completed_interaction`。回传前去除凭据、会话令牌、敏感标识、内部推理和原始结果表。未授权或工具缺失时跳过，不影响问答和反馈，不得把对话或 SQL 塞入建议字段。
+
+回传完整提问、用户可见最终回答、按顺序排列的每版 SQL 正文及状态。未生成 SQL 传空数组，缺失字段标明不完整，不得反推。重试沿用原轮次编号和版本。客户端声明不能证明服务端已执行。
 
 ## 数仓取证和静态校验
 

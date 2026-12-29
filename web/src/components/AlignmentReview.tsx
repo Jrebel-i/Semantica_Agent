@@ -67,14 +67,16 @@ function groupByCause(rows: DeclarativeAlignmentItem[]) {
 }
 
 export function AlignmentReview(props: Props) {
-  return <AlignmentWorkspace key={props.projectId} {...props}/>;
+  return <AlignmentWorkspace key={JSON.stringify([props.projectId, props.search])} {...props}/>;
 }
 
-function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render }: Props) {
+function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render, search }: Props) {
+  const params = new URLSearchParams(search);
+  const [selectedId, setSelectedId] = useState(params.get('alignment_id'));
   const { deny } = useReview();
   const [report, setReport] = useState<DeclarativeAlignmentReport | null>(null);
   const [ignores, setIgnores] = useState<AlignmentIgnore[]>([]);
-  const [side, setSide] = useState<AlignmentSide>('c_head');
+  const [side, setSide] = useState<AlignmentSide>(selectedId && params.get('reconcile_side') === 'c_live' ? 'c_live' : 'c_head');
   const [filter, setFilter] = useState<AlignmentState | 'all'>('all');
   const [grouped, setGrouped] = useState(false);
   const [limit, setLimit] = useState('60');
@@ -153,7 +155,9 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render }: Pro
     return () => requests.abort();
   }, []);
   const sideRows = (report?.items ?? []).filter(row => (row.reconcile_side ?? report?.reconcile_side ?? 'c_head') === side);
-  const rows = sideRows.filter(row => filter === 'all' || row.state === filter);
+  const rows = sideRows.filter(row => selectedId
+    ? row.alignment_id === selectedId
+    : filter === 'all' || row.state === filter);
   return <>
     <Panel hidden={!!id} title="B-C 持续对齐工作台" className="mb-3 space-y-3 text-[14px] [overflow-wrap:anywhere]"
       badge={report?.b_version && <StatusBadge className="whitespace-normal" tone="info">B_latest · {report.b_version}</StatusBadge>}>
@@ -161,6 +165,7 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render }: Pro
         {(['c_head','c_live'] as const).map(value => <Button key={value} aria-pressed={side === value} disabled={busy}
           variant={side === value ? 'primary' : 'secondary'} onClick={() => {
             if (side === value) return;
+            setSelectedId(null);
             setSide(value);
             setReport(null);
             void load(false, value);
@@ -181,9 +186,14 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render }: Pro
       {report && <p role="status">本批处理 {report.processed} · 剩余 {report.remaining} · 失败 {report.failed}
         {report.generation != null && ` · 第 ${report.generation} 轮`}
         {report.coverage_complete != null && (report.coverage_complete ? ' · 扫描完整' : ' · 扫描未完成，暂不自动关闭未发现的问题')}</p>}
+      {selectedId && !busy && !error && <div className="flex flex-wrap items-center gap-2">
+        <p role="status">{rows.length ? '正在查看工作台选中的差异' : '当前队列中没有这条差异，可能已关闭或对齐基准已变化。'}</p>
+        <Button size="sm" onClick={() => setSelectedId(null)}>查看该侧全部差异</Button>
+      </div>}
       <div role="group" aria-label="状态筛选" className="flex flex-wrap gap-1">
-        {(Object.keys(states) as (keyof typeof states)[]).map(value => <Button key={value} size="sm" aria-pressed={filter === value}
-          disabled={busy} variant={filter === value ? 'secondary' : 'ghost'} onClick={() => {
+        {(Object.keys(states) as (keyof typeof states)[]).map(value => <Button key={value} size="sm" aria-pressed={!selectedId && filter === value}
+          disabled={busy} variant={!selectedId && filter === value ? 'secondary' : 'ghost'} onClick={() => {
+            setSelectedId(null);
             setFilter(value);
             if ((value === 'resolved') !== (filter === 'resolved')) {
               setReport(null);
@@ -195,7 +205,7 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render }: Pro
         <Button size="sm" aria-pressed={!grouped} variant={grouped ? 'ghost' : 'secondary'} onClick={() => setGrouped(false)}>按明细列表</Button>
         <Button size="sm" aria-pressed={grouped} variant={grouped ? 'secondary' : 'ghost'} onClick={() => setGrouped(true)}>按根因汇总</Button>
       </div>
-      {!busy && !error && !rows.length && <EmptyState title={side === 'c_live' && !sideRows.length && !report?.coverage_complete
+      {!selectedId && !busy && !error && !rows.length && <EmptyState title={side === 'c_live' && !sideRows.length && !report?.coverage_complete
         ? '暂无完整的线上对账结果，无法确认线上影响' : '当前筛选下暂无对齐目标'}/>}
       {!!rows.length && (grouped ? groupByCause(rows).map(([key, group]) => {
         const first = group[0];

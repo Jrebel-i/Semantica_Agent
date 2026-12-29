@@ -45,7 +45,13 @@ class FeedbackClaimContext:
     effective_to: str | None = None
 
     def checked_fields(self):
-        if self.source_kind not in ("", "web_correction", "mcp_gap", *MANUAL_MCP_SOURCES):
+        if self.source_kind not in (
+            "",
+            "web_correction",
+            "web_gap",
+            "mcp_gap",
+            *MANUAL_MCP_SOURCES,
+        ):
             raise invalid()
         if self.contribution_kind not in (None, "concept", "business_rule", "metric", "mapping"):
             raise invalid()
@@ -75,9 +81,22 @@ class FeedbackClaimContext:
         return fields
 
 
+def is_traditional_gap(channel, details):
+    return channel == "gaps" and details.get("source_kind") != "mcp_supplement"
+
+
+def await_gap_triage(row):
+    row.status = "pending_triage"
+    row.details = dict(
+        row.details,
+        requires_manual_review=True,
+        remaining=["待管理员核对缺口并补充业务口径。"],
+    )
+
+
 def requires_manual_review(channel, details):
     return bool(
-        channel == "correction"
+        channel in ("correction", "gaps")
         or details.get("requires_manual_review")
         or details.get("source_kind") in MANUAL_MCP_SOURCES
         or details.get("expected_definition")
@@ -87,7 +106,7 @@ def requires_manual_review(channel, details):
 def _comparable_details(channel, details):
     comparable = dict(details)
     comparable["requires_manual_review"] = requires_manual_review(channel, details)
-    if channel == "gaps" and comparable.get("source_kind") in ("", "mcp_gap", None):
+    if channel == "gaps" and comparable.get("source_kind") in ("", "mcp_gap", "web_gap", None):
         comparable.pop("source_kind", None)
     elif channel == "correction" and comparable.get("source_kind") in ("", "web_correction", None):
         comparable.pop("source_kind", None)
@@ -387,6 +406,8 @@ def enqueue(db, row, uid, *, retry=False):
 
 
 def record(db, **kwargs):
+    if kwargs["channel"] == "gaps":
+        kwargs.setdefault("source_kind", "web_gap")
     row, _ = register(db, **kwargs)
     return row
 
@@ -449,7 +470,7 @@ def register(
     fields.update(claim.checked_fields())
     if source_kind in ("mcp_correction", "web_correction") and channel != "correction":
         raise invalid()
-    if source_kind in ("mcp_supplement", "mcp_gap") and channel != "gaps":
+    if source_kind in ("mcp_supplement", "mcp_gap", "web_gap") and channel != "gaps":
         raise invalid()
     if source_kind == "mcp_supplement" and contribution_kind is None:
         raise invalid()
@@ -569,12 +590,14 @@ def register(
 
     actor = resolve_job_actor(db, user_id=uid, job_id="feedback", project_id=pid)
     govern = clustering.can_manage(actor, pid)
+    triage = is_traditional_gap(channel, fields)
     budget_ok = True
     if govern:
         # All registration callers hold Project. Bind and read policy before Feedback.
         clustering.authorize(db, pid, uid)
-        limit, day = _daily_limit(db, pid, lock_policy=False)
-        budget_ok = _available(db.get(ProjectDailyBudget, (pid, day)), limit, False) > 0
+        if not triage:
+            limit, day = _daily_limit(db, pid, lock_policy=False)
+            budget_ok = _available(db.get(ProjectDailyBudget, (pid, day)), limit, False) > 0
     row = db.scalar(clustering.locked(select(Feedback).where(Feedback.scope_key == scope)))
     now = _utc_now()
     created = row is None
@@ -661,7 +684,28 @@ def register(
     case = clustering.admit_mention(db, row, mention) if govern else None
     rejected = case and case.disposition == "previously_rejected"
     shared_job = clustering.active_operation_job(db, row) if created and not rejected else None
-    if shared_job:
+    if triage and changed and row.status != "open":
+        await_gap_triage(row)
+        if created:
+            # Feedback has a non-null job FK. Intake is complete, with no draft or outbox.
+            row.job_id = "job_" + uuid4().hex
+            db.add(
+                BackgroundJob(
+                    job_id=row.job_id,
+                    project_id=pid,
+                    kind="feedback.intake",
+                    dedupe_key=row.item_id,
+                    state="succeeded",
+                    user_id=uid,
+                    input_version="1",
+                    payload_json=json.dumps({"item_id": row.item_id}),
+                    result_json=json.dumps({"status": row.status}),
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            db.flush()
+    elif shared_job:
         row.job_id = shared_job
         row.status = "open"
         row.details = dict(row.details, remaining=["同一业务建议正在核对，已合并至现有事项。"])
@@ -713,6 +757,8 @@ def register(
 
 def item(row, *, detail=True):
     details = redact_contacts(row.details)
+    if row.status == "closed":
+        details["remaining"] = []
     details["requires_manual_review"] = requires_manual_review(row.channel, details)
     if "reasons" not in details:
         details["reasons"] = feedback_reasons(object_session(row), row)
@@ -747,6 +793,7 @@ def gap(db, context, args):
         project=project,
         uid=context.user_id,
         channel="gaps",
+        source_kind="mcp_gap",
         ref=context.session_hash,
         release=context.release_id,
         backend=context.backend,
@@ -758,7 +805,7 @@ def gap(db, context, args):
     return dict(
         gap_id=row.item_id,
         channel="gaps",
-        status="open",
+        status=row.status,
         auto_draft_triggered=receipt.auto_draft_triggered,
         user_facing_notice=f"已登记至知识缺口队列 {row.item_id}，待知识维护者审校。",
     )

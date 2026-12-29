@@ -6,7 +6,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Literal
 
-from sqlalchemy import Integer, literal, select, union_all
+from sqlalchemy import Integer, func, literal, select, union_all
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.builds.models import Build, CurrentRelease
@@ -17,7 +17,8 @@ from semantica_agent.modules.iam.usecases import _as_utc
 from semantica_agent.modules.projects.pg_scope import evolution_read_scope
 
 from .evolution_models import CliEvolutionClue
-from .feedback import Feedback, Mention, checked
+from .feedback import Feedback, Mention, checked, invalid, record, redact_contacts
+from .interaction_traces import conversation_traces
 
 
 @dataclass(frozen=True)
@@ -286,6 +287,8 @@ def _collect(db, events, start, end, limit, exclude_messages):
 
 def still_valid(db, *, uid, pid, release_id, source_ref, require_current: bool = True) -> bool:
     kind, _, mid = source_ref.partition(":")
+    if kind == "trace":
+        return bool(mid and conversation_traces(db, pid, release_id, trace_id=mid, limit=1))
     if kind == "cli_clue":
         decoded = decode_cli_ref(source_ref)
         if not decoded:
@@ -315,3 +318,98 @@ def still_valid(db, *, uid, pid, release_id, source_ref, require_current: bool =
                 raise
             continue
     return False
+
+
+def enqueue_interactions(db, scope, payload, report, cases):
+    # Only store a display-safe clue and opaque link. The worker reloads the private
+    # body under the current permission and retention rules, including on retry.
+    pid = scope["project"].project_id
+    # Keep replay exclusion in SQL even after many thousands of turns.
+    excluded = select(func.substr(Mention.source_ref, len("trace:") + 1)).where(
+        Mention.item_id.in_(cases), Mention.source_ref.startswith("trace:")
+    )
+    created = []
+    for trace in conversation_traces(
+        db,
+        pid,
+        scope["release"],
+        start=payload.start,
+        end=payload.end,
+        exclude_ids=excluded,
+        limit=payload.limit,
+    ):
+        report.scanned += 1
+        ref = "trace:" + trace.trace_id
+        try:
+            question = checked(sanitize.question(trace.question))
+        except AppError:
+            question = "已授权完整交互"
+        row = record(
+            db,
+            **scope,
+            ref=ref,
+            question=question,
+            reason="结合本轮反馈核对知识缺口。回答与 SQL 仅作调查线索。",
+            missing=[question[:120]],
+            scope_version=ref,
+        )
+        row.details = dict(
+            row.details, source_kind="interaction", source_refs=[ref], requires_manual_review=True
+        )
+        created.append(row.item_id)
+    return created
+
+
+def interaction_context(db, pid, release_id, item_id):
+    ref = db.scalar(
+        select(Mention.source_ref)
+        .join(Feedback)
+        .where(
+            Feedback.item_id == item_id,
+            Feedback.project_id == pid,
+            Feedback.release_id == release_id,
+            Feedback.channel == "conversation",
+            Mention.source_ref.startswith("trace:"),
+        )
+    )
+    if not ref:
+        raise invalid()
+    rows = conversation_traces(db, pid, release_id, trace_id=ref.removeprefix("trace:"), limit=1)
+    if not rows:
+        raise invalid()
+    trace = rows[0]
+    corrections = []
+    if trace.source == "web":
+        fields = db.scalars(
+            select(Mention.fields)
+            .join(Feedback)
+            .where(
+                Feedback.project_id == pid,
+                Feedback.release_id == release_id,
+                Feedback.channel == "correction",
+                Mention.user_id == trace.user_id,
+                Mention.source_ref == trace.turn_id,
+            )
+            .order_by(Mention.created_at.desc())
+            .limit(10)
+        )
+        corrections = [
+            {key: item.get(key) for key in ("target_entity_ref", "reason", "expected_definition")}
+            for item in fields
+        ]
+    return redact_contacts(
+        dict(
+            question=trace.question,
+            answer=trace.answer,
+            source=trace.source,
+            sql_attempts=[
+                {
+                    key: value
+                    for key, value in attempt.items()
+                    if key in ("sql", "status", "verified_status")
+                }
+                for attempt in trace.sql_attempts
+            ],
+            corrections=corrections,
+        )
+    )

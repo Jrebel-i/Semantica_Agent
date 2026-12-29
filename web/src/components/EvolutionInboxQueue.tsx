@@ -6,6 +6,7 @@ import { Button } from './ui/Button';
 import { EmptyState } from './ui/EmptyState';
 import { SelectField, TextField } from './ui/FormControls';
 import { Notice } from './ui/Notice';
+import { STAGES } from './ReviewOverview';
 import { PageControls } from './ui/PageControls';
 
 export type QueueFilter = NonNullable<Parameters<typeof getEvolutionInbox>[1]> & { preset?: string };
@@ -13,7 +14,7 @@ const toggle = 'flex-1 aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(
 const presets: Record<string, QueueFilter> = {
   每日优先处理: { view: 'actionable' }, 本周业务纠错: { source: 'correction' }, 待转正指标: { pendingMetric: true },
 };
-export const rowKey = (row: InboxRow) => row.case_id ? `case:${row.case_id}` : `proposal:${row.proposal_id}`;
+export const rowKey = (row: InboxRow) => row.case_id ? `case:${row.case_id}` : row.proposal_id ? `proposal:${row.proposal_id}` : `${row.work_kind}:${row.work_id}`;
 export function EvolutionInboxQueue({ data, filter, change, select, current, busy, warehouse, sources, expired, refresh,buttons }: {
   buttons:Map<string,HTMLButtonElement>;
   data: InboxPage; filter: QueueFilter; change: (filter: QueueFilter, paging?:boolean) => void; select: (row: InboxRow) => void;
@@ -25,10 +26,21 @@ export function EvolutionInboxQueue({ data, filter, change, select, current, bus
   });
   const active = [
     filter.preset, filter.view && filter.view !== 'all', filter.source, filter.priority,
-    filter.next_action, filter.pendingMetric, filter.updatedSince,
+    filter.next_action, filter.pendingMetric, filter.updatedSince, filter.stage,filter.keyword,
   ].filter(Boolean).length;
   return <aside aria-label="演进事项" className="min-w-0 space-y-2 text-sm">
-    <p className="font-semibold">待办 {data.outstanding_total} · 筛选后 {data.total}</p>
+    <div className="flex items-center justify-between gap-2">
+      <span className="text-xs text-[var(--sub)]">待我处理 {data.actionable_total} · 当前 {data.total}</span>
+      {active > 0 && <Button size="sm" variant="ghost" onClick={() => { setKeyword(''); change({view:'all',page:1}); }}>清除条件</Button>}
+    </div>
+    <div className="grid grid-cols-2 gap-2">
+      <SelectField id="inbox-source" label="事项来源" value={filter.source ?? ''} onChange={e => update({source:e.target.value || undefined})}>
+        <option value="">全部来源</option>{Object.entries(sources).map(([id,label]) => warehouse || !['b_zone_alignment','coldstart'].includes(id) ? <option key={id} value={id}>{label}</option> : null)}
+      </SelectField>
+      <SelectField id="inbox-stage" label="处理阶段" value={filter.stage ?? ''} onChange={e=>update({stage:(e.target.value || undefined) as QueueFilter['stage']})}>
+        <option value="">全部阶段</option>{Object.entries(STAGES).map(([id,{title}])=><option key={id} value={id}>{title}</option>)}
+      </SelectField>
+    </div>
     <form className="flex items-end gap-2 [&>div]:min-w-0 [&>div]:flex-1" onSubmit={e => {e.preventDefault();update({keyword});}}>
       <TextField id="inbox-search" label="事项关键词" placeholder="搜索标题、标识" value={keyword} onValue={setKeyword}/>
       <Button size="sm" type="submit">搜索</Button>
@@ -55,9 +67,6 @@ export function EvolutionInboxQueue({ data, filter, change, select, current, bus
         <option value="all">全部处理范围</option><option value="actionable">只看我能处理的</option>
         <option value="waiting_others">等待他人</option><option value="waiting_system">等待系统</option>
       </SelectField>
-      <SelectField id="inbox-source" label="事项来源" value={filter.source ?? ''} onChange={e => update({source:e.target.value})}>
-        <option value="">全部来源</option>{Object.entries(sources).map(([id,label]) => warehouse || !['b_zone_alignment','coldstart'].includes(id) ? <option key={id} value={id}>{label}</option> : null)}
-      </SelectField>
       <SelectField id="inbox-priority" label="优先级" value={filter.priority ?? ''} onChange={e => update({priority:(e.target.value || undefined) as InboxRow['priority']})}>
         <option value="">优先级</option>{['P0','P1','P2','P3'].map(p => <option key={p}>{p}</option>)}
       </SelectField>
@@ -75,18 +84,19 @@ export function EvolutionInboxQueue({ data, filter, change, select, current, bus
     <PageControls prefix="inbox" page={data.page} totalPages={data.total_pages} busy={busy || expired}
       setPage={updatePage => change({...filter,page:updatePage(data.page)},true)} />
     {!data.items.length && <EmptyState title="暂无匹配事项"/>}
-    {data.items.map(row => <Button key={rowKey(row)} ref={node=>{if(node) buttons.set(rowKey(row),node);else buttons.delete(rowKey(row));}} data-testid={`distill-item-${row.proposal_id ?? row.case_id}`}
+    {data.items.map(row => <Button key={rowKey(row)} ref={node=>{if(node) buttons.set(rowKey(row),node);else buttons.delete(rowKey(row));}} data-testid={`distill-item-${row.proposal_id ?? row.case_id ?? row.work_id}`}
       aria-pressed={current === rowKey(row)} onClick={() => select(row)} disabled={busy}
       className="block w-full space-y-1.5 whitespace-normal p-3 text-left [overflow-wrap:anywhere] aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold">
       <span className="flex flex-wrap items-center gap-1 text-[13px]">
-        {row.has_conflict && <StatusBadge tone="danger">存在冲突</StatusBadge>}
+        {row.stage && <StatusBadge tone={STAGES[row.stage].tone}>{STAGES[row.stage].title}</StatusBadge>}
         <StatusBadge tone={PRIORITY_META[row.priority].tone}>{row.priority} · {PRIORITY_META[row.priority].label}</StatusBadge>
-        {INBOX_ACTION_LABELS[row.next_action]}{row.requires_action && ' · 可处理'}
+        {!row.stage && INBOX_ACTION_LABELS[row.next_action]}
       </span>
       <span className="block text-sm">{row.title}</span>
       <span className="flex flex-wrap items-center gap-1 text-[12px] font-normal text-[var(--muted)]">
         {row.source_channels.map(id => <StatusBadge key={id} tone="neutral">{sources[id] ?? id}</StatusBadge>)}
-        {row.case_id ? '事项' : '提案'} · 线索 {row.signal_count} 条
+        {row.work_kind === 'alignment' ? (row.alignment_side === 'c_live' ? '线上版本' : '已提交版本') :
+          row.work_kind === 'migration' ? '核对迁移依据' : row.signal_count > 0 ? `线索 ${row.signal_count} 条` : '变更提案'}
         {row.case_id && row.proposal_id && <StatusBadge tone="info">已关联提案</StatusBadge>}
       </span>
     </Button>)}

@@ -17,6 +17,7 @@ import { SessionHistory, useChatSessions } from './ChatSessions';
 import { ShareMessage } from './ChatShares';
 import { RequestStateView } from './RequestStateView';
 import { useTheme } from './ThemeProvider';
+import { ReviewSummary, useReviewSummary } from './ReviewOverview';
 import { WorkbenchTasks } from './WorkbenchTasks';
 import { governanceTab } from './WorkbenchView';
 import { Button } from './ui/Button';
@@ -153,6 +154,10 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
   const location = useLocation();
   const unresolved = !!route.projectId && !activeProject;
   const nav = navigation(unresolved ? null : session, activeProject);
+  const reviewScope = activeProject?.status === 'active' && nav.sidebarGroups.some(group =>
+    group.items.some(item => item.view === 'distillation' && item.subView === 'all')) ? activeProject.project_id : undefined;
+  const summary = useReviewSummary(reviewScope, session.session_id);
+  const pendingReviews = summary.counts?.actionable_total;
   const currentGroup = nav.groups.find(group => group.items.some(item => item.view === route.view));
   const { collapsed, expanded, openGroups, toggleGroup, toggleExpanded, toggleCollapsed } = useSidebar(
     `semantica_sidebar:${JSON.stringify([session.user.user_id, activeProject?.project_id ?? null])}`,
@@ -251,7 +256,10 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
       ? item.path.endsWith('?tab=projects') === isProjectsTab
       : item.subView === effectiveSubView || (item.view === 'distillation' && item.subView === 'all' && sidebar && effectiveSubView !== 'coldstart') || (item.subView === 'semantics' && effectiveSubView === 'mapping'));
     return <Link key={item.path} className="workbench-nav" to={item.path} onClick={leaveNav}
-      aria-current={selected ? 'page' : undefined}>{item.label}</Link>;
+      aria-current={selected ? 'page' : undefined}>{item.label}
+      {sidebar && item.view === 'distillation' && item.subView === 'all' && !!pendingReviews &&
+        <span aria-hidden="true" className="ml-auto rounded-full bg-[var(--warm)] px-2 py-0.5 text-xs font-semibold tabular-nums text-[var(--warning)]">{pendingReviews}</span>}
+    </Link>;
   }
   const avatar = <span className="grid size-[34px] shrink-0 place-items-center rounded-full bg-[var(--tint)] font-semibold text-[var(--accent)]">{display?.[0]}</span>;
   const account = <>
@@ -351,7 +359,8 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
           onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>
           {theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}
         </button>
-        <button aria-label="我的待办" aria-haspopup="dialog" onClick={event => { event.currentTarget.focus(); setDialog('tasks'); }}><Bell size={18} /></button>
+        <button className="relative" aria-label="我的待办" title={pendingReviews ? `有 ${pendingReviews} 条知识待办` : '我的待办'} aria-haspopup="dialog" onClick={event => { event.currentTarget.focus(); setDialog('tasks'); }}><Bell size={18} />{!!pendingReviews &&
+          <span aria-hidden="true" className="absolute right-1 top-1 size-2 rounded-full bg-[var(--danger)] ring-2 ring-[var(--paper)]"/>}</button>
         </div>
       </header>
       {(outage || comparison.status === 'mismatch') && <div role="status" data-testid="system-alert-banner"
@@ -360,7 +369,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
           {readinessState?.requestId && ` request_id=${readinessState.requestId}`}</span>
         <button className="shrink-0 underline" disabled={isRefreshingStatus} onClick={onRefreshStatus}>重试检查</button>
       </div>}
-      <main className="workbench-page min-h-0 min-w-0 flex-1 overflow-auto">{children}</main>
+      <main className="workbench-page min-h-0 min-w-0 flex-1 overflow-auto"><ReviewSummary.Provider value={summary}>{children}</ReviewSummary.Provider></main>
     </div>
     <AccessibleModal open={dialog === 'projects'} title="切换项目" onClose={close}>
       <div data-testid="project-switcher-menu">

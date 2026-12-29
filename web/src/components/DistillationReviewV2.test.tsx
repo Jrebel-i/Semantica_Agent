@@ -544,7 +544,6 @@ it.each([
 ] as const)('打开 %s 时 %s 返回 403 立即清空队列、草稿与离开保护', async (toolName, deniedPath) => {
   const policyData = {
     approval_mode: 'manual_all',
-    tier0_auto_enabled: false,
     allow_mcp_knowledge_contributions: false,
     daily_llm_call_budget: 80,
     auto_alignment_enabled: false,
@@ -583,7 +582,6 @@ it.each([
 it('治理策略目标用户 403（AUTO_ALIGNMENT_ACTOR_REVOKED / DOMAIN_OWNER_INVALID）保留工作区与审校草稿', async () => {
   const policyData = {
     approval_mode: 'manual_all',
-    tier0_auto_enabled: false,
     allow_mcp_knowledge_contributions: false,
     daily_llm_call_budget: 80,
     auto_alignment_enabled: true,
@@ -702,7 +700,7 @@ it('验证事项 A 后切到事项 B 再刷新不会回读已切换走的事项 
     }
     if (path === 'cases/c_other') return ok({ ...caseB, claim_groups: [], signals: [] });
   });
-  click(await screen.findByRole('tab', { name: '线索' }));
+  click(await screen.findByRole('tab', { name: '统一待办' }));
   click(await screen.findByTestId('distill-item-c_verified'));
   await screen.findByRole('heading', { name: '待复验事项' });
   fireEvent.change(await screen.findByLabelText('发布版本 ID'), { target: { value: 'rel_1' } });
@@ -767,7 +765,7 @@ it('旧事项的迟到 403 回读不会清空新切换事项的草稿', async ()
     }
     if (path === 'cases/c_new') return ok({ ...caseB, claim_groups: [], signals: [] });
   });
-  click(await screen.findByRole('tab', { name: '线索' }));
+  click(await screen.findByRole('tab', { name: '统一待办' }));
   click(await screen.findByTestId('distill-item-c_old'));
   await screen.findByRole('heading', { name: '旧线索' });
   // Trigger refresh so c_old leaves the returned inbox page and starts getEvolutionCase('c_old')
@@ -787,6 +785,8 @@ it('恢复初稿或新建提案后清除旧驳回理由，不会带入后续审�
     ...proposal,
     proposal_id: 'created_1',
     title: '新建提案甲',
+    summary: '手工录入',
+    revisions: [{revision: 1, summary_note:'手工录入'}],
     current_revision: 1,
     manifest_sha256: 'man_created',
     evidence_sha256: 'ev_created',

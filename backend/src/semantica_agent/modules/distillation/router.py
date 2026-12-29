@@ -41,10 +41,12 @@ from semantica_agent.modules.warehouse.publication import lock_project
 from .evolution.inbox import router as inbox_router
 from .evolution.promotion import PromotionPlanner
 from .feedback_router import authorized
+from .interaction_router import router as interaction_router
 from .topic_evidence import TopicComparison
 
 router = APIRouter(prefix="/api/v1/distillation/{project_id}", tags=["distillation"])
 router.include_router(inbox_router)
+router.include_router(interaction_router)
 
 
 class PromotionRequest(BaseModel):

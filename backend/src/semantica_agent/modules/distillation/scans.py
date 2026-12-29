@@ -34,7 +34,7 @@ from .feedback_router import authorized
 ScanChannel = Literal["conversation", "coldstart"]
 
 
-class Window(BaseModel):
+class ScanWindow(BaseModel):
     model_config = ConfigDict(extra="forbid")
     start: AwareDatetime
     end: AwareDatetime
@@ -48,6 +48,10 @@ class Window(BaseModel):
         return self
 
 
+class Window(ScanWindow):
+    mode: Literal["summary", "interaction"] | None = None
+
+
 class HistoryRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
@@ -56,7 +60,7 @@ class HistoryRecord(BaseModel):
     sql: str = Field(min_length=1, max_length=8000, repr=False)
 
 
-class HistoryWindow(Window):
+class HistoryWindow(ScanWindow):
     mode: Literal["mapped", "discovery"] = "mapped"
     min_frequency: int = Field(strict=True, ge=1, le=100)
     records: list[HistoryRecord] = Field(min_length=1, max_length=100, repr=False)
@@ -76,7 +80,7 @@ class ScanFailure(BaseModel):
 
 
 class ScanReport(BaseModel):
-    mode: Literal["mapped", "discovery"] | None = None
+    mode: Literal["mapped", "discovery", "interaction"] | None = None
     error_buckets: dict[str, int] = Field(default_factory=dict)
     structured_failures: list[ScanFailure] = Field(default_factory=list)
 
@@ -181,7 +185,7 @@ def _templates(payload, manifest, report):
     return sorted(groups.items(), key=lambda pair: (-len(pair[1]), pair[0]))
 
 
-def _sql(db, scope, payload, groups, report, existing):
+def _sql(db, scope, payload, groups, report, existing, origin):
     issued = set()
     for template, records in groups:
         fresh = {}
@@ -209,8 +213,15 @@ def _sql(db, scope, payload, groups, report, existing):
                 tables=hint.tables,
                 scope_version=template,
             )
+            refs = set(row.details.get("source_refs", []))
+            refs.add("模板 " + template[:16])
+            if origin:
+                refs.add("授权报表" if origin == "report" else "DTB 审计")
             row.details = dict(
-                row.details, source_kind="sql", source_refs=["模板 " + template[:16]]
+                row.details,
+                source_kind="sql",
+                source_refs=sorted(refs),
+                requires_manual_review=True,
             )
             if row.trigger_count == 1:
                 issued.add(template)
@@ -269,17 +280,21 @@ def scan(request, pid, payload, channel):
     actor = authorized(request, pid)
     require_permission(actor, "ask:chat", project_id=pid)
     uid = actor.user.user_id
-    factory = create_session_factory(state.engine)
+    return run_scan(state.engine, state.settings, pid, uid, payload, channel)
+
+
+def run_scan(engine, settings, pid, uid, payload, channel, *, origin=None):
+    factory = create_session_factory(engine)
     if channel == "coldstart":
         with factory() as db:
             project = db.get(Project, pid)
             if not project or project.project_type != "warehouse" or project.status != "active":
                 raise feedback.invalid()
-    view = read_release(state.engine, state.settings, pid, user_id=uid)
+    view = read_release(engine, settings, pid, user_id=uid)
     report = ScanReport(
         scan_id=uuid4().hex,
         channel=channel,
-        mode=payload.mode if channel == "coldstart" else None,
+        mode=None if payload.mode == "summary" else payload.mode,
         start=payload.start,
         end=payload.end,
         created_at=_utc_now(),
@@ -313,14 +328,19 @@ def scan(request, pid, payload, channel):
             refs = refs.where(
                 feedback.Mention.source_ref.in_([ref for _, group in groups for ref in group])
             )
-        if report.mode == "discovery":
-            check_scope(db, state.settings, pid, view.manifest)
+        if report.mode == "interaction":
+            from .conversations import enqueue_interactions
+
+            origin = "interaction"
+            created = enqueue_interactions(db, scope, payload, report, cases)
+        elif report.mode == "discovery":
+            check_scope(db, settings, pid, view.manifest)
             _discover(db, pid, uid, view.manifest["b_version"], groups, payload, report)
             created = []
         else:
             existing = set(db.scalars(refs))
             created = list(
-                _sql(db, scope, payload, groups, report, existing)
+                _sql(db, scope, payload, groups, report, existing, origin)
                 if groups is not None
                 else _conversation(db, scope, payload, report, existing)
             )
@@ -332,7 +352,7 @@ def scan(request, pid, payload, channel):
                 user_id=uid,
                 channel=channel,
                 created_at=report.created_at,
-                receipt=dict(report=report.model_dump(mode="json"), ids=created),
+                receipt=dict(report=report.model_dump(mode="json"), ids=created, origin=origin),
             )
         )
     return report

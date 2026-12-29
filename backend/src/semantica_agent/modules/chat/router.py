@@ -646,7 +646,10 @@ def _start(request, sid, pid, payload):
                 **config,
             )
             req = grants.sandbox_request(run, files, skills)
+            from ..distillation.interaction_traces import start_web_trace
+
             db.add(run)
+            start_web_trace(db, run, request.state.observation.trace_id)
             _audit(db, actor, request, "chat_sent", chat)
     except IntegrityError:
         with factory() as db:

@@ -96,3 +96,7 @@ GRANT SELECT (project_id, group_id, state, base_c_commit, committed_sha, sealed_
 GRANT SELECT (project_id, group_id, proposal_id, revision, revision_id, decision_id,
               approved_by_user_id, manifest_sha256, evidence_sha256, state)
     ON semantica_evolution.zone_c_commit_group_members TO semantica_builder;
+
+-- Private interaction bodies are never available to the search builder.
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.interaction_traces TO semantica_runtime;
+REVOKE ALL ON public.interaction_traces FROM semantica_builder;

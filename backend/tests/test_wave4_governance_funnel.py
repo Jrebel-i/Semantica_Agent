@@ -21,8 +21,6 @@ from sqlalchemy.orm import Session
 from test_commit_group_s07_v2 import batch, decision, draft
 from test_document_snapshots import TEST_KEK, configure_migration
 from test_evidence_only_release import approve
-from test_evolution_foundation import _revision
-from test_investigation import worker as worker
 from test_native_knowledge_topics import bind, commit, propose, topic
 from test_native_knowledge_topics import sources as sources
 from test_pg_store import pg_warehouse as pg_warehouse
@@ -43,7 +41,6 @@ from semantica_agent.modules.distillation.evolution_models import (
     ProjectDailyBudget,
     ProjectEvolutionPolicy,
 )
-from semantica_agent.modules.distillation.evolution_policy import resolve_effective_approval_mode
 from semantica_agent.modules.distillation.feedback import Feedback, Mention
 from semantica_agent.modules.distillation.models import DistillationProposal
 from semantica_agent.modules.iam.models import IamUser
@@ -87,7 +84,7 @@ def test_governance_rls(evolution_pg, project, pg):
     data(client.post(BASE, json=dict(PAYLOAD, id=other)))
     with admin.connect() as db:
         head = db.scalar(text("SELECT version_num FROM alembic_version"))
-        assert head == "0071_zone_bc_reconcile_schema"
+        assert head == "0073_fixed_review_policy"
     policy = root + "/governance/policy"
     data(client.put(policy, json={"daily_llm_call_budget": 12}))
     now = datetime.now(UTC)
@@ -229,7 +226,7 @@ def test_each_governance_change_blocks_downgrade(sandbox_pg, table):
         owner = db.get(Project, pid).created_by
         authorize_evolution_scope(db, project_id=pid, actor_user_id=owner, action="write")
         if table == "project_evolution_policies":
-            db.add(ProjectEvolutionPolicy(project_id=pid, tier0_auto_enabled=True))
+            db.add(ProjectEvolutionPolicy(project_id=pid, auto_alignment_daily_cap=11))
         elif table == "evolution_governance_audits":
             db.add(
                 EvolutionGovernanceAudit(
@@ -300,7 +297,10 @@ def test_policy_domains_and_permissions(project, pg):
     engine = client.app.state.engine
     with Session(engine) as db, db.begin():
         uid = maintainer(db, pid)
-    assert data(client.get(policy))["approval_mode"] == "manual_all"
+    manual = client.app.state.settings.distillation_require_manual_approval
+    assert data(client.get(policy))["approval_mode"] == (
+        "manual_all" if manual else "verified_migration"
+    )
     assert client.get(policy, headers=pg[3]).status_code == 403
     for bad in (
         {"daily_llm_call_budget": -1},
@@ -317,8 +317,6 @@ def test_policy_domains_and_permissions(project, pg):
         )
         assert client.put(domains + "/air", json=dict(owner_user_id=invalid)).status_code == 403
     body = dict(
-        approval_mode="tiered_auto",
-        tier0_auto_enabled=True,
         daily_llm_call_budget=10,
         auto_alignment_enabled=True,
         auto_alignment_actor_user_id=uid,
@@ -340,30 +338,6 @@ def test_policy_domains_and_permissions(project, pg):
             "domain.assign",
             "policy.update",
         ]
-        settings = client.app.state.settings.model_copy(
-            update=dict(distillation_require_manual_approval=False)
-        )
-        opts = dict(
-            proposal_source="gaps",
-            has_topic_disclosure=False,
-            is_user_correction_claim=False,
-            is_evidence_only=False,
-            risk_level="L0",
-            revision_id="untrusted",
-            actor_user_id=uid,
-        )
-        for change in (
-            {},
-            {"is_user_correction_claim": True},
-            {"has_topic_disclosure": True},
-            {"risk_level": "L1"},
-            {"proposal_source": "b_zone_alignment"},
-            {"is_evidence_only": True},
-        ):
-            assert resolve_effective_approval_mode(db, settings, pid, **(opts | change)) == (
-                False,
-                "manual_all",
-            )
         db.get(ProjectMember, (pid, uid)).role_id = "user"
     assert client.put(policy, json=body).status_code == 403
     assert client.put(domains + "/air", json=dict(owner_user_id=uid)).status_code == 403
@@ -399,54 +373,17 @@ def kb(evolution_pg):
         yield client, settings
 
 
-def test_tier_zero_requires_both_switches_and_frozen_evidence(evolution_pg, worker):
-    client, _, runtime, _ = evolution_pg
+def test_legacy_approval_controls_rejected(evolution_pg):
+    client, _, _, _ = evolution_pg
     pid = "proj_kb"
     data(client.post(BASE, json=dict(PAYLOAD, id=pid)))
     policy = f"/api/v1/distillation/{pid}/governance/policy"
-    settings = client.app.state.settings.model_copy(
-        update=dict(distillation_require_manual_approval=False)
+    for body in ({"approval_mode": "tiered_auto"}, {"tier0_auto_enabled": True}):
+        assert client.put(policy, json=body).status_code == 422
+    manual = client.app.state.settings.distillation_require_manual_approval
+    assert data(client.get(policy))["approval_mode"] == (
+        "manual_all" if manual else "verified_migration"
     )
-    # The sample concept has no scope. A scope change must not qualify as a spacing edit.
-    load = worker.load
-
-    def unscoped_source(*args, **kwargs):
-        batch = load(*args, **kwargs)
-        for item in batch["items"]:
-            for mention in item.get("mentions", []):
-                mention.pop("applicable_scope", None)
-        return batch
-
-    worker.load = unscoped_source
-    with Session(runtime) as db:
-        uid = db.get(Project, pid).created_by
-        sandbox._release(db, pid, "tier0_release", uid)
-        rev, _, _, _ = _revision(db, uid, worker, "tier0_release")
-        revision_id = rev.revision_id
-        db.commit()
-
-    def resolve(**overrides):
-        opts = dict(
-            proposal_source="gaps",
-            has_topic_disclosure=False,
-            is_user_correction_claim=False,
-            is_evidence_only=False,
-            risk_level="L0",
-            revision_id=revision_id,
-            actor_user_id=uid,
-        )
-        with Session(runtime) as db:
-            return resolve_effective_approval_mode(db, settings, pid, **(opts | overrides))
-
-    data(client.put(policy, json=dict(approval_mode="tiered_auto")))
-    assert resolve() == (False, "manual_all")
-    data(client.put(policy, json=dict(tier0_auto_enabled=True)))
-    assert resolve() == (True, "tiered_auto")
-    assert resolve(is_user_correction_claim=True) == (False, "manual_all")
-    assert resolve(has_topic_disclosure=True) == (False, "manual_all")
-    assert resolve(is_evidence_only=True) == (False, "manual_all")
-    data(client.put(policy, json=dict(approval_mode="manual_all")))
-    assert resolve() == (False, "manual_all")
 
 
 def seed_turns(db, pid, uid, rid, ts):

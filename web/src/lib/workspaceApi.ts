@@ -127,6 +127,7 @@ export async function createPersonalServiceAccount(payload: {
   scope: string;
   expires_days: number;
   allow_knowledge_contributions?: boolean;
+  allow_interaction_upload?: boolean;
 }, signal?: AbortSignal): Promise<ApiResult<CreateServiceAccountData>> {
   return apiRequest<CreateServiceAccountData>('/api/v1/me/service-accounts', {
     method: 'POST',

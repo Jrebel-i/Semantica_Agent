@@ -106,12 +106,12 @@ def test_multifile_overlay_validation_and_downstream_reverse_breaks(
             outcome = response.json()["data"]
             assert not outcome["valid"] and outcome["issues"][0]["file_path"] == path
 
-        # 5. delete operation is explicitly rejected (structured issue on validate, 422 on submit)
+        # Deleting the model would orphan the unchanged mapping.
         deletion = dict(file_path=MODEL, operation="delete")
         r_delete = validate(deletion)
         assert r_delete.status_code == 200
         assert r_delete.json()["data"]["valid"] is False
-        assert r_delete.json()["data"]["issues"][0]["code"] == "SEMANTIC_INVALID_OPERATION"
+        assert r_delete.json()["data"]["issues"][0]["code"] == "SEMANTIC_SCHEMA_VIOLATION"
 
         r_delete_prop = client.post(
             "/api/v1/distillation/proj_air/proposals",
@@ -123,7 +123,7 @@ def test_multifile_overlay_validation_and_downstream_reverse_breaks(
             },
         )
         assert r_delete_prop.status_code == 422
-        assert r_delete_prop.json()["code"] == "SEMANTIC_INVALID_OPERATION"
+        assert r_delete_prop.json()["code"] == "SEMANTIC_SCHEMA_VIOLATION"
 
         # A partial, forged baseline cannot override the complete live tree.
         snapshot = dict(

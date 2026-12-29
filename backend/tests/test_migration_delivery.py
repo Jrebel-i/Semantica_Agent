@@ -271,7 +271,13 @@ def scanned(warehouse, source, monkeypatch, *, unedited=False):
         url = "/mcp/proj_dw"
         h = initialize(client, account(client, project="proj_dw")[0], url)
         assert not call(client, h, url=url, query="订单口径")["isError"]
-        assert not call(client, h, "report_knowledge_gap", url, **GAP)["isError"]
+        gap = call(client, h, "report_knowledge_gap", url, **GAP)["structuredContent"]
+        assert gap["status"] == "pending_triage"
+        ok(
+            client.post(
+                ROOT + "/gaps/items/" + gap["gap_id"] + "/retry", json={"expert_hint": claim}
+            )
+        )
     else:
         records = [
             dict(

@@ -88,6 +88,14 @@ function receipt(status:Receipt['status'],adoption:Receipt['adoption']='undecide
 }
 const accepted=receipt('adopted_effective','accepted');
 
+it('已采纳但未发布时，回执显示待发布且不能用新知识重问',async()=>{
+  await start(()=>ok({items:[receipt('in_review','accepted'),receipt('in_review','partially_accepted')]}));
+  expect(await screen.findByText('已采纳 · 待发布')).toBeVisible();
+  expect(screen.getByText('部分采纳 · 待发布')).toBeVisible();
+  expect(screen.queryByText('已采纳并生效')).toBeNull();
+  expect(screen.queryByText('用最新知识重新提问')).toBeNull();
+});
+
 it('批量读取本人回执，按消息与个人立场区分同一事项的七种状态',async()=>{
   const reads:URL[]=[];
   await start(url=>{
