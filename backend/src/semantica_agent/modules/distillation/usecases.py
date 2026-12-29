@@ -21,6 +21,7 @@ from semantica_agent.db.engine import create_session_factory, database_session, 
 from semantica_agent.modules.builds.delivery import (
     RevisionDelivery,
     _commit_progress,
+    delivery_hidden,
     revision_delivery,
 )
 from semantica_agent.modules.builds.impacts import impact_snapshot
@@ -1411,7 +1412,7 @@ def _build_proposal_detail(
         if manage
         else ([], _proposer(proposal, {}, {}))
     )
-    delivery_inputs = _delivery_inputs(proposal, latest, fields, generated)
+    delivery_inputs = _delivery_inputs(proposal, latest, fields)
     if proposal.build_job_id:
         event = session.get(BackgroundJob, proposal.build_job_id)
         if event and event.project_id == proposal.project_id and event.kind == "s07_build":
@@ -1421,7 +1422,9 @@ def _build_proposal_detail(
     delivery = revision_delivery(
         session,
         proposal.project_id,
-        **delivery_inputs,
+        event_id=delivery_inputs["event_id"],
+        commit=delivery_inputs["commit"],
+        affected=delivery_inputs["affected"],
         viewer=viewer,
         proposal_id=proposal.proposal_id,
         revision=latest.revision,
@@ -1603,15 +1606,8 @@ def register_manual_zone_c_draft_proposal(
     )
 
 
-def _delivery_inputs(proposal, rev, fields, generated):
-    from semantica_agent.modules.semantics.batch_validator import needs_b_snapshot
-
+def _delivery_inputs(proposal, rev, fields):
     impact = fields["impact_summary"]
-    needs_b = (
-        generated
-        or needs_b_snapshot(impact)
-        or any(isinstance(f, dict) and f.get("layer") == "mapping" for f in fields["files"])
-    )
     affected = [
         ref
         for k in ("affected_entities", "affected_metrics")
@@ -1623,22 +1619,19 @@ def _delivery_inputs(proposal, rev, fields, generated):
         commit=rev.base_c_commit
         if proposal.commit_status == "evidence_only"
         else proposal.committed_sha,
-        b_version=rev.b_snapshot_ref if needs_b else None,
         affected=affected,
     )
 
 
-def _release_eligibility(result, current, view, nodes, blocks, affected, b_version):
+def _release_eligibility(result, current, view, nodes, blocks, affected):
     if not affected:
         result.eligibility = "not_applicable"
         return False, False
     if not current:
         return False, False
-    hidden = any(ref in view.get("topics", {}) and ref in blocks for ref in affected)
+    hidden = delivery_hidden(view, blocks, affected)
     physical = view.get("evidence", {})
-    if (b_version and current.b_version != b_version) or any(
-        blocks.get(ref) or view.get("quarantine", {}).get(ref) for ref in affected
-    ):
+    if any(blocks.get(ref) for ref in affected):
         result.eligibility = "blocked"
     elif all(ref in nodes for ref in affected):
         if any(ref in physical and nodes[ref] is False for ref in affected):
@@ -1929,7 +1922,6 @@ def _page_builds(session, pid, inputs, targets, payloads, outcomes):
         select(
             Build.job_id,
             Build.c_commit,
-            Build.b_version,
             Build.stage,
             Build.release_id,
             Build.published_digest,
@@ -1969,26 +1961,10 @@ def _page_delivery(session, pid, actor, rows):
     from semantica_agent.modules.builds.events import covered
     from semantica_agent.modules.builds.views import _runtime_blocks
 
-    from .alignment import Target
-
     approved = [(p, r, f) for p, r, f in rows if p.status == "approved"]
     if not approved:
         return {}
-    alignments = [p.proposal_id for p, _, _ in approved if p.source == "b_zone_alignment"]
-    generated = (
-        set(
-            session.scalars(
-                select(Target.proposal_id).where(
-                    Target.project_id == pid, Target.proposal_id.in_(alignments)
-                )
-            )
-        )
-        if alignments
-        else set()
-    )
-    inputs = {
-        p.proposal_id: _delivery_inputs(p, r, f, p.proposal_id in generated) for p, r, f in approved
-    }
+    inputs = {p.proposal_id: _delivery_inputs(p, r, f) for p, r, f in approved}
     current = session.scalar(
         select(Build)
         .join(CurrentRelease, CurrentRelease.release_id == Build.release_id)
@@ -2032,6 +2008,7 @@ def _page_delivery(session, pid, actor, rows):
                 view,
                 actor_user_id=actor.user.user_id,
                 permission="distill:manage",
+                include_quarantine=True,
             )
         except (KeyError, TypeError, ValueError, AttributeError, AppError):
             return {
@@ -2103,7 +2080,7 @@ def _page_delivery(session, pid, actor, rows):
         eid, commit = data["event_id"], data["commit"]
         result = summaries[key] = RevisionDelivery(current_release=release)
         hidden, eligible = _release_eligibility(
-            result, current, view, nodes, blocks, data["affected"], data["b_version"]
+            result, current, view, nodes, blocks, data["affected"]
         )
         if not eid:
             state = groups.get((key, rev.revision))
@@ -2186,7 +2163,6 @@ def _page_delivery(session, pid, actor, rows):
                         release
                         and build.release_id == release
                         and result.state == "succeeded"
-                        and (not data["b_version"] or build.b_version == data["b_version"])
                     )
                 )
         if result.effective and eligible:

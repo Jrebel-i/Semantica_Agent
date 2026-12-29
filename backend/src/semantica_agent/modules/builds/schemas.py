@@ -62,6 +62,7 @@ class BuildDiff(BaseModel):
     entries: list[BuildDiffEntry]
     disabled: dict[str, list[str]]
     affected: list[str]
+    unknown_lineage_tables: list[str] = Field(default_factory=list)
     impact_known: bool
     documents: list[str]
     next_cursor: int | None
@@ -84,7 +85,20 @@ class AssetImpact(BaseModel):
     causes: list[ImpactReason]
 
 
+class RootCauseImpactGroup(BaseModel):
+    cause_code: str
+    label: str
+    severity: str
+    category: Literal["physical", "governance", "proof"]
+    root_ref: str
+    summary: str
+    affected_count: int
+    affected_refs: list[str]
+
+
 class BuildPage(PaginatedData[BuildItem]):
+    root_cause_count: int = 0
+    root_cause_groups: list[RootCauseImpactGroup] = Field(default_factory=list)
     impacts_verified: bool = True
     impacts: list[AssetImpact] = Field(default_factory=list)
     active_job_id: str | None

@@ -9,16 +9,23 @@ from semantica_agent.config import Settings
 from semantica_agent.core.envelope import project_row
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
-from semantica_agent.modules.builds.impacts import impact_snapshot
+from semantica_agent.modules.builds.diff import B_HISTORICAL_CAUSES
+from semantica_agent.modules.builds.impacts import LABELS, impact_snapshot
 from semantica_agent.modules.builds.models import Build, CurrentRelease
 from semantica_agent.modules.builds.policy import (
     assess,
     baseline,
     digest,
+    publication_blocked,
     record_disables,
     report_for,
 )
-from semantica_agent.modules.builds.schemas import BuildInput, BuildItem, BuildPage
+from semantica_agent.modules.builds.schemas import (
+    BuildInput,
+    BuildItem,
+    BuildPage,
+    RootCauseImpactGroup,
+)
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import SessionData, _format_utc, _record_audit, _utc_now
 from semantica_agent.modules.jobs.models import BackgroundJob
@@ -26,6 +33,49 @@ from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.warehouse.models import DtbPullConfig
 from semantica_agent.modules.warehouse.publication import lock_project
+
+
+def root_cause_groups(impacts):
+    """Group active findings before projecting cause codes for older clients."""
+    groups = {}
+    for ref, causes in sorted(impacts.items()):
+        for item in causes:
+            if item.get("recovery_basis"):
+                continue
+            code = item["cause_code"]
+            root = item.get("root_ref", item["ref"])
+            identity = item["id"]
+            if code in B_HISTORICAL_CAUSES or code == "physical":
+                table = item.get("table_fqn") or root.removeprefix("table:")
+                root = "table:" + table.strip().casefold()
+                identity = item.get("column") or ""
+            elif code == "grain_proof" and item.get("table_fqn"):
+                root = "table:" + item["table_fqn"]
+                identity = item["trigger_evidence"].removesuffix("/" + item["ref"])
+            if code == "source_withdrawn" and item["reason"].startswith("A 区已审依据失效 · "):
+                root = item["reason"].partition(" · ")[2]
+            summary, refs = groups.setdefault((code, root, identity), (item["reason"], set()))
+            refs.add(ref)
+    result = []
+    for (code, root, _), (summary, refs) in sorted(groups.items()):
+        category = "governance"
+        if code in B_HISTORICAL_CAUSES or code == "physical":
+            category = "physical"
+        elif code in {"grain_proof", "join_proof"}:
+            category = "proof"
+        result.append(
+            RootCauseImpactGroup(
+                cause_code=code,
+                label=LABELS.get(code, code),
+                severity="error",
+                category=category,
+                root_ref=root,
+                summary=summary,
+                affected_count=len(refs),
+                affected_refs=sorted(refs),
+            )
+        )
+    return result
 
 
 def project_for(session: Session, pid: str, actor: SessionData, *, write=False) -> Project:
@@ -147,6 +197,7 @@ def list_builds(
         from .visibility import effective_recall
 
         affected = []
+        groups = []
         version = current[0].release_id if current else None
         verified = (not current) or (
             include_details and current[0].published_digest == digest(current[0].manifest)
@@ -163,21 +214,24 @@ def list_builds(
                 actor_user_id=actor.user.user_id,
                 permission="builds:manage",
             )
+            groups = root_cause_groups(impacts)
             for ref, causes in sorted(impacts.items()):
                 status = "hidden" if ref in view.get("topics", {}) else "quarantine"
                 if all(c["recovery_basis"] for c in causes) and ref not in view["quarantine"]:
                     status = "recovered"
                 if cause_version == 1:
-                    from .diff import B_CAUSES
-
                     causes = [
-                        dict(c, cause_code="physical") if c["cause_code"] in B_CAUSES else c
+                        dict(c, cause_code="physical")
+                        if c["cause_code"] in B_HISTORICAL_CAUSES
+                        else c
                         for c in causes
                     ]
                 affected.append(AssetImpact(ref=ref, status=status, causes=causes))
         return BuildPage.page_of(
             impacts_verified=verified,
             impacts=affected,
+            root_cause_count=len(groups),
+            root_cause_groups=groups,
             report=report_for(target, version, risk, cursor) if include_details else None,
             items=[_item(*row) for row in rows],
             page=page,
@@ -330,9 +384,7 @@ def submit_build(
         if current_id(session, pid) != base:
             raise AppError.conflict("BUILD_BASE_CHANGED", "生效版本已变更，请重试")
         now = _utc_now()
-        blocked = (delta and delta["gate"] == "blocked") or (
-            settings.build_strict_isolation and inputs["quarantine"]
-        )
+        blocked = publication_blocked(inputs, delta, settings.build_strict_isolation)
         if blocked:
             existing = None
         if existing and rebuild and existing[0].release_id == prior:

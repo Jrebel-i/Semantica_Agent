@@ -1201,7 +1201,6 @@ def snapshot_adopted_releases(db, proposal, rev, uid):
         proposal.project_id,
         proposal.build_job_id or proposal.commit_job_id,
         commit_sha,
-        b_version=None,
         affected=[],
     )
     release = delivery.published_release or (

@@ -13,7 +13,7 @@ from sqlalchemy.exc import MultipleResultsFound
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.distillation.models import DistillationDecision
-from semantica_agent.modules.warehouse.publication import latest_success
+from semantica_agent.modules.warehouse.delivery import latest_delivered_batch
 
 _UNSET = object()
 
@@ -90,7 +90,7 @@ def report_for(
     """Only the independent quality publisher can update the read-only authorization pointer."""
     pid = expected["project_id"]
     root = session.get_bind().get_execution_options().get("zone_a_root")
-    latest = latest_success(session, pid, summary=True) if latest_batch is _UNSET else latest_batch
+    latest = latest_delivered_batch(session, pid) if latest_batch is _UNSET else latest_batch
     if (
         not root
         or not latest

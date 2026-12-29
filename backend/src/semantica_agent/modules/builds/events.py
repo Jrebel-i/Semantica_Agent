@@ -21,6 +21,7 @@ from semantica_agent.modules.projects.pg_scope import (
     evolution_read_scope,
 )
 from semantica_agent.modules.semantics.models import ZoneCCommitRun
+from semantica_agent.modules.warehouse.delivery import latest_delivered_batch
 from semantica_agent.modules.warehouse.models import DtbPullBatch
 
 from .models import Build, CurrentRelease
@@ -410,10 +411,9 @@ def check_approvals(session, pid, inputs):
 def require_coldstart_event(session, project, inputs):
     """Compare the current A/B/C heads with the compiled inputs under the project lock."""
     from ..documents.snapshots import current_snapshot_ref
-    from ..warehouse.publication import latest_success
 
     pid = project.project_id
-    batch = latest_success(session, pid)
+    batch = latest_delivered_batch(session, pid)
     if (
         project.project_type != "warehouse"
         or (project.git_head or "empty_tree") != "empty_tree"
@@ -461,7 +461,6 @@ def pending(session: Session, pid: str) -> list[BackgroundJob]:
 def actionable(session, pid):
     """Keep superseded events auditable without rebuilding their replacements every tick."""
     from semantica_agent.modules.projects.models import Project
-    from semantica_agent.modules.warehouse.publication import latest_success
 
     from .policy import baseline
     from .usecases import current_id
@@ -470,7 +469,7 @@ def actionable(session, pid):
     if not events:
         return []
     head = session.get(Project, pid).git_head
-    batch = latest_success(session, pid)
+    batch = latest_delivered_batch(session, pid)
     current = baseline(session, pid, current_id(session, pid))
     known = {a["build_job_id"] for a in current.get("evidence_approvals", [])}
     result = []

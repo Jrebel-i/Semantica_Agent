@@ -35,6 +35,36 @@ _TYPES = {
 }
 
 
+def matches_value_type(physical: str, value_type: str) -> bool:
+    base = physical.split("(")[0].strip()
+    if base == "timestamp" and not re.fullmatch(r"timestamp(?:\s*\([0-9]+\))?", physical):
+        return False
+    return base in _TYPES.get(value_type, set())
+
+
+def is_numeric(physical: str) -> bool:
+    return physical.split("(")[0].strip() in _NUMERIC
+
+
+def binding_value_refs(data, concept):
+    if concept["type"] != "EntityType":
+        return [data["concept_ref"]]
+    targets = {
+        r["name"]: r["target"] for r in concept["relations"] if r["type"] == "identified-by"
+    }
+    return [targets.get(key) for key in concept["identify_by"]]
+
+
+def join_pairs(data):
+    pairs = list(data["join_keys"])
+    if alignment := data.get("partition_alignment"):
+        pairs.append(alignment)
+    return pairs
+
+
+def aggregate_fields(payload):
+    expressions = [payload["expression"], *payload.get("metric_variants", [])]
+    return {key for expr in expressions for key in numeric_aggregate_fields(expr["sql"])}
 def _block(asset: MappingAsset, status: str, message: str) -> None:
     asset.sql_eligible = False
     if asset.status in {"valid", "unverified"} or status == "dangling":
@@ -138,15 +168,9 @@ def _check_binding(
         ):
             _block(binding, "incompatible", "复合键必须按标识关系顺序完整绑定")
             return
-        targets = {
-            r["name"]: r["target"]
-            for r in concept.payload["relations"]
-            if r["type"] == "identified-by"
-        }
-        values = [items.get(targets.get(k)) for k in concept.payload["identify_by"]]
     else:
         keys = [binding.field]
-        values = [concept]
+    values = [items.get(ref) for ref in binding_value_refs(data, concept.payload)]
     if len(keys) > 1:
         columns = [
             items[f"field:{name}.{key}"].column for key in keys if f"field:{name}.{key}" in items
@@ -159,11 +183,7 @@ def _check_binding(
         if not value:
             _block(binding, "dangling", "未找到标识关系对应的值类型")
         elif source and source.sql_eligible:
-            physical = types[source.ref]
-            base = physical.split("(")[0].strip()
-            if base == "timestamp" and not re.fullmatch(r"timestamp(?:\s*\([0-9]+\))?", physical):
-                base = physical
-            if base not in _TYPES.get(value.payload["extends"][0], set()):
+            if not matches_value_type(types[source.ref], value.payload["extends"][0]):
                 _block(binding, "incompatible", f"{key} 的 B1 类型与概念值类型不匹配")
     binding.sql_eligible = binding.status == "valid"
 
@@ -181,10 +201,8 @@ def _check_join(
         _block(join, "incompatible", "不支持该关联方向或基数")
     if defaults[direction] != 1 or not data["is_default_join"]:
         _block(join, "unverified", "该路径不是唯一默认关联")
-    pairs = list(data["join_keys"])
+    pairs = join_pairs(data)
     alignment = data.get("partition_alignment")
-    if alignment:
-        pairs.append(alignment)
     for side in ("from", "to"):
         name = data[side]
         ds = items.get(f"dataset:{name}")
@@ -219,16 +237,10 @@ def _check_join(
 
 
 def _check_aggregates(metric: MappingAsset, types: dict[str, str]) -> None:
-    expr = metric.payload["expression"]
-    expressions = [
-        expr["sql"],
-        *(v["sql"] for v in metric.payload.get("metric_variants", [])),
-    ]
-    for text in expressions:
-        for key in sorted(numeric_aggregate_fields(text)):
-            raw = types.get(f"field:{metric.dataset}.{key}")
-            if raw and raw.split("(")[0].strip() not in _NUMERIC:
-                _block(metric, "incompatible", f"{key} 的 B1 类型不支持数值聚合")
+    for key in sorted(aggregate_fields(metric.payload)):
+        raw = types.get(f"field:{metric.dataset}.{key}")
+        if raw and not is_numeric(raw):
+            _block(metric, "incompatible", f"{key} 的 B1 类型不支持数值聚合")
 
 
 def check_physical(

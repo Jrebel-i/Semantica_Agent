@@ -1428,7 +1428,7 @@ def test_bulk_damage_keeps_approval_owners_and_uses_bounded_ledger_reads(pg, siz
     candidate = dict(view, evidence_manifest=updated, evidence_sha256="renewed")
     with Session(engine) as db:
         assert len(entries(db, view)) == size
-        publication_proofs(db, view, candidate, {"disabled": {}}, {})
+        publication_proofs(db, view, candidate, {"disabled": {}})
     assert candidate["recovery_proofs"] == {
         report[ref][0]["id"]: dict(definition=report[ref][0]["definition_sha256"], basis="renewed")
         for ref in refs[::3]

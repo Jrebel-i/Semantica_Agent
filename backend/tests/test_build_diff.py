@@ -83,7 +83,8 @@ def test_rename_quarantines_three_metrics_without_disabling_unrelated_sales(ware
     published = deepcopy(current)
     restrict(published, report["disabled"])
     repeat = _report(client, published, current)
-    assert repeat["disabled"] == report["disabled"]
+    assert not repeat["disabled"]
+    assert REFUND in current["quarantine"]
     with factory.begin() as session:
         session.scalar(
             select(ZoneBTableSnapshot).where(ZoneBTableSnapshot.batch_id == first["b_version"])
@@ -129,7 +130,7 @@ def test_widening_needs_unchanged_nullability_and_compatible_mapping(warehouse, 
     assert RATIO in report["affected"] and NET not in report["affected"]
     row["is_nullable"] = False
     report = _report(client, first, _next(warehouse))
-    assert _entry(report)["risk"] == "L3" and RATIO in report["disabled"]
+    assert _entry(report)["risk"] == "L3" and RATIO not in report["disabled"]
 
 
 def test_verified_deletion_and_addition_skip_intermediate_batch(warehouse):
@@ -155,13 +156,14 @@ def test_upstream_change_traverses_retired_lineage_without_sql_in_report(warehou
     first = compile_project(client, "proj_dw")
     task["task_src"] = f"INSERT OVERWRITE TABLE {SALES} SELECT 1;"
     report = _report(client, first, _next(warehouse))
-    assert NET in report["disabled"]
+    assert NET in report["affected"] and NET not in report["disabled"]
     assert "dataset:air.tickets" not in report["disabled"]
     assert any(SALES in p for p in _entry(report, ISSUES)["paths"])
     assert "SELECT" not in str(report) and "INSERT" not in str(report)
     task["task_src"] = f"INSERT OVERWRITE TABLE {SALES} SELECT (a, FROM"
     broken = _report(client, first, _next(warehouse))
-    assert not broken["impact_known"] and NET in broken["disabled"]
+    assert broken["impact_known"] and NET not in broken["disabled"]
+    assert "table:" + SALES in broken["unknown_lineage_tables"]
 
 
 def test_new_mentions_use_term_and_scope_and_withdrawal_retires_reviewed_links(kb):
@@ -213,7 +215,6 @@ def test_new_mentions_use_term_and_scope_and_withdrawal_retires_reviewed_links(k
 
 
 def test_only_committed_remap_against_exact_snapshot_can_repair_a_removed_column(warehouse):
-    from semantica_agent.modules.builds.diff import repaired
     from semantica_agent.modules.distillation.models import DistillationRevision
 
     client, gateway, factory, _ = warehouse
@@ -223,7 +224,7 @@ def test_only_committed_remap_against_exact_snapshot_can_repair_a_removed_column
     row["column_name"] = "refunded_ticket_cnt"
     missing = _next(warehouse)
     delta = _report(client, first, missing)
-    assert not repaired(first, missing, delta)
+    assert REFUND in delta["disabled"] and not missing["evidence"][REFUND]["sql_eligible"]
     published = deepcopy(missing)
     restrict(published, delta["disabled"])
     zone = "/api/v1/knowledge/proj_dw/zone-c"
@@ -269,14 +270,10 @@ def test_only_committed_remap_against_exact_snapshot_can_repair_a_removed_column
     fixed = compile_project(client, "proj_dw")
     for prior in (first, published):
         delta = _report(client, prior, fixed)
-        assert repaired(prior, fixed, delta) == {
-            "field:air.sales.refunded",
-            REFUND,
-            RATIO,
-            "metric:air__net_ticket_cnt",
-        }
+        for ref in ("field:air.sales.refunded", REFUND, RATIO, "metric:air__net_ticket_cnt"):
+            assert ref not in delta["disabled"] and fixed["evidence"][ref]["sql_eligible"]
     later = _next(warehouse)
-    assert not repaired(published, later, _report(client, published, later))
+    assert REFUND not in _report(client, published, later)["disabled"]
 
 
 def test_unresolved_downstream_cannot_exclude_changed_source(warehouse):
@@ -289,14 +286,16 @@ def test_unresolved_downstream_cannot_exclude_changed_source(warehouse):
     row = next(r for r in gateway.tables_rows if r["table_name"] == ISSUES.split(".")[-1])
     row["column_name"] = "renamed"
     report = _report(client, first, _next(warehouse))
-    assert not report["impact_known"]
+    assert report["impact_known"] and "table:" + SALES in report["unknown_lineage_tables"]
+    assert NET not in report["disabled"]
 
 
-def test_disabled_lineage_cannot_prove_type_widening(warehouse):
+def test_disabled_lineage_is_local_to_tables(warehouse):
     client, gateway, _, _ = warehouse
     assert client.put(BASE + "/config", json={**CONFIG, "include_lineage": False}).is_success
     gateway.tables_rows[0]["data_type"] = "INT"
     before = _next(warehouse)
     gateway.tables_rows[0]["data_type"] = "BIGINT"
     report = _report(client, before, _next(warehouse))
-    assert not report["impact_known"]
+    assert report["impact_known"] and report["unknown_lineage_tables"]
+    assert not report["disabled"]

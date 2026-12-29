@@ -769,7 +769,6 @@ def test_non_sql_published_asset_is_not_eligible(kb):
             "proj_kb",
             ev_id,
             g.committed_sha,
-            b_version=None,
             affected=[concept_ref],
             settings=settings,
         )
@@ -870,7 +869,6 @@ def test_post_git_indirect_signal_revocation_blocks_publish_and_delivery(
             "proj_air",
             body["build_job_id"],
             body["commit_sha"],
-            b_version=None,
             affected=[],
             settings=settings,
         )

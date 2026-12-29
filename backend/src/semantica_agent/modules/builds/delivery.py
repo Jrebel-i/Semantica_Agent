@@ -385,7 +385,6 @@ def revision_delivery(
     event_id,
     commit,
     *,
-    b_version,
     affected,
     viewer=None,
     proposal_id=None,
@@ -397,7 +396,6 @@ def revision_delivery(
         pid,
         event_id,
         commit,
-        b_version=b_version,
         affected=affected,
         viewer=viewer,
         settings=settings,
@@ -436,7 +434,21 @@ def revision_delivery(
     return result
 
 
-def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, settings):
+def delivery_hidden(view, blocks, affected):
+    # SQL restrictions alone do not unpublish an approved definition. A blocked
+    # pending metric has no executable definition to fall back on.
+    return any(
+        ref in blocks
+        and (
+            ref in view.get("topics", {})
+            or ref in view.get("quarantine", {})
+            or (ref.startswith("metric:") and ref not in view.get("evidence", {}))
+        )
+        for ref in affected
+    )
+
+
+def _delivery(session, pid, event_id, commit, *, affected, viewer, settings):
     current = session.scalar(
         select(Build)
         .join(CurrentRelease, CurrentRelease.release_id == Build.release_id)
@@ -447,7 +459,7 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
         current_commit=current.c_commit if current else None,
     )
     can_be_eligible = False
-    hidden_topic = False
+    hidden = False
     current_view = (
         parse_manifest_dict(
             current.manifest,
@@ -482,18 +494,12 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
                 view,
                 actor_user_id=viewer.user.user_id if viewer else None,
                 permission=permission,
+                include_quarantine=True,
             )
         except (KeyError, TypeError, ValueError, AttributeError, AppError):
             return result.waiting("recovery_incomplete", "refresh")
-        hidden_topic = any(ref in view.get("topics", {}) and ref in blocks for ref in affected)
-        reasons = {
-            reason
-            for ref in affected
-            for source in (blocks, view.get("quarantine", {}))
-            for reason in source.get(ref, [])
-        }
-        if b_version and current.b_version != b_version:
-            reasons.add("B 区快照已变化")
+        hidden = delivery_hidden(view, blocks, affected)
+        reasons = {reason for ref in affected for reason in blocks.get(ref, [])}
         result.blocking_reasons = sorted(reasons)
         if result.blocking_reasons:
             result.eligibility = "blocked"
@@ -591,7 +597,7 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
         result.effective = bool(
             current
             and current_view is not None
-            and not hidden_topic
+            and not hidden
             and event.state == "succeeded"
             and covered(payload, current_view)
         )
@@ -645,7 +651,6 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
             and current.release_id == build.release_id
             and event.state == "succeeded"
             and build.c_commit == (built_commit or commit)
-            and (not b_version or build.b_version == b_version)
         )
         if result.group_id:
             from .events import covered
@@ -653,7 +658,7 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
             result.effective = bool(
                 current and current_view is not None and covered(payload, current_view)
             )
-        if hidden_topic:
+        if hidden:
             result.effective = False
         if result.effective and result.eligibility == "unknown" and can_be_eligible:
             result.eligibility = "eligible"

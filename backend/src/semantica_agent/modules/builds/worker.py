@@ -24,13 +24,14 @@ from semantica_agent.modules.projects.pg_scope import (
     authorize_evolution_scope,
     authorize_grain_scope,
 )
+from semantica_agent.modules.warehouse.delivery import latest_delivered_batch
 from semantica_agent.modules.warehouse.grain import active_grain_blocks
-from semantica_agent.modules.warehouse.publication import latest_success, lock_project
+from semantica_agent.modules.warehouse.publication import lock_project
 
 from .events import check_approvals, complete_covered, project_group
 from .indexes import open_embedder, open_indexes
 from .models import Build, CurrentRelease
-from .policy import baseline
+from .policy import baseline, publication_blocked
 from .usecases import check_scope, compile_manifest, current_id, digest, project_for
 
 
@@ -92,7 +93,7 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
             raise AppError.conflict("BUILD_BASE_CHANGED", "构建基准已变更")
         if project.project_type == "warehouse" and inputs["b_version"]:
             cfg = check_scope(session, settings, pid, inputs)
-            latest = latest_success(session, pid)
+            latest = latest_delivered_batch(session, pid)
             if (
                 not latest
                 or latest.batch_id != build.b_version
@@ -206,12 +207,12 @@ def _check_inputs(session, settings, engine, project, job):
         transition,
         job.user_id,
     )
-    check_approvals(session, job.project_id, json.loads(manifest))
+    candidate = json.loads(manifest)
+    check_approvals(session, job.project_id, candidate)
     if (
-        (delta and delta["gate"] == "blocked")
+        publication_blocked(candidate, delta, settings.build_strict_isolation)
         or digest(manifest) != job.input_version
         or delta != (json.loads(build.report_json) if build.report_json else None)
-        or (settings.build_strict_isolation and json.loads(manifest)["quarantine"])
     ):
         raise AppError.conflict("BUILD_INPUT_CHANGED", "构建输入已变更")
 
