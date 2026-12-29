@@ -216,7 +216,7 @@ it.each([200, 409, 500])('submits R0 once without a body and refreshes history a
   if (status !== 200) expect(screen.getByRole('status')).toHaveTextContent('req-trace-1');
   await waitFor(() => expect(button).toBeEnabled());
   expect(fetch).toHaveBeenCalledTimes(3);
-  expect(fetch.mock.calls[0][0]).toContain('cause_version=2');
+  expect(fetch.mock.calls[0][0]).toBe('/api/v1/builds/proj_dw/jobs?page=1&page_size=20');
   expect(fetch.mock.calls[2][0]).toBe(fetch.mock.calls[0][0]);
 });
 
@@ -225,15 +225,4 @@ it.each([{ type: 'knowledge_only' }, { status: 'archived' }] as const)('hides R0
   render(builds({ ...project, ...changes }));
   await screen.findByRole('button', { name: '全量构建' });
   expect(screen.queryByText(/R0/)).toBeNull();
-});
-
-it('shows grouped current impacts on the warehouse build page', async () => {
-  const data = { ...page, root_cause_count: 4, root_cause_groups: [{
-    id: 'missing', cause_code: 'b1_missing_column', root_ref: ref, reason: '缺少退款列',
-    trigger_evidence: '批次 2', affected_count: 1, affected_refs: [ref],
-  }] };
-  const fetch = vi.fn().mockImplementation(async () => response(data));
-  vi.stubGlobal('fetch', fetch);
-  render(builds());
-  expect(await screen.findByText('根因故障 · 4')).toBeVisible();
 });

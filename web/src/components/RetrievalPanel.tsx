@@ -23,7 +23,7 @@ const channels = [
   ['vector', '语义向量'], ['c_graph', '语义图谱'], ['dim_values', '维值'],
 ] as const;
 const channelLabels = new Map<string, string>([
-  ['explanation_bm25', '隔离资产说明（BM25）'],
+  ['explanation_bm25', '资产说明（BM25）'],
   ...channels,
 ]);
 const zones = [['C', '已审语义'], ['A', '业务文档'], ['B', '数仓元数据']] as const;
@@ -252,7 +252,13 @@ export function RetrievalPanel({ project, canReadAssets, onUnauthorized }: {
               <p className="leading-6 text-[var(--ink)]">{hit.snippet}</p>
               {hit.zone === 'C' && (
                 <p className="text-[13px] font-medium text-[var(--accent)]">
-                  已审业务定义{project.type === 'warehouse' && (hit.sql_eligible ? ' · 有效绑定' : ' · 路径待核验，仅供解释')}
+                  已审业务定义{project.type === 'warehouse' && (hit.sql_eligible
+                    ? ' · 有效绑定'
+                    : hit.kind === 'pending_metric'
+                      ? ' · 待绑定'
+                      : ['dataset', 'field', 'binding', 'segment', 'join', 'metric'].includes(hit.kind)
+                        ? ' · 路径待核验，问数时按最新表结构校验'
+                        : '')}
                 </p>
               )}
               {hit.reasons.length > 0 && <Notice role="note" tone="warning">{hit.reasons.join('；')}</Notice>}

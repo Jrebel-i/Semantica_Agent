@@ -163,7 +163,9 @@ function EntityLinks({
 
       {warehouse && e.entity_kind !== 'knowledge' && !e.sql_eligible && (
         <div className="rounded-lg bg-[var(--warm)] px-3.5 py-2.5 text-[13px] text-[var(--warning)]">
-          {mappingStatuses[e.binding_status]} · 不可用于自动生成 SQL
+          {mappingStatuses[e.binding_status]} · {e.binding_status === 'unverified'
+            ? '请核对下方问题。问数时将校验关联路径和最新表结构，缺少证明本身不会阻断取数。'
+            : '不可用于自动生成 SQL'}
         </div>
       )}
 

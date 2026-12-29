@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { components } from '../api/schema.generated';
+import type { BuildPage } from '../lib/buildsApi';
 import { ColdstartWizard } from './ColdstartWizard';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
 import { FeedbackPanel } from './FeedbackPanel';
@@ -17,7 +18,7 @@ const job = { job_id: 'job', status: 'queued', storage_backend: 'postgresql', mo
 const props = { project, canScan: true, onDenied: vi.fn(), onScanned: vi.fn() };
 const empty = { items: [], page: 1, page_size: 10, total: 0, total_pages: 0 };
 const table = 'hive.air_dw.dwd_orders';
-const builds = { ...empty, page_size: 20, root_cause_count: 0, impacts_verified: true, current: null, active_job_id: null, report: null } satisfies components['schemas']['BuildPage'];
+const builds = { ...empty, page_size: 20, current: null, active_job_id: null } satisfies BuildPage;
 function entry(table_name: string, table_layer = ''): components['schemas']['ZoneBCatalogTableEntry'] {
   return { table_name, table_layer, table_fqn: 'hive.air_dw.' + table_name, catalog_name: 'hive', database_name: 'air_dw',
     table_comment: '', query_policy: 'queryable', column_count: 2, partition_count: 0, unknown_seq_count: 0, diagnostic_count: 0, b1_sha256: 'a'.repeat(64) };
@@ -180,7 +181,13 @@ it('does not infer modeling eligibility when grain reads return 403', async () =
   expect(screen.queryByText('进入语义模型新建草稿')).toBeNull();
 });
 
-it.each([{ current: undefined }, { active_job_id: 42 }, { items: [null], total: 1, total_pages: 1 }, { report: undefined }, { total: -1 }, { impacts: [null] }])('keeps R0 disabled for malformed builds %j', async patch => {
+it('ignores legacy report and impact data when checking R0 availability', async () => {
+  stub(({ pathname }) => pathname.endsWith('/jobs') ? reply({ ...builds, report: {}, impacts: [null] }) : undefined);
+  render(<ColdstartWizard {...props}/>);
+  await waitFor(() => expect(screen.getByText(/触发 R0 纯 B/)).toBeEnabled());
+});
+
+it.each([{ current: undefined }, { active_job_id: 42 }, { items: [null], total: 1, total_pages: 1 }, { page: 2 }, { total: -1 }, { active_job_id: '' }])('keeps R0 disabled for malformed builds %j', async patch => {
   stub(({ pathname }) => pathname.endsWith('/jobs') ? reply({ ...builds, ...patch }) : undefined);
   render(<ColdstartWizard {...props}/>);
   expect(await screen.findByText(/发布状态读取失败/)).toBeVisible();

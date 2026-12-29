@@ -253,7 +253,9 @@ function AssetDetail({ asset, ledger, byRef, title, onSelect, onDenied, onRemap 
       {kind !== 'mapping' && (
         <div className="space-y-1 rounded-lg bg-[var(--rail)] px-3 py-2">
           <StatusBadge tone={status === 'valid' ? 'green' : 'amber'}>{mappingStatuses[status] ?? '待核验'}</StatusBadge>
-          {!asset.sql_eligible && ' · 不可用于自动生成 SQL'}
+          {!asset.sql_eligible && (status === 'unverified'
+            ? ' · 请核对下方问题。问数时将校验关联路径和最新表结构，缺少证明本身不会阻断取数。'
+            : ' · 不可用于自动生成 SQL')}
           {asset.issues?.map((issue, i) => <p key={i}>{issue}</p>)}
         </div>
       )}
