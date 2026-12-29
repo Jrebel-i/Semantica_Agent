@@ -960,13 +960,18 @@ def _isolation_causes(view, ref):
         if key in view["quarantine"] and not reasons:
             other.add("未知隔离原因")
         for reason in reasons:
+            detail = (
+                reason.split(" · ", 1)[1]
+                if " · " in reason and not reason.startswith("B 区待重验")
+                else reason
+            )
             if reason.startswith("B 区待重验") and any(
                 t in reason for t in ("缺列", "类型不兼容", "删除表", "分区变化", "粒度变化")
             ):
                 damaged.add(reason)
             elif (
-                reason in {"删除表，原引用悬空", "粒度变化"}
-                or reason.startswith(
+                detail in {"删除表，原引用悬空", "粒度变化"}
+                or detail.startswith(
                     (
                         "缺列 ",
                         "当前 B1 缺表",
@@ -978,10 +983,13 @@ def _isolation_causes(view, ref):
                         "未映射 B1 分区列",
                     )
                 )
-                or reason.endswith(" 类型不兼容")
+                or detail.endswith(" 类型不兼容")
             ):
-                location = ".".join(filter(None, [item.get("table_ref"), item.get("column")]))
-                damaged.add(f"{location} · {reason}" if location else reason)
+                if detail != reason:
+                    damaged.add(reason)
+                else:
+                    location = ".".join(filter(None, [item.get("table_ref"), item.get("column")]))
+                    damaged.add(f"{location} · {reason}" if location else reason)
             elif reason.startswith(
                 ("当前 B1 快照未找到完整表名", "B1 未找到原物理列", "B1 列类型")
             ):
