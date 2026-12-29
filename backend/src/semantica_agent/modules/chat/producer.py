@@ -17,6 +17,7 @@ from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 from semantica_agent.modules.mcp import evidence
 from semantica_agent.modules.query.plans import evaluate, message_plan, require_active
+from semantica_agent.modules.query.targets import UNKNOWN, physical_scope
 
 from . import choices, clarifications, grants, grounding, share_preview
 from .attachments import turn_metadata
@@ -461,7 +462,21 @@ def _history(db, run, settings, ctx):
     return summaries[::-1]
 
 
-def _ground(ctx, result, decision, question, dialect):
+def _explain_only(
+    result, decision, notice, *, unavailable=False, notice_tables=(), keep_metadata=False
+):
+    decision.can_generate_sql = False
+    decision.answer_mode = result["answer_mode"] = "explanation_only"
+    decision.mapping_unavailable |= unavailable
+    decision.execution_notice = notice
+    decision.notice_tables = list(notice_tables)
+    if not keep_metadata:
+        decision.metadata_columns.clear()
+        result["b_zone_tables"] = []
+    result["similar_tickets"] = []
+
+
+def _ground(ctx, result, decision, question, dialect, *, state=None):
     result["answer_mode"] = decision.answer_mode
     result.pop("sql_context", None)
     result["can_generate_sql"] = False
@@ -469,22 +484,54 @@ def _ground(ctx, result, decision, question, dialect):
         for key in ("base_table_refs", "required_filters", "dialect_expressions"):
             hit.pop(key, None)
     result["semantic_context"] = grounding.semantic_context(result["c_zone_hits"])
-    if not decision.can_generate_sql:
+    refs = decision.selected_refs or []
+    if not decision.can_generate_sql and not refs:
         return
     release, zones, _ = ctx._choice_search
+    view = release.manifest
+    schema = None
+    if "B" in zones and view.get("b_version"):
+        scope = physical_scope(question)
+        tables = (
+            [scope["table"]]
+            if scope
+            else grounding.active_physical_tables(view, refs, dialect=dialect)
+        )
+        if tables:
+            try:
+                schema = grounding.schema_for_turn(state, release, tables)
+            except AppError as exc:
+                return _explain_only(
+                    result,
+                    decision,
+                    f"{exc.message}，无法核验最新数仓快照，仅提供解释，不生成 SQL。",
+                    unavailable=True,
+                )
+            if refs and (
+                findings := grounding.check_active_physical_drift(
+                    view, refs, schema, dialect=dialect
+                )
+            ):
+                notice, notice_tables = grounding.format_drift_notice(
+                    findings, quarantine=view.get("quarantine")
+                )
+                return _explain_only(
+                    result,
+                    decision,
+                    notice,
+                    unavailable=True,
+                    notice_tables=notice_tables,
+                    keep_metadata=bool(not decision.can_generate_sql and decision.metadata_columns),
+                )
+    if not decision.can_generate_sql:
+        return
     sql = (
-        grounding.sql_context(release.manifest, decision.selected_refs, question, dialect)
-        if "B" in zones
-        else None
+        grounding.sql_context(view, refs, question, dialect, live_schema=schema) if schema else None
     )
     if not sql:
-        decision.can_generate_sql = False
-        decision.answer_mode = result["answer_mode"] = "explanation_only"
-        decision.execution_notice = (
-            "当前发布的物理依据不完整或超出预算，仅解释业务定义，不生成 SQL。"
+        _explain_only(
+            result, decision, "当前发布的物理依据不完整或超出预算，仅解释业务定义，不生成 SQL。"
         )
-        result["b_zone_tables"] = []
-        result["similar_tickets"] = []
     else:
         for hit in result["semantic_context"]:
             metric = sql.get("metrics", {}).get(hit["entity_ref"])
@@ -574,9 +621,7 @@ def produce(state, req, kind, trace=None):
                 result, notice = evidence.search(
                     state, SimpleNamespace(project_type=kind), ctx, dict(query=req.question)
                 )
-                decision = choices.assess(
-                    state, ctx, result, kind, req.question, dialect=dialect
-                )
+                decision = choices.assess(state, ctx, result, kind, req.question, dialect=dialect)
                 if card:
                     clarifications.scope_answer(result, decision, card)
                     choices.restore_metadata(ctx, result, decision)
@@ -598,8 +643,6 @@ def produce(state, req, kind, trace=None):
                 **({"ranked_refs": ctx.ranked_refs} if is_evaluation else {}),
                 **call,
             )
-            from semantica_agent.modules.query.targets import UNKNOWN, physical_scope
-
             if (
                 kind == "warehouse"
                 and decision.can_generate_sql
@@ -612,7 +655,7 @@ def produce(state, req, kind, trace=None):
                 emit("run.failed", code=MAPPING_UNAVAILABLE)
                 return
             if (
-                not refs
+                (not refs and not (decision.mapping_unavailable and decision.execution_notice))
                 or decision.reason
                 or (result["ambiguity_candidates"] and not decision.options)
             ):
@@ -645,7 +688,10 @@ def produce(state, req, kind, trace=None):
                 return
             if not card:
                 clarifications.scope_answer(result, decision, card)
-            _ground(ctx, result, decision, req.question, dialect)
+            _ground(ctx, result, decision, req.question, dialect, state=state)
+            if is_evaluation and kind == "warehouse" and decision.mapping_unavailable:
+                emit("run.failed", code=MAPPING_UNAVAILABLE)
+                return
             if decision.answer_mode == "metadata_discovery" or decision.metadata_columns:
                 release, zones, _ = ctx._choice_search
                 if "B" not in zones:
@@ -662,7 +708,12 @@ def produce(state, req, kind, trace=None):
             error = "RUN_INTERRUPTED"
             if decision.execution_notice:
                 notice += " " + decision.execution_notice
-                emit("message.delta", delta=decision.execution_notice + "\n")
+                emit(
+                    "message.delta",
+                    delta=decision.execution_notice + "\n",
+                    _notice=True,
+                    _notice_tables=sorted(set(decision.notice_tables)),
+                )
             context = dict(result, notice=notice)
             with factory() as db:
                 history = _history(db, db.get(ChatRun, req.run_id), state.settings, ctx)
@@ -708,7 +759,7 @@ def produce(state, req, kind, trace=None):
                         checked = evaluate(state, plan, frame["sql"], dialect)
                         if not checked["valid"]:
                             # Only credit a specific S09 rejection, never a generic parser
-                            # failure, missing JOIN proof or an earlier partial answer.
+                            # failure, missing JOIN path or an earlier partial answer.
                             if (
                                 is_evaluation
                                 and not answer_length

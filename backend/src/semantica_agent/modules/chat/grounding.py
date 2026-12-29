@@ -7,54 +7,319 @@ from collections import defaultdict
 from sqlglot import exp, parse_one
 from sqlglot.errors import SqlglotError
 
+from semantica_agent.db.engine import database_session
 from semantica_agent.modules.builds.dimensions import binding_literal
 from semantica_agent.modules.mcp import metadata
-from semantica_agent.modules.mcp.evidence import effective_grain, metric_bindings
-from semantica_agent.modules.query.grain import _proof
+from semantica_agent.modules.mcp.evidence import metric_bindings
+from semantica_agent.modules.query.grain import declared_join
+from semantica_agent.modules.query.live_schema import (
+    aggregate_error,
+    catalog_from_manifest,
+    missing_message,
+    numeric_fields,
+    resolve_live_schema,
+)
 from semantica_agent.modules.query.mapping import Mapping
 from semantica_agent.modules.query.targets import physical_scope
 from semantica_agent.modules.retrieval.postgres import contains_term, identifiers
+from semantica_agent.modules.semantics.validator import logical_fields
 from semantica_agent.modules.warehouse import published_lineage
+from semantica_agent.modules.warehouse.models import DtbPullConfig
 
 MAX_CHARS = 24576
 MAX_ITEMS = 256
 MAX_METADATA_TABLES = 5
+_DRIFT_MAX_COLS = 15
+_DRIFT_MAX_CHARS = 1200
 
 
 def _pick(data, keys):
     return {key: data[key] for key in keys.split() if key in data}
 
 
-def _table(mapping, table, columns):
-    data = mapping.nodes["table:" + table]["payload"]
+def schema_for_turn(state, release, tables):
+    view = release.manifest
+    if getattr(state, "engine", None) is None or not view.get("b_version"):
+        return catalog_from_manifest(view)
+    with database_session(state.engine) as db:
+        # Synthetic, unsigned fixtures may have a session but no warehouse configuration.
+        # A scoped or sealed release must never use its old B card after a failed live read.
+        if (
+            not view.get("scope_hash")
+            and not getattr(release, "manifest_digest", None)
+            and db.get(DtbPullConfig, release.project_id) is None
+        ):
+            return catalog_from_manifest(view)
+        return resolve_live_schema(
+            db,
+            state.settings,
+            release.project_id,
+            tables,
+            expected_scope_hash=view.get("scope_hash"),
+        )
+
+
+def _active_physical_origins(view, selected_refs, *, dialect=None):
+    """Walk only selected metrics/dimensions/segments and active JOINs, never unused options."""
+    nodes = {n["id"]: n for n in view.get("graph", ())}
+    nodes.update(view.get("evidence", {}))
+    datasets = set()
+    needed = defaultdict(set)
+    numeric = defaultdict(set)
+    direct_tables = []
+    metric_models = set()
+    seen_metrics = set()
+    pending_metrics = [ref for ref in selected_refs if ref.startswith("metric:")]
+
+    def _add_expr_fields(ds, sql):
+        if ds and sql:
+            needed[ds].update(logical_fields(sql))
+
+    while pending_metrics:
+        ref = pending_metrics.pop()
+        if ref in seen_metrics:
+            continue
+        seen_metrics.add(ref)
+        item = nodes.get(ref)
+        if not item:
+            continue
+        data = item.get("payload", {})
+        if data.get("model"):
+            metric_models.add(data["model"])
+        pending_metrics.extend(data.get("expression_dependencies") or ())
+        pending_metrics.extend(data.get("depends_on_metrics") or ())
+        ds = data.get("dataset")
+        if ds and data.get("scope") != "derived":
+            datasets.add(ds)
+            expr = data.get("expression", {})
+            if isinstance(expr, dict):
+                sql = next(
+                    (
+                        x["expression"]
+                        for x in expr.get("nonportable_dialects", ())
+                        if dialect and x["dialect"].lower() == dialect.lower()
+                    ),
+                    expr.get("sql", ""),
+                )
+            else:
+                sql = expr or ""
+            _add_expr_fields(ds, sql)
+            for predicate in data.get("required_filters") or ():
+                _add_expr_fields(ds, predicate)
+            numeric[ds].update(numeric_fields(data, dialect.lower() if dialect else None))
+
+    for ref in selected_refs:
+        if ref.startswith("metric:"):
+            continue
+        if ref.startswith("table:"):
+            direct_tables.append((ref, ref[6:], None, False))
+            continue
+        item = nodes.get(ref)
+        if not item:
+            continue
+        data = item.get("payload", {})
+        if ref.startswith("dataset:"):
+            datasets.add(ref.removeprefix("dataset:"))
+        elif ref.startswith("field:"):
+            ds, _, name = ref[6:].rpartition(".")
+            if ds and name:
+                datasets.add(ds)
+                needed[ds].add(name)
+        elif ref.startswith("binding:"):
+            ds = data.get("dataset")
+            if ds:
+                datasets.add(ds)
+                for key in (data.get("field"), *(data.get("composite_keys") or ())):
+                    if key:
+                        needed[ds].add(key)
+                _add_expr_fields(ds, data.get("filter_predicate"))
+        elif ref.startswith("segment:"):
+            ds = data.get("dataset")
+            if ds:
+                datasets.add(ds)
+                _add_expr_fields(ds, data.get("filter_predicate"))
+
+    if len(datasets) > 1:
+        quarantine = view.get("quarantine", {})
+        for node in view.get("graph", ()):
+            ref = node["id"]
+            if not ref.startswith("join:") or ref in quarantine:
+                continue
+            join = node.get("payload", {})
+            if join.get("is_default_join") is not True:
+                continue
+            if metric_models and join.get("model") not in metric_models:
+                continue
+            left, right = join.get("from"), join.get("to")
+            if left in datasets and right in datasets:
+                for pair in join.get("join_keys") or ():
+                    if pair.get("from"):
+                        needed[left].add(pair["from"])
+                    if pair.get("to"):
+                        needed[right].add(pair["to"])
+                if align := join.get("partition_alignment"):
+                    if align.get("from"):
+                        needed[left].add(align["from"])
+                    if align.get("to"):
+                        needed[right].add(align["to"])
+
+    origins = list(direct_tables)
+    for ds in sorted(datasets):
+        ds_ref = "dataset:" + ds
+        ds_node = nodes.get(ds_ref, {})
+        table = ds_node.get("table_ref") or ds_node.get("payload", {}).get("table_ref")
+        if table:
+            origins.append((ds_ref, table, None, False))
+        for field_name in sorted(needed[ds]):
+            f_ref = f"field:{ds}.{field_name}"
+            f_node = nodes.get(f_ref, {})
+            f_table = f_node.get("table_ref") or f_node.get("payload", {}).get("table_ref") or table
+            col = f_node.get("column") or f_node.get("payload", {}).get("column")
+            if f_table:
+                origins.append((f_ref, f_table, col, field_name in numeric[ds]))
+    return origins
+
+
+def active_physical_tables(view, selected_refs, *, dialect=None):
+    return {
+        table for _, table, _, _ in _active_physical_origins(view, selected_refs, dialect=dialect)
+    }
+
+
+def check_active_physical_drift(view, selected_refs, live_schema, *, dialect=None):
+    findings = {}
+    for ref, name, column, is_num in sorted(
+        _active_physical_origins(view, selected_refs, dialect=dialect),
+        key=lambda row: (row[1], row[2] or "", row[0]),
+    ):
+        table = live_schema.get_table(name)
+        if table is None:
+            column = None
+            kind, message = "table_missing", missing_message(name)
+        elif table.partition_error:
+            column = None
+            kind, message = "partition_invalid", f"{table.partition_error} · {name}"
+        elif column is not None and column not in table.column_names:
+            kind, message = "column_missing", missing_message(name, column)
+        elif is_num and column and (message := aggregate_error(table, column)):
+            kind = "type_incompatible"
+        else:
+            continue
+        findings.setdefault(
+            (name, column),
+            dict(
+                kind=kind,
+                table_fqn=name,
+                column=column,
+                ref=ref,
+                available_columns=sorted(table.column_names) if table else [],
+                message=message,
+            ),
+        )
+    return list(findings.values())
+
+
+def format_drift_notice(findings, *, quarantine=None):
+    """Build a bounded, visibility-safe physical drift notice and list exposed tables."""
+    blocked = quarantine or {}
+    header = "最新数仓快照与业务定义不一致，仅解释业务口径，不生成 SQL。"
+    footer = "请前往 B-C 对齐工作台核对映射。"
+    details = []
+    tables = {}
+    exposed = set()
+    for finding in findings:
+        table = finding["table_fqn"]
+        if "table:" + table in blocked:
+            msg = "引用物理表当前不在可查询范围"
+            if msg not in details:
+                details.append(msg)
+            continue
+        exposed.add(table)
+        details.append(finding["message"])
+        if finding.get("available_columns"):
+            tables[table] = finding["available_columns"]
+    lines = [header]
+    marker = "其余物理差异已截断。"
+    used = len(header) + len(footer) + len(marker) + 3
+    truncated = False
+    for msg in details:
+        if used + len(msg) + 1 > _DRIFT_MAX_CHARS:
+            truncated = True
+            break
+        lines.append(msg)
+        used += len(msg) + 1
+    for table, columns in tables.items():
+        shown = columns[:_DRIFT_MAX_COLS]
+        suffix = f" 等共 {len(columns)} 列" if len(columns) > _DRIFT_MAX_COLS else ""
+        line = f"{table} 当前可用列：{'、'.join(shown)}{suffix}"
+        if used + len(line) + 1 > _DRIFT_MAX_CHARS:
+            truncated = True
+            break
+        lines.append(line)
+        used += len(line) + 1
+    if truncated:
+        lines.append(marker)
+    lines.append(footer)
+    return "\n".join(lines), sorted(exposed)
+
+
+def _columns(mapping, table, live_schema=None):
+    physical = (live_schema or mapping.schema).get_table(table)
+    if not physical or physical.partition_error or physical.table_fqn != table:
+        raise ValueError
+    card = mapping.nodes.get("table:" + table, {}).get("payload", {})
+    comments = {c["name"]: c.get("comment") for c in card.get("columns", [])}
+    return [
+        dict(
+            name=c["name"],
+            data_type=physical.column_types[c["name"]],
+            comment=c.get("comment") or comments.get(c["name"]) or "",
+        )
+        for c in physical.columns
+    ]
+
+
+def _table(mapping, table, columns, live_schema=None):
+    data = (live_schema or mapping.schema).get_table(table)
     if len(table.split(".")) != 3 or not mapping.datasets[table] or not columns:
         raise ValueError
-    rows = [_pick(c, "name data_type comment") for c in data["columns"] if c["name"] in columns]
+    rows = [c for c in _columns(mapping, table, live_schema) if c["name"] in columns]
     if (
         len(rows) != len(columns)
         or not all(c["data_type"] for c in rows)
-        or not set(data["partition_columns"]) <= columns
+        or not set(data.partition_columns) <= columns
     ):
         raise ValueError
-    return dict(table_fqn=table, columns=rows, partition_columns=data["partition_columns"])
+    return dict(table_fqn=table, columns=rows, partition_columns=list(data.partition_columns))
 
 
-def _datasets(view, mapping, datasets, needed, joins):
+def _datasets(view, mapping, datasets, needed, joins, live_schema=None):
     result = {}
     for name in sorted(datasets):
         ref = "dataset:" + name
         data = mapping.payload(ref)
         table = mapping.table(name)
-        if ref not in mapping.datasets[table] or not data["grain"]:
+        physical = (live_schema or mapping.schema).get_table(table)
+        if (
+            ref not in mapping.datasets[table]
+            or not physical
+            or "table:" + table in view.get("quarantine", {})
+        ):
             raise ValueError
         prefix = f"field:{name}."
         required = needed[name]
-        required.update(data["grain"])
-        node = mapping.nodes["table:" + table]
-        physical = node["payload"]
-        if physical["table_fqn"] != table:
-            raise ValueError
-        keys = set(physical["partition_columns"])
+        declared = []
+        for field in data.get("grain") or ():
+            try:
+                _, col = mapping.origin(name, field, record=False)
+            except (KeyError, ValueError):
+                continue
+            if col in physical.column_names and prefix + field in mapping.mapped_fields(
+                (table, col)
+            ):
+                declared.append(field)
+        required.update(declared)
+        keys = set(physical.partition_columns)
         for join in joins:
             if name in join["direction"]:
                 side = join["direction"].index(name)
@@ -76,38 +341,48 @@ def _datasets(view, mapping, datasets, needed, joins):
             if prefix + field not in mapping.mapped_fields((table, column)):
                 raise ValueError
             fields[field] = column
-        grain = [fields[field] for field in data["grain"]]
-        effective = set(effective_grain(view, node))
-        if not effective or set(grain) != effective:
-            raise ValueError
+        grain = [fields[field] for field in declared]
         result[name] = dict(
-            **_table(mapping, table, set(fields.values())), fields=fields, grain=grain
+            **_table(mapping, table, set(fields.values()), live_schema), fields=fields, grain=grain
         )
     return result
 
 
-def _joins(view, mapping, datasets, sources, model):
+def _joins(view, mapping, datasets, model, live_schema=None):
     if len(datasets) == 1:
         return []
-    proofs = []
-    for ref in sorted(sources & view.get("join_proofs", {}).keys()):
-        join = mapping.payload(ref)
+    paths = []
+    for node in view["graph"]:
+        ref = node["id"]
+        if not ref.startswith("join:") or ref in view.get("quarantine", {}):
+            continue
+        join = node["payload"]
+        if join.get("model") != model or join.get("is_default_join") is not True:
+            continue
         left, right = join["from"], join["to"]
         if left not in datasets or right not in datasets:
             continue
-        scope = _proof(view, mapping.table(left), mapping.table(right), model)
-        if scope["ref"] != ref:
+        if join != mapping.payload(ref):
             raise ValueError
-        proofs.append(_pick(scope, "ref direction tables keys alignment cardinality"))
+        scope = declared_join(
+            view,
+            mapping.table(left),
+            mapping.table(right),
+            model,
+            live_schema=live_schema or mapping.schema,
+        )
+        if scope["ref"] != ref or scope["direction"] != [left, right]:
+            raise ValueError
+        paths.append(scope)
     # S09 supports direct joins from one fact, never an inferred transitive path.
     tables = {mapping.table(ds) for ds in datasets}
     if (
-        len(proofs) != len(tables) - 1
-        or len({p["tables"][0] for p in proofs}) != 1
-        or {t for p in proofs for t in p["tables"]} != tables
+        len(paths) != len(tables) - 1
+        or len({p["tables"][0] for p in paths}) != 1
+        or {t for p in paths for t in p["tables"]} != tables
     ):
         raise ValueError
-    return proofs
+    return sorted(paths, key=lambda path: path["ref"])
 
 
 def _validated_metrics(mapping, roots):
@@ -136,12 +411,12 @@ def _validated_metrics(mapping, roots):
     return checked
 
 
-def _business(view, selected, question, dialect):
-    mapping = Mapping(view, selected, dialect)
+def _business(view, selected, question, dialect, live_schema=None):
+    mapping = Mapping(view, selected, dialect, live_schema=live_schema)
     roots = {r for r in selected if r.startswith("metric:")}
     if not roots:
         raise ValueError
-    datasets, sources = set(), set()
+    datasets = set()
     metrics, bindings, segments, values = {}, {}, {}, {}
     checked = _validated_metrics(mapping, roots)
     per_metric_allowed = {ref: metric_bindings(ref, mapping.nodes, mapping.items) for ref in roots}
@@ -177,7 +452,6 @@ def _business(view, selected, question, dialect):
             ),
             expression=sql,
         )
-        sources.update(mapping.items[ref]["sources"])
         if data["scope"] == "derived":
             if not data["expression_dependencies"]:
                 raise ValueError
@@ -190,7 +464,6 @@ def _business(view, selected, question, dialect):
     for ref in sorted(selected - roots):
         data = mapping.payload(ref)
         datasets.add(data["dataset"])
-        sources.update(mapping.items[ref]["sources"])
         if data.get("filter_predicate"):
             require_fields(data["dataset"], data["filter_predicate"])
         if ref.startswith("segment:") and data["filter_predicate"]:
@@ -212,7 +485,7 @@ def _business(view, selected, question, dialect):
     table_columns = {
         mapping.table(ds): {
             col["name"]: (col.get("comment") or "").strip()
-            for col in mapping.nodes["table:" + mapping.table(ds)]["payload"]["columns"]
+            for col in _columns(mapping, mapping.table(ds), live_schema)
         }
         for ds in datasets
     }
@@ -285,12 +558,12 @@ def _business(view, selected, question, dialect):
         ):
             needed[ds].update(keys)
     model = mapping.payload(min(roots))["model"]
-    joins = _joins(view, mapping, datasets, sources, model)
+    joins = _joins(view, mapping, datasets, model, live_schema)
     return dict(
         dialect=mapping.dialect,
         selected_refs=sorted(selected),
         metrics=metrics,
-        datasets=_datasets(view, mapping, datasets, needed, joins),
+        datasets=_datasets(view, mapping, datasets, needed, joins, live_schema),
         bindings=bindings,
         segments=segments,
         join_proofs=joins,
@@ -330,8 +603,7 @@ _NEGATED_LINEAGE_PREFIX = re.compile(
     + rf"(?:\s*(?:和|与|及|、|或)\s*{_LINEAGE_TARGET})*"
 )
 _NEGATED_LINEAGE_TOPIC = re.compile(
-    _LINEAGE_TARGET
-    + r"\s*(?:不(?:用|必|需要?|要)?|无需|无须|别|免)\s*"
+    _LINEAGE_TARGET + r"\s*(?:不(?:用|必|需要?|要)?|无需|无须|别|免)\s*"
     r"(?:再|去)?(?:查(?:看|询)?|看|展示|显示|展开|追踪|追溯|分析|提供)?"
 )
 
@@ -348,9 +620,8 @@ def _lineage_direction(question):
     negated_text = " ".join(negated)
     negated_up = any(word in negated_text for word in ("上下游", "上游", "数据来源", "溯源"))
     negated_down = any(word in negated_text for word in ("上下游", "下游", "流向"))
-    upstream = (
-        not negated_up
-        and any(word in cleaned for word in ("上游", "上下游", "数据来源", "来自哪", "溯源"))
+    upstream = not negated_up and any(
+        word in cleaned for word in ("上游", "上下游", "数据来源", "来自哪", "溯源")
     )
     downstream = not negated_down and any(word in cleaned for word in ("下游", "流向"))
     if upstream and downstream:
@@ -446,22 +717,24 @@ def metadata_context(session, view, hits, question, *, source_columns=None):
     return dict(batch_id=view["b_version"], tables=rows)
 
 
-def sql_context(view, selected_refs, question, dialect=None):
+def sql_context(view, selected_refs, question, dialect=None, live_schema=None):
     """A partial projection cannot establish permission. Discard it atomically."""
     try:
         if scope := physical_scope(question):
-            mapping = Mapping(view, dialect=dialect)
+            mapping = Mapping(view, dialect=dialect, live_schema=live_schema)
             table = scope["table"]
-            if selected_refs or not all(
-                mapping.mapped_fields((table, c)) for c in scope["columns"]
+            if (
+                selected_refs
+                or "table:" + table in view.get("quarantine", {})
+                or not all(mapping.mapped_fields((table, c)) for c in scope["columns"])
             ):
                 return None
             context = dict(
                 dialect=mapping.dialect,
-                physical_check=_table(mapping, table, set(scope["columns"])),
+                physical_check=_table(mapping, table, set(scope["columns"]), live_schema),
             )
         else:
-            context = _business(view, set(selected_refs or ()), question, dialect)
+            context = _business(view, set(selected_refs or ()), question, dialect, live_schema)
         if len(json.dumps(context, ensure_ascii=False, allow_nan=False)) > MAX_CHARS:
             return None
         pending = [context]

@@ -69,10 +69,21 @@ def _visible(db, run, settings):
 
 
 def _limitations(fields):
-    from ..builds.impacts import LABELS
-
+    # Historical previews can contain these retired build diagnostics.
     allowed = (
-        *LABELS.values(),
+        "业务口径冲突",
+        "必要例外未落实",
+        "指标废弃",
+        "项目来源已撤回",
+        "证据损坏或授权失效",
+        "B1 缺列",
+        "B1 类型漂移",
+        "B2 血缘变化",
+        "B3 加工变化",
+        "物理依赖失效",
+        "粒度声明失效",
+        "关联证明失效",
+        "影响范围待人工复核",
         "分母为零",
         "分母为零时不返回数值",
         "暂不可取数",
