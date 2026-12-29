@@ -130,6 +130,8 @@ def test_tightening_policy_after_staging_persists_breaker(auto_warehouse, tighte
     held = client.get(BASE).json()["data"]["items"][0]
     assert held["failure_category"] == "circuit_breaker" and not held["manual_recovery_allowed"]
     assert not held["build_job_id"] and reconcile(client) == 0
+    if "max_table_drop_ratio" in tighten:
+        assert held["integrity_checks"]["circuit_breaker_detail"]["after"] == 7
     assert config(client)["current_batch_id"] == first["batch_id"]
 
 
@@ -228,10 +230,15 @@ def rows(template, sizes):
 
 
 @pytest.mark.parametrize(
-    ("sizes", "metric"),
-    [([20], "tables"), ([8, 8], "columns"), ([4, 16], "hive.air_dw.t0"), ([], "tables")],
+    ("sizes", "metric", "before", "after", "limit"),
+    [
+        ([20], "tables", 2, 1, 0.1),
+        ([8, 8], "columns", 20, 16, 0.15),
+        ([4, 16], "single_table_columns", 10, 4, 0.5),
+        ([], "tables", 2, 0, 1.0),
+    ],
 )
-def test_breaker_cannot_be_overridden(auto_warehouse, sizes, metric):
+def test_breaker_cannot_be_overridden(auto_warehouse, sizes, metric, before, after, limit):
     client, gateway, sessions, root = auto_warehouse
     template = gateway.tables_rows[0]
     if not sizes:
@@ -243,7 +250,24 @@ def test_breaker_cannot_be_overridden(auto_warehouse, sizes, metric):
     gateway.tables_rows = rows(template, sizes)
     held = pull(client)
     assert held["error_code"] == "CIRCUIT_BREAKER_TRIGGERED", held
-    assert metric + "=" in held["error_message"] and first["batch_id"] in held["error_message"]
+    table = "hive.air_dw.t0" if metric == "single_table_columns" else None
+    assert (table or metric) + "=" in held["error_message"]
+    expected = dict(
+        metric=metric,
+        baseline_batch_id=first["batch_id"],
+        table_fqn=table,
+        before=before,
+        after=after,
+        max_drop_ratio=limit,
+    )
+    assert held["integrity_checks"].get("circuit_breaker_detail") == expected
+    with sessions.begin() as db:
+        batch = db.get(DtbPullBatch, held["batch_id"])
+        checks = json.loads(batch.integrity_checks_json)
+        assert checks.pop("circuit_breaker_detail") == expected
+        batch.integrity_checks_json = json.dumps(checks)
+    legacy = client.get(BASE).json()["data"]["items"][0]
+    assert legacy["integrity_checks"]["circuit_breaker_detail"] == expected
     assert held["snapshot_status"] == "staged_readonly" and not held["build_job_id"]
     assert not (root / held["manifest_sha256"]).exists()
     assert config(client)["current_batch_id"] == first["batch_id"]
@@ -268,6 +292,54 @@ def test_breaker_cannot_be_overridden(auto_warehouse, sizes, metric):
             db.scalars(select(BackgroundJob).filter_by(kind="s07_build")).one().job_id
             == first["build_job_id"]
         )
+
+
+def test_first_empty_collection_and_unrecognized_legacy_reason(auto_warehouse):
+    client, gateway, sessions, _ = auto_warehouse
+    assert client.get(BASE).json()["data"]["latest_collection_batch"] is None
+    gateway.tables_rows = []
+    held = trigger(client)
+    assert held["integrity_checks"].get("circuit_breaker_detail") == dict(
+        metric="tables",
+        baseline_batch_id=None,
+        table_fqn=None,
+        before=0,
+        after=0,
+        max_drop_ratio=None,
+    )
+    with sessions.begin() as db:
+        batch = db.get(DtbPullBatch, held["batch_id"])
+        batch.integrity_checks_json = json.dumps(
+            {
+                "circuit_breaker_reason": "unexpected upstream",
+                "circuit_breaker_detail": {
+                    "metric": "tables",
+                    "before": 0,
+                    "after": 0,
+                },
+            }
+        )
+        batch.error_message = "unexpected upstream"
+    response = client.get(BASE).raise_for_status()
+    assert "unexpected upstream" not in response.text
+    latest_item = response.json()["data"]["items"][0]
+    assert latest_item["integrity_checks"]["circuit_breaker_reason"] == "tables=0"
+    assert latest_item["error_message"] == "tables=0"
+    assert latest_item["integrity_checks"]["circuit_breaker_detail"]["metric"] == "tables"
+
+    with sessions.begin() as db:
+        batch = db.get(DtbPullBatch, held["batch_id"])
+        batch.integrity_checks_json = json.dumps(
+            {"circuit_breaker_reason": "unexpected upstream", "circuit_breaker_detail": {}}
+        )
+        batch.error_message = "unexpected upstream"
+    for params in ({}, {"page": 2, "page_size": 1}, {"page": 9, "page_size": 1}):
+        resp = client.get(BASE, params=params).raise_for_status()
+        assert "unexpected upstream" not in resp.text
+        latest_col = resp.json()["data"]["latest_collection_batch"]
+        assert latest_col["integrity_checks"]["circuit_breaker_detail"] is None
+        assert latest_col["integrity_checks"]["circuit_breaker_reason"] is None
+        assert latest_col["error_message"] is None
 
 
 def test_defaults_validation_and_manual_mode(auto_warehouse, monkeypatch):
@@ -329,6 +401,37 @@ def test_small_removal_at_threshold_and_optional_alignment_failure(auto_warehous
     assert config(client)["current_batch_id"] == batch["batch_id"]
 
 
+def test_overview_resolves_legacy_delivery_without_reviving_reset_scope(auto_warehouse):
+    client, _, sessions, _ = auto_warehouse
+    first = pull(client)
+    latest = pull(client)
+    with sessions.begin() as db:
+        cfg = db.get(DtbPullConfig, "proj_dw")
+        assert cfg.scope_epoch == 1
+        cfg.current_batch_id = None
+    data = client.get(BASE, params={"page": 2, "page_size": 1}).json()["data"]
+    assert data["items"][0]["batch_id"] == first["batch_id"]
+    assert data["config"]["current_batch_id"] == latest["batch_id"]
+    assert data["latest_collection_batch"]["batch_id"] == latest["batch_id"]
+    assert data["latest_collection_batch"]["build_status"] == "pending_dispatch"
+    with sessions.begin() as db:
+        cfg = db.get(DtbPullConfig, "proj_dw")
+        assert cfg.current_batch_id is None
+        # A later scope reset (A1 -> B -> A2) at scope_epoch=1 must not revive pre-reset A1.
+        reset_row = db.get(DtbPullBatch, latest["batch_id"])
+        reset_row.scope_changed = True
+        reset_row.snapshot_status = "staged_readonly"
+    assert config(client)["current_batch_id"] is None
+    with sessions.begin() as db:
+        reset_row = db.get(DtbPullBatch, latest["batch_id"])
+        reset_row.scope_changed = False
+        reset_row.snapshot_status = "imported"
+        cfg = db.get(DtbPullConfig, "proj_dw")
+        assert cfg.current_batch_id is None
+        cfg.scope_epoch += 1
+    assert config(client)["current_batch_id"] is None
+
+
 def test_batch_history_validates_reused_release_and_reports_paused_event(auto_warehouse):
     from test_build_incremental import execute, submit
 
@@ -342,6 +445,9 @@ def test_batch_history_validates_reused_release_and_reports_paused_event(auto_wa
     current = client.get(url).json()["data"]["current"]
     reused = pull(client)
     drain(client.app.state.engine, client.app.state.settings)
+    page = client.get(BASE, params={"page": 2, "page_size": 1}).json()["data"]
+    assert page["latest_collection_batch"]["build_status"] == "unchanged"
+    assert page["latest_collection_batch"]["build_task_id"] == job
     paused = pull(client)
     invalid = pull(client)
     with sessions.begin() as db:
@@ -362,3 +468,40 @@ def test_batch_history_validates_reused_release_and_reports_paused_event(auto_wa
     broken = items[invalid["batch_id"]]
     assert broken["build_status"] == "failed"
     assert not broken["build_is_current"] and not broken["build_task_id"]
+
+    with sessions() as db:
+        event = db.get(BackgroundJob, reused["build_job_id"])
+        payload = json.loads(event.payload_json)
+        result = json.loads(event.result_json)
+    for bad_payload, bad_result in [
+        (json.dumps({**payload, "manifest_sha256": "0" * 64}), json.dumps(result)),
+        (json.dumps({**payload, "scope_hash": "1" * 64}), json.dumps(result)),
+        (json.dumps(payload), json.dumps({**result, "extra": True})),
+        (json.dumps({**payload, "extra": True}), json.dumps(result)),
+        ("{", json.dumps(result)),
+        (json.dumps(payload), f'{{"equivalent_to":"bad","equivalent_to":"{job}"}}'),
+        (json.dumps(payload), '{"equivalent_to":"\\ud800"}'),
+    ]:
+        with sessions.begin() as db:
+            event = db.get(BackgroundJob, reused["build_job_id"])
+            event.payload_json = bad_payload
+            event.result_json = bad_result
+        items = client.get(BASE).json()["data"]["items"]
+        broken = next(item for item in items if item["batch_id"] == reused["batch_id"])
+        assert broken["build_status"] == "failed"
+        assert broken["build_error_code"] == "BUILD_RELEASE_UNAVAILABLE"
+        assert not broken["build_is_current"] and not broken["build_release_id"]
+
+    # Equivalent receipt pointing to a build whose b_version equals the batch itself is invalid.
+    with sessions.begin() as db:
+        from semantica_agent.modules.builds.models import Build
+
+        event = db.get(BackgroundJob, reused["build_job_id"])
+        event.payload_json = json.dumps(payload)
+        event.result_json = json.dumps(result)
+        build = db.get(Build, job)
+        build.b_version = reused["batch_id"]
+    items = client.get(BASE).json()["data"]["items"]
+    broken = next(item for item in items if item["batch_id"] == reused["batch_id"])
+    assert broken["build_status"] == "failed"
+    assert broken["build_error_code"] == "BUILD_RELEASE_UNAVAILABLE"

@@ -7,7 +7,7 @@ from sqlalchemy import or_, select
 
 from ..builds.models import Build, CurrentRelease
 from ..jobs.models import BackgroundJob
-from .delivery import latest_delivered_batch
+from .delivery import current_batch_id
 
 
 @dataclass(frozen=True)
@@ -19,18 +19,33 @@ class BuildStatus:
     build_error_code: str | None = None
 
 
-def _link(event):
-    if not event.result_json:
-        return None, False
+def _strict_pairs(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("Duplicate JSON key")
+        obj[key] = value
+    return obj
+
+
+def _json_object(raw):
     try:
-        result = json.loads(event.result_json)
-    except ValueError:
-        return None, False
-    if isinstance(result, dict):
-        for key in ("equivalent_to", "merged_into"):
-            if isinstance(result.get(key), str):
-                return result[key], key == "equivalent_to"
-    return None, False
+        value = json.loads(raw, object_pairs_hook=_strict_pairs) if raw else None
+    except (ValueError, TypeError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _safe_job_id(value) -> str | None:
+    if isinstance(value, str) and value and len(value) <= 128 and value.isascii():
+        return value
+    return None
+
+
+def _link(result):
+    equivalent = "equivalent_to" in result
+    target = _safe_job_id(result.get("equivalent_to" if equivalent else "merged_into"))
+    return target, equivalent
 
 
 def _status(event, task, equivalent, superseded):
@@ -60,30 +75,35 @@ def _status(event, task, equivalent, superseded):
     return BuildStatus("superseded" if superseded else "pending_dispatch")
 
 
-def build_history(session, config, batches):
+_UNRESOLVED = object()
+
+
+def build_history(session, config, batches, *, current_bid=_UNRESOLVED):
     """Resolve the page's original events, merged tasks and manual first builds."""
-    ids = {b.batch_id: b.build_job_id for b in batches if b and b.build_job_id}
-    if not ids:
+    by_id = {b.batch_id: b for b in batches if b and b.build_job_id}
+    if not by_id:
         return {}
     job = BackgroundJob
     pid = config.project_id
-    current_bid = config.current_batch_id
-    if current_bid is None and config.scope_epoch == 1:
-        legacy = latest_delivered_batch(session, pid)
-        current_bid = legacy.batch_id if legacy else None
+    if current_bid is _UNRESOLVED:
+        current_bid = current_batch_id(session, config)
+    event_ids = {b.build_job_id for b in by_id.values()}
     events = {
         row.job_id: row
         for row in session.execute(
-            select(job.job_id, job.state, job.error_code, job.result_json).where(
-                job.project_id == pid, job.kind == "s07_build", job.job_id.in_(ids.values())
+            select(job.job_id, job.state, job.error_code, job.result_json, job.payload_json).where(
+                job.project_id == pid, job.kind == "s07_build", job.job_id.in_(event_ids)
             )
         )
     }
-    links = {key: _link(row) for key, row in events.items()}
+    results = {key: _json_object(row.result_json) for key, row in events.items()}
+    links = {key: _link(result) for key, result in results.items()}
     targets = {target for target, _ in links.values() if target}
     # A manual build can consume a pending import or recover a failed/paused event.
     unresolved = [
-        bid for bid, eid in ids.items() if eid in events and events[eid].state != "succeeded"
+        bid
+        for bid, batch in by_id.items()
+        if (event := events.get(batch.build_job_id)) and event.state != "succeeded"
     ]
     tasks = {}
     by_batch = {}
@@ -110,19 +130,33 @@ def build_history(session, config, batches):
         tasks[row.job_id] = row
         by_batch.setdefault(row.b_version, row)
     history = {}
-    for bid, eid in ids.items():
+    for bid, batch in by_id.items():
+        eid = batch.build_job_id
         event = events.get(eid)
         target, equivalent = links.get(eid, (None, False))
         task = tasks.get(target or eid)
         if equivalent:
+            expected_payload = {
+                "project_id": pid,
+                "batch_id": bid,
+                "manifest_sha256": batch.manifest_sha256,
+                "scope_hash": batch.scope_hash,
+            }
             if (
                 not event
                 or event.state != "succeeded"
                 or not task
                 or task.stage != "published"
                 or task.state != "succeeded"
+                or not task.b_version
+                or task.b_version == bid
+                or results[eid] != {"equivalent_to": task.job_id}
+                or not batch.manifest_sha256
+                or not batch.scope_hash
+                or _json_object(event.payload_json) != expected_payload
             ):
-                task = None
+                history[bid] = BuildStatus("failed", build_error_code="BUILD_RELEASE_UNAVAILABLE")
+                continue
         elif task and task.b_version != bid:
             task = None
         elif not target and event and event.state != "succeeded":

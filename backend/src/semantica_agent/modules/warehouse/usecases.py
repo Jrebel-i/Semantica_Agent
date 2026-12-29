@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, fields
@@ -15,7 +16,7 @@ from typing import Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from sqlalchemy import Engine, event, func, insert, or_, select, update
 from sqlalchemy.orm import defer, load_only
 
@@ -46,7 +47,7 @@ from semantica_agent.modules.iam.usecases import (
     resolve_job_actor,
 )
 from semantica_agent.modules.projects.models import Project
-from semantica_agent.modules.warehouse import publication
+from semantica_agent.modules.warehouse import delivery, publication
 from semantica_agent.modules.warehouse.build_history import BuildStatus, build_history
 from semantica_agent.modules.warehouse.gateway import (
     DownloadedArtifact,
@@ -311,6 +312,74 @@ def _safe_json_loads(raw: str | None, fallback: Any) -> Any:
         return fallback
 
 
+class CircuitBreakerDetail(BaseModel):
+    metric: Literal["tables", "columns", "single_table_columns"]
+    baseline_batch_id: str | None = None
+    table_fqn: str | None = None
+    before: int = Field(ge=0)
+    after: int = Field(ge=0)
+    max_drop_ratio: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def validate_shape(self) -> CircuitBreakerDetail:
+        if self.metric == "tables" and self.before == 0 and self.after == 0:
+            if (
+                self.baseline_batch_id is not None
+                or self.table_fqn is not None
+                or self.max_drop_ratio is not None
+            ):
+                raise ValueError("Empty snapshot circuit breaker must not include baseline fields")
+            return self
+        if (
+            not self.baseline_batch_id
+            or not re.fullmatch(r"[\w-]{1,64}", self.baseline_batch_id)
+            or self.after >= self.before
+            or self.max_drop_ratio is None
+        ):
+            raise ValueError("Drop circuit breaker requires baseline, decrease and threshold")
+        if self.metric == "single_table_columns":
+            if not self.table_fqn or not re.fullmatch(
+                r"[\w-]+\.[\w-]+\.[\w-]+", self.table_fqn
+            ):
+                raise ValueError("single_table_columns requires valid three-part table_fqn")
+        elif self.table_fqn is not None:
+            raise ValueError("table_fqn is only allowed for single_table_columns")
+        return self
+
+    def safe_reason(self) -> str:
+        if self.metric == "tables" and self.before == 0 and self.after == 0:
+            return "tables=0"
+        label = self.table_fqn if self.metric == "single_table_columns" else self.metric
+        return (
+            f"baseline={self.baseline_batch_id} {label}={self.before}->{self.after} "
+            f"max_drop={self.max_drop_ratio}"
+        )
+
+    @classmethod
+    def from_reason(cls, reason: str) -> CircuitBreakerDetail | None:
+        if reason == "tables=0":
+            return cls(metric="tables", before=0, after=0)
+        match = re.fullmatch(
+            r"baseline=([\w-]{1,64}) (tables|columns|[\w-]+\.[\w-]+\.[\w-]+)="
+            r"([0-9]{1,19})->([0-9]{1,19}) max_drop=([0-9](?:\.[0-9]{1,20})?(?:e-[0-9]{1,3})?)",
+            reason,
+        )
+        if not match:
+            return None
+        baseline, label, before, after, limit = match.groups()
+        try:
+            return cls(
+                metric="single_table_columns" if "." in label else label,
+                baseline_batch_id=baseline,
+                table_fqn=label if "." in label else None,
+                before=int(before),
+                after=int(after),
+                max_drop_ratio=float(limit),
+            )
+        except (ValidationError, ValueError):
+            return None
+
+
 class DtbIntegrityChecks(BaseModel):
     """Per-batch integrity & authorization checks required before staging Zone B snapshot."""
 
@@ -320,8 +389,38 @@ class DtbIntegrityChecks(BaseModel):
     total_count_matched: bool = False
     scope_authorized: bool = False
     circuit_breaker_reason: str | None = None
+    circuit_breaker_detail: CircuitBreakerDetail | None = None
     total_columns: int | None = None
     snapshot_immutable_staged: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def recover_legacy_detail(cls, data):
+        if not isinstance(data, dict):
+            return data
+        detail: CircuitBreakerDetail | None = None
+        raw_detail = data.get("circuit_breaker_detail")
+        if raw_detail is not None:
+            try:
+                detail = CircuitBreakerDetail.model_validate(raw_detail)
+            except (ValidationError, TypeError, ValueError):
+                detail = None
+        reason = data.get("circuit_breaker_reason")
+        safe_reason: str | None = None
+        if isinstance(reason, str):
+            if re.fullmatch(r"删除候选 [0-9]+ 张，超过上限 [0-9]+", reason):
+                safe_reason = reason
+            elif parsed := CircuitBreakerDetail.from_reason(reason):
+                if detail is None:
+                    detail = parsed
+                safe_reason = reason
+        if safe_reason is None and detail is not None:
+            safe_reason = detail.safe_reason()
+        return {
+            **data,
+            "circuit_breaker_detail": detail,
+            "circuit_breaker_reason": safe_reason,
+        }
 
 
 class DeliveryPolicy(BaseModel):
@@ -452,6 +551,7 @@ class DtbPullOverviewData(BaseModel):
     project_name: str
     project_type: str
     config: DtbPullConfigItem
+    latest_collection_batch: DtbPullBatchItem | None = None
     items: list[DtbPullBatchItem] = Field(default_factory=list)
     total: int
     page: int
@@ -557,6 +657,7 @@ def _scope(cfg: DtbPullConfig, settings: Settings) -> tuple[list[str], bool]:
 
 
 def _serialize_config(
+    session,
     cfg: DtbPullConfig,
     settings: Settings,
     *,
@@ -571,6 +672,7 @@ def _serialize_config(
     return project_row(
         DtbPullConfigItem,
         cfg,
+        current_batch_id=delivery.current_batch_id(session, cfg),
         scope_approval_required=not valid_scope,
         next_trigger_at_utc=next_utc,
         catalog_whitelist=wl,
@@ -590,6 +692,7 @@ def _serialize_batch(
         build = build_history(session, cfg, [row])[row.batch_id]
     scope_obj = _safe_json_loads(row.scope_snapshot_json, {})
     checks_obj = _safe_json_loads(row.integrity_checks_json, {})
+    checks = DtbIntegrityChecks(**checks_obj)
     fqns = _safe_json_loads(row.table_fqns_json, [])
     try:
         changes = json.loads(row.changes_json or "{}")
@@ -632,7 +735,13 @@ def _serialize_batch(
         changed_tables=changes.get("changed", []),
         deletion_candidates=changes.get("removed", []),
         table_fqns=[str(x) for x in fqns],
-        integrity_checks=DtbIntegrityChecks(**checks_obj),
+        integrity_checks=checks,
+        error_message=(
+            checks.circuit_breaker_reason
+            if row.failure_category == "circuit_breaker"
+            or row.error_code == "CIRCUIT_BREAKER_TRIGGERED"
+            else row.error_message
+        ),
         deadline_at_utc=_format_utc(row.deadline_at),
         started_at_utc=_format_utc(row.started_at),
         finished_at_utc=_format_utc(row.finished_at) if row.finished_at is not None else None,
@@ -663,10 +772,13 @@ def _history_page(session, cfg, page, size):
         .subquery()
     )
     requested = ids.offset(min((page - 1) * size, 2**63 - 1)).limit(size)
-    # Preserve the summary for an empty history and for pages beyond the end.
+    # Later pages also fetch the newest collection first, even beyond the last page.
+    selected = batch.batch_id.in_(requested)
+    if page > 1:
+        selected |= batch.batch_id == ids.limit(1).scalar_subquery()
     return session.execute(
         select(summary, batch)
-        .outerjoin_from(summary, batch, batch.batch_id.in_(requested))
+        .outerjoin_from(summary, batch, selected)
         .options(*publication.BATCH_SUMMARY)
         .order_by(batch.created_at.desc(), batch.batch_id.desc())
     ).all()
@@ -703,33 +815,33 @@ def get_dtb_pull_overview(
             proj = _require_warehouse_project(session, project_id)
             cfg = _ensure_default_config(session, project_id, settings=settings, ts=ts)
         rows = _history_page(session, cfg, page, page_size)
-        builds = build_history(session, cfg, [row[-1] for row in rows])
-        session.commit()
-
-    total, active_batch, latest_ok, pull_masked, _ = rows[0]
-    total_pages = (total + page_size - 1) // page_size if total > 0 else 0
-    return DtbPullOverviewData(
-        project_id=proj.project_id,
-        project_name=proj.name,
-        project_type=proj.project_type,
-        config=_serialize_config(
+        total, active_batch, latest_ok, pull_masked, _ = rows[0]
+        config = _serialize_config(
+            session,
             cfg,
             settings,
             pull_key_masked=pull_masked,
             ts=ts,
             archived=proj.status != "active",
-        ),
-        items=[
-            _serialize_batch(
-                batch,
-                cfg=cfg,
-                latest=latest_ok,
-                settings=settings,
-                build=builds.get(batch.batch_id),
-            )
-            for *_, batch in rows
-            if batch is not None
-        ],
+        )
+        batches = [batch for *_, batch in rows if batch is not None]
+        builds = build_history(session, cfg, batches, current_bid=config.current_batch_id)
+        session.commit()
+
+    items = [
+        _serialize_batch(
+            batch, cfg=cfg, latest=latest_ok, settings=settings, build=builds.get(batch.batch_id)
+        )
+        for batch in batches
+    ]
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 0
+    return DtbPullOverviewData(
+        project_id=proj.project_id,
+        project_name=proj.name,
+        project_type=proj.project_type,
+        config=config,
+        latest_collection_batch=items[0] if items else None,
+        items=items if page == 1 else items[1:],
         total=total,
         page=page,
         page_size=page_size,
@@ -870,6 +982,7 @@ def update_dtb_pull_config(
             reason_code=f"project={project_id};scope_hash={new_scope_hash[:12]}",
         )
         saved = _serialize_config(
+            session,
             cfg,
             settings,
             pull_key_masked=session.scalar(_pull_key_preview(project_id)),
@@ -1451,7 +1564,9 @@ def _execute_pull(
                 )
             )
         try:
-            reason = publication.stage(batch, tables, previous, cfg, counts, session=session)
+            reason, detail = publication.stage(
+                batch, tables, previous, cfg, counts, session=session
+            )
         except (ValueError, KeyError, TypeError, AppError) as exc:
             deletion = isinstance(exc, AppError)
             return failed(
@@ -1465,6 +1580,8 @@ def _execute_pull(
             return expired("stage_snapshot")
 
         final_checks.circuit_breaker_reason = reason
+        if detail:
+            final_checks.circuit_breaker_detail = CircuitBreakerDetail(**detail)
         session.add_all(tables)
         if not reason and cfg.approved_scope_hash is None and _scope(cfg, settings)[1]:
             cfg.approved_scope_hash = cfg.scope_hash
