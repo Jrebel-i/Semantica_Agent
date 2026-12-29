@@ -176,39 +176,30 @@ it('retries lost, 429, nested-malformed, and incomplete review receipts under on
   expect(keyOf(posts[4])).not.toBe(keyOf(posts[0]));
 });
 
-it('discards alignment fields on channel switch and clears fields + rotates key directly after alignment success', async () => {
+it('restricts manual modal to manual proposals, resets form fields and rotates key on reopen after success', async () => {
   const posts = await openProposal(1);
-  // First verify switching away from b_zone_alignment strips field_pairs from the actual manual POST.
-  change('source', 'b_zone_alignment');
-  change('old-field', 'old');
-  change('new-field', 'new');
-  change('source', 'manual');
-  expect(screen.queryByTestId('create-proposal-old-field')).toBeNull();
+  // CreateProposalModal no longer exposes b_zone_alignment; it only posts source='manual'.
+  expect(screen.queryByTestId('create-proposal-source')).toBeNull();
+  expect(screen.getByRole('link', { name: 'B-C 对齐扫描' })).toHaveAttribute('href', '/p/proj_dw/distillation/alignment');
+
+  // Toggling unassigned metric on and off strips unassigned_metric from standard file submission.
+  fireEvent.click(screen.getByLabelText('登记待归属本体的指标'));
+  fireEvent.change(screen.getByLabelText('拟用指标标识'), { target: { value: 'metric:temp' } });
+  fireEvent.click(screen.getByLabelText('登记待归属本体的指标'));
+  change('title', '手工调整口径');
   submit();
   await waitFor(() => expect(posts).toHaveLength(1));
-  expect(JSON.parse(String(posts[0].body)).field_pairs).toBeUndefined();
+  expect(JSON.parse(String(posts[0].body)).source).toBe('manual');
+  expect(JSON.parse(String(posts[0].body)).unassigned_metric).toBeUndefined();
 
-  // Reopen, switch to b_zone_alignment, and submit with field pairs.
+  // Reopen immediately after success: fields must be reset and submitting must rotate to a fresh idempotency key.
   fireEvent.click(await screen.findByTestId('btn-open-new-proposal'));
-  change('source', 'b_zone_alignment');
-  expect(screen.getByTestId('create-proposal-old-field')).toHaveValue('');
-  change('old-field', 'legacy_col');
-  change('new-field', 'current_col');
+  expect(screen.getByTestId('create-proposal-title')).toHaveValue('');
   submit();
   await waitFor(() => expect(posts).toHaveLength(2));
-  expect(JSON.parse(String(posts[1].body)).field_pairs).toHaveLength(1);
-
-  // Reopen immediately without switching channel or editing: fields must already be cleared
-  // and submitting immediately must rotate to a fresh idempotency key.
-  fireEvent.click(await screen.findByTestId('btn-open-new-proposal'));
-  expect(screen.getByTestId('create-proposal-source')).toHaveValue('b_zone_alignment');
-  expect(screen.getByTestId('create-proposal-old-field')).toHaveValue('');
-  expect(screen.getByTestId('create-proposal-new-field')).toHaveValue('');
-  submit();
-  await waitFor(() => expect(posts).toHaveLength(3));
-  expect(keyOf(posts[2])).toBeTruthy();
-  expect(keyOf(posts[2])).not.toBe(keyOf(posts[1]));
-  expect(JSON.parse(String(posts[2].body)).field_pairs).toEqual([]);
+  expect(keyOf(posts[1])).toBeTruthy();
+  expect(keyOf(posts[1])).not.toBe(keyOf(posts[0]));
+  expect(JSON.parse(String(posts[1].body)).source).toBe('manual');
 });
 
 it('keeps the native preview, frozen payload, and request key across 429, 409 FEEDBACK_CHANGED, incomplete receipt, mode toggle, and identical YAML re-import', async () => {

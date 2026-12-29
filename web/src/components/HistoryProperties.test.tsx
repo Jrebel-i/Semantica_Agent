@@ -65,7 +65,7 @@ it('rejects any mismatched review context before showing a run', async () => {
     const run = {
       project_id: mask & 1 ? 'elsewhere' : 'dw', proposal_id: mask & 2 ? 'other' : 'p',
       revision: mask & 4 ? 2 : 3, synthesis_run_id: 'run-42', target: '订单',
-      phase: 'blocked', blocker: '人工稿存在差异', version: 5, usage: {},
+      phase: 'blocked', blocker_kind: 'conflict', blocker: '人工稿存在差异', version: 5, usage: {},
       coverage: { denominator: 2, verified: 1, merged: 0, by_status: { PENDING: 1 } },
     };
     vi.stubGlobal('fetch', async () => ok({
@@ -78,7 +78,8 @@ it('rejects any mismatched review context before showing a run', async () => {
       expect(await screen.findByRole('alert')).toHaveTextContent('提案或修订已变化');
       expect(screen.queryByText(/订单|人工稿/)).toBeNull();
     } else {
-      expect(await screen.findByText(/先核对人工稿与候选文件的差异/)).toBeVisible();
+      expect(await screen.findByText('人工稿存在差异')).toBeVisible();
+      expect(screen.getByText('待裁决')).toBeVisible();
     }
     view.unmount();
   }

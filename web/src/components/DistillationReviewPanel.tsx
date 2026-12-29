@@ -847,10 +847,8 @@ function ProposalReviewPanel({
             </div>
           )}
           {tool === '交互记录' && (
-            <AccessibleModal open title="完整交互" onClose={() => setTool(null)}>
-              <div className="[&_details>summary]:hidden">
-                <InteractionTraceViewer projectId={project.project_id} initiallyOpen />
-              </div>
+            <AccessibleModal open title="完整交互" maxWidthClass="max-w-5xl" onClose={() => setTool(null)}>
+              <InteractionTraceViewer projectId={project.project_id} initiallyOpen onUnauthorized={onUnauthorized} />
             </AccessibleModal>
           )}
           {tool === '演进漏斗' && (
@@ -981,27 +979,14 @@ function ProposalReviewPanel({
                     <AlignmentWorkspace
                       key={rowKey(row)}
                       projectId={project.project_id}
-                      search={new URLSearchParams({ reconcile_side: row.alignment_side ?? 'c_head', alignment_id: row.work_id }).toString()}
+                      focusFingerprint={row.work_id}
+                      focusSide={row.alignment_side ?? 'c_head'}
+                      embedded
                       canReadBuilds={canReadBuilds}
                       readOnly={project.status !== 'active'}
                       onUnauthorized={onUnauthorized}
                       onAlignmentChanged={() => refreshQueue()}
-                      render={(id) =>
-                        id && (
-                          <ProposalReviewPanel
-                            key={id}
-                            project={project}
-                            fixedId={id}
-                            subView="alignment"
-                            canAlign={canAlign}
-                            canReadBuilds={canReadBuilds}
-                            currentUserId={currentUserId}
-                            canRetryFeedback={canRetryFeedback}
-                            platformAdmin={platformAdmin}
-                            onUnauthorized={onUnauthorized}
-                          />
-                        )
-                      }
+                      onOpenProposal={(id) => selectProposal(id)}
                     />
                   )}
                   <Button onClick={workDone}>返回队列并刷新</Button>

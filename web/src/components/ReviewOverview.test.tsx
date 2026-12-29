@@ -32,10 +32,38 @@ function start(search='', item: Record<string,unknown>=row, pages=1) {
       return ok({...counts,matched_total:pages,total:pages,items:[{work_key:`work:${work_id}`, ...item, work_id}],
         page,total_pages:pages,page_size:20,snapshot_id:'s1'});
     }
+    if(url.pathname.endsWith('/alignment')) {
+      const side = url.searchParams.get('reconcile_side') || 'c_head';
+      return ok({
+        reconcile_side: side,
+        b_version: 'b_v1',
+        generation: 1,
+        coverage_complete: true,
+        processed: 2,
+        remaining: 0,
+        failed: 0,
+        items: ['ref1', 'ref2'].map((fp) => ({
+          alignment_id: fp,
+          diff_fingerprint: fp,
+          target: 'metric:unit_price',
+          target_ref: 'metric:unit_price',
+          reconcile_side: side,
+          diff_kind: 'column_removed',
+          severity: 'hard',
+          state: 'open',
+          reason: '物理列已移除',
+          scope_epoch: 1,
+          occurrence_count: 1,
+          expected: { column: 'old_price' },
+          observed: { column: null },
+          evidence: ['C 影响 metric:unit_price'],
+        })),
+      });
+    }
     if(url.pathname.endsWith('/synthesis-runs/run1')) return ok({
       project_id:'dw',task_id:'task',synthesis_run_id:'run1',version:3,target:'退款口径',phase:'blocked',
-      release_id:'rel',available_actions:['resume'],coverage:{denominator:1,verified:0,merged:0,by_status:{CONFLICTED:1},blocked:true},
-      usage:{input_tokens:20,output_tokens:10,batches:2},unconfirmed_request_ids:[],review_kind:'conflict',blocker:'退款时间存在分歧',
+      release_id:'rel',available_actions:['supplement','keep','resume'],coverage:{denominator:1,verified:0,merged:0,by_status:{CONFLICTED:1},blocked:true},
+      usage:{input_tokens:20,output_tokens:10,batches:2},unconfirmed_request_ids:[],review_kind:'conflict',blocker_kind:'conflict',blocker:'退款时间存在分歧',
     });
     if(url.pathname.endsWith('/gaps/items/g1')) return ok({
       channel:'gaps', item_id:'g1', question:'有效订单怎么算', source_kind:'mcp_gap', status:'pending_triage', proposal_id:null,
@@ -69,7 +97,8 @@ it('默认待办包含未成稿事项，可按阶段和主动补充筛选，B-C 
   expect(requests.at(-1)?.searchParams.has('stage')).toBe(false);
   expect(screen.getByRole('link',{name:/提取知识/})).toHaveAttribute('href','/p/dw/distillation/conversation');
   fireEvent.click(await screen.findByTestId('distill-item-ref1'));
-  expect(await screen.findByText('B-C 持续对齐工作台')).toBeVisible();
+  expect(await screen.findByRole('region',{name:'B-C 对齐差异'})).toBeVisible();
+  expect(await screen.findByRole('table',{name:'预期与实际差异'})).toBeVisible();
   expect(screen.getByRole('link',{name:'核对 B-C 差异'})).toHaveAttribute('href','/p/dw/distillation/alignment?reconcile_side=c_live&alignment_id=ref1');
 });
 
@@ -78,8 +107,7 @@ it('第二页读取对齐详情后保留页码并将焦点还给原事项', asyn
   fireEvent.click(await screen.findByTestId('btn-inbox-next-page'));
   const trigger = await screen.findByTestId('distill-item-ref2');
   fireEvent.click(trigger);
-  const sides = await screen.findByRole('group',{name:'对账侧'});
-  await waitFor(() => expect(within(sides).getAllByRole('button')[0]).toBeEnabled());
+  await screen.findByRole('table',{name:'预期与实际差异'});
   fireEvent.click(screen.getByText('返回审校列表'));
   await waitFor(() => expect(trigger).toHaveFocus());
   expect(requests.filter(url => url.pathname.endsWith('/inbox'))).toHaveLength(2);

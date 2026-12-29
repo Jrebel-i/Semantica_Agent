@@ -358,12 +358,12 @@ describe('DistillationGitCommitFlow (#36)', () => {
     await user.click(screen.getByText('联合送审'));
     fetchMock.mockImplementation(async url => url.includes('/inbox') ? makeJsonResponse({},404) : makeJsonResponse({ code: 'OK', data: { items: [] } }));
     view.rerender(<DistillationReviewPanel canAlign project={{ ...WAREHOUSE_PROJECT, project_id: 'other' }} subView="all" onUnauthorized={onUnauthorized} />);
-    await screen.findByText('暂无待审提案');
+    await screen.findByText('暂无提案');
     setStoredAccessToken('later-session');
     await act(async () => { resolve(makeJsonResponse({ code: 'DENIED', message: '已失效' }, 401)); });
     expect(onUnauthorized).not.toHaveBeenCalled();
     expect(getStoredAccessToken()).toBe('later-session');
-    expect(screen.getByText('暂无待审提案')).toBeVisible();
+    expect(screen.getByText('暂无提案')).toBeVisible();
   });
 
   it('commits approved revision atomically, displays build job, and preserves local edits on 409 BASE_COMMIT_STALE', async () => {
