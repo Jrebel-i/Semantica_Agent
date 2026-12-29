@@ -78,6 +78,13 @@ class RunEvent(BaseModel):
 
 
 class RunItem(BaseModel):
+    answer_mode: (
+        Literal["semantic_query", "metadata_discovery", "physical_check", "explanation_only"] | None
+    ) = None
+    metadata_context: dict | None = None
+    mapping_unavailable: bool | None = None
+    execution_notice: str | None = None
+    execution_restricted: bool | None = None
     resolved_clarification: str | None = None
     is_evaluation: bool = False
     ticket: TicketReceipt | None = None

@@ -12,6 +12,7 @@ from test_chat_choices import SALES, ask
 from test_chat_runs import BODY, events
 from test_chat_sandbox import REQ
 from test_chat_sandbox import pod as pod
+from test_chat_sessions import data
 from test_join_proofs import release
 from test_mcp_metadata import task
 from test_zone_b_publication import warehouse as warehouse
@@ -280,6 +281,8 @@ def test_damaged_gmv_preserves_healthy_peer(warehouse):
 
 @pytest.mark.parametrize("damage", ["table", "type"])
 def test_physical_damage_preserves_approved_definition(warehouse, damage):
+    client = warehouse[0]
+    path = chat_path(client)
     prepare_warehouse(warehouse)
     rows = warehouse[1].tables_rows
     column = next(r for r in rows if r["column_name"] == "refund_ticket_cnt")
@@ -301,6 +304,25 @@ def test_physical_damage_preserves_approved_definition(warehouse, damage):
         result["c_zone_hits"][0]["description"]
         == view["evidence"][REFUND]["payload"]["description"]
     )
+
+    def unsolicited_sql(req):
+        yield dict(type="ready")
+        yield dict(type="search")
+        yield dict(type="sql", sql="SELECT 1")
+
+    client.app.state.chat_sandbox.stream = unsolicited_sql if damage == "table" else _answer
+    response = client.post(
+        path + "/messages",
+        json=dict(BODY, content="当期退票张数的口径是什么", dialect="Doris"),
+    )
+    assert "event: run.completed" in response.text and "sql.validated" not in response.text
+    assert "SELECT 1" not in response.text
+    (run,) = data(client.get(path))["runs"]
+    for payload in (events(response)[-1], run):
+        assert payload["answer_mode"] == "explanation_only"
+        assert payload["mapping_unavailable"] is True
+        assert payload["execution_restricted"] is True
+        assert "物理映射已隔离" in payload["execution_notice"]
 
 
 @pytest.mark.parametrize("code", ["business_conflict", "missing_exception"])
@@ -358,10 +380,8 @@ def test_governance_blocks_explanation_even_with_physical_damage(warehouse):
         assert not result["c_zone_hits"]
 
 
-def test_lineage_only_endpoint_is_not_a_table_or_sql_grant(warehouse, monkeypatch):
-    from semantica_agent.modules.chat.grounding import metadata_context
-
-    client, gateway, factory, _ = warehouse
+def _lineage_view(warehouse, upstream="tmp_raw"):
+    gateway = warehouse[1]
     gateway.tables_rows = [
         dict(
             gateway.tables_rows[0],
@@ -370,10 +390,93 @@ def test_lineage_only_endpoint_is_not_a_table_or_sql_grant(warehouse, monkeypatc
             column_name="amount",
             data_type="INT",
         )
-        for i, name in enumerate(["tmp_raw", "orders", "summary"], 1)
+        for i, name in enumerate([upstream, "orders", "summary"], 1)
     ]
-    gateway.tasks_rows = [task(21, "tmp_raw", "orders", True), task(22, "orders", "summary")]
-    view = _next(warehouse)
+    gateway.tasks_rows = [task(21, upstream, "orders", True), task(22, "orders", "summary")]
+    return _next(warehouse)
+
+
+def _answer(req):
+    yield dict(type="ready")
+    yield dict(type="search")
+    yield dict(type="text", text="已核对来源。")
+    yield dict(type="completed")
+
+
+def test_metadata_sse_and_history_only_expose_authorized_lineage(warehouse):
+    client, _, factory, _ = warehouse
+    path = chat_path(client)
+    view = _lineage_view(warehouse, upstream="transactions")
+    published = release(warehouse)()
+    client.app.state.chat_sandbox.stream = _answer
+    response = client.post(
+        path + "/messages", json=dict(BODY, content="orders 上下游血缘", dialect="Doris")
+    )
+    completed = events(response)[-1]
+    assert "event: run.completed" in response.text and "sql.validated" not in response.text
+    history = client.get(path)
+    (run,) = data(history)["runs"]
+    for raw in (response.text, history.text):
+        assert "INSERT OVERWRITE" not in raw and "do-not-display" not in raw
+    orders = "hive.air_dw.orders"
+    upstream = "hive.air_dw.transactions"
+    downstream = "hive.air_dw.summary"
+    for payload in (completed, run):
+        assert payload["answer_mode"] == "metadata_discovery"
+        context = payload["metadata_context"]
+        assert context["batch_id"] == view["b_version"]
+        (table,) = context["tables"]
+        assert table["table_fqn"] == orders and table["columns"][0]["name"] == "amount"
+        assert all(isinstance(col, str) for col in table["partition_columns"])
+        assert {(e["source_table_fqn"], e["target_table_fqn"]) for e in table["lineage"]} == {
+            (upstream, orders),
+            (orders, downstream),
+        }
+
+    from test_zone_b_publication import BASE, CONFIG
+
+    from semantica_agent.modules.builds.models import Build, RuntimeDisable
+
+    def block(name):
+        with factory.begin() as db:
+            job = db.scalar(select(Build.job_id).where(Build.release_id == published.release_id))
+            db.add(
+                RuntimeDisable(
+                    project_id="proj_dw",
+                    ref=f"table:{name}",
+                    reasons=json.dumps(["项目来源已撤回"]),
+                    source_job_id=job,
+                )
+            )
+
+    def replay():
+        (current,) = data(client.get(path))["runs"]
+        url = f"{path}/runs/{run['run_id']}/events?after={completed['seq'] - 1}"
+        (tail,) = events(client.get(url))
+        assert tail == current["events"][-1]["data"]
+        assert current.get("metadata_context") == tail.get("metadata_context")
+        return tail
+
+    block(downstream)
+    (visible,) = replay()["metadata_context"]["tables"]
+    (edge,) = visible["lineage"]
+    assert edge["source_table_fqn"] == upstream and edge["target_table_fqn"] == orders
+    block(upstream)
+    (visible,) = replay()["metadata_context"]["tables"]
+    assert visible["lineage"] == []
+    block(orders)
+    assert replay()["metadata_context"]["tables"] == []
+    assert orders not in client.get(path).text
+    narrower = dict(CONFIG, catalog_whitelist=["hive.hotel_dw"], confirm_scope_change=True)
+    assert client.put(BASE + "/config", json=narrower).is_success
+    assert "metadata_context" not in replay()
+
+
+def test_lineage_only_endpoint_is_not_a_table_or_sql_grant(warehouse, monkeypatch):
+    from semantica_agent.modules.chat.grounding import metadata_context
+
+    client, _, factory, _ = warehouse
+    view = _lineage_view(warehouse)
     cards = [c for c in view["chunks"] if c["zone"] == "B"]
     assert not any(c["table_ref"].endswith("tmp_raw") for c in cards)
     assert any(

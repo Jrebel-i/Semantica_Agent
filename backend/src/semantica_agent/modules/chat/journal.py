@@ -100,6 +100,23 @@ def cancel(db, sid, rid=None):
     return None
 
 
+def _visible_metadata(context, blocked):
+    tables = []
+    for table in context["tables"]:
+        if f"table:{table['table_fqn']}" in blocked:
+            continue
+        if table.get("lineage"):
+            edges = [
+                edge
+                for edge in table["lineage"]
+                if f"table:{edge['source_table_fqn']}" not in blocked
+                and f"table:{edge['target_table_fqn']}" not in blocked
+            ]
+            table = dict(table, lineage=edges)
+        tables.append(table)
+    return dict(context, tables=tables)
+
+
 def visible_events(db, run, events, cache=None, *, settings, for_share=False):
     if not events:
         return events
@@ -127,7 +144,11 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
             else:
                 event.data["ready_to_execute"] = False
         citations = event.data.get("citations")
-        if not citations:
+        if (
+            not citations
+            and "metadata_context" not in event.data
+            and "execution_notice" not in event.data
+        ):
             continue
         key = (run.project_id, run.release_id)
         if key not in cache:
@@ -157,11 +178,35 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
             except (AppError, KeyError, ValueError):
                 cache[key] = None
         allowed = cache[key]
+        if "metadata_context" in event.data:
+            event.data = dict(event.data)
+            context = event.data.pop("metadata_context")
+            if allowed and context:
+                event.data["metadata_context"] = _visible_metadata(context, allowed[0])
+        if "execution_notice" in event.data:
+            event.data = dict(event.data)
+            if not allowed:
+                event.data.pop("execution_notice", None)
+            else:
+                notice_text = event.data.get("execution_notice") or ""
+                blocked_tables = {
+                    ref.removeprefix("table:") for ref in allowed[0] if ref.startswith("table:")
+                }
+                if (for_share and allowed[3]) or any(
+                    fqn and fqn in notice_text for fqn in blocked_tables
+                ):
+                    event.data["execution_notice"] = (
+                        "当前发布存在物理映射或授权范围限制，仅提供解释，禁止生成 SQL。"
+                    )
+        if not citations:
+            continue
         visible = []
         for citation in citations:
             if not allowed or citation.get("doc_id") in allowed[1]:
                 continue
             blocked = allowed[0]
+            if citation.get("zone") == "B" and f"table:{citation['ref']}" in blocked:
+                continue
             if for_share and citation.get("ref") in allowed[3]:
                 continue
             if citation.get("ref") in blocked and not (
@@ -213,7 +258,15 @@ def frames(db, run, after, *, settings):
 
 
 def item(db, run, events=None, *, settings):
+    if events is None:
+        events = frames(db, run, 0, settings=settings)
+    completed = events[-1].data if events and events[-1].event == "run.completed" else {}
     return RunItem(
+        answer_mode=completed.get("answer_mode"),
+        metadata_context=completed.get("metadata_context"),
+        mapping_unavailable=completed.get("mapping_unavailable"),
+        execution_notice=completed.get("execution_notice"),
+        execution_restricted=completed.get("execution_restricted"),
         resolved_clarification=run.resolved_clarification,
         is_evaluation=run.is_evaluation,
         client_request_id=run.client_request_id,
@@ -221,7 +274,7 @@ def item(db, run, events=None, *, settings):
         message_id=run.message_id,
         content=run.content,
         status=run.status,
-        events=frames(db, run, 0, settings=settings) if events is None else events,
+        events=events,
     )
 
 
