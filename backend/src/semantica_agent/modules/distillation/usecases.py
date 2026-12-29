@@ -21,10 +21,10 @@ from semantica_agent.db.engine import create_session_factory, database_session, 
 from semantica_agent.modules.builds.delivery import (
     RevisionDelivery,
     _commit_progress,
-    delivery_hidden,
+    delivery_view,
+    release_eligibility,
     revision_delivery,
 )
-from semantica_agent.modules.builds.impacts import impact_snapshot
 from semantica_agent.modules.builds.models import Build, CurrentRelease, Rollback
 from semantica_agent.modules.distillation.models import (
     DistillationDecision,
@@ -1670,12 +1670,23 @@ def register_manual_zone_c_draft_proposal(
 
 def _delivery_inputs(proposal, rev, fields):
     impact = fields["impact_summary"]
-    affected = [
-        ref
-        for k in ("affected_entities", "affected_metrics")
-        for ref in (impact.get(k) or [])
-        if isinstance(ref, str)
-    ]
+    affected = list(
+        dict.fromkeys(
+            [
+                *(
+                    ref
+                    for k in ("affected_entities", "affected_metrics")
+                    for ref in (impact.get(k) or [])
+                    if isinstance(ref, str)
+                ),
+                *(
+                    change["entity_ref"]
+                    for change in (impact.get("evidence_changes") or [])
+                    if isinstance(change, dict) and isinstance(change.get("entity_ref"), str)
+                ),
+            ]
+        )
+    )
     return dict(
         event_id=proposal.build_job_id or proposal.commit_job_id,
         commit=rev.base_c_commit
@@ -1683,26 +1694,6 @@ def _delivery_inputs(proposal, rev, fields):
         else proposal.committed_sha,
         affected=affected,
     )
-
-
-def _release_eligibility(result, current, view, nodes, blocks, affected):
-    if not affected:
-        result.eligibility = "not_applicable"
-        return False, False
-    if not current:
-        return False, False
-    hidden = delivery_hidden(view, blocks, affected)
-    physical = view.get("evidence", {})
-    if any(blocks.get(ref) for ref in affected):
-        result.eligibility = "blocked"
-    elif all(ref in nodes for ref in affected):
-        if any(ref in physical and nodes[ref] is False for ref in affected):
-            result.eligibility = "blocked"
-        elif all(nodes[ref] is False for ref in affected):
-            result.eligibility = "not_applicable"
-        elif any(nodes[ref] is True for ref in affected):
-            return hidden, True
-    return hidden, False
 
 
 def _build_payload(event):
@@ -2018,10 +2009,8 @@ def _page_builds(session, pid, inputs, targets, payloads, outcomes):
 
 def _page_delivery(session, pid, actor, rows):
     """Read S07 state once per page. No build history, actions or payloads leave this projection."""
-    from semantica_agent.config import get_settings
     from semantica_agent.modules.builds.delivery import merged_build_covers, parse_manifest_dict
     from semantica_agent.modules.builds.events import covered
-    from semantica_agent.modules.builds.views import _runtime_blocks
 
     approved = [(p, r, f) for p, r, f in rows if p.status == "approved"]
     if not approved:
@@ -2051,26 +2040,15 @@ def _page_delivery(session, pid, actor, rows):
             )
             for p, _, _ in approved
         }
-    nodes = {n["id"]: n.get("sql_eligible") for n in view.get("graph", []) if n.get("zone") == "C"}
-    blocks = {}
+    nodes, blocks = {}, {}
     project = session.get(Project, pid)
-    if current and any(i["affected"] for i in inputs.values()):
-        settings = get_settings()
-        root = session.get_bind().get_execution_options().get("zone_a_root")
-        if root:
-            settings = settings.model_copy(update={"zone_a_snapshot_root": root})
-        # Keep runtime evidence findings local to this read-only queue snapshot.
-        session.info["impact_snapshot"] = {}
-        session.info["pending_evidence_damage"] = {}
+    affected = {ref for entry in inputs.values() for ref in entry["affected"]}
+    if current and affected:
         try:
-            blocks = _runtime_blocks(
-                session,
-                settings,
-                project,
-                view,
+            view, nodes, blocks = delivery_view(
+                session, pid, view, affected,
                 actor_user_id=actor.user.user_id,
                 permission="distill:manage",
-                include_quarantine=True,
             )
         except (KeyError, TypeError, ValueError, AttributeError, AppError):
             return {
@@ -2141,9 +2119,7 @@ def _page_delivery(session, pid, actor, rows):
         data = inputs[key]
         eid, commit = data["event_id"], data["commit"]
         result = summaries[key] = RevisionDelivery(current_release=release)
-        hidden, eligible = _release_eligibility(
-            result, current, view, nodes, blocks, data["affected"]
-        )
+        hidden, eligible = release_eligibility(result, view, nodes, blocks, data["affected"])
         if not eid:
             state = groups.get((key, rev.revision))
             if p.commit_status == "approved":
@@ -2197,7 +2173,7 @@ def _page_delivery(session, pid, actor, rows):
                     continue
                 result.state = build.state
             result.effective = bool(
-                current and not hidden and event.state == "succeeded" and covered(payload, view)
+                current and event.state == "succeeded" and covered(payload, view)
             )
         else:
             if outcome.get("merged_into"):
@@ -2217,7 +2193,7 @@ def _page_delivery(session, pid, actor, rows):
             sha = (build and build.c_commit) or commit
             build = latest.get(sha)
             result.state = build.state if build else event.state
-            if build and current and not hidden:
+            if build and current:
                 result.effective = (
                     covered(payload, view)
                     if payload.get("group_id")
@@ -2227,9 +2203,13 @@ def _page_delivery(session, pid, actor, rows):
                         and result.state == "succeeded"
                     )
                 )
+        result.stage = build.stage if build else None
+        if result.effective and hidden:
+            result.effective = False
+            result.waiting("source_revoked")
+            continue
         if result.effective and eligible:
             result.eligibility = "eligible"
-        result.stage = build.stage if build else None
         result.waiting_reason = _build_wait(result, build, rolled_back)
         if not build and result.waiting_reason == "dispatch_pending":
             if "commit_sha" in payload and payload["commit_sha"] != project.git_head:
@@ -2364,7 +2344,7 @@ def get_distillation_item(
     """Return full proposal details including diffs, frozen snapshots, and review history."""
     require_permission(actor, "distill:manage", project_id=project_id)
     clustering.sync_before_review(engine, project_id, actor)
-    with impact_snapshot(engine) as session:
+    with read_snapshot(engine) as session:
         proposal, latest = _proposal_revision(session, project_id, proposal_id)
         return _build_proposal_detail(session, proposal, latest, viewer=actor)
 
@@ -4616,22 +4596,6 @@ def revoke_join(engine, project_id, proposal_id, actor, payload: RevokeJoinReque
                 created_at=ts,
             )
         )
-        from ..builds.impacts import cause, entries, save
-        from ..builds.models import Build, CurrentRelease
-        from ..builds.policy import baseline
-
-        current = session.get(CurrentRelease, project_id)
-        if current:
-            view = baseline(session, project_id, current.release_id)
-            proof = view.get("join_proofs", {}).get(payload.ref)
-            if proof and proof["report_sha256"] == payload.report_sha256:
-                build = session.scalar(
-                    select(Build).filter_by(project_id=project_id, release_id=current.release_id)
-                )
-                items = entries(session, view)
-                finding = cause(view, payload.ref, "join_proof", payload.report_sha256)
-                items[finding["id"]] = finding
-                save(session, build, items)
         _record_audit(
             session,
             actor,

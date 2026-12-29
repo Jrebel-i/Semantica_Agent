@@ -10,7 +10,6 @@ from sqlalchemy import select
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import (
-    get_request_id,
     reply,
     resolve_project_scope,
 )
@@ -20,7 +19,6 @@ from semantica_agent.modules.iam.dependencies import require_actor
 
 from .evidence_ledger import Evidence, Run, coverage
 from .evidence_sources import reauthorize
-from .metric_impact import CoverageImpact, decide_impact
 from .synthesis_control import (
     SynthesisCommand,
     SynthesisControlResult,
@@ -32,27 +30,6 @@ from .target_triage import is_safe_public_label
 
 router = APIRouter(tags=["distillation"])
 ROOT = "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}"
-
-
-@router.post(ROOT + "/metric-impact")
-def confirm_coverage_impact(
-    request: Request,
-    response: Response,
-    project_id: str,
-    synthesis_run_id: str,
-    payload: CoverageImpact,
-) -> ApiEnvelope[str]:
-    state = request.app.state
-    key = decide_impact(
-        state.engine,
-        project_id,
-        synthesis_run_id,
-        _actor(request, project_id),
-        payload,
-        get_request_id(request),
-        settings=state.settings,
-    )
-    return _reply(request, response, key)
 
 
 def _version_changed():

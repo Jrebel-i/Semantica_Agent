@@ -40,11 +40,15 @@ def test_joint_revision_publishes_without_extra_search_or_sql_and_rolls_back(war
     res = post(client, target + "/commits", proposal_id=proposal["proposal_id"], revision=1)
     ready = read(client, item)["delivery"]
     assert ready["current_release"] == old["release_id"] and ready["state"] == "pending_dispatch"
+    assert not ready["effective"] and ready["published_release"] is None
     drain(client.app.state.engine, client.app.state.settings)
     execute(client, res["build_job_id"])
     live = read(client, item)["delivery"]
     assert live["current_commit"] == res["commit_sha"] and live["stage"] == "published"
+    assert live["effective"] and live["published_release"] == live["current_release"]
+    assert live["waiting_reason"] is None
     manifest = compile_project(client, "proj_dw")
+    assert manifest["build_contract_version"] == "s18.0" and "grain_proofs" not in manifest
     assert "scenario:" in str(manifest["graph"] + manifest["chunks"])
     assert {r for r, v in manifest["evidence"].items() if v["sql_eligible"]} == {
         r for r, v in prior["evidence"].items() if v["sql_eligible"]
@@ -56,7 +60,10 @@ def test_joint_revision_publishes_without_extra_search_or_sql_and_rolls_back(war
         expected_release_id=live["current_release"],
     )
     assert "场景扩展" not in str(read(client, URL, preview=True))
-    assert read(client, item)["delivery"]["current_commit"] == old["c_commit"]
+    rolled_back = read(client, item)["delivery"]
+    assert rolled_back["current_commit"] == old["c_commit"]
+    assert not rolled_back["effective"] and rolled_back["waiting_reason"] == "release_rolled_back"
+    assert rolled_back["published_release"] == live["published_release"]
 
 
 @pytest.mark.parametrize("failures", [1, 2])
