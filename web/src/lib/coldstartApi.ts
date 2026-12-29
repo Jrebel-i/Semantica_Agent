@@ -1,3 +1,4 @@
+import { startColdstartBuild } from './buildsApi';
 import type { components, operations } from '../api/schema.generated';
 import { apiRequest, querySuffix, type ApiRequestOptions, type ApiResult } from './apiClient';
 import {
@@ -11,9 +12,7 @@ type Notify = ApiRequestOptions['onUnauthorized'];
 const root = (id: string) => `/api/v1/distillation/${encodeURIComponent(id)}/coldstart`;
 
 export function startColdstart(id: string, signal: AbortSignal, onUnauthorized?: Notify) {
-  return apiRequest<Schema['BuildItem']>(`/api/v1/builds/${encodeURIComponent(id)}/coldstart`, {
-    method: 'POST', signal, onUnauthorized,
-  });
+  return startColdstartBuild(id, signal, { onUnauthorized });
 }
 
 export function scanColdstart(id: string, body: Schema['HistoryWindow'], signal: AbortSignal, onUnauthorized?: Notify) {
