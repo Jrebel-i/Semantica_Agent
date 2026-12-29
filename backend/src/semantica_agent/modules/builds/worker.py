@@ -12,7 +12,6 @@ from sqlalchemy.orm import Session
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_db_engine, create_session_factory, database_session
-from semantica_agent.modules.documents.snapshots import current_snapshot_ref
 from semantica_agent.modules.iam.usecases import _record_audit, _utc_now, resolve_job_actor
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import (
@@ -23,16 +22,15 @@ from semantica_agent.modules.jobs.usecases import (
     lock_job,
 )
 from semantica_agent.modules.projects.pg_scope import authorize_evolution_scope
-from semantica_agent.modules.warehouse.delivery import latest_delivered_batch
 from semantica_agent.modules.warehouse.publication import lock_project
 
 from .delivery_identity import same_delivery
-from .events import check_approvals, complete_covered, project_group
+from .events import check_approvals, complete_covered
 from .index_http import TransientIndexError
 from .indexes import open_embedder, open_indexes
 from .models import Build, CurrentRelease
 from .policy import baseline, digest
-from .usecases import check_scope, compile_manifest, current_id, project_for
+from .usecases import check_locked_inputs, compile_manifest, current_id, project_for
 
 
 def _fence(session: Session, job: ClaimedJob, **values) -> None:
@@ -94,32 +92,15 @@ def _publish(
             session, project_id=pid, actor_user_id=job.user_id, action="build"
         )
         session.info["publishing_project"] = pid
-        live = dict(inputs)
-        project_group(session, pid, live)
-        if live != inputs:
-            raise AppError.conflict("BUILD_INPUT_CHANGED", "组审批已变更")
         build = session.get(Build, job.job_id, with_for_update=True, populate_existing=True)
         if (
             build.project_id != pid
             or build.stage != "verify"
-            or current_id(session, pid) != build.base_release
-            or (project.git_head or "empty_tree") != build.c_commit
             or inputs["c_commit"] != build.c_commit
-            or current_snapshot_ref(session, pid) != inputs["a_version"]
-            or project.default_dialect != inputs["policy"]["dialect"]
+            or inputs["b_version"] != build.b_version
         ):
             raise AppError.conflict("BUILD_BASE_CHANGED", "构建基准已变更")
-        if project.project_type == "warehouse" and inputs["b_version"]:
-            check_scope(session, settings, pid, inputs)
-            latest = latest_delivered_batch(session, pid)
-            if (
-                not latest
-                or build.b_version != inputs["b_version"]
-                or (latest.batch_id, latest.manifest_sha256) != verified_batch
-                or latest.snapshot_status != "imported"
-            ):
-                raise AppError.conflict("BUILD_SCOPE_CHANGED", "数仓范围已变更")
-        check_approvals(session, pid, inputs)
+        check_locked_inputs(session, settings, project, build.base_release, inputs, verified_batch)
         transition = _transition(session, project, build, job, actor)
         policy = inputs.get("a_policy", {})
         if (build.document_mode, build.online_recall) != (
@@ -127,9 +108,6 @@ def _publish(
             policy.get("online_recall", True),
         ):
             raise AppError.conflict("BUILD_INPUT_CHANGED", "文档治理策略已变化")
-        from .indexes import lock_versions
-
-        lock_versions(session, inputs["index_config"])
         _fence(
             session,
             job,
@@ -203,10 +181,19 @@ def _check_inputs(session, settings, engine, project, job, *, previous=None):
     )
     candidate = json.loads(manifest)
     check_approvals(session, job.project_id, candidate)
-    if digest(manifest) != job.input_version and not same_delivery(
-        json.loads(build.manifest), candidate
-    ):
-        raise AppError.conflict("BUILD_INPUT_CHANGED", "构建输入已变更")
+    if digest(manifest) != job.input_version:
+        frozen = json.loads(build.manifest)
+        if (
+            frozen.get("b_version")
+            and "b_content_sha256" not in frozen
+            and candidate.get("b_content_sha256")
+        ):
+            raise AppError.conflict(
+                "BUILD_MANIFEST_UPGRADE_REQUIRED",
+                "历史排队任务缺少交付内容摘要，请基于最新来源重新发起构建",
+            )
+        if not same_delivery(frozen, candidate):
+            raise AppError.conflict("BUILD_INPUT_CHANGED", "构建输入已变更")
     return candidate["b_version"], candidate["manifest_sha256"]
 
 

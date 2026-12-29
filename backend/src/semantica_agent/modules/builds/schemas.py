@@ -49,6 +49,8 @@ class BuildPage(PaginatedData[BuildItem]):
     latest_b_version: str | None = None
     b_index_equivalent: bool = False
     latest_c_commit: str | None = None
+    latest_c_evidence_pending: bool = False
+    focused_job: BuildItem | None = None
     active_job_id: str | None
     current: BuildItem | None
 
