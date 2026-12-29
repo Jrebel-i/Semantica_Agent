@@ -55,13 +55,14 @@ def evaluate(card, monkeypatch, view, question, expected, frame=None):
     return item
 
 
-def test_quarantined_metric_is_an_auditable_expected_refusal(card, warehouse, monkeypatch):
+def test_missing_physical_column_is_an_auditable_expected_refusal(card, warehouse, monkeypatch):
     gateway = warehouse[1]
     field = next(r for r in gateway.tables_rows if r["column_name"] == "refund_ticket_cnt")
     field["column_name"] = "refund_new"
     _next(warehouse)
     view = release(warehouse)()
-    assert REFUND in view.manifest["quarantine"]
+    assert REFUND not in view.manifest["quarantine"]
+    assert view.manifest["evidence"][REFUND]["sql_eligible"]
     for expected in ("EVAL_MAPPING_UNAVAILABLE", "EVAL_JOIN_FANOUT", "常规回答"):
         item = evaluate(card, monkeypatch, view, REFUND, expected)
         assert item["error_code"] == "EVAL_MAPPING_UNAVAILABLE"

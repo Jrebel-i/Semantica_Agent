@@ -264,8 +264,9 @@ def submit_build(
         if coldstart:
             from .events import require_coldstart_event
 
-            require_coldstart_event(session, live, inputs)
+            # B_latest excludes unauthorized batches. Preserve the scope error on revocation.
             check_scope(session, settings, pid, inputs)
+            require_coldstart_event(session, live, inputs)
         check_approvals(session, pid, inputs)
         job = None
         if event_ids:

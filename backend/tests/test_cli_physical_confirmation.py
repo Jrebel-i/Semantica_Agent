@@ -168,7 +168,7 @@ def test_business_context_and_client_flags_never_offer_physical_fallback(warehou
         result = call(client, h, url=URL, query=query)
         assert not result["isError"]
         if i == 2:
-            assert "证据损坏或授权失效" in str(result)
+            assert not result["structuredContent"]["c_zone_hits"]
         for term in (query, SALES):
             assert not call(client, h, url=URL, query=term)["isError"]
             call(client, h, "validate_sql", URL, **ARGS)
@@ -237,7 +237,8 @@ def test_new_session_after_disabled_metric_needs_fresh_scope_and_two_steps(wareh
     disable = publish(warehouse)
     repair = disable()
     auth, h = start(client)
-    assert "证据损坏或授权失效" in str(call(client, h, url=URL, query="GMV"))
+    hidden = call(client, h, url=URL, query="GMV")
+    assert not hidden["isError"] and not hidden["structuredContent"]["c_zone_hits"]
     assert call(client, h, "validate_sql", URL, **ARGS)["isError"]
     assert not items(client)
     repair()

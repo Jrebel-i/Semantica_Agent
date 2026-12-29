@@ -16,7 +16,7 @@ from .graph_utils import manifest_dependencies, walk_graph
 from .indexes import verify_published
 from .models import Build
 from .policy import baseline, digest, published_row, restrict
-from .release_projection import project_release, retained_quarantine
+from .release_projection import project_release
 from .usecases import check_scope, current_id
 from .visibility import (
     effective_recall,
@@ -39,6 +39,7 @@ class ReleaseView:
     member_count: int | None = None
     a_recall_enabled: bool = True
     withdrawn_sections: frozenset[str] = frozenset()
+    chunk_positions: tuple[int, ...] | None = None
 
 
 def require_native_release(project: Project, manifest: dict) -> None:
@@ -142,6 +143,7 @@ def _read(
             )
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
         raise AppError.unavailable("RELEASE_UNAVAILABLE", "发布索引无法核验") from exc
+    sealed_chunks = inputs["chunks"]
     inputs = project_release(inputs)
     withdrawn = frozenset()
     live_keys = ("reviews", "asset_reviews", "b_version", "evidence_manifest", "documents")
@@ -167,6 +169,11 @@ def _read(
             withdrawn |= hidden
     if vectors is not None:
         vectors = {chunk["id"]: vectors[chunk["id"]] for chunk in inputs["chunks"]}
+    # Frozen-source cursors refer to the sealed order, even after live withdrawals.
+    positions = None
+    if len(inputs["chunks"]) != len(sealed_chunks):
+        offsets = {chunk["id"]: i for i, chunk in enumerate(sealed_chunks)}
+        positions = tuple(offsets[chunk["id"]] for chunk in inputs["chunks"])
     return ReleaseView(
         pid,
         version,
@@ -177,6 +184,7 @@ def _read(
         member_count,
         a_recall_enabled,
         withdrawn,
+        positions,
     )
 
 
@@ -323,69 +331,3 @@ def live_source_restrictions(
         for ref in sorted(walk_graph(edges, damage_roots) - docs - zone_a_nodes):
             restricted.setdefault(ref, []).append("证据损坏或授权失效")
     return docs, restricted
-
-
-def _runtime_blocks(
-    session,
-    settings,
-    project,
-    inputs,
-    *,
-    online_recall=None,
-    actor_user_id=None,
-    permission="ask:chat",
-    include_quarantine=False,
-):
-    """Compatibility for callers still consuming a map of live source restrictions."""
-    _, restricted = live_source_restrictions(
-        session,
-        project.project_id,
-        inputs,
-        online_recall=online_recall,
-        actor_user_id=actor_user_id,
-        permission=permission,
-    )
-    blocks = retained_quarantine(inputs) if include_quarantine else {}
-    for ref, reasons in restricted.items():
-        blocks[ref] = sorted(set(blocks.get(ref, ())) | set(reasons))
-    return blocks
-
-
-def runtime_impacts(
-    session,
-    settings,
-    project,
-    inputs,
-    *,
-    online_recall=None,
-    actor_user_id=None,
-    permission="ask:chat",
-):
-    """Compatibility shim returning only live source-visibility restrictions."""
-    _, restricted = live_source_restrictions(
-        session,
-        project.project_id,
-        inputs,
-        online_recall=online_recall,
-        actor_user_id=actor_user_id,
-        permission=permission,
-    )
-    result = {}
-    for ref, reasons in restricted.items():
-        items = []
-        for reason in reasons:
-            code = "evidence_damaged" if reason == "证据损坏或授权失效" else "source_withdrawn"
-            key = digest(json.dumps([project.project_id, ref, code, reason], ensure_ascii=False))
-            items.append(
-                {
-                    "id": key,
-                    "ref": ref,
-                    "definition_sha256": digest(ref),
-                    "cause_code": code,
-                    "trigger_evidence": code,
-                    "reason": reason,
-                    "recovery_basis": None,
-                }
-            )
-        result[ref] = items
-    return result

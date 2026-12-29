@@ -54,7 +54,7 @@ def test_coldstart_waiting_for_project_lock(warehouse, drift, monkeypatch):
     from semantica_agent.modules.builds.models import Build
     from semantica_agent.modules.iam.models import IamUser
     from semantica_agent.modules.jobs.models import BackgroundJob
-    from semantica_agent.modules.warehouse.models import DtbPullBatch
+    from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig
     from semantica_agent.modules.warehouse.publication import latest_success
 
     client, gateway, factory, _ = warehouse
@@ -66,6 +66,7 @@ def test_coldstart_waiting_for_project_lock(warehouse, drift, monkeypatch):
         second = _next(warehouse)["b_version"]
         with factory.begin() as db:
             db.get(DtbPullBatch, second).status = "running"
+            db.get(DtbPullConfig, "proj_dw").current_batch_id = first
     url = JOBS.removesuffix("/jobs") + "/coldstart"
     with ThreadPoolExecutor(max_workers=1) as pool:
 
@@ -133,11 +134,10 @@ def test_coldstart_waiting_for_project_lock(warehouse, drift, monkeypatch):
                 if drift == "permission":
                     db.get(IamUser, project.created_by).role_id = "user"
                 elif drift == "scope":
-                    from semantica_agent.modules.warehouse.models import DtbPullConfig
-
                     db.get(DtbPullConfig, "proj_dw").approved_scope_hash = None
                 elif drift == "batch":
                     assert latest_success(db, "proj_dw").batch_id == first
+                    db.get(DtbPullConfig, "proj_dw").current_batch_id = second
                     db.get(DtbPullBatch, second).status = "succeeded"
                 else:
                     from semantica_agent.modules.documents.models import ZoneASnapshotEvent
@@ -293,13 +293,11 @@ def test_raw_yaml_promotion_is_denied_and_ancestor_needs_proof(warehouse):
         chain = deepcopy(published)
         chain["evidence"][GMV]["payload"]["depends_on_metrics"] = [RATE]
         assert not upstream_verified(db, chain, [RATE], set())
-        # Even a valid approved native file cannot cover a pending-to-formal transition
-        # for which its revision never had a verified promotion fact.
+        # Promotion evidence is enforced by review, independently of S07 indexing.
         prior = deepcopy(published)
         node = next(n for n in prior["graph"] if n["id"] == GMV)
         node.update(kind="pending_metric", payload=pending(GMV, "成交金额", "汇总支付金额", []))
-        with pytest.raises(ValueError, match="转正"):
-            assess(db, db.get(Project, "proj_dw"), prior, deepcopy(published), "full", False)
+        assess(db, db.get(Project, "proj_dw"), prior, deepcopy(published), "full")
     root(docs[ONTOLOGY])["pending_metrics"].pop(0)
     ds = docs[MODEL]["datasets"][0]
     metric = deepcopy(ds["metrics"][0])

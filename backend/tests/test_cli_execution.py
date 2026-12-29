@@ -185,10 +185,8 @@ def test_revalidation_and_structural_join_drift_cannot_consume_confirmation(read
     assert not ask()["isError"] and len(calls) == 1
 
 
-def test_rollback_fences_completed_execution_and_legacy_ledger_is_ignored(ready):
-    from test_join_proofs import JOIN
-
-    from semantica_agent.modules.builds.models import Build, Rollback, RuntimeDisable
+def test_rollback_fences_completed_execution(ready):
+    from semantica_agent.modules.builds.models import Rollback
     from semantica_agent.modules.iam.usecases import _utc_now
 
     client, h, _, ask, calls, factory = ready
@@ -200,13 +198,8 @@ def test_rollback_fences_completed_execution_and_legacy_ledger_is_ignored(ready)
         row = db.get(Execution, key)
         release_id = row.validation["release_id"]
         uid = row.user_id
-        job = db.scalar(select(Build.job_id).where(Build.release_id == release_id))
-        db.add(
-            RuntimeDisable(project_id="proj_dw", ref=JOIN, reasons='["damaged"]', source_job_id=job)
-        )
     assert ask()["structuredContent"] == receipt and client.get(target, headers=h).is_success
     with factory.begin() as db:
-        db.delete(db.get(RuntimeDisable, ("proj_dw", JOIN)))
         db.add(
             Rollback(
                 rollback_id="rollback_test",
@@ -327,7 +320,6 @@ def test_workspace_rechecks_approval_damage_and_recovery(
     """The first observer may be the plan list or either side of the file integrity check."""
     from test_native_scoped_metrics import TOTAL
 
-    from semantica_agent.modules.builds.models import RuntimeDisable
     from semantica_agent.modules.builds.policy import baseline
     from semantica_agent.modules.distillation.models import DistillationRevision
     from semantica_agent.modules.query import result_store
@@ -343,7 +335,6 @@ def test_workspace_rechecks_approval_damage_and_recovery(
     with factory() as db:
         view = baseline(db, pid, plan["plan_summary"]["release_id"])
         record = next(r for r in view["evidence_manifest"] if r["entity_ref"] == TOTAL)
-        assert db.get(RuntimeDisable, (pid, TOTAL)) is None
         revision_id = db.scalars(
             select(DistillationRevision.revision_id).filter_by(
                 project_id=pid, proposal_id=record["proposal_id"], revision=record["revision"]
@@ -383,7 +374,6 @@ def test_workspace_rechecks_approval_damage_and_recovery(
         denied(extension)
     with factory.begin() as db:
         db.get(DistillationRevision, revision_id).evidence_sha256 = record["evidence_sha256"]
-        assert db.get(RuntimeDisable, (pid, TOTAL)) is None
     for extension in ("csv", "parquet"):
         assert client.get(url + extension, headers=headers).is_success
     assert len(calls) == 1

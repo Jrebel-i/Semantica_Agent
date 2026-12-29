@@ -120,7 +120,8 @@ def test_warehouse_reads_only_published_symbols_and_b1(warehouse):
     assert len(text) > 400
     blocked = load_sources(**read, query="metric:air__net_sales_amt", zone="C", max_bytes=512)
     assert not blocked["items"] and blocked["next_offset"] is not None
-    assert not load_sources(**read, query="join:air__ticket_terminal", zone="C")["items"]
+    join = "join:air__ticket_terminal"
+    assert any(r["ref"] == join for r in load_sources(**read, query=join, zone="C")["items"])
 
 
 def test_cursor_survives_withdrawal_and_missing_original_fails_closed(kb):

@@ -24,7 +24,6 @@ from semantica_agent.modules.distillation.models import DistillationProposal, Di
 from semantica_agent.modules.documents import snapshots
 from semantica_agent.modules.documents.models import ZoneASnapshotEvent
 from semantica_agent.modules.jobs.models import BackgroundJob
-from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.native import REVISION
 
 PID = "proj_air"
@@ -115,10 +114,10 @@ def test_raw_seal_and_read_only_projection(release_db, contract):
     assert release.member_count == 3
     assert release.manifest["evidence"]["field:f"]["sql_eligible"] is True
     with Session(engine) as db, db.begin():
-        project = db.get(Project, PID)
-        assert views.runtime_impacts(db, settings, project, view) == {}
-        assert views._runtime_blocks(db, settings, project, view) == {}
-        assert views._runtime_blocks(db, settings, project, view, include_quarantine=True) == {
+        from semantica_agent.modules.builds.release_projection import retained_quarantine
+
+        assert views.live_source_restrictions(db, PID, view) == (set(), {})
+        assert retained_quarantine(view) == {
             "metric:old": ["已废弃：旧口径"], "table:other": ["lineage_only"],
             "table:private": ["blocked"],
         }
@@ -357,14 +356,11 @@ def test_withdrawal_and_revoked_consent_filter_pinned_reads_and_commit(release_d
     visibility.hide_topics(view, {"knowledge:new"})
     publish(engine, uid, view, current=False)
     with Session(engine) as db, db.begin():
-        project = db.get(Project, PID)
         expected_restricted = {
             "knowledge:a", "knowledge:cli", "metric:anchored", "pending_metric:p",
         }
-        blocks = views._runtime_blocks(db, settings, project, view, actor_user_id=uid)
+        _, blocks = views.live_source_restrictions(db, PID, view, actor_user_id=uid)
         assert set(blocks) == expected_restricted
-        impacts = views.runtime_impacts(db, settings, project, view, actor_user_id=uid)
-        assert set(impacts) == expected_restricted
         # Commit-only previews use the proposal-level marker written on revocation.
         db.get(DistillationProposal, proposal_id).commit_error_code = "SOURCE_REVOKED"
         selected, blocked, hidden = visibility.visible_commit_topics(db, PID, "commit", assets)
@@ -384,14 +380,8 @@ def test_withdrawal_and_revoked_consent_filter_pinned_reads_and_commit(release_d
                 evidence_sha256=approved_rev.evidence_sha256, source_evidence_sha256="b",
             )
         ]
-        rebuilt_blocks = views._runtime_blocks(db, settings, project, rebuilt, actor_user_id=uid)
-        assert "metric:m" in rebuilt_blocks
-        # runtime_impacts returns live source restriction entries for compatibility shims.
-        rebuilt_impacts = views.runtime_impacts(db, settings, project, rebuilt, actor_user_id=uid)
-        assert any(
-            item["cause_code"] == "source_withdrawn"
-            for item in rebuilt_impacts.get("metric:m", ())
-        )
+        _, blocks = views.live_source_restrictions(db, PID, rebuilt, actor_user_id=uid)
+        assert "项目来源已撤回" in blocks["metric:m"]
     # Missing approval hides topic during read_for_search without writing to knowledge_disables.
     broken = legacy()
     broken["topics"] = {"knowledge:broken": {}}
@@ -414,4 +404,3 @@ def test_withdrawal_and_revoked_consent_filter_pinned_reads_and_commit(release_d
     )
     assert "knowledge:broken" not in broken_release.manifest["topics"]
     assert "knowledge:broken:0" not in broken_release.vectors
-

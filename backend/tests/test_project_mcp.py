@@ -176,7 +176,7 @@ def test_real_release_cross_file_paths_and_historical_anchors(kb):
     assert "初版" not in str(read(fresh, new))
 
 
-def test_warehouse_projections_and_runtime_quarantine(warehouse):
+def test_warehouse_projections_preserve_definition_during_drift(warehouse):
     import yaml
     from native_search_helpers import SALES, prepare_search
     from test_build_incremental import URL as JOBS
@@ -233,8 +233,8 @@ def test_warehouse_projections_and_runtime_quarantine(warehouse):
     _next(warehouse)
     assert read() == original
     latest = call(client, headers, url=url, query=REFUND, top_k=1)
-    assert REFUND in str(latest) and "SUM(pay_amount)" not in str(latest)
-    assert "仅供解释" in str(latest)
+    hit = next(h for h in latest["structuredContent"]["c_zone_hits"] if h["entity_ref"] == REFUND)
+    assert hit["anchor"] == REFUND and hit["source_path"] == net["source_path"]
 
 
 def test_rejects_schema_violations_restricted_and_unavailable_tools(kb):

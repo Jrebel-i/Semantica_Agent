@@ -26,7 +26,7 @@ def cli(client, suffix="cli", *, query=SALES):
     return lambda tool, **params: call(client, headers, tool, url=URL, **params)
 
 
-def test_describe_only_published_fields_and_current_proofs(warehouse):
+def test_describe_only_published_fields_and_declared_join_keys(warehouse):
     client = warehouse[0]
     prepare_warehouse(warehouse)
     digest, item = approved(client)
@@ -53,7 +53,7 @@ def test_describe_only_published_fields_and_current_proofs(warehouse):
     path = QUEUE + "/items/" + item["proposal_id"] + "/revoke-join"
     body = dict(revision=1, ref=JOIN, report_sha256=digest, reason="质量复查发现重复键")
     assert client.post(path, json=body).is_success
-    assert not describe()[1]["recommended_join_keys"]
+    assert describe()[1]["recommended_join_keys"] == keys
 
 
 def test_dimension_binding_is_dataset_specific_and_sa_revocation_invalidates_it(warehouse):

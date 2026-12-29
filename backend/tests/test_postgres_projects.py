@@ -1031,25 +1031,20 @@ def _release(s, pid, rid, owner):
     )
 
 
-def test_pg_runtime_causes_and_withdrawals_are_project_local(pg):
+def test_pg_withdrawals_are_project_local(pg):
     from sqlalchemy.orm import Session
 
-    from semantica_agent.modules.builds.impacts import active_blocks, cause, impact_snapshot, save
     from semantica_agent.modules.builds.visibility import withdrawals
+    from semantica_agent.modules.chat.router import _source_snapshot
     from semantica_agent.modules.documents.models import ZoneASnapshotEvent
 
     client, _, url, _, uid = pg
     reader = create_engine(url("semantica_runtime"), pool_size=1, max_overflow=0)
-    ref = "metric:air__gmv"
-    view = dict(project_id="impact_a", b_version="b1", evidence={ref: dict(sources=[], payload={})})
     for pid in ("impact_a", "impact_b"):
         assert client.post(BASE, json={**PAYLOAD, "id": pid}).is_success
     try:
         with Session(reader) as db, db.begin():
             _release(db, "impact_a", "impact126", uid)
-            db.flush()
-            item = cause(view, ref, "business_conflict", "review126")
-            save(db, db.get(Build, "impact126"), {item["id"]: item})
             withdrawal = dict(
                 project_id="impact_a",
                 doc_id="shared",
@@ -1063,13 +1058,10 @@ def test_pg_runtime_causes_and_withdrawals_are_project_local(pg):
             older = first.event_id
         for pid in ("impact_b", "impact_a", "impact_b"):
             with Session(reader) as db:
-                assert (ref in active_blocks(db, dict(view, project_id=pid), {})) == (
-                    pid == "impact_a"
-                )
                 assert bool(withdrawals(db, pid, {"shared": {"event_id": 0}})) == (
                     pid == "impact_a"
                 )
-        with impact_snapshot(reader) as db:
+        with _source_snapshot(reader) as db:
             assert not withdrawals(db, "impact_a", {"shared": {"event_id": older}})
             with Session(client.app.state.engine) as writer, writer.begin():
                 second = ZoneASnapshotEvent(**withdrawal, version_id="v2")
@@ -1081,7 +1073,7 @@ def test_pg_runtime_causes_and_withdrawals_are_project_local(pg):
                     docs = {"shared": {"event_id": cutoff}}
                     expected = {"shared": older} if pid == "impact_a" and cutoff < older else {}
                     assert withdrawals(db, pid, docs) == expected
-        with impact_snapshot(reader) as db:
+        with _source_snapshot(reader) as db:
             assert withdrawals(db, "impact_a", docs) == {"shared": newer}
     finally:
         reader.dispose()
@@ -1095,10 +1087,19 @@ def _damaged_release(pg, pid, rid):
     ref = "metric:air__amount"
     assert client.post(BASE, json=dict(PAYLOAD, id=pid)).is_success
     review = dict(
-        proposal_id="p", revision=1, entity_ref=ref, evidence_sha256="e", source_evidence_sha256="s"
+        proposal_id="p",
+        revision=1,
+        entity_ref=ref,
+        evidence_sha256="e",
+        source_evidence_sha256="s",
+        anchors=[],
     )
     view = dict(
-        project_id=pid, b_version=None, evidence={ref: dict(sources=[])}, evidence_manifest=[review]
+        project_id=pid,
+        documents={},
+        b_version=None,
+        evidence={ref: dict(sources=[])},
+        evidence_manifest=[review],
     )
     with Session(engine) as db, db.begin():
         _release(db, pid, rid, uid)
@@ -1110,10 +1111,10 @@ def _damaged_release(pg, pid, rid):
 
 
 @pytest.mark.parametrize("boundary", ["commit", "close", "rollback", "inner", "outer"])
-def test_damage_survives_business_transaction_boundaries(pg, boundary):
+def test_source_checks_preserve_business_transaction_boundaries(pg, boundary):
     from sqlalchemy.orm import Session
 
-    from semantica_agent.modules.builds.impacts import entries, impacts
+    from semantica_agent.modules.builds.views import live_source_restrictions
 
     rid = f"damage_{boundary}"
     _, original, ref = _damaged_release(pg, f"tx_{boundary}", rid)
@@ -1126,7 +1127,7 @@ def test_damage_survives_business_transaction_boundaries(pg, boundary):
             build.trigger_reason = "business"
             db.flush()
             view = json.loads(build.manifest)
-            (damage,) = impacts(db, view, {ref: [("evidence_damaged", "s")]})[ref]
+            assert ref in live_source_restrictions(db, view["project_id"], view)[1]
             # SQL eligibility changes the projection before the caller accepts or rejects it.
             view["evidence"][ref]["sql_eligible"] = False
             if boundary in ("inner", "rollback"):
@@ -1139,38 +1140,9 @@ def test_damage_survives_business_transaction_boundaries(pg, boundary):
         with Session(engine) as db:
             expected = "business" if boundary == "commit" else "test"
             assert db.get(Build, rid).trigger_reason == expected
-            assert set(entries(db, original)) == {damage["id"]}
-            assert impacts(db, original, {})[ref] == [damage]
+            assert json.loads(db.get(Build, rid).manifest) == original
     finally:
         engine.dispose()
-
-
-def test_impact_snapshot_merges_new_damage_with_a_later_review(pg):
-    from sqlalchemy.orm import Session
-
-    from semantica_agent.modules.builds.impacts import (
-        cause,
-        entries,
-        impact_snapshot,
-        impacts,
-        save,
-    )
-
-    rid = "damage"
-    engine, view, ref = _damaged_release(pg, "impact_merge", rid)
-    with impact_snapshot(engine) as reader:
-        for failed in (True, False, True):
-            failures = {ref: [("evidence_damaged", "s")]} if failed else {}
-            (damage,) = impacts(reader, view, failures)[ref]
-            assert damage["cause_code"] == "evidence_damaged"
-        with Session(engine) as writer, writer.begin():
-            item = cause(view, ref, "business_conflict", "review")
-            save(writer, writer.get(Build, rid), {item["id"]: item})
-        # This read still sees its original snapshot and its own pending finding only.
-        assert entries(reader, view) == {}
-        assert impacts(reader, view, {})[ref] == [damage]
-    with Session(engine) as db:
-        assert set(entries(db, view)) == {item["id"], damage["id"]}
 
 
 def test_commit_visibility_intersects_every_sealed_release_with_bounded_queries(pg, monkeypatch):
@@ -1180,8 +1152,9 @@ def test_commit_visibility_intersects_every_sealed_release_with_bounded_queries(
     from sqlalchemy.orm import Session
 
     from semantica_agent.core.errors import AppError
-    from semantica_agent.modules.builds import impacts
+    from semantica_agent.modules.builds import views, visibility
     from semantica_agent.modules.builds.models import CurrentRelease
+    from semantica_agent.modules.chat.router import _source_snapshot
 
     client, admin, _, _, uid = pg
     engine = client.app.state.engine
@@ -1191,7 +1164,7 @@ def test_commit_visibility_intersects_every_sealed_release_with_bounded_queries(
     assets = {name: SimpleNamespace(kind="knowledge") for name in names}
     assets["not-a-topic"] = SimpleNamespace(kind="metric")
     seen, statements = {}, []
-    original = impacts.source_failures
+    original = views.source_failures
 
     def inspect(db, view, *, online_recall):
         seen[view["version"]] = online_recall
@@ -1204,10 +1177,10 @@ def test_commit_visibility_intersects_every_sealed_release_with_bounded_queries(
     def read(commit="head"):
         seen.clear()
         statements.clear()
-        with impacts.impact_snapshot(engine) as db:
-            return impacts.commit_blocks(db, pid, commit, assets)
+        with _source_snapshot(engine) as db:
+            return visibility.visible_commit_topics(db, pid, commit, assets)
 
-    monkeypatch.setattr(impacts, "source_failures", inspect)
+    monkeypatch.setattr(views, "source_failures", inspect)
     versions = {f"scope_{i}": bool(i % 2) for i in range(8)}
     with Session(admin) as db, db.begin():
         for rid, flag in versions.items():
@@ -1356,80 +1329,33 @@ def test_service_account_upgrade_and_downgrade_do_not_truncate_existing_ids(pg):
 
 
 @pytest.mark.parametrize("size", [1, 17, 129])
-def test_bulk_damage_keeps_approval_owners_and_uses_bounded_ledger_reads(pg, size):
+def test_bulk_source_checks_are_bounded_and_read_only(pg, size):
     from sqlalchemy import event
     from sqlalchemy.orm import Session
 
-    from semantica_agent.modules.builds.impacts import entries, impacts, publication_proofs
+    from semantica_agent.modules.builds.views import live_source_restrictions
 
     pid = f"damage_many_{size}"
     engine, view, _ = _damaged_release(pg, pid, pid)
     refs = [f"metric:air__m{i}" for i in range(size)]
-    # Both digest fields can select the same approval. Preserve order and duplicates.
-    records = [
-        dict(
-            proposal_id=proposal,
-            revision=i + 1,
-            entity_ref=ref,
-            evidence_sha256=proof,
-            source_evidence_sha256=source,
-        )
-        for proposal, proof, source in [
-            ("b", "shared", "shared"),
-            ("a", "other", "shared"),
-            ("b", "shared", "other"),
-            ("c", "other", "other"),
-        ]
-        for i, ref in enumerate(refs)
-    ]
-    view.update(evidence={ref: dict(sources=[]) for ref in refs}, evidence_manifest=records)
-    with Session(engine) as db, db.begin():
-        row = db.get(Build, pid)
-        row.manifest = json.dumps(view, sort_keys=True, separators=(",", ":"))
-        row.published_digest = digest(row.manifest)
-
-    reads = []
+    template = view["evidence_manifest"][0]
+    view.update(evidence={ref: dict(sources=[]) for ref in refs})
+    statements = []
 
     def count_reads(conn, cursor, sql, params, context, many):
-        if sql.startswith("SELECT") and "FROM knowledge_disables" in sql:
-            reads.append(sql)
+        statements.append(sql)
 
     for failed in (refs[::2], refs, list(reversed(refs)), []):
-        reads.clear()
+        view["evidence_manifest"] = [
+            dict(template, entity_ref=ref, proposal_id=str(i)) for i, ref in enumerate(failed)
+        ]
+        statements.clear()
         event.listen(engine, "after_cursor_execute", count_reads)
         try:
             with Session(engine) as db, db.begin():
-                failures = {ref: [("evidence_damaged", "shared")] for ref in failed}
-                report = impacts(db, view, failures)
+                _, restrictions = live_source_restrictions(db, pid, view, online_recall=True)
         finally:
             event.remove(engine, "after_cursor_execute", count_reads)
-        assert 1 <= len(reads) <= 3
-        assert set(report) == set(failed or refs)
-        for ref, (item,) in report.items():
-            assert item["approvals"] == [
-                [r["proposal_id"], r["revision"]]
-                for r in records
-                if r["entity_ref"] == ref
-                and "shared" in (r["evidence_sha256"], r["source_evidence_sha256"])
-            ]
-            assert item["ref"] == ref and item["recovery_basis"] is None
-
-    # Evidence omitted or still backed by any old approval cannot recover a cause.
-    updated = [
-        dict(
-            r,
-            revision=r["revision"] + size
-            if r["revision"] % 3 == 1 or r["proposal_id"] != "a"
-            else r["revision"],
-        )
-        for r in reversed(records)
-        if r["revision"] % 3
-    ]
-    candidate = dict(view, evidence_manifest=updated, evidence_sha256="renewed")
-    with Session(engine) as db:
-        assert len(entries(db, view)) == size
-        publication_proofs(db, view, candidate, {"disabled": {}})
-    assert candidate["recovery_proofs"] == {
-        report[ref][0]["id"]: dict(definition=report[ref][0]["definition_sha256"], basis="renewed")
-        for ref in refs[::3]
-    }
+        assert len(statements) <= 3
+        assert all(s.startswith("SELECT") and "knowledge_disables" not in s for s in statements)
+        assert set(restrictions) == set(failed)

@@ -1258,7 +1258,7 @@ def test_published_synonym_is_reviewed_when_basis_changes(warehouse, sources):
     prepare(warehouse)
     upload(client, "新口径", [("GMV", "formula", "GMV=订单净额。")])
     commit_adp(client, native_files())
-    rid = build_release(client)
+    build_release(client)
     (run,) = migrate(client, "different")
     assert run["phase"] == "blocked" and not run["proposal_id"]
     (item,) = data(client.get(REVIEW + "/synthesis-runs/" + run["synthesis_run_id"] + "/evidence"))[
@@ -1268,35 +1268,6 @@ def test_published_synonym_is_reviewed_when_basis_changes(warehouse, sources):
     assert link["conflict_quote"] == "GMV=订单净额。"
     assert link["alternatives"][0]["ref"] == "metric:air__gmv"
     assert "订单支付金额" in link["alternatives"][0]["definition"]
-    from native_adp_helpers import JOBS
-
-    path = REVIEW + "/synthesis-runs/" + run["synthesis_run_id"]
-    version = data(client.get(path + "/evidence"))["version"]
-    decision = dict(
-        release_id=rid,
-        ref="metric:air__gmv",
-        version=version,
-        fingerprint=link["fingerprint"],
-        cause_code="business_conflict",
-    )
-    stale = dict(
-        version=version + 1,
-        release_id=rid + "-old",
-        ref="metric:air__other",
-        fingerprint=("1" if link["fingerprint"][0] == "0" else "0") + link["fingerprint"][1:],
-    )
-    url = path + "/metric-impact"
-    for mask in product((True, False), repeat=len(stale)):
-        changes = {k: stale[k] for k, change in zip(stale, mask, strict=True) if change}
-        if changes:
-            denied = client.post(url, json=decision | changes)
-            assert denied.status_code == 409 and denied.json()["code"] == "IMPACT_BASE_CHANGED"
-            assert not data(client.get(JOBS))["impacts"]
-    key = data(client.post(url, json=decision))
-    assert data(client.post(url, json=decision)) == key
-    (impact,) = data(client.get(JOBS))["impacts"]
-    assert impact["status"] == "quarantine" and impact["ref"] == decision["ref"]
-    assert [cause["id"] for cause in impact["causes"]] == [key]
 
 
 def test_seven_sources_resume_and_retry_with_one_topic(warehouse, sources):

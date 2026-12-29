@@ -316,19 +316,24 @@ def test_release_and_revocable_proof(warehouse):
         )
     )
     before_submit = len(warehouse[1].submit_calls)
-    denied = client.post(
-        base + "/execute-query", json=dict(version=summary["version"], sha256=summary["sha256"])
+    import secrets
+
+    from test_query_sample import KEY
+
+    data(client.put(KEY, json=dict(dev_key=secrets.token_urlsafe(24))))
+    queued = data(
+        client.post(
+            base + "/execute-query", json=dict(version=summary["version"], sha256=summary["sha256"])
+        )
     )
-    assert denied.status_code == 409 and denied.json()["code"] == "QUERY_TARGET_INVALID", (
-        denied.text
-    )
+    assert queued["status"] == "queued"
     assert len(warehouse[1].submit_calls) == before_submit
     with warehouse[2]() as db:
-        assert db.scalar(select(Execution)) is None
+        assert db.scalars(select(Execution)).one().query_exec_id == queued["query_exec_id"]
     revoked = read().manifest
-    assert not revoked["evidence"][JOIN]["sql_eligible"]
-    assert not revoked["evidence"][TOTAL]["sql_eligible"]
-    assert not validate(revoked, sql, "Doris", {TOTAL})[0]["valid"]
+    assert revoked["evidence"][JOIN]["sql_eligible"]
+    assert revoked["evidence"][TOTAL]["sql_eligible"]
+    assert validate(revoked, sql, "Doris", {TOTAL})[0]["valid"]
 
 
 def test_model_namespaces_and_release_index(warehouse):
@@ -702,6 +707,8 @@ def test_multilevel_review_and_revalidation(warehouse):
     assert result["valid"] and "metric:air__rate" in refs, result
     assert not validate(view, sql.replace(", 2)", ", 1)"), "Doris", {TOTAL})[0]["valid"]
     view["quarantine"]["metric:air__rate"] = ["待复核"]
+    assert validate(view, sql, "Doris", {TOTAL})[0]["valid"]
+    view["quarantine"]["metric:air__rate"] = ["项目来源已撤回"]
     assert not validate(view, sql, "Doris", {TOTAL})[0]["valid"]
 
 

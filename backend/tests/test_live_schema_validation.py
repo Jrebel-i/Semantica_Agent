@@ -56,7 +56,7 @@ def test_join_uses_declarations_even_without_current_proofs(published):
 
 
 def test_join_ambiguity_and_fanout_are_still_rejected(published):
-    published.pop("join_proofs")
+    assert not published.get("join_proofs")
     items = published["evidence"]
     assert referenced_tables_for_refs(published, [JOIN]) == {LEFT, RIGHT}
     items["join:other"] = deepcopy(items[JOIN])

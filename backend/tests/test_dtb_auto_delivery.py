@@ -174,7 +174,8 @@ def test_ten_percent_removal_releases_automatically(auto_warehouse):
     drain(state.engine, state.settings)
     execute(client, job)
     page = client.get(url, params={"job_id": job}).json()["data"]
-    assert page["report"]["counts"]["REMOVED"] == 1 and page["report"]["gate"] == "published"
+    assert page["current"]["job_id"] == job and page["current"]["stage"] == "published"
+    assert page["current"]["graph_count"] < before["graph_count"]
     assert page["current"]["b_version"] == batch["batch_id"]
     assert page["current"]["release_id"] != before["release_id"]
 

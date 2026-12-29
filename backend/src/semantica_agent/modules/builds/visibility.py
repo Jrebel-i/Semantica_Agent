@@ -13,7 +13,7 @@ def withdrawals(db, pid, docs):
         return {}
     event = ZoneASnapshotEvent
     earliest = min(meta.get("event_id", 0) for meta in docs.values())
-    snapshot = db.info.get("impact_snapshot", {})
+    snapshot = db.info.get("source_snapshot", {})
     key = "withdrawals", pid
     # A lower cutoff includes all events needed by a later cutoff. Refilter for each release.
     if key not in snapshot or earliest < snapshot[key][0]:
@@ -131,7 +131,7 @@ def source_failures(db, view, *, online_recall):
     revoked = withdrawals(db, pid, docs)
     # A proposal has at most one approved revision. The files behind its anchors
     # are outside the database snapshot and must still be verified for each release.
-    approved = db.info.get("impact_snapshot", {}).setdefault(("approvals", pid), {})
+    approved = db.info.get("source_snapshot", {}).setdefault(("approvals", pid), {})
     owners = {r["proposal_id"] for r in records if r.get("proposal_id")} - approved.keys()
     if owners:
         found = dict.fromkeys(owners)

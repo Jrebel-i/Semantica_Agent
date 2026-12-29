@@ -13,11 +13,9 @@ from test_document_snapshots import publish_version, stage
 
 from semantica_agent.core.envelope import project_row
 from semantica_agent.db.engine import create_session_factory
-from semantica_agent.modules.builds.diff import compare
 from semantica_agent.modules.builds.document_policy import pending_migrations
 from semantica_agent.modules.builds.sources import _index_evidence
 from semantica_agent.modules.documents.models import ZoneADocument, ZoneAMigrationTask
-from semantica_agent.modules.documents.snapshots import _snapshot_ref
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.baselines import base_c_commit, load_baseline_file_records
 from semantica_agent.modules.semantics.batch_validator import (
@@ -120,55 +118,6 @@ def test_evidence_index_preserves_shared_anchors_conflicts_and_target_replacemen
             assert shared.union(*(targets.get(ref, ()) for ref in surviving)) == expected
             for ref in surviving:
                 assert lines.get(ref, []) == [item for item in items if item["target_ref"] == ref]
-
-
-def _release(scopes, edited):
-    active = [(f"d{i:04d}", f"v{i}_{int(i in edited)}", "a" * 64) for i in range(len(scopes))]
-    mentions = [
-        dict(
-            mention_id="m" + version,
-            doc_id=doc,
-            normalized_term=" ORDER " if i % 2 else "order",
-            business_domain=domain,
-            applicable_scope=scope,
-        )
-        for i, ((doc, version, _), (domain, scope)) in enumerate(zip(active, scopes, strict=True))
-    ]
-    return dict(
-        project_id="kb",
-        a_version=_snapshot_ref("kb", len(active) + len(edited), active),
-        b_version=None,
-        scope_hash="same",
-        documents={d: dict(version_id=v, snapshot_sha256=h) for d, v, h in active},
-        graph=[],
-        evidence={},
-        quarantine={},
-        reviews={},
-        mentions=mentions,
-    )
-
-
-def test_changed_mention_scope_is_a_symmetric_wildcard_in_both_dimensions():
-    project = Project(project_id="kb", project_type="knowledge_only")
-    scopes = list(product(("", "航旅", "酒店"), ("", "国内", "国际")))
-    before = _release(scopes, set())
-    for mask in range(1 << len(scopes)):
-        edited = {i for i in range(len(scopes)) if mask & (1 << i)}
-        after = _release(scopes, edited)
-        affected = {f"d{i:04d}" for i in edited}
-        for i, (domain, scope) in enumerate(scopes):
-            for j in edited:
-                other_domain, other_scope = scopes[j]
-                if domain and other_domain and domain != other_domain:
-                    continue
-                if scope and other_scope and scope != other_scope:
-                    continue
-                affected.add(f"mv{i}_0")
-                if i in edited:
-                    affected.add(f"mv{i}_1")
-        report = compare(None, project, before, after)
-        assert report["affected"] == sorted(affected), edited
-        assert not report["disabled"]
 
 
 def test_only_confirmed_replacements_retire_terminal_migrations(kb):

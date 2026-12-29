@@ -322,6 +322,7 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
           const page = Number(new URL(url, location.href).searchParams.get('page') ?? 1);
           const pages = aliceStatus === 'disabled' ? lastPage : 1;
           const pagination = { page, page_size: 1, total: pages, total_pages: pages };
+          if (page > pages) return Promise.resolve(okResponse('req_empty', { items: [], ...pagination }));
           if (page < pages) {
             return Promise.resolve(okResponse('req_local', {
               items: [{ user_id: `local-${page}`, auth_method: 'local', status: 'disabled' }],
@@ -413,7 +414,14 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
       authorized_projects: [],
       status: 'disabled',
     });
-    const restore = await screen.findByRole('button', { name: '重新批准准入' });
+    const findRestore = async () => {
+      for (let page = 1; page < lastPage; page++) {
+        await waitFor(() => expect(screen.getByTestId('btn-iam-users-next-page')).toBeEnabled());
+        await user.click(screen.getByTestId('btn-iam-users-next-page'));
+      }
+      return screen.findByRole('button', { name: '重新批准准入' });
+    };
+    const restore = await findRestore();
     expect(screen.getByTestId('checkbox-approve-project-usr_dt_alice-proj_alpha')).not.toBeChecked();
     expect(screen.getByTestId('select-approve-role-usr_dt_alice')).toHaveValue('');
     expect(restore).toBeDisabled();
@@ -431,7 +439,7 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
     });
     await user.click(screen.getByTestId('btn-revoke-user-usr_dt_alice'));
     await user.click(await screen.findByText('确认撤销'));
-    await screen.findByRole('button', { name: '重新批准准入' });
+    await findRestore();
     expect(screen.getByTestId('checkbox-approve-project-usr_dt_alice-proj_alpha')).not.toBeChecked();
   });
 

@@ -218,7 +218,8 @@ def test_linked_withdrawal(kb, stage):
         assert ref in read(old)["quarantine"] and ref not in read(new)["quarantine"]
         rollback = client.post(_rollback_url(old), json={"expected_release_id": new})
         assert rollback.is_success, rollback.text
-        assert ref in rollback.json()["data"]["disabled"] and ref in read(None)["quarantine"]
+        assert rollback.json()["data"]["target"]["release_id"] == old
+        assert ref in read(None)["quarantine"]
         delivery = client.get(f"/api/v1/distillation/{pid}/items/{key}").json()["data"]["delivery"]
         assert delivery["effective"] and delivery["eligibility"] == "blocked"
         assert "项目来源已撤回" in delivery["blocking_reasons"]

@@ -195,6 +195,8 @@ def test_two_facts_only_combine_after_grouping_on_the_same_complete_keys(warehou
 def test_only_structural_join_changes_block_validation(published):
     from copy import deepcopy
 
+    # Exercise legacy proof mutations even when the current compiler omits the map.
+    published["join_proofs"] = {JOIN: {"right": {}, "scope": {}}}
     for path, value in (
         (("join_proofs",), {}),
         (("join_proofs", JOIN, "right", "distinct_keys"), 1),

@@ -356,7 +356,6 @@ def test_only_polling_retries_after_a_transient_disconnect(confirmed, interrupti
 
 @pytest.mark.parametrize("stage", ["resume", "collect"])
 def test_poll_retry_blocks_current_evidence_damage_without_persisting_it(confirmed, stage):
-    from semantica_agent.modules.builds.models import RuntimeDisable
     from semantica_agent.modules.builds.policy import baseline
     from semantica_agent.modules.distillation.models import DistillationRevision
 
@@ -378,10 +377,6 @@ def test_poll_retry_blocks_current_evidence_damage_without_persisting_it(confirm
             revision.evidence_sha256 = "0" * 64
 
     calls = _interrupted_poll(confirmed, 1, before_result=damage if stage == "collect" else None)
-    with factory() as db:
-        row = db.scalars(select(Execution)).one()
-        key = row.project_id, row.validation["target_refs"][0]
-        assert db.get(RuntimeDisable, key) is None
     if stage == "resume":
         damage()
     assert run() == "failed" and run() == "not_claimed"
@@ -390,7 +385,6 @@ def test_poll_retry_blocks_current_evidence_damage_without_persisting_it(confirm
         row = db.scalars(select(Execution)).one()
         assert row.status == "failed" and row.error_code == "QUERY_PLAN_STALE"
         assert not row.result_manifest
-        assert db.get(RuntimeDisable, key) is None
 
 
 def test_missing_acknowledgement_is_never_resubmitted_or_echoed(confirmed):

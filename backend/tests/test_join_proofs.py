@@ -162,12 +162,13 @@ def test_approved_join_only_inherits_the_verified_terminal_binding(warehouse):
     assert {JOIN, "binding:air__terminal_android"} <= set(data[METRIC]["sources"])
     assert "binding:air__sales_android" not in data[METRIC]["sources"]
     view = compile_project(client, PID)
-    assert view["join_proofs"][JOIN] == proof
+    assert JOIN not in view.get("join_proofs", {})
     assert view["evidence"][METRIC]["sql_eligible"]
     assert view["evidence"][HEALTHY]["sql_eligible"]
     report(client, kind="sample")
     bad = compile_project(client, PID)
-    assert {JOIN, METRIC} <= bad["quarantine"].keys()
+    assert not {JOIN, METRIC}.intersection(bad["quarantine"])
+    assert all(bad["evidence"][ref]["sql_eligible"] for ref in (JOIN, METRIC))
     assert bad["evidence"][HEALTHY]["sql_eligible"]
 
 
@@ -196,18 +197,18 @@ def test_refresh_and_rollback_never_revive_the_proof(warehouse):
     original = read()
     assert original.manifest["evidence"][METRIC]["sql_eligible"]
     _next(warehouse)
-    assert not read().manifest["evidence"][METRIC]["sql_eligible"]
+    assert read().manifest["evidence"][METRIC]["sql_eligible"]
     release(warehouse, "incremental")
     path = f"/api/v1/builds/proj_dw/snapshots/{original.release_id}/rollback"
     result = client.get(path)
     assert result.is_success, result.text
-    assert JOIN in result.json()["data"]["disabled"]
+    assert result.json()["data"]["target"]["release_id"] == original.release_id
     rollback = client.post(path, json=dict(expected_release_id=read().release_id))
     assert rollback.is_success, rollback.text
     restored = read()
     assert restored.release_id == original.release_id
     assert JOIN not in restored.manifest.get("join_proofs", {})
-    assert not restored.manifest["evidence"][METRIC]["sql_eligible"]
+    assert restored.manifest["evidence"][METRIC]["sql_eligible"]
     assert restored.manifest["evidence"][HEALTHY]["sql_eligible"]
 
 
@@ -225,8 +226,8 @@ def test_revocation_is_terminal_and_scoped_without_new_build(warehouse):
     assert revoked.is_success, revoked.text
     current = read()
     assert current.release_id == old.release_id
-    assert not current.manifest["evidence"][JOIN]["sql_eligible"]
-    assert not current.manifest["evidence"][METRIC]["sql_eligible"]
+    assert current.manifest["evidence"][JOIN]["sql_eligible"]
+    assert current.manifest["evidence"][METRIC]["sql_eligible"]
     assert current.manifest["evidence"][HEALTHY]["sql_eligible"]
     assert JOIN not in current.manifest.get("join_proofs", {})
     assert "撤销" in str(ledger(client)[JOIN]["issues"])
@@ -272,7 +273,7 @@ def test_aggregate_reference_and_duplicate_temporal_coverage(warehouse):
             bad = counts()
             assert bad["overlapping_intervals"] == 2 and bad["rows"] > bad["distinct_keys"]
             digest = report(client, right=bad)
-            assert not read().manifest["evidence"][METRIC]["sql_eligible"]
+            assert read().manifest["evidence"][METRIC]["sql_eligible"]
             assert read().manifest["evidence"][HEALTHY]["sql_eligible"]
             assert approve(client, propose(client, digest)).status_code == 409
     finally:

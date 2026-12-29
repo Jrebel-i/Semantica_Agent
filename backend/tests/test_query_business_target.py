@@ -262,7 +262,8 @@ def test_cli_table_search_does_not_authorize_physical_execution(warehouse, queri
     matched = ask("validate_sql", **args)["structuredContent"]
     assert matched["target_refs"] == [GMV] and "plan_summary" not in matched
     repair = disable()
-    assert "已隔离" in str(ask("search_knowledge", query="GMV"))
+    result = ask("search_knowledge", query="GMV")
+    assert not result["isError"] and not result["structuredContent"]["c_zone_hits"]
     assert ask("validate_sql", **args)["isError"]
     repair()
     assert not ask("search_knowledge", query=SALES)["isError"]
@@ -299,9 +300,8 @@ def test_healthy_reference_pending_and_independent_physical_export(warehouse, qu
     repair = disable()
     assert client.post(base + "/execute-query", json=body).status_code == 409
     _, frames = ask("昨天 GMV 多少")
-    assert (
-        "已隔离" in str(frames) and "ready_to_execute" not in str(frames) and len(calls) == 1
-    )
+    assert any(f.get("gap_id") for f in frames)
+    assert "ready_to_execute" not in str(frames) and len(calls) == 1
     repair()
     question = f"独立物理核查 {SALES} paid_cny"
     for wrong in [
@@ -354,7 +354,7 @@ def test_pending_meaning_is_visible_but_damaged_evidence_is_withheld(warehouse, 
     disable = publish(warehouse)
     for question, ref, meaning, notice in [
         (questions[0], RATE, "利润除以成交金额", "待绑定"),
-        (questions[1], GMV, "汇总符合统计范围的订单支付金额", "已隔离"),
+        (questions[1], GMV, "汇总符合统计范围的订单支付金额", "缺少可核验证据"),
     ]:
         if ref == GMV:
             disable()
@@ -363,7 +363,7 @@ def test_pending_meaning_is_visible_but_damaged_evidence_is_withheld(warehouse, 
         assert not any("plan_summary" in f for f in frames) and calls == []
         if ref == GMV:
             gap = next(f for f in frames if "gap_id" in f)
-            assert "证据损坏或授权失效" in gap["reason"] and notice in gap["reason"]
+            assert notice in gap["reason"] and ref not in gap["reason"]
             assert not seen and meaning not in str(frames)
             continue
         assert not any("gap_id" in f for f in frames)

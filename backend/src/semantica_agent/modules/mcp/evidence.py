@@ -614,13 +614,41 @@ def read(state, context, args, *, structured=False, prior_usage=0):
         and c["version_id"] == meta["version_id"]
         and c["source"] in anchors
     ]
+    historical_fallback = False
+    if (
+        not ranges
+        and view["policy"]["project_type"] == "knowledge_only"
+        and args.get("anchor") in release.withdrawn_sections
+    ):
+        # A previously issued anchor can reopen only its registered historical lines.
+        historical_fallback = True
+        for _, grant in matches:
+            span = re.fullmatch(r"L([1-9]\d*)-L([1-9]\d*)", grant.get("line_range", ""))
+            if not span:
+                raise unavailable()
+            ranges.append(dict(start_line=int(span[1]), end_line=int(span[2])))
     if not ranges:
         raise unavailable()
-    first = min(c["start_line"] for c in ranges)
-    last = max(c["end_line"] for c in ranges)
+    intervals = []
+    for s, e in sorted((c["start_line"], c["end_line"]) for c in ranges):
+        if intervals and s <= intervals[-1][1] + 1:
+            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], e))
+        else:
+            intervals.append((s, e))
+    first, last = intervals[0][0], intervals[-1][1]
+    explicit_range = "start_line" in args or "end_line" in args
     start, end = int(args.get("start_line", first)), int(args.get("end_line", last))
-    if not first <= start <= end <= last:
-        raise unavailable()
+    if historical_fallback:
+        if explicit_range:
+            if not any(s <= start <= end <= e for s, e in intervals):
+                raise unavailable()
+            selected_spans = [(start, end)]
+        else:
+            selected_spans = intervals
+    else:
+        if not first <= start <= end <= last:
+            raise unavailable()
+        selected_spans = [(start, end)]
     with Session(state.engine) as db:
         data = verified_payload(
             db, context.project_id, doc, meta["version_id"], meta["snapshot_sha256"]
@@ -630,7 +658,7 @@ def read(state, context, args, *, structured=False, prior_usage=0):
         or data["content_sha256"] != meta["content_sha256"]
     ):
         raise unavailable()
-    lines = data["lines"][start - 1 : end]
+    lines = [line for s, e in selected_spans for line in data["lines"][s - 1 : e]]
     if any(meta["version_id"] + ":" + line["section_id"] not in anchors for line in lines):
         raise unavailable()
     return "\n".join(line["text"] for line in lines)

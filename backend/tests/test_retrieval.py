@@ -101,7 +101,7 @@ def test_unavailable_not_gap_and_debug_not_public(kb, monkeypatch):
         assert client.post(API, json=PARAMS, headers=auth).status_code == 401
 
 
-def test_quarantine_explains_without_execution_and_rerank_degrades(warehouse, monkeypatch):
+def test_schema_drift_preserves_semantic_evidence_and_rerank_degrades(warehouse, monkeypatch):
     from native_search_helpers import prepare_search
     from test_native_scoped_metrics import GMV as NET
     from test_native_scoped_metrics import OTHER as REFUND
@@ -132,15 +132,13 @@ def test_quarantine_explains_without_execution_and_rerank_degrades(warehouse, mo
     execute(client, submit(client, url=url))
     result = query(REFUND)
     hit = result["hits"][0]
-    assert hit["ref"] == REFUND and hit["reasons"] and not hit["sql_eligible"]
-    assert hit["zone"] == "C" and not hit["paths"] and hit["snippet"]
+    assert hit["ref"] == REFUND and hit["sql_eligible"]
+    assert hit["zone"] == "C" and hit["snippet"]
     assert query(NET)["hits"][0]["sql_eligible"]
     evidence = query(REFUND, release_id=result["release_id"], evidence_ref=REFUND)["hits"][0]
-    assert all(evidence[key] is None for key in ("source_path", "anchor", "start_line", "end_line"))
-    assert "其他销售额" in evidence["title"] and ".yaml" not in str(evidence)
-    assert (
-        "SUM(pay_amount)" not in evidence["evidence"] and "refund_new" not in evidence["evidence"]
-    )
+    assert evidence["source_path"] and evidence["anchor"] == REFUND
+    assert "其他销售额" in evidence["title"]
+    assert "SUM(pay_amount)" in evidence["evidence"] and "refund_new" not in evidence["evidence"]
 
     def timeout(*args, **kwargs):
         raise TimeoutError

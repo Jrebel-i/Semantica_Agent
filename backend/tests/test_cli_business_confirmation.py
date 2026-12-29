@@ -581,7 +581,7 @@ def test_summary_does_not_persist_transient_evidence_damage(warehouse, sources):
         row = db.scalar(select(DistillationRevision).filter_by(proposal_id=prop["proposal_id"]))
         original = row.impact_summary_json
         row.impact_summary_json = json.dumps({})
-    # Summary is the FIRST reader to discover evidence damage on the outer impact_snapshot session.
+    # Summary is the FIRST reader to discover evidence damage on the outer source_snapshot session.
     summary(client)
     with factory.begin() as db:
         row = db.scalar(select(DistillationRevision).filter_by(proposal_id=prop["proposal_id"]))

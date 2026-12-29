@@ -3204,6 +3204,11 @@ def patch_distillation_draft(
                     [cf.model_dump() for cf in (payload.conflicts or [])],
                 )
             }
+        prep_docs.update(
+            span.doc_id
+            for binding in payload.topic_bindings
+            for span in binding.source_evidence_refs
+        )
         prepare(
             session,
             project_id,

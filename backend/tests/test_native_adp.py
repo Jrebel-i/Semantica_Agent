@@ -646,7 +646,7 @@ def test_shared_table_keeps_each_models_reviewed_snapshot(warehouse, second_name
     assert view["reviews"][second_file["file_path"]]["b_snapshot"] == second["batch_id"]
     evidence = view["evidence"]
     for ref in ("field:air_order.orders.pay_amount", "metric:air__gmv"):
-        assert evidence[ref]["status"] == "incompatible" and not evidence[ref]["sql_eligible"]
+        assert evidence[ref]["status"] == "valid" and evidence[ref]["sql_eligible"]
     for ref in (f"field:{second_name}.orders.pay_amount", "metric:second__gmv"):
         assert evidence[ref]["status"] == "valid" and evidence[ref]["sql_eligible"]
     rid = build_release(client)
@@ -654,15 +654,14 @@ def test_shared_table_keeps_each_models_reviewed_snapshot(warehouse, second_name
     metrics = {
         row["entity_ref"] for row in published["items"] if row["entity_ref"].startswith("metric:")
     }
-    assert metrics == {"metric:second__gmv"}
+    assert metrics == {"metric:air__gmv", "metric:second__gmv"}
 
 
 @pytest.mark.parametrize("replacement", ("new_paid", "net_paid_cny"))
 def test_alignment_uses_the_dataset_approval_for_a_shared_table(warehouse, replacement):
     from warehouse_build_helpers import _next
 
-    from semantica_agent.modules.distillation.alignment_candidates import candidates
-    from semantica_agent.modules.warehouse.models import ZoneBTableSnapshot
+    from semantica_agent.modules.distillation.alignment import discover
 
     client, gateway, factory, _ = warehouse
     prepare(warehouse, "BIGINT")
@@ -680,13 +679,12 @@ def test_alignment_uses_the_dataset_approval_for_a_shared_table(warehouse, repla
     gateway.tables_rows[1]["column_name"] = replacement
     view = _next(warehouse)
     with factory() as session:
-        rows = session.scalars(
-            select(ZoneBTableSnapshot).where(ZoneBTableSnapshot.batch_id == view["b_version"])
+        project = session.get(Project, "proj_dw")
+        _, _, queue, _ = discover(
+            session, client.app.state.settings, project, project.created_by, "c_head",
+            expected=view["b_version"],
         )
-        suggestions = {
-            candidate.target: candidate
-            for candidate in candidates(session, view, {row.table_fqn: row for row in rows})
-        }
+        suggestions = {candidate.target: candidate for _, candidate in queue}
     assert suggestions["field:air_order.orders.pay_amount"].patch is None
     patch = suggestions["field:other.orders.pay_amount"].patch
     assert patch and patch.replacement == replacement

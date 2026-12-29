@@ -46,16 +46,6 @@ class CurrentRelease(Base):
     release_id: Mapped[str] = mapped_column(ForeignKey("knowledge_builds.release_id"))
 
 
-class RuntimeDisable(Base):
-    """A damaged dependency stays disabled across pointer changes."""
-
-    __tablename__ = "knowledge_disables"
-    project_id: Mapped[str] = mapped_column(ForeignKey("projects.project_id"), primary_key=True)
-    ref: Mapped[str] = mapped_column(Text, primary_key=True)
-    reasons: Mapped[str] = mapped_column(Text)
-    source_job_id: Mapped[str] = mapped_column(ForeignKey("knowledge_builds.job_id"))
-
-
 class Rollback(Base):
     __tablename__ = "knowledge_rollbacks"
     rollback_id: Mapped[str] = mapped_column(String(32), primary_key=True)

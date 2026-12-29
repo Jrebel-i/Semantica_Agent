@@ -288,7 +288,10 @@ def test_preview_start_incremental_and_empty_scope_behavior(kb):
         assert zero_start.status_code == 409
 
 
-def test_router_materialize_and_rebase_enforce_labels_and_attribute_offending_peer():
+def test_router_materialize_and_rebase_enforce_labels_and_attribute_offending_peer(monkeypatch):
+    # These narrative claims have no SQL variants or backing document store.
+    monkeypatch.setattr(sd, "_document_texts", lambda *args: ({}, {}))
+    monkeypatch.setattr(sd, "_separate_variants", lambda claims, texts: claims)
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
 
@@ -383,7 +386,7 @@ def test_router_materialize_and_rebase_enforce_labels_and_attribute_offending_pe
             patch.object(sd, "_excluded_by_target", return_value={}),
         ):
             assert sd.materialize(db, many_runs[-1], settings=None, user_id="u") is None
-            assert visits == 50
+            assert visits == 2 * len(many_runs)
             assert many_runs[0].phase == "blocked"
             assert many_runs[-1].phase == "merged"
 

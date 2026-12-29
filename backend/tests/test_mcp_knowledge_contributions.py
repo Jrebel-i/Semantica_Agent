@@ -18,6 +18,7 @@ from test_commit_group_s07_v2 import batch, decision, draft
 from test_document_snapshots import kb as kb
 from test_document_snapshots import publish_version
 from test_feedback import GAP
+from test_grain_declarations import sandbox_pg as sandbox_pg
 from test_project_mcp import ACCOUNTS, URL, account, call, initialize, rpc, tool_schemas
 from test_zone_b_publication import warehouse as warehouse
 from test_zone_c_git_commit import _seed_user_headers
@@ -28,7 +29,6 @@ from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.mcp import feedback_context, rate_limit
 from semantica_agent.modules.mcp.models import McpSession
 
-sandbox_pg = store.sandbox_pg
 pg_warehouse = store.pg_warehouse
 
 PID = "proj_kb"

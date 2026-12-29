@@ -360,7 +360,7 @@ def test_blocked_preview_cannot_turn_into_approval(manual_revision):
     assert not detail(client, first)["decisions"]
 
 
-def test_grain_revocation_delivery_uses_live_view(warehouse):
+def test_grain_revocation_preserves_delivery(warehouse):
     from native_adp_helpers import commit_adp, native_files
     from test_grain_declarations import _confirm, _empty, _revoke
 
@@ -370,11 +370,8 @@ def test_grain_revocation_delivery_uses_live_view(warehouse):
     build_release(client)
     _revoke(client, item, key)
     delivery = response_data(client.get(REVIEW + "/items/" + run["proposal_id"]))["delivery"]
-    assert (
-        delivery["effective"]
-        and delivery["eligibility"] == "blocked"
-        and delivery["blocking_reasons"]
-    )
+    assert delivery["effective"] and delivery["eligibility"] == "eligible"
+    assert not delivery["blocking_reasons"]
 
 
 def test_withdrawal_after_seal_aborts_all(kb):

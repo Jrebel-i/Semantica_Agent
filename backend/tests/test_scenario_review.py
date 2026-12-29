@@ -117,21 +117,10 @@ def test_only_file_create_then_remove_is_still_a_buildable_tree(kb):
         from sqlalchemy.orm import Session
 
         from semantica_agent.modules.builds.delivery import revision_delivery
-        from semantica_agent.modules.builds.models import RuntimeDisable
 
         with Session(client.app.state.engine) as db:
             args = (db, "proj_kb", after["build_job_id"], result["commit_sha"])
-            ref = SALES
-            db.add(
-                RuntimeDisable(
-                    project_id="proj_kb",
-                    ref=ref,
-                    reasons='["blocked"]',
-                    source_job_id=delivery["job_id"],
-                )
-            )
-            db.flush()
-            assert not revision_delivery(*args, affected=[ref]).effective
+            assert revision_delivery(*args, affected=[SALES]).effective
             assert revision_delivery(*args, affected=["metric:independent"]).effective
 
 

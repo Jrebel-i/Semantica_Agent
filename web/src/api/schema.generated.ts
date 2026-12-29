@@ -1159,18 +1159,6 @@ export interface paths {
         patch: operations["patch_distillation_queue_item_draft_api_v1_distillation__project_id__items__proposal_id__draft_patch"];
         trace?: never;
     };
-    "/api/v1/distillation/{project_id}/items/{proposal_id}/metric-impact": {
-        parameters: EmptyParameters;
-        get?: never;
-        put?: never;
-        /** Confirm Metric Impact */
-        post: operations["confirm_metric_impact_api_v1_distillation__project_id__items__proposal_id__metric_impact_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/distillation/{project_id}/items/{proposal_id}/re-reason": {
         parameters: EmptyParameters;
         /** Get */
@@ -1343,18 +1331,6 @@ export interface paths {
         put?: never;
         /** Exclude Evidence */
         post: operations["exclude_evidence_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__evidence__fingerprint__exclude_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/metric-impact": {
-        parameters: EmptyParameters;
-        get?: never;
-        put?: never;
-        /** Confirm Coverage Impact */
-        post: operations["confirm_coverage_impact_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__metric_impact_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3334,31 +3310,6 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
-        /** ApiEnvelope[str] */
-        ApiEnvelope_str_: {
-            /** Code */
-            code: string;
-            /** Data */
-            data?: string | null;
-            /** Message */
-            message: string;
-            /** Request Id */
-            request_id: string;
-            /** Trace Id */
-            trace_id?: string | null;
-        };
-        /** AssetImpact */
-        AssetImpact: {
-            /** Causes */
-            causes: components["schemas"]["ImpactReason"][];
-            /** Ref */
-            ref: string;
-            /**
-             * Status
-             * @enum {string}
-             */
-            status: "hidden" | "quarantine" | "recovered";
-        };
         /** AttachmentItem */
         AttachmentItem: {
             /** Attachment Id */
@@ -3673,49 +3624,6 @@ export interface components {
              */
             file: string;
         };
-        /** BuildDiff */
-        BuildDiff: {
-            /** A Snapshot */
-            a_snapshot: string;
-            /** Affected */
-            affected: string[];
-            /** Base Release Id */
-            base_release_id: string;
-            /** Base Snapshot Id */
-            base_snapshot_id: string | null;
-            /** C Commit */
-            c_commit: string;
-            /** Counts */
-            counts: {
-                [key: string]: number;
-            };
-            /** Disabled */
-            disabled: {
-                [key: string]: string[];
-            };
-            /** Documents */
-            documents: string[];
-            /** Gate */
-            gate: string;
-            /** Generated At */
-            generated_at: string;
-            /** Impact Known */
-            impact_known: boolean;
-            /** Job Id */
-            job_id: string;
-            /** Policy Version */
-            policy_version: string;
-            /** Rules Version */
-            rules_version: string;
-            /** Scope Hash */
-            scope_hash: string | null;
-            /** Stale */
-            stale: boolean;
-            /** Target Snapshot Id */
-            target_snapshot_id: string | null;
-            /** Unknown Lineage Tables */
-            unknown_lineage_tables?: string[];
-        };
         /** BuildInput */
         BuildInput: {
             /**
@@ -3777,27 +3685,12 @@ export interface components {
             /** Active Job Id */
             active_job_id: string | null;
             current: components["schemas"]["BuildItem"] | null;
-            /** Impacts */
-            impacts?: components["schemas"]["AssetImpact"][];
-            /**
-             * Impacts Verified
-             * @default true
-             */
-            impacts_verified: boolean;
             /** Items */
             items: components["schemas"]["BuildItem"][];
             /** Page */
             page: number;
             /** Page Size */
             page_size: number;
-            report: components["schemas"]["BuildDiff"] | null;
-            /**
-             * Root Cause Count
-             * @default 0
-             */
-            root_cause_count: number;
-            /** Root Cause Groups */
-            root_cause_groups?: components["schemas"]["RootCauseImpactGroup"][];
             /** Total */
             total: number;
             /** Total Pages */
@@ -4290,22 +4183,6 @@ export interface components {
             reason: string;
             /** Target Entity Ref */
             target_entity_ref?: string | null;
-        };
-        /** CoverageImpact */
-        CoverageImpact: {
-            /**
-             * Cause Code
-             * @enum {string}
-             */
-            cause_code: "business_conflict" | "missing_exception" | "unknown";
-            /** Fingerprint */
-            fingerprint: string;
-            /** Ref */
-            ref: string;
-            /** Release Id */
-            release_id: string;
-            /** Version */
-            version: number;
         };
         /**
          * CreateAgentRunnerInput
@@ -6473,41 +6350,6 @@ export interface components {
             reconcile_side: "c_head" | "c_live";
             /** Target Ref */
             target_ref: string;
-        };
-        /** ImpactDecision */
-        ImpactDecision: {
-            /**
-             * Cause Code
-             * @enum {string}
-             */
-            cause_code: "business_conflict" | "missing_exception" | "deprecated" | "unknown";
-            /** Evidence Sha256 */
-            evidence_sha256: string;
-            /** Recovery For */
-            recovery_for?: string | null;
-            /** Ref */
-            ref: string;
-            /** Release Id */
-            release_id: string;
-            /** Revision */
-            revision: number;
-        };
-        /** ImpactReason */
-        ImpactReason: {
-            /** Cause Code */
-            cause_code: string;
-            /** Definition Sha256 */
-            definition_sha256: string;
-            /** Id */
-            id: string;
-            /** Reason */
-            reason: string;
-            /** Recovery Basis */
-            recovery_basis: string | null;
-            /** Ref */
-            ref: string;
-            /** Trigger Evidence */
-            trigger_evidence: string;
         };
         /** InboxPageData */
         InboxPageData: {
@@ -8898,33 +8740,9 @@ export interface components {
             current: components["schemas"]["ReleaseSummary"];
             /** Dependencies */
             dependencies: string[];
-            /** Disabled */
-            disabled: string[];
             /** Pending */
             pending: boolean;
             target: components["schemas"]["ReleaseSummary"];
-        };
-        /** RootCauseImpactGroup */
-        RootCauseImpactGroup: {
-            /** Affected Count */
-            affected_count: number;
-            /** Affected Refs */
-            affected_refs: string[];
-            /**
-             * Category
-             * @enum {string}
-             */
-            category: "physical" | "governance" | "proof";
-            /** Cause Code */
-            cause_code: string;
-            /** Label */
-            label: string;
-            /** Root Ref */
-            root_ref: string;
-            /** Severity */
-            severity: string;
-            /** Summary */
-            summary: string;
         };
         /**
          * RotateCredentialsInput
@@ -12558,9 +12376,6 @@ export interface operations {
             query?: {
                 page?: number;
                 page_size?: number;
-                job_id?: string | null;
-                cause_version?: number;
-                include_details?: boolean;
             };
             header?: never;
             path: {
@@ -13548,19 +13363,6 @@ export interface operations {
         requestBody: JsonRequest<components["schemas"]["PatchDraftRequest"]>;
         responses: ValidatedResponses<components["schemas"]["ApiEnvelope_DistillationProposalDetail_"]>;
     };
-    confirm_metric_impact_api_v1_distillation__project_id__items__proposal_id__metric_impact_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                project_id: string;
-                proposal_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: JsonRequest<components["schemas"]["ImpactDecision"]>;
-        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_str_"]>;
-    };
     get_api_v1_distillation__project_id__items__proposal_id__re_reason_get: {
         parameters: {
             query?: never;
@@ -13743,19 +13545,6 @@ export interface operations {
         };
         requestBody: JsonRequest<components["schemas"]["ExcludeEvidence"]>;
         responses: ValidatedResponses<components["schemas"]["ApiEnvelope_RunReference_"]>;
-    };
-    confirm_coverage_impact_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__metric_impact_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                project_id: string;
-                synthesis_run_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: JsonRequest<components["schemas"]["CoverageImpact"]>;
-        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_str_"]>;
     };
     pause_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__pause_post: {
         parameters: {

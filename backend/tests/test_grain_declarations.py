@@ -531,7 +531,7 @@ def test_revocation_during_rollback_preserves_verified_release(warehouse, monkey
     monkeypatch.setattr(sources, "_CHUNK_SIZE", 1300)
     new = build_release(client)
     path = _rollback_url(old, JOBS)
-    assert not data(client.get(path))["disabled"]
+    assert data(client.get(path))["target"]["release_id"] == old
     verify = rollback.verify_published
 
     def interleave(*args):
@@ -540,8 +540,9 @@ def test_revocation_during_rollback_preserves_verified_release(warehouse, monkey
         return result
 
     monkeypatch.setattr(rollback, "verify_published", interleave)
-    disabled = data(client.post(path, json=dict(expected_release_id=new)))["disabled"]
-    assert not disabled
+    assert (
+        data(client.post(path, json=dict(expected_release_id=new)))["target"]["release_id"] == old
+    )
     assert data(client.get(JOBS))["current"]["release_id"] == old
     assert _read(client, uid) == original
 
@@ -906,7 +907,6 @@ def test_pg_grain_consumers_ledger_join_promotion_and_distillation(
     import test_mapping_ledger as mapping
     from native_air import MODEL, air_docs, air_tree, reviewed
 
-    from semantica_agent.modules.builds.join_guard import join_blocks
     from semantica_agent.modules.iam.models import IamRole
     from semantica_agent.modules.semantics.ledger import analyze, require_promotions
     from semantica_agent.modules.warehouse.models import DtbPullBatch
@@ -948,8 +948,6 @@ def test_pg_grain_consumers_ledger_join_promotion_and_distillation(
         with Session(runtime) as db, db.begin():
             batch = db.get(DtbPullBatch, f"b{n}")
             batch.snapshot_status = "imported"
-            if n == 1:
-                db.add(_config(pid, scope_hash=batch.scope_hash))
             batch.manifest_sha256 = str(n) * 64
         items = data(client.get(endpoint))["items"]
         assert len(items) == len(columns) and all(not t["raw_grain_candidates"] for t in items)
@@ -1025,14 +1023,6 @@ def test_pg_grain_consumers_ledger_join_promotion_and_distillation(
     finally:
         with Session(runtime) as db, db.begin():
             db.get(IamRole, "user").permissions_json = original_perms
-    pinned_view = dict(
-        c_commit="older", b_version="b1", manifest_sha256="1" * 64,
-        join_proofs={joins.JOIN: proof}, evidence={},
-    )
-    with Session(state.engine) as db:
-        assert not join_blocks(
-            db, db.get(Project, pid), pinned_view, actor_user_id=uid, permission="ask:chat"
-        )
     deliver(2)
     head = data(client.get(mapping.URL))["commit_sha"]
     change = mapping._remap("b2", head, "refund_ticket_num")
@@ -1152,7 +1142,7 @@ def test_pg_builder_checks_only_granted_columns_and_hidden_rows_block(
     monkeypatch.setattr(sources, "_reviewed_links", lambda *_: defaultdict(set))
     monkeypatch.setattr(indexes, "index_config", lambda *_: dict(backend="postgresql"))
     with Session(runtime) as db:
-        body, _ = compile_manifest(
+        body = compile_manifest(
             db, client.app.state.settings, runtime, db.get(Project, PID), None, "full", actor_id=uid
         )
         manifest = _with_frozen_declaration(db, json.loads(body), item, uid)

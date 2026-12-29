@@ -1224,14 +1224,14 @@ def test_manual_frozen_content_drift_rejected(manual_revision, mode):
 def test_manual_concurrent_patch_returns_conflict(manual_revision, monkeypatch, writers):
     client, _, draft = manual_revision
     barrier = threading.Barrier(writers, timeout=10)
-    validate = review.validate_zone_c_batch_overlay
+    # Validation runs under the project lock. Compete before acquiring it.
+    lock = review.lock_revision_actor
 
-    def simultaneous_validation(**kwargs):
-        result = validate(**kwargs)
+    def simultaneous_lock(*args, **kwargs):
         barrier.wait()
-        return result
+        return lock(*args, **kwargs)
 
-    monkeypatch.setattr(review, "validate_zone_c_batch_overlay", simultaneous_validation)
+    monkeypatch.setattr(review, "lock_revision_actor", simultaneous_lock)
     url = f"{ITEMS}/{draft['proposal_id']}"
 
     def edit(note):

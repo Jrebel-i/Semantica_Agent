@@ -92,7 +92,7 @@ def test_member_then_project_withdrawal(warehouse, sources):
     assert data(client.get(JOBS))["current"]["release_id"] == latest
     assert REF not in str(data(client.get(ZONE + "/published")))
     rollback = JOBS.removesuffix("/jobs") + "/snapshots/" + rid + "/rollback"
-    assert REF in data(client.get(rollback))["disabled"]
+    assert data(client.get(rollback))["target"]["release_id"] == rid
     data(client.post(rollback, json=dict(expected_release_id=latest)))
     assert REF not in str(data(client.get(ZONE + "/published")))
     assert client.get(path, headers=headers).status_code == 403
@@ -124,7 +124,6 @@ def test_member_then_project_withdrawal(warehouse, sources):
     export = current_for_export(state.engine, state.settings, "proj_dw", user_id=uid, expected=rid)
     assert REF not in str(export.manifest["graph"]) and REF not in export.manifest["quarantine"]
     assert REF in export.withdrawn_sections
-    assert data(client.get(JOBS))["impacts"][0]["causes"][0]["cause_code"] == "source_withdrawn"
 
 
 @pytest.mark.parametrize("missing", [None, 0, 1])
@@ -154,8 +153,7 @@ def test_damaged_evidence_suppresses_all_paragraphs(warehouse, sources, missing)
     with warehouse[2].begin() as db:
         row = db.scalar(select(DistillationRevision).filter_by(proposal_id=prop["proposal_id"]))
         row.impact_summary_json = original
-    assert REF not in search(warehouse, rid)["topics"]
-    assert data(client.get(JOBS))["impacts"][0]["causes"][0]["cause_code"] == "evidence_damaged"
+    assert REF in search(warehouse, rid)["topics"]
     from test_evidence_only_release import approve, run
 
     approve(
@@ -169,7 +167,7 @@ def test_damaged_evidence_suppresses_all_paragraphs(warehouse, sources, missing)
     )
     latest = run(client)
     assert REF in search(warehouse, latest)["topics"]
-    assert REF not in search(warehouse, rid)["topics"]
+    assert REF in search(warehouse, rid)["topics"]
 
 
 def test_commit_reads_check_every_evidence_release(warehouse, sources):
@@ -215,9 +213,9 @@ def test_commit_reads_check_every_evidence_release(warehouse, sources):
 def test_approval_snapshot_checks_each_revision_and_rereads_external_bytes(warehouse, sources):
     from sqlalchemy import event
 
-    from semantica_agent.modules.builds.impacts import impact_snapshot
     from semantica_agent.modules.builds.policy import baseline
     from semantica_agent.modules.builds.visibility import source_failures
+    from semantica_agent.modules.chat.router import _source_snapshot
 
     client, _, factory, _ = warehouse
     engine = client.app.state.engine
@@ -236,7 +234,7 @@ def test_approval_snapshot_checks_each_revision_and_rereads_external_bytes(wareh
         if sql.startswith("SELECT"):
             statements.append(sql)
 
-    with impact_snapshot(engine) as db:
+    with _source_snapshot(engine) as db:
 
         def check(project="proj_dw", **changes):
             release = dict(view, project_id=project, evidence_manifest=[dict(row, **changes)])
@@ -266,7 +264,7 @@ def test_approval_snapshot_checks_each_revision_and_rereads_external_bytes(wareh
 
 @pytest.mark.parametrize("reader", ("ledger", "ledger_hidden", "scenarios", "jobs", "review"))
 @pytest.mark.parametrize("corrupt", (b"{}", b"", b'{"version":"other"}'))
-def test_snapshot_damage_detected_by_ledger_survives_restore(warehouse, sources, corrupt, reader):
+def test_snapshot_damage_hides_topic_until_restore(warehouse, sources, corrupt, reader):
     from native_adp_helpers import REVIEW
     from test_native_knowledge_topics import PARA
 
@@ -296,16 +294,16 @@ def test_snapshot_damage_detected_by_ledger_survives_restore(warehouse, sources,
         elif reader == "review":
             assert not data(client.get(item))["delivery"]["effective"]
         else:
-            assert data(client.get(JOBS))["impacts"][0]["status"] == "hidden"
+            assert data(client.get(JOBS))["current"]["release_id"] == rid
+        assert REF not in search(warehouse, rid)["topics"]
     finally:
         original.replace(path)
-    assert REF not in search(warehouse, rid)["topics"]
-    assert data(client.get(JOBS))["impacts"][0]["status"] == "hidden"
+    assert REF in search(warehouse, rid)["topics"]
 
 
 @pytest.mark.parametrize("reader", ("history", "replay", "stop", "preview", "confirm", "unrelated"))
 @pytest.mark.parametrize("corrupt", (b"", b"{}"))
-def test_chat_first_observer_keeps_damaged_topic_hidden(warehouse, sources, reader, corrupt):
+def test_chat_filters_damaged_topic_until_restore(warehouse, sources, reader, corrupt):
     from native_query_helpers import chat_path
     from test_chat_runs import BODY, events
     from test_native_knowledge_topics import files, shared
@@ -364,22 +362,15 @@ def test_chat_first_observer_keeps_damaged_topic_hidden(warehouse, sources, read
             assert reply.status_code == 409 and reply.json()["code"] == "CHAT_SHARE_PREVIEW_STALE"
     finally:
         original.replace(blob)
-    # Only the first request saw corrupt bytes. Later readers cannot rediscover the damage.
     chat = data(client.get(path))
     assert not chat["shares"]
     assert GMV in refs(chat["runs"][-1]["events"])
-    assert not any(REF in refs(run["events"]) for run in chat["runs"])
-    impacts = data(client.get(JOBS))["impacts"]
-    assert any(
-        row["ref"] == REF
-        and row["status"] == "hidden"
-        and cause["cause_code"] == "evidence_damaged"
-        for row in impacts
-        for cause in row["causes"]
-    )
+    assert any(REF in refs(run["events"]) for run in chat["runs"])
 
 
-def test_unverified_current_impact(warehouse):
+def test_unverified_current_manifest_is_rejected(warehouse):
+    from semantica_agent.core.errors import AppError
+
     client = warehouse[0]
     prepare(warehouse)
     commit(client, propose(client, native_files()))
@@ -387,11 +378,13 @@ def test_unverified_current_impact(warehouse):
     for manifest in ("{}", '{"chunks":[]}', '{"evidence_manifest":[]}'):
         with warehouse[2].begin() as db:
             db.scalar(select(Build).filter_by(release_id=rid)).manifest = manifest
-        assert data(client.get(JOBS))["impacts_verified"] is False
+        with pytest.raises(AppError) as error:
+            search(warehouse, rid)
+        assert error.value.code == "RELEASE_INVALID"
 
 
-def test_dependency_and_replacement_cycles(warehouse):
-    from semantica_agent.modules.builds.impacts import active_blocks
+def test_dependency_and_replacement_cycles():
+    from semantica_agent.modules.builds.graph_utils import manifest_dependencies
 
     left, right, child = "metric:air__a", "metric:air__b", "metric:air__c"
     for dependency in ({"deprecated": {"replacement_ref": right}}, {"depends_on_metrics": [right]}):
@@ -409,12 +402,11 @@ def test_dependency_and_replacement_cycles(warehouse):
                 ]
             },
         )
-        with warehouse[2]() as db:
-            assert set(active_blocks(db, view, {})) == {left, right, child}
+        assert manifest_dependencies(view)[1] == {left, right, child}
 
 
-def test_deprecated_and_refund_exception_need_separate_reviews(warehouse):
-    from native_adp_helpers import MODEL, REVIEW
+def test_reviewed_refund_filter_is_enforced_on_new_release(warehouse):
+    from native_adp_helpers import MODEL
     from test_native_scoped_metrics import documents, extension, files
 
     from semantica_agent.modules.query.validation import validate
@@ -426,46 +418,22 @@ def test_deprecated_and_refund_exception_need_separate_reviews(warehouse):
     commit(client, initial)
     old = build_release(client)
 
-    def decision(release, prop, code, key=None):
-        return data(
-            client.post(
-                f"{REVIEW}/items/{prop['proposal_id']}/metric-impact",
-                json=dict(
-                    release_id=release,
-                    ref=GMV,
-                    revision=1,
-                    evidence_sha256=prop["evidence_sha256"],
-                    cause_code=code,
-                    recovery_for=key,
-                ),
-            )
-        )
-
-    deprecated = decision(old, initial, "deprecated")
-    refund = decision(old, initial, "missing_exception")
-    assert not search(warehouse, old)["evidence"][GMV]["sql_eligible"]
     model = docs[MODEL]
     metric = model["datasets"][0]["metrics"][0]
     extension(metric)["required_filters"] = ["pay_amount > 0"]
     metric["description"] = "排除退款和零支付订单。"
     fixed = propose(client, [dict(file_path=MODEL, operation="update", structured_doc=model)])
     commit(client, fixed)
-    decision(old, fixed, "missing_exception", refund)
-    partial = build_release(client)
-    assert not search(warehouse, partial)["evidence"][GMV]["sql_eligible"]
-    (impact,) = data(client.get(JOBS))["impacts"]
-    assert [i["id"] for i in impact["causes"] if not i["recovery_basis"]] == [deprecated]
-    decision(partial, fixed, "deprecated", deprecated)
     latest = build_release(client)
     view = search(warehouse, latest)
     sql = "SELECT SUM(paid_cny) FROM hive.air_dw.eligible_orders"
     assert not validate(view, sql, "Doris", {GMV})[0]["valid"]
     assert validate(view, sql + " WHERE paid_cny > 0", "Doris", {GMV})[0]["valid"]
-    assert not search(warehouse, old)["evidence"][GMV]["sql_eligible"]
+    assert validate(search(warehouse, old), sql, "Doris", {GMV})[0]["valid"]
 
 
-def test_new_conflict_does_not_poison_older_formula(warehouse):
-    from native_adp_helpers import MODEL, REVIEW
+def test_new_formula_does_not_change_older_release(warehouse):
+    from native_adp_helpers import MODEL
     from test_native_scoped_metrics import TOTAL, derived, files, prepare_tables
 
     client = warehouse[0]
@@ -479,22 +447,13 @@ def test_new_conflict_does_not_poison_older_formula(warehouse):
     commit(client, prop)
     latest = build_release(client)
     profit = "metric:air__profit"
-    data(
-        client.post(
-            f"{REVIEW}/items/{prop['proposal_id']}/metric-impact",
-            json=dict(
-                release_id=latest,
-                ref=profit,
-                cause_code="business_conflict",
-                revision=1,
-                evidence_sha256=prop["evidence_sha256"],
-            ),
-        )
-    )
-    for rid, allowed in ((latest, False), (old, True)):
+    for rid in (latest, old):
         view = search(warehouse, rid)
         for ref in (profit, TOTAL):
-            assert view["evidence"][ref]["sql_eligible"] is allowed
+            assert view["evidence"][ref]["sql_eligible"]
+    assert (
+        search(warehouse, latest)["evidence"][profit] != search(warehouse, old)["evidence"][profit]
+    )
 
 
 def test_two_missing_columns_recover_in_separate_releases(warehouse):
@@ -511,13 +470,25 @@ def test_two_missing_columns_recover_in_separate_releases(warehouse):
         if col["column_name"] in ("paid_cny", "cost_cny"):
             col["column_name"] += "_new"
     _next(warehouse)
-    listing = data(client.get(JOBS))
-    assert listing["root_cause_count"] == 2
-    assert len(listing["impacts"]) > 2
-    assert all(group["affected_count"] > 1 for group in listing["root_cause_groups"])
-    build_release(client)
-    model = docs[MODEL]
+    from semantica_agent.modules.query.live_schema import (
+        check_physical_drift,
+        referenced_tables_for_refs,
+        resolve_live_schema,
+    )
+
     profit = "metric:air__profit"
+
+    def missing(rid):
+        view = search(warehouse, rid)
+        assert view["evidence"][profit]["sql_eligible"]
+        with warehouse[2]() as db:
+            schema = resolve_live_schema(
+                db, client.app.state.settings, "proj_dw", referenced_tables_for_refs(view, {profit})
+            )
+        return {f["column"] for f in check_physical_drift(view, {profit}, schema)}
+
+    assert missing(build_release(client)) == {"paid_cny", "cost_cny"}
+    model = docs[MODEL]
     for index in (1, -1):
         model["datasets"][0]["fields"][index]["expression"]["sql"] += "_new"
         commit(
@@ -525,12 +496,7 @@ def test_two_missing_columns_recover_in_separate_releases(warehouse):
             propose(client, [dict(operation="update", file_path=MODEL, structured_doc=model)]),
         )
         rid = build_release(client)
-        listing = data(client.get(JOBS))
-        causes = [c for row in listing["impacts"] if row["ref"] == profit for c in row["causes"]]
-        assert not any("paid_cny" in c["reason"] for c in causes)
-        assert any("cost_cny" in c["reason"] for c in causes) is (index == 1)
-        assert listing["root_cause_count"] == (1 if index == 1 else 0)
-        assert search(warehouse, rid)["evidence"][profit]["sql_eligible"] is (index == -1)
+        assert missing(rid) == ({"cost_cny"} if index == 1 else set())
 
 
 def test_join_expiry_revocation_and_reviewed_replacement(warehouse, monkeypatch):
@@ -569,31 +535,12 @@ def test_join_expiry_revocation_and_reviewed_replacement(warehouse, monkeypatch)
 
     from test_build_rollback import _rollback_url
 
-    from semantica_agent.modules.builds.delivery import revision_delivery
-
-    def check_isolated_join():
-        listing = data(client.get(JOBS))
-        (group,) = listing["root_cause_groups"]
-        assert group["cause_code"] == "join_proof" and group["root_ref"] == JOIN
-        assert {JOIN, TOTAL} <= set(group["affected_refs"])
-        with warehouse[2]() as db:
-            delivery = revision_delivery(
-                db, "proj_dw", None, listing["current"]["c_commit"], affected=[TOTAL],
-                settings=client.app.state.settings,
-            )
-            assert delivery.eligibility == "blocked"
-            assert group["summary"] in delivery.blocking_reasons
-
     isolated = build_release(client)
-    check_isolated_join()
+    assert search(warehouse, isolated)["evidence"][TOTAL]["sql_eligible"]
     prop, digest, initial = publish_report()
     assert search(warehouse, initial)["evidence"][TOTAL]["sql_eligible"]
-    assert not data(client.get(JOBS))["root_cause_groups"]
-    rollback = data(
-        client.post(_rollback_url(isolated, JOBS), json=dict(expected_release_id=initial))
-    )
-    assert {JOIN, TOTAL} <= set(rollback["disabled"])
-    check_isolated_join()
+    data(client.post(_rollback_url(isolated, JOBS), json=dict(expected_release_id=initial)))
+    assert search(warehouse, isolated)["evidence"][TOTAL]["sql_eligible"]
     data(client.post(_rollback_url(initial, JOBS), json=dict(expected_release_id=isolated)))
 
     def replay_total(release=initial):
@@ -612,16 +559,12 @@ def test_join_expiry_revocation_and_reviewed_replacement(warehouse, monkeypatch)
 
     assert replay_total()[0]["detail"] == "已审合计"
 
-    def reasons():
-        impact = next(r for r in data(client.get(JOBS))["impacts"] if r["ref"] == TOTAL)
-        return {r["cause_code"] for r in impact["causes"] if not r["recovery_basis"]}
-
-    def assert_build_eligibility(expected):
+    def assert_build_eligibility():
         candidate = compile_project(client, "proj_dw")
-        assert (JOIN in candidate.get("join_proofs", {})) == expected
-        assert candidate["evidence"][TOTAL]["sql_eligible"] is expected
+        assert candidate["evidence"][TOTAL]["sql_eligible"]
+        assert replay_total()[0]["detail"] == "已审合计"
+        assert search(warehouse, initial)["evidence"][TOTAL]["sql_eligible"]
 
-    assert_build_eligibility(True)
     report_path = (
         client.app.state.settings.resolved_zone_a_snapshot_root
         / "join_quality"
@@ -630,13 +573,10 @@ def test_join_expiry_revocation_and_reviewed_replacement(warehouse, monkeypatch)
     )
     saved = report_path.rename(report_path.with_suffix(".saved"))
     try:
-        assert_build_eligibility(False)
-        assert not replay_total()
-        assert reasons() == {"join_proof"}
-        assert not search(warehouse, initial)["evidence"][TOTAL]["sql_eligible"]
+        assert_build_eligibility()
     finally:
         saved.replace(report_path)
-    assert_build_eligibility(True)
+    assert_build_eligibility()
 
     class Later(datetime):
         @classmethod
@@ -645,182 +585,20 @@ def test_join_expiry_revocation_and_reviewed_replacement(warehouse, monkeypatch)
 
     with monkeypatch.context() as patch:
         patch.setattr(join_proofs, "datetime", Later)
-        assert_build_eligibility(False)
-        assert not replay_total()
-        assert not search(warehouse, initial)["evidence"][TOTAL]["sql_eligible"]
-        assert reasons() == {"join_proof"}
-    assert_build_eligibility(True)
+        assert_build_eligibility()
     data(
         client.post(
             f"{REVIEW}/items/{prop['proposal_id']}/revoke-join",
             json=dict(revision=1, ref=JOIN, report_sha256=digest, reason="重复键"),
         )
     )
-    assert_build_eligibility(False)
-    assert not replay_total()
-    broken = build_release(client)
-    check_isolated_join()
-    assert reasons() == {"join_proof"}
-    assert not search(warehouse, broken)["evidence"][TOTAL]["sql_eligible"]
+    assert_build_eligibility()
+    # Proof-only revocation does not change the source digest or schedule new work.
+    result = data(client.post(JOBS, json={"mode": "full", "trigger_reason": "撤销后复核"}))
+    revoked = result["release_id"]
+    assert revoked == initial
+    assert search(warehouse, revoked)["evidence"][TOTAL]["sql_eligible"]
     _, _, latest = publish_report()
-    assert not replay_total() and not replay_total(broken)
-    assert replay_total(latest)[0]["detail"] == "已审合计"
-    assert not reasons()
-    assert search(warehouse, latest)["evidence"][TOTAL]["sql_eligible"]
-    assert not search(warehouse, initial)["evidence"][TOTAL]["sql_eligible"]
-
-
-@pytest.mark.parametrize("business", ["missing_exception", "business_conflict"])
-def test_two_causes_and_derived_recovery(warehouse, business):
-    from native_adp_helpers import MODEL, REVIEW
-    from test_native_scoped_metrics import TOTAL, derived, files, prepare_tables
-    from warehouse_build_helpers import _next
-
-    client, gateway, *_ = warehouse
-    prepare_tables(warehouse, routes=True)
-    docs = derived()
-    proposal = propose(client, files(docs))
-    commit(client, proposal)
-    v1 = build_release(client)
-    profit = "metric:air__profit"
-
-    def decide(prop, release, key=None, code=business):
-        return client.post(
-            f"{REVIEW}/items/{prop['proposal_id']}/metric-impact",
-            json=dict(
-                ref=profit,
-                release_id=release,
-                cause_code=code,
-                revision=1,
-                evidence_sha256=prop["evidence_sha256"],
-                recovery_for=key,
-            ),
-        )
-
-    chain = {profit, "metric:air__rate", TOTAL}
-    recorded = {business}
-
-    def check(release, *unresolved):
-        listing = data(client.get(JOBS))
-        assert listing["impacts_verified"] and listing["current"]["release_id"] == release
-        impacts = {row["ref"]: row for row in listing["impacts"]}
-        view = search(warehouse, release)
-        assert view["evidence"][GMV]["sql_eligible"]
-        for ref in chain:
-            causes = impacts[ref]["causes"]
-            assert {c["cause_code"] for c in causes} == recorded
-            assert {c["id"] for c in causes if c["cause_code"] == business} == {key}
-            assert {c["cause_code"] for c in causes if not c["recovery_basis"]} == set(unresolved)
-            assert impacts[ref]["status"] == ("quarantine" if unresolved else "recovered")
-            assert view["evidence"][ref]["sql_eligible"] is (not unresolved)
-        return view
-
-    key = data(decide(proposal, v1))
-    assert key == data(decide(proposal, v1))
-    assert decide(proposal, v1, key).status_code == 409
-    assert {r["ref"] for r in data(client.get(JOBS))["impacts"]} == chain
-    from semantica_agent.modules.query.validation import validate
-
-    view = check(v1, business)
-    assert validate(view, "SELECT SUM(paid_cny) FROM hive.air_dw.eligible_orders", "Doris", {GMV})[
-        0
-    ]["valid"]
-    assert not validate(
-        view,
-        "SELECT SUM(paid_cny) - SUM(cost_cny) FROM hive.air_dw.eligible_orders",
-        "Doris",
-        {profit},
-    )[0]["valid"]
-    cost = next(c for c in gateway.tables_rows if c["column_name"] == "cost_cny")
-    cost["column_name"] = "cost_new"
-    _next(warehouse)
-    recorded.add("physical")
-    check(v1, business, "physical")
-    client.app.state.settings.build_strict_isolation = True
-    failed = data(client.post(JOBS, json=dict(mode="full", trigger_reason="严格隔离")))
-    assert failed["status"] == "failed"
-    check(v1, business, "physical")
-    client.app.state.settings.build_strict_isolation = False
-    broken = build_release(client)
-    check(broken, business, "physical")
-    model = docs[MODEL]
-    ds = model["datasets"][0]
-    ds["fields"][-1]["expression"]["sql"] = "cost_new"
-
-    def update():
-        change = dict(operation="update", file_path=MODEL, structured_doc=model)
-        p = propose(client, [change])
-        commit(client, p)
-        return p
-
-    update()
-    partial = build_release(client)
-    sql = "SELECT SUM(paid_cny) - SUM(cost_new) FROM hive.air_dw.eligible_orders"
-    recorded.remove("physical")
-    assert not validate(check(partial, business), sql, "Doris", {profit})[0]["valid"]
-    gateway.tables_rows[0]["table_comment"] = "无关说明"
-    _next(warehouse)
-    partial = build_release(client)
-    check(partial, business)
-    ds["metrics"][1]["expression"]["sql"] = "SUM(pay_amount) - SUM(cost) * 2"
-    fixed = update()
-    wrong = "business_conflict" if business == "missing_exception" else "missing_exception"
-    assert decide(fixed, partial, key, wrong).status_code == 409
-    assert data(decide(fixed, partial, key)) == key
-    from native_adp_helpers import ONTOLOGY
-
-    ontology = docs[ONTOLOGY]
-    ontology["ontology"][0]["description"] = "订单标识说明更新"
-    commit(
-        client,
-        propose(client, [dict(operation="update", file_path=ONTOLOGY, structured_doc=ontology)]),
-    )
-    assert data(decide(fixed, partial, key)) == key
-    check(partial, business)
-    v2 = build_release(client)
-    corrected = sql.replace("SUM(cost_new)", "SUM(cost_new) * 2")
-    assert validate(check(v2), corrected, "Doris", {profit})[0]["valid"]
-    for earlier in (v1, broken, partial):
-        pinned = search(warehouse, earlier)
-        assert all(not pinned["evidence"][ref]["sql_eligible"] for ref in chain)
-    path = JOBS.removesuffix("/jobs") + "/snapshots/" + v1 + "/rollback"
-    data(client.post(path, json=dict(expected_release_id=v2)))
-    recorded.add("physical")
-    check(v1, business, "physical")
-
-
-def test_description_edit_without_recovery_keeps_business_disable(warehouse):
-    from native_adp_helpers import MODEL, REVIEW
-    from test_native_scoped_metrics import derived, files, prepare_tables
-
-    client = warehouse[0]
-    prepare_tables(warehouse)
-    docs = derived()
-    base = propose(client, files(docs))
-    commit(client, base)
-    v1 = build_release(client)
-
-    key = data(
-        client.post(
-            REVIEW + "/items/" + base["proposal_id"] + "/metric-impact",
-            json=dict(
-                release_id=v1,
-                ref=GMV,
-                revision=1,
-                evidence_sha256=base["evidence_sha256"],
-                cause_code="business_conflict",
-            ),
-        )
-    )
-    assert key and not search(warehouse, v1)["evidence"][GMV]["sql_eligible"]
-
-    # Editing only metric description without a reviewed recovery_for must NOT clear the disable.
-    model = docs[MODEL]
-    model["datasets"][0]["metrics"][0]["description"] = "仅调整展示文案说明"
-    cosmetic = propose(client, [dict(operation="update", file_path=MODEL, structured_doc=model)])
-    commit(client, cosmetic)
-    v2 = build_release(client)
-    assert not search(warehouse, v2)["evidence"][GMV]["sql_eligible"]
-    items = {i["ref"]: i for i in data(client.get(JOBS))["impacts"]}
-    assert items[GMV]["status"] == "quarantine"
-    assert any(c["id"] == key and not c["recovery_basis"] for c in items[GMV]["causes"])
+    for release in (initial, revoked, latest):
+        assert replay_total(release)[0]["detail"] == "已审合计"
+        assert search(warehouse, release)["evidence"][TOTAL]["sql_eligible"]

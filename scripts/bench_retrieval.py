@@ -9,9 +9,7 @@ from itertools import count
 import pytest
 import test_pg_store as store
 from bench_common import measure
-from semantica_agent.modules.builds.diff import compare
 from semantica_agent.modules.builds.views import ReleaseView
-from semantica_agent.modules.documents.snapshots import _snapshot_ref
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.retrieval import ranking
 from semantica_agent.modules.retrieval.schemas import DebugSearch
@@ -38,41 +36,6 @@ from test_postgres_projects import pg as pg
 
 sandbox_pg = store.sandbox_pg
 warehouse = store.pg_warehouse
-
-
-def test_compare_same_term_different_scopes():
-    project = Project(project_id="kb", project_type="knowledge_only")
-
-    def snapshot(n, revision):
-        active = [
-            (f"d{i:05d}", f"v{i}_{revision if i < n // 2 else 0}", "0" * 64) for i in range(n)
-        ]
-        return dict(
-            project_id="kb",
-            b_version=None,
-            scope_hash="same",
-            graph=[],
-            evidence={},
-            quarantine={},
-            reviews={},
-            a_version=_snapshot_ref("kb", n + revision, active),
-            documents={d: dict(version_id=v, snapshot_sha256=h) for d, v, h in active},
-            mentions=[
-                dict(
-                    doc_id=d,
-                    normalized_term="订单",
-                    mention_id="m" + v,
-                    business_domain="机票" if i < n // 2 else "酒店",
-                    applicable_scope=f"区域{i % 40}",
-                )
-                for i, (d, v, _) in enumerate(active)
-            ],
-        )
-
-    for n in (100, 1000, 2000):
-        old, new = snapshot(n, 0), snapshot(n, 1)
-        report = measure(f"compare/{n}", lambda a=old, b=new: compare(None, project, a, b))
-        assert len(report["affected"]) == n * 3 // 2
 
 
 def test_dtb_monthly_schedule():
@@ -328,17 +291,16 @@ def _ledger_history(pg, pid, base, head, assets):
 
 @pytest.mark.skipif(not os.getenv("SEMANTICA_TEST_PG_BIN"), reason="requires isolated PostgreSQL")
 @pytest.mark.parametrize("size", [1, 100, 1000])
-def test_damaged_ledger(pg, size):
+def test_live_source_restrictions_benchmark(pg, size):
     """One missing approval shared by several metrics in a sealed synthetic release."""
-    from semantica_agent.modules.builds.impacts import impacts, publication_proofs
-    from semantica_agent.modules.builds.models import Build, RuntimeDisable
+    from semantica_agent.modules.builds.models import Build
     from semantica_agent.modules.builds.policy import digest
-    from sqlalchemy import delete
+    from semantica_agent.modules.builds.views import live_source_restrictions
     from sqlalchemy.orm import Session
     from test_postgres_projects import _release
     from test_project_pg import BASE, PAYLOAD
 
-    client, owner, _, _, uid = pg
+    client, _, _, _, uid = pg
     engine = client.app.state.engine
     pid, rid = f"damage_{size}", f"release_{size}"
     client.post(BASE, json=dict(PAYLOAD, id=pid)).raise_for_status()
@@ -352,7 +314,12 @@ def test_damaged_ledger(pg, size):
     )
     items = [dict(approval, entity_ref=ref) for ref in evidence]
     view = dict(
-        project_id=pid, b_version=None, evidence=evidence, evidence_manifest=items, documents={}
+        project_id=pid,
+        b_version=None,
+        graph=[],
+        evidence=evidence,
+        evidence_manifest=items,
+        documents={},
     )
     with Session(engine) as db, db.begin():
         _release(db, pid, rid, uid)
@@ -361,36 +328,13 @@ def test_damaged_ledger(pg, size):
         row.manifest = json.dumps(view, sort_keys=True, separators=(",", ":"))
         row.published_digest = digest(row.manifest)
 
-    def reset():
-        with owner.begin() as db:
-            db.execute(delete(RuntimeDisable).filter_by(project_id=pid))
-
     def detect():
-        with Session(engine) as db, db.begin():
-            return impacts(db, view, online_recall=True)
-
-    def read():
         with Session(engine) as db:
-            return impacts(db, view, {})
+            _, restricted = live_source_restrictions(db, pid, view, online_recall=True)
+            return restricted
 
-    renewed = [dict(r, revision=2) for r in items]
-
-    def recheck():
-        candidate = dict(view, evidence_manifest=renewed, evidence_sha256="renewed")
-        with Session(engine) as db:
-            publication_proofs(db, view, candidate, {"disabled": {}}, {})
-        return candidate["recovery_proofs"]
-
-    data = measure(f"damage/first/{size}", detect, prepare=reset)
+    data = measure(f"damage/live/{size}", detect)
     assert data.keys() == evidence.keys()
-    for ref, (cause,) in data.items():
-        assert cause["ref"] == ref and cause["approvals"] == [["shared", 1]]
-        assert cause["cause_code"] == "evidence_damaged" and cause["recovery_basis"] is None
-    assert measure(f"damage/persisted/{size}", read) == data
-    assert measure(f"damage/repeat/{size}", detect) == data
-    proofs = measure(f"damage/renewed/{size}", recheck)
-    assert proofs.keys() == {row["id"] for (row,) in data.values()}
-    assert all(proof["basis"] == "renewed" for proof in proofs.values())
 
 
 @pytest.mark.skipif(not os.getenv("SEMANTICA_TEST_PG_BIN"), reason="requires isolated PostgreSQL")
@@ -492,7 +436,6 @@ def test_build_history_rest(pg, size):
         data = response.raise_for_status().json()["data"]
         assert data["total"] == 1 and data["items"] == [data["current"]]
         assert data["current"]["release_id"] == rid and data["current"]["chunk_count"] == size
-        assert data["impacts_verified"] and not data["impacts"]
         return data
 
     measure(f"rest/builds/{size}", lambda: client.get(f"/api/v1/builds/{pid}/jobs"), result=check)

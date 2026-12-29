@@ -192,6 +192,9 @@ def refresh_project_alignment(db, project_id):
 
 
 def enqueue_project_alignment(db, project_id):
+    project = db.get(Project, project_id)
+    if project is None or project.project_type != "warehouse":
+        return
     batch = delivered_snapshot(db, project_id, summary=True)
     if batch is not None:
         return enqueue_import_alignment(db, batch)

@@ -65,11 +65,11 @@ from .sandbox import current_build
 @contextmanager
 def _source_snapshot(engine):
     with read_snapshot(engine) as db:
-        db.info["impact_snapshot"] = {}
+        db.info["source_snapshot"] = {}
         try:
             yield db
         finally:
-            db.info.pop("impact_snapshot", None)
+            db.info.pop("source_snapshot", None)
 
 
 def _build(db, settings, agent_id):

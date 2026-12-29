@@ -524,11 +524,13 @@ def pg_warehouse(sandbox_pg, tmp_path, monkeypatch):
         assert client.put(
             f"{BASE}/{PID}/credentials/dtb-pull-key", json=dict(pull_key=secrets.token_urlsafe(30))
         ).is_success
-        assert client.put(DTB + "/config", json=CONFIG).is_success
+        assert client.put(
+            DTB + "/config", json=dict(CONFIG, auto_deliver_and_publish=False)
+        ).is_success
         yield client, gateway, factory, settings.resolved_zone_a_snapshot_root / "zone_b"
 
 
-def test_pg_worker_publishes_authorized_join_and_rechecks_quality(pg_warehouse, monkeypatch):
+def test_pg_worker_publishes_structural_join_and_rechecks_release(pg_warehouse, monkeypatch):
     from test_build_incremental import submit
     from test_build_sources import prepare_warehouse
     from test_document_snapshots import configure_migration, publish_version
@@ -543,7 +545,7 @@ def test_pg_worker_publishes_authorized_join_and_rechecks_quality(pg_warehouse, 
     engine = client.app.state.engine
     settings = client.app.state.settings
     prepare_warehouse(pg_warehouse)
-    digest, _ = approved(client)
+    approved(client)
     configure_migration(client)
     for model in ("qwen-plus", "qwen-max"):
         monkeypatch.setitem(
@@ -561,7 +563,7 @@ def test_pg_worker_publishes_authorized_join_and_rechecks_quality(pg_warehouse, 
         uid = row.user_id
     view = read_release(engine, settings, PID, user_id=uid)
     assert view.storage_backend == "postgresql"
-    assert view.manifest["join_proofs"][JOIN]["report_sha256"] == digest
+    assert JOIN in view.manifest["evidence"]
     assert view.manifest["evidence"][METRIC]["sql_eligible"]
     from test_mcp_metadata import URL, cli, search_warehouse
     from test_project_mcp import account, rpc
@@ -607,7 +609,7 @@ def test_pg_worker_publishes_authorized_join_and_rechecks_quality(pg_warehouse, 
         assert result.is_success, result.text
         assert not result.json()["data"]["a_recall_enabled"]
         assert result.json()["data"]["hits"] == []
-        assert release.manifest["join_proofs"][JOIN]["report_sha256"] == digest
+        assert release.manifest["evidence"][JOIN]["sql_eligible"]
         assert release.manifest["evidence"][METRIC]["sql_eligible"]
     fresh = cli(client, suffix="after", query="按安卓端统计 metric:air__ticket_count")
     # SQL confirmation may not cross a release even when its proof is still current.
@@ -615,10 +617,10 @@ def test_pg_worker_publishes_authorized_join_and_rechecks_quality(pg_warehouse, 
     assert expired.status_code == 409 and expired.json()["error"]["message"] == "QUERY_PLAN_STALE"
     assert fresh("validate_sql", **args)["structuredContent"]["valid"]
     report(client, kind="sample")
-    assert not fresh("validate_sql", **args)["structuredContent"]["valid"]
+    assert fresh("validate_sql", **args)["structuredContent"]["valid"]
     for version in (view.release_id, frozen.release_id):
         stale = read_release(engine, settings, PID, user_id=uid, release_id=version)
-        assert not stale.manifest["evidence"][METRIC]["sql_eligible"]
+        assert stale.manifest["evidence"][METRIC]["sql_eligible"]
 
 
 def test_initial_release_with_statistics_from_a_different_project(stores, sandbox_pg):

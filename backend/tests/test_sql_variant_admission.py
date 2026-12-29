@@ -591,7 +591,7 @@ def _table(snapshot_id, project_id, batch_id, fqn, policy="queryable"):
 @pytest.mark.parametrize("damage", ["name", "duplicate", "missing_type"])
 def test_formal_snapshot_rejected_before_sql_admission(damage):
     table = _table("orders", "project-a", SNAPSHOT, "hive.dw.dm_orders_d")
-    with _committed(_batch(SNAPSHOT, "project-a"), table) as db:
+    with _committed(_config("project-a"), _batch(SNAPSHOT, "project-a"), table) as db:
         pinned = PinnedZoneBCatalog.from_session(db, "project-a", SNAPSHOT)
         assert prove_sql_variant(evidence(), pinned).is_admitted
         columns = json.loads(table.columns_json)
@@ -628,6 +628,7 @@ def test_delivery_order_uses_successful_completion_before_creation():
 
 def test_from_session_is_snapshot_and_project_isolated_and_read_only():
     with _committed(
+        _config("project-a"),
         _batch(SNAPSHOT, "project-a"),
         _batch("old-snapshot", "project-a", status="staged_readonly"),
         _batch("staged-snapshot", "project-a", status="staged_readonly"),
@@ -852,6 +853,7 @@ def test_unsafe_formula_text_is_rejected_by_rewrite(expression):
 
 def test_from_session_reads_without_autoflush_and_keeps_database_unchanged():
     with _committed(
+        _config("project-a"),
         _batch(SNAPSHOT, "project-a"),
         _table("included", "project-a", SNAPSHOT, "hive.dw.dm_orders_d"),
     ) as db:
@@ -881,6 +883,7 @@ def test_current_batch_pointer_overrides_import_time():
 def test_from_session_rejects_historical_imported_batch_when_newer_batch_exists():
     older = datetime(2025, 1, 1, tzinfo=UTC)
     with _committed(
+        _config("project-a"),
         _batch("old-snapshot", "project-a", created_at=older),
         _batch("new-snapshot", "project-a", created_at=older + timedelta(days=1)),
         _table("old-table", "project-a", "old-snapshot", "hive.dw.dm_orders_d"),
@@ -891,6 +894,7 @@ def test_from_session_rejects_historical_imported_batch_when_newer_batch_exists(
 
 def test_from_session_rejects_snapshot_that_differs_from_published_build():
     with _committed(
+        _config("project-a"),
         _batch(SNAPSHOT, "project-a"),
         _table("included", "project-a", SNAPSHOT, "hive.dw.dm_orders_d"),
         _build("project-a", "other-snapshot"),

@@ -1000,9 +1000,10 @@ def prepare_many(warehouse, monkeypatch):
     fields.extend(dict(name=f"legacy{i}", expression={"sql": f"legacy{i}"}) for i in range(60))
     monkeypatch.setattr(native, "documents", lambda: docs)
     prepare_warehouse(warehouse)
-    gateway.tables_rows = [
-        r for r in gateway.tables_rows if not r["column_name"].startswith("legacy")
-    ]
+    # Keep the delivery above the column-count breaker while drifting 60 mappings.
+    for row in gateway.tables_rows:
+        if row["column_name"].startswith("legacy"):
+            row["column_name"] = "unrelated_" + row["column_name"][6:]
 
 
 def test_continuation_waits_for_daily_reset(pg_warehouse, monkeypatch):

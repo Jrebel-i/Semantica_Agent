@@ -22,7 +22,7 @@ from test_native_scoped_metrics import AIRPORT, ARRIVE, DEPART, extension, roles
 from test_ossie_export import URL
 from test_zone_b_publication import warehouse as warehouse
 
-from semantica_agent.modules.builds.impacts import active_blocks
+from semantica_agent.modules.builds.graph_utils import manifest_dependencies
 from semantica_agent.modules.distillation.semantic_extract import validate_extract
 from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.native import validate_tree
@@ -101,32 +101,33 @@ def test_rule_and_pending_metric_scopes_survive_reindexing_without_becoming_subt
         assert entity["sub_type"] == ("pending_binding" if item in pending else None)
 
 
-def test_pending_metric_cycles_and_missing_members_block_their_dependants(warehouse):
+def test_pending_metric_cycles_and_missing_members_block_their_dependants():
     """#122, #126. Compare editor and runtime handling with explicit path traversal."""
     docs = tree()
     pending = root(docs[ONTOLOGY])["pending_metrics"]
     refs = [item["ref"] for item in pending]
-    with warehouse[2]() as db:
-        for parents in product([None, *refs, "metric:air__missing"], repeat=len(refs)):
-            dependencies = dict(zip(refs, parents, strict=True))
-            blocked = set()
-            evidence = {}
-            for item in pending:
-                ref = node = item["ref"]
-                seen = set()
-                while node in dependencies and node not in seen:
-                    seen.add(node)
-                    node = dependencies[node]
-                if node is not None:
-                    blocked.add(ref)
-                item["depends_on_metrics"] = [dependencies[ref]] if dependencies[ref] else []
-                evidence[ref] = dict(sources=[], payload=item)
-            view = dict(project_id="proj_dw", c_commit="review", b_version="b", evidence=evidence)
-            assert set(active_blocks(db, view, {})) == blocked, parents
-            assert bool(list(validate_tree(docs, "warehouse"))) == bool(blocked), parents
-            if not blocked:
-                assets = build_assets(docs)
-                assert not any(assets[ref].sql_eligible for ref in refs)
+    for parents in product([None, *refs, "metric:air__missing"], repeat=len(refs)):
+        dependencies = dict(zip(refs, parents, strict=True))
+        blocked = set()
+        evidence = {}
+        for item in pending:
+            ref = node = item["ref"]
+            seen = set()
+            while node in dependencies and node not in seen:
+                seen.add(node)
+                node = dependencies[node]
+            if node is not None:
+                blocked.add(ref)
+            item["depends_on_metrics"] = [dependencies[ref]] if dependencies[ref] else []
+            evidence[ref] = dict(sources=[], payload=item)
+        view = dict(project_id="proj_dw", c_commit="review", b_version="b", evidence=evidence)
+        assert manifest_dependencies(view)[1] == blocked, parents
+        assert bool(list(validate_tree(docs, "warehouse"))) == bool(blocked), parents
+        if not blocked:
+            assets = build_assets(docs)
+            assert not any(assets[ref].sql_eligible for ref in refs)
+
+
 
 
 def test_replaced_evidence_never_reopens_an_older_base(warehouse, sources):

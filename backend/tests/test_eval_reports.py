@@ -16,7 +16,6 @@ from test_job_properties import engine as engine
 from test_postgres_projects import pg as pg
 
 from semantica_agent.core.errors import AppError
-from semantica_agent.modules.builds.models import Build, RuntimeDisable
 from semantica_agent.modules.chat import sandbox
 from semantica_agent.modules.chat.models import ChatEvent, ChatRun
 from semantica_agent.modules.evaluation import runs, scoring
@@ -135,13 +134,6 @@ def test_report_sources_follow_turn_identity_and_cursor_ignoring_legacy_ledger(c
             (item,) = runs.report(db, batch, client.app.state.settings).items
             return [s.ref for s in item.sources]
 
-        assert refs() == ["a", "b"]
-        job = db.scalar(select(Build.job_id).filter_by(release_id=run.release_id))
-        db.add(
-            RuntimeDisable(
-                project_id=batch.project_id, ref="b", reasons='["已禁用"]', source_job_id=job
-            )
-        )
         assert refs() == ["a", "b"]
         db.commit()
         assert _score(client.app.state, batch, task, gold)[0] == "completed"
