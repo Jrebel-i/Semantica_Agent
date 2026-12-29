@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { apiRequest, reportUnauthorized, RequestGenerationGuard, type ApiRequestOptions, type ApiResult } from '../lib/apiClient';
 import {
   ignoreAlignmentTarget, listAlignmentIgnores, unignoreAlignmentTarget,
-  type AlignmentIgnore, type AlignmentIgnoreTarget, type AlignmentSide, type AlignmentState,
+  type AlignmentIgnore, type AlignmentIgnoreRequest, type AlignmentSide, type AlignmentState,
   type DeclarativeAlignmentItem, type DeclarativeAlignmentReport,
 } from '../lib/distillationApi';
 import { useReview } from './ReviewBatch';
@@ -27,9 +27,22 @@ const sides = {c_head:'C_head（审定主线）', c_live:'C_live（在线发布�
 const states = {all:'全部', open:'待处理', in_review:'审校中', pending_publish:'待发布', ignored:'已忽略', resolved:'已自动关闭'};
 const severityTone = {hard:'danger', soft:'amber', diagnostic:'neutral'} as const;
 
-function fingerprint(row: DeclarativeAlignmentItem, side: AlignmentSide): AlignmentIgnoreTarget | undefined {
-  const {target_ref, diff_kind, diff_fingerprint} = row;
-  if (target_ref && diff_kind && diff_fingerprint) return {reconcile_side:side, target_ref, diff_kind, diff_fingerprint};
+function ignoreRequest(row: DeclarativeAlignmentItem, side: AlignmentSide): AlignmentIgnoreRequest | undefined {
+  const {target_ref, diff_fingerprint} = row;
+  if (target_ref && diff_fingerprint) return {
+    reconcile_side: side, expected_scope_epoch: row.scope_epoch ?? 1, target_ref, diff_fingerprint, reason: '工作台人工忽略',
+  };
+}
+
+function groupByCause(rows: DeclarativeAlignmentItem[]) {
+  const groups = new Map<string, DeclarativeAlignmentItem[]>();
+  for (const row of rows) {
+    const key = JSON.stringify([row.diff_kind, row.target_ref ?? row.target]);
+    const group = groups.get(key);
+    if (group) group.push(row);
+    else groups.set(key, [row]);
+  }
+  return Array.from(groups);
 }
 
 export function AlignmentReview(props: Props) {
@@ -42,6 +55,7 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render }: Pro
   const [ignores, setIgnores] = useState<AlignmentIgnore[]>([]);
   const [side, setSide] = useState<AlignmentSide>('c_head');
   const [filter, setFilter] = useState<AlignmentState | 'all'>('all');
+  const [grouped, setGrouped] = useState(false);
   const [limit, setLimit] = useState('60');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -63,12 +77,13 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render }: Pro
     return true;
   }
 
-  async function load(scan = false, selected = side) {
+  async function load(scan = false, selected = side, resolved = filter === 'resolved'): Promise<void> {
     if (scan && (readOnly || !valid || busy)) return;
     const { signal } = guard.current.next();
     setBusy(true);
     setError('');
-    const path = selected === 'c_live' ? url + '?reconcile_side=c_live' : url;
+    const path = resolved ? `${url}?reconcile_side=${selected}&state=resolved`
+      : selected === 'c_live' ? url + '?reconcile_side=c_live' : url;
     const scoped = selected === 'c_live' || report?.reconcile_side || report?.items?.some(row => row.reconcile_side);
     const res = await apiRequest<DeclarativeAlignmentReport>(scan ? url + '/scan' : path, { signal, cache:'no-store',
       ...(scan ? {method:'POST', body:{limit:Number(limit), ...(scoped && {reconcile_side:selected})}} : {}) });
@@ -78,20 +93,23 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render }: Pro
       setError(res.code === 'ALIGNMENT_STALE' ? '对齐基准已变化，请刷新对齐结果。' : '未能读取最新对齐结果，请刷新重试。');
       return;
     }
+    if (scan) {
+      setRound(r => r + 1);
+      if (resolved) return load(false, selected, true);
+    }
     setReport(res.data);
     setIgnores([]);
-    if (scan) setRound(r => r + 1);
-    if (!readOnly && res.data.items?.some(row => row.state === 'ignored' && !row.ignore_id)) {
+    if (!readOnly && res.data.items?.some(row => row.state === 'ignored')) {
       const list = await listAlignmentIgnores(projectId, signal);
       if (signal.aborted || denied(list)) return;
-      const entries = Array.isArray(list.data) ? list.data : list.data?.items;
+      const entries = list.data?.items;
       if (list.ok && Array.isArray(entries)) setIgnores(entries);
       else setError('未能核对忽略记录，请刷新重试。');
     }
     setBusy(false);
   }
 
-  async function changeIgnore(target: AlignmentIgnoreTarget, ignoreId?: string) {
+  async function changeIgnore(target: AlignmentIgnoreRequest, ignoreId?: string) {
     if (readOnly || busy || error) return;
     const {signal} = guard.current.next();
     setBusy(true);
@@ -100,7 +118,8 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render }: Pro
     if (signal.aborted || denied(result)) return;
     if (!result.ok) {
       setBusy(false);
-      setError('未能更新忽略记录，请刷新核对当前指纹。');
+      setError(result.httpStatus === 409 && result.code === 'ALIGNMENT_SCOPE_EPOCH_MISMATCH'
+        ? '对齐范围已变化，请刷新对齐结果后重试。' : '未能更新忽略记录，请刷新核对当前指纹。');
       return;
     }
     if (ignoreId && filter === 'ignored') setFilter('open');
@@ -122,10 +141,8 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render }: Pro
           variant={side === value ? 'primary' : 'secondary'} onClick={() => {
             if (side === value) return;
             setSide(value);
-            if (report?.reconcile_side || !report?.items?.some(row => row.reconcile_side === value)) {
-              setReport(null);
-              void load(false, value);
-            }
+            setReport(null);
+            void load(false, value);
           }}>{sides[value]}</Button>)}
       </div>
       <p>{side === 'c_head' ? '核对已提交的修订。提交后仍需重验发布。' : '核对当前发布的线上影响。'}忽略只影响待办，不恢复取数权限。</p>
@@ -145,17 +162,41 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render }: Pro
         {report.coverage_complete != null && (report.coverage_complete ? ' · 扫描完整' : ' · 扫描未完成，暂不自动关闭未发现的问题')}</p>}
       <div role="group" aria-label="状态筛选" className="flex flex-wrap gap-1">
         {(Object.keys(states) as (keyof typeof states)[]).map(value => <Button key={value} size="sm" aria-pressed={filter === value}
-          variant={filter === value ? 'secondary' : 'ghost'} onClick={() => setFilter(value)}>{states[value]}</Button>)}
+          disabled={busy} variant={filter === value ? 'secondary' : 'ghost'} onClick={() => {
+            setFilter(value);
+            if ((value === 'resolved') !== (filter === 'resolved')) {
+              setReport(null);
+              void load(false, side, value === 'resolved');
+            }
+          }}>{states[value]}</Button>)}
+      </div>
+      <div role="group" aria-label="对齐视图" className="flex flex-wrap gap-1">
+        <Button size="sm" aria-pressed={!grouped} variant={grouped ? 'ghost' : 'secondary'} onClick={() => setGrouped(false)}>按明细列表</Button>
+        <Button size="sm" aria-pressed={grouped} variant={grouped ? 'secondary' : 'ghost'} onClick={() => setGrouped(true)}>按根因汇总</Button>
       </div>
       {!busy && !error && !rows.length && <EmptyState title={side === 'c_live' && !sideRows.length && !report?.coverage_complete
         ? '暂无完整的线上对账结果，无法确认线上影响' : '当前筛选下暂无对齐目标'}/>}
-      {!!rows.length && <TableContainer aria-label="对齐目标与证据" stickyHeader className="max-h-[55vh]">
+      {!!rows.length && (grouped ? groupByCause(rows).map(([key, group]) => {
+        const first = group[0];
+        return <details key={key}>
+          <summary className="cursor-pointer py-2">{first.diff_kind ?? '未分类'} · {first.target_ref ?? first.target} · 受影响 {group.length} 条</summary>
+          {renderTable(group)}
+        </details>;
+      }) : renderTable(rows))}
+    </Panel>
+    {id && <Button ref={back} onClick={() => { setId(''); void load(); }}>返回对齐结果</Button>}
+    <div key={id || round}>{render(id || undefined)}</div>
+  </>;
+
+  function renderTable(items: DeclarativeAlignmentItem[]) {
+    return <TableContainer aria-label="对齐目标与证据" stickyHeader className="max-h-[55vh]">
         <table className="min-w-[660px] table-fixed">
           <thead><tr><th scope="col">目标与原因</th><th scope="col" className="w-2/5">关联证据</th><th scope="col">状态与操作</th></tr></thead>
-          <tbody>{rows.map((row, i) => {
-            const target = fingerprint(row, side);
-            const ignoreId = row.ignore_id ?? ignores.find(item => item.reconcile_side === side && item.target_ref === row.target_ref &&
-              item.diff_kind === row.diff_kind && item.diff_fingerprint === row.diff_fingerprint)?.ignore_id;
+          <tbody>{items.map((row, i) => {
+            const target = ignoreRequest(row, side);
+            const ignoreId = row.state === 'ignored' && ignores.find(item => item.reconcile_side === side &&
+              (row.scope_epoch == null || item.scope_epoch === row.scope_epoch) && item.target_ref === row.target_ref &&
+              item.diff_fingerprint === row.diff_fingerprint)?.ignore_id;
             return <tr key={`${row.target_ref ?? row.target}-${row.diff_kind}-${i}`} className="align-top">
               <th scope="row" className="space-y-2 font-normal">
                 <p className="font-mono font-semibold">{row.target_ref ?? row.target}</p>
@@ -183,9 +224,6 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render }: Pro
             </tr>;
           })}</tbody>
         </table>
-      </TableContainer>}
-    </Panel>
-    {id && <Button ref={back} onClick={() => { setId(''); void load(); }}>返回对齐结果</Button>}
-    <div key={id || round}>{render(id || undefined)}</div>
-  </>;
+      </TableContainer>;
+  }
 }

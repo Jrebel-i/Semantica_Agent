@@ -401,44 +401,46 @@ it.each([['B2', '?b_version=B2'], ['sk-hidden', ''], ['../B2', ''], ['B2/route',
   expect(sanitizeWorkbenchSearch('?b_version=' + batch)).toBe(expected);
 });
 
-it('hands B2 to alignment, reads back the verified chain and isolates superseding B3', async () => {
+it('opens the current B_latest queue from historical B2 and reviews and ignores the B3 finding', async () => {
   const user = userEvent.setup();
   const rights = ['builds:manage', 'distill:manage', 'knowledge:assets'];
   const candidate = { ...report, target_snapshot_id: 'B2', stale: false };
-  const active = { ...current, b_version: 'B2', integrity: 'verified' };
-  let batch = 'B2';
-  let recovery: string | null = null;
-  let hasScan = true;
-  const fetch = vi.fn(async (url: string) => {
-    if (url.includes('/builds/')) return response({ current: active, items: [failed], report: candidate, impacts_verified: true,
-      impacts: [{ ref: 'metric.sales', status: 'recovered', causes: [{ recovery_basis: recovery }] }] });
-    if (url.endsWith('/alignment')) return response({ b_version: batch, processed: 1, failed: 0, remaining: 0,
-      items: hasScan ? [{ target: 'metric.sales', direction: 'b_to_c', reason: '候选依据 ' + batch, evidence: [], proposal_id: 'repair' }] : [] });
+  const root = '/api/v1/distillation/dw/alignment';
+  const target = { reconcile_side: 'c_head', target_ref: 'metric.refunds', diff_fingerprint: 'a'.repeat(64) };
+  const record = { ...target, scope_epoch: 3, ignore_id: 'ignore3', reason: '工作台人工忽略',
+    ignored_at: '2026-12-01T00:00:00Z', ignored_by: 'u1' };
+  let ignored = false;
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.includes('/builds/')) return response({ current, items: [failed], report: candidate, impacts_verified: true });
+    if (url === root) return response({ b_version: 'B3', reconcile_side: 'c_head', processed: 1, failed: 0, remaining: 0,
+      items: [{ ...target, scope_epoch: 3, target: target.target_ref, direction: 'b_to_c', diff_kind: 'missing_column',
+        severity: 'hard', state: ignored ? 'ignored' : 'open', reason: '退款列缺失', evidence: [], proposal_id: 'repair' }] });
+    if (url === root + '/ignores') {
+      if (init?.method !== 'POST') return response({ items: [record] });
+      ignored = true;
+      return response(record);
+    }
     if (url.endsWith('/items/repair')) return response({ project_id: 'dw', proposal_id: 'repair', source: 'b_zone_alignment',
-      status: 'approved', committed_sha: active.c_commit, b_snapshot_ref: 'B2', current_revision: 2,
-      delivery: { effective: true, state: 'succeeded', current_release: active.release_id, current_commit: active.c_commit } });
+      title: '修复退款指标', status: 'pending_review', b_snapshot_ref: 'B3', current_revision: 1, base_commits: {},
+      files: [], file_paths: [], revisions: [], decisions: [], field_pairs: [], evidence_refs: [], affected_metrics: [], ambiguous_candidates: [] });
     return response({ items: [], total: 0 });
   });
   vi.stubGlobal('fetch', fetch);
   const mounted = render(view('dw', 'active', true, 'diff', 'warehouse', rights));
-  await user.click(await screen.findByRole('link', { name: '核对 metric.sales' }));
+  const link = await screen.findByRole('link', { name: '核对 metric.sales' });
+  expect(link).toHaveAttribute('href', '/p/dw/distillation/alignment?job_id=job_a&b_version=B2&entity_ref=metric.sales');
+  await user.click(link);
   mounted.rerender(view('dw', 'active', true, 'diff', 'warehouse', rights, '/p/dw/distillation/alignment'));
-  expect(await screen.findByText(/来源候选.*job_a.*B2.*metric.sales/)).toBeVisible();
-  await user.click(await screen.findByRole('button', { name: '回读修复进度' }));
-  expect(await screen.findByLabelText('修复进度')).toHaveTextContent('未确认恢复，禁止取数');
-  recovery = '新键已复核';
-  hasScan = false;
-  await user.click(screen.getByRole('button', { name: '刷新对齐结果' }));
-  expect(screen.queryByText(/候选依据 B2/)).toBeNull();
-  await user.click(screen.getByRole('button', { name: '回读修复进度' }));
-  expect(await screen.findByLabelText('修复进度')).toHaveTextContent(/审批.*已批准.*提交.*commit_new.*重验.*通过.*恢复.*新键已复核/);
-  batch = 'B3';
-  hasScan = true;
-  await user.click(screen.getByRole('button', { name: '刷新对齐结果' }));
-  expect(await screen.findByRole('alert')).toHaveTextContent(/历史.*B2.*B3/);
-  expect(screen.queryByText(/候选依据 B3|新键已复核/)).toBeNull();
-  expect(screen.queryByRole('button', { name: '扫描对齐目标' })).toBeNull();
-  expect(screen.queryByRole('button', { name: '回读修复进度' })).toBeNull();
+  expect(screen.getByText('B-C 持续对齐工作台')).toBeVisible();
+  expect(await screen.findByText('B_latest · B3')).toBeVisible();
+  expect(screen.getByText('metric.refunds')).toBeVisible();
+  await user.click(screen.getByRole('button', { name: '核对提案 repair' }));
+  expect(await screen.findByText('修复退款指标')).toBeVisible();
+  await user.click(screen.getByRole('button', { name: '返回对齐结果' }));
+  await user.click(await screen.findByRole('button', { name: '忽略该指纹' }));
+  expect(await screen.findByRole('button', { name: '取消忽略' })).toBeEnabled();
+  const write = fetch.mock.calls.find(([url, init]) => url === root + '/ignores' && init?.method === 'POST');
+  expect(JSON.parse(String(write?.[1]?.body))).toEqual({ ...target, expected_scope_epoch: 3, reason: '工作台人工忽略' });
 });
 
 it('compares both complete releases before rollback and refreshes the current release without dropping pending work', async () => {

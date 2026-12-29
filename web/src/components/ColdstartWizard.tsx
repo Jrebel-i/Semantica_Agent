@@ -61,7 +61,7 @@ function catalogRows(tree: Schema['ZoneBCatalogTreeData']): Table[] | null {
       for (const t of db.tables ?? []) {
         if (!t || ![t.table_name, t.table_layer, t.table_comment, t.table_fqn, t.query_policy, t.b1_sha256].every(text) ||
             t.catalog_name !== catalog.catalog_name || t.database_name !== db.database_name || !t.table_fqn ||
-            ![t.column_count, t.partition_count, t.unknown_seq_count, t.diff_count, t.diagnostic_count].every(count)) return null;
+            ![t.column_count, t.partition_count, t.unknown_seq_count, t.diagnostic_count].every(count)) return null;
         const { catalog_name, database_name, table_name, table_layer, table_comment, table_fqn } = t;
         rows.push({ catalog_name, database_name, table_name, table_layer, table_comment, table_fqn, layer: describeLayer(t) });
       }

@@ -35,14 +35,25 @@ const root = (id: string) => `/api/v1/distillation/${encodeURIComponent(id)}`;
 
 export type AlignmentSide = 'c_head' | 'c_live';
 export type AlignmentState = 'open' | 'in_review' | 'pending_publish' | 'ignored' | 'resolved';
-export type AlignmentIgnoreTarget = {
+type AlignmentFingerprint = {
   reconcile_side: AlignmentSide;
   target_ref: string;
-  diff_kind: string;
   diff_fingerprint: string;
 };
-export type AlignmentIgnore = AlignmentIgnoreTarget & {ignore_id: string};
-export type DeclarativeAlignmentItem = Schema['AlignmentItem'] & Partial<AlignmentIgnore> & {
+export type AlignmentIgnoreRequest = AlignmentFingerprint & {
+  expected_scope_epoch: number;
+  reason: string;
+};
+export type AlignmentIgnore = AlignmentFingerprint & {
+  ignore_id: string;
+  scope_epoch: number;
+  reason: string;
+  ignored_at: string;
+  ignored_by: string;
+};
+export type DeclarativeAlignmentItem = Schema['AlignmentItem'] & Partial<AlignmentFingerprint> & {
+  diff_kind?: string;
+  scope_epoch?: number;
   state?: AlignmentState;
   severity?: 'hard' | 'soft' | 'diagnostic';
   occurrence_count?: number;
@@ -56,9 +67,9 @@ export type DeclarativeAlignmentReport = Omit<Schema['AlignmentReport'], 'items'
 };
 
 export function listAlignmentIgnores(projectId: string, signal?: AbortSignal) {
-  return apiRequest<{items: AlignmentIgnore[]} | AlignmentIgnore[]>(`${root(projectId)}/alignment/ignores`, {signal, cache: 'no-store'});
+  return apiRequest<{items: AlignmentIgnore[]}>(`${root(projectId)}/alignment/ignores`, {signal, cache: 'no-store'});
 }
-export function ignoreAlignmentTarget(projectId: string, body: AlignmentIgnoreTarget, signal?: AbortSignal) {
+export function ignoreAlignmentTarget(projectId: string, body: AlignmentIgnoreRequest, signal?: AbortSignal) {
   return apiRequest<AlignmentIgnore>(`${root(projectId)}/alignment/ignores`, {method: 'POST', body, signal});
 }
 export function unignoreAlignmentTarget(projectId: string, ignoreId: string, signal?: AbortSignal) {

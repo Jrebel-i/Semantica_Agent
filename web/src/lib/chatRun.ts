@@ -12,11 +12,11 @@ type MetadataTable = {
   truncated?:boolean;
 };
 type AnswerSource = {
-  answer_mode?:'semantic_query'|'metadata_discovery'|'physical_check'|'explanation_only';
-  metadata_context?:{batch_id?:string|null;tables?:MetadataTable[]};
+  answer_mode?:'semantic_query'|'metadata_discovery'|'physical_check'|'explanation_only'|null;
+  metadata_context?:{batch_id?:string|null;tables?:MetadataTable[]}|null;
   execution_notice?:string|null;
-  mapping_unavailable?:boolean;
-  execution_restricted?:boolean;
+  mapping_unavailable?:boolean|null;
+  execution_restricted?:boolean|null;
 };
 export type StoredRun = components['schemas']['RunItem'] & AnswerSource;
 

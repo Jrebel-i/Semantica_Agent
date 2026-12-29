@@ -25,9 +25,8 @@ export type UpdateDtbPullConfigInput = components['schemas']['UpdateDtbPullConfi
 
 export interface TableAlignment {
   grain_status?: string | null;
-  c_coverage?: string | number | null;
-  live_risk?: string | number | null;
-  realtime_risk?: string | number | null;
+  declared_coverage?: boolean | null;
+  live_risk_codes?: string[] | null;
 }
 
 export type ZoneBCatalogTreeData = Omit<components['schemas']['ZoneBCatalogTreeData'], 'catalogs'> & { catalogs?: ZoneBCatalogNode[] };
