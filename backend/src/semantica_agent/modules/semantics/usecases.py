@@ -1403,6 +1403,9 @@ def _ensure_s07_build_job(session: Session, payload, user_id, ts) -> BackgroundJ
     )
     session.add(job)
     register(session, job.job_id, project_id, job.kind)
+    from ..distillation.evolution.verification import refresh_project_alignment
+
+    refresh_project_alignment(session, project_id)
     return job
 
 

@@ -372,7 +372,10 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | POST | `/distillation/{project_id}/{channel}/batch-decision` | `distill:manage` |
 | POST | `/distillation/{project_id}/{channel}/items/{item_id}/reopen` | `distill:manage` |
 | GET | `/distillation/{project_id}/items/{proposal_id}/re-reason` | `distill:manage` 和 `ask:chat` |
-| GET | `/distillation/{project_id}/alignment` | `distill:manage` 和 `knowledge:assets` |
+| GET | `/distillation/{project_id}/alignment` | `distill:manage` 和 `knowledge:assets`。查询参数 `reconcile_side` 可选 `c_head`（默认）或 `c_live`。`state` 可选 `open`、`in_review`、`pending_publish`、`ignored`、`resolved`，省略时排除 `resolved` |
+| GET | `/distillation/{project_id}/alignment/ignores` | `distill:manage` 和 `knowledge:assets`。列出当前范围内有效的忽略记录 |
+| POST | `/distillation/{project_id}/alignment/ignores` | `distill:manage` 和 `knowledge:assets`。提交 `reconcile_side`、`target_ref`、`diff_fingerprint`、`reason` 和必填的 `expected_scope_epoch`。与当前范围代次不符时返回 409 `ALIGNMENT_SCOPE_EPOCH_MISMATCH` |
+| DELETE | `/distillation/{project_id}/alignment/ignores/{ignore_id}` | `distill:manage` 和 `knowledge:assets`。撤销指定忽略记录 |
 | POST | `/distillation/{project_id}/alignment/scan` | `distill:manage` 和 `knowledge:assets` |
 
 ### S11 审校队列与基线的关系

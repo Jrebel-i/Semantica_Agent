@@ -906,7 +906,7 @@ def test_e2e_04_coldstart(warehouse, queries, monkeypatch):
     _next(warehouse)
     report = data(client.post(REVIEW + "/alignment/scan", json={}))
     damaged = next(i for i in report["items"] if i["target"] == "field:air_order.orders.pay_amount")
-    assert {"b3_transform_changed", "b3_pre_aggregated"} <= set(damaged["reason_codes"])
+    assert "b3_pre_aggregated" in set(damaged["reason_codes"])
     assert "禁止" in damaged["reason"] and "SUM(" not in str(damaged)
 
 

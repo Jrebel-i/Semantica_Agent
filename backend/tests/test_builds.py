@@ -210,17 +210,24 @@ def test_warehouse_deletions_follow_release_not_unpublished_pull(warehouse):
         ]
         expected = [name for i, name in enumerate(names) if changed & (1 << i)]
         assert pull(client)["changed_tables"] == sorted(expected)
-    for limit in (0, 1):
-        assert client.put(BASE + "/config", json={**CONFIG, "max_deletions": limit}).is_success
-        for missing in range(len(original)):
-            gw.tables_rows = original[:missing] + original[missing + 1 :]
-            for _ in range(2):
-                reply = pull(client)
-                if limit:
-                    assert reply["deletion_candidates"] == [names[missing]]
-                else:
-                    assert reply["failure_category"] == "deletion_limit_exceeded"
-                assert client.get(url).json()["data"]["current"]["b_version"] == first["batch_id"]
+    gw.tables_rows = original[:1]
+    assert pull(client)["failure_category"] == "circuit_breaker"
+    relaxed = dict(
+        CONFIG,
+        auto_deliver_and_publish=False,
+        max_deletions=1,
+        max_table_drop_ratio=1,
+        max_column_drop_ratio=1,
+    )
+    assert client.put(BASE + "/config", json=relaxed).is_success
+    for missing in range(len(original)):
+        gw.tables_rows = original[:missing] + original[missing + 1 :]
+        for _ in range(2):
+            assert pull(client)["deletion_candidates"] == [names[missing]]
+            assert client.get(url).json()["data"]["current"]["b_version"] == first["batch_id"]
+    # Replace both published tables while keeping a non-empty snapshot.
+    gw.tables_rows = [dict(original[0], table_name="replacement", table_id=103)]
+    assert pull(client)["failure_category"] == "deletion_limit_exceeded"
 
     with factory() as session:
         uid = session.get(Project, "proj_dw").created_by

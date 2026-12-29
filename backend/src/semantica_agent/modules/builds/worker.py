@@ -1,6 +1,7 @@
 """Write isolated candidates outside transactions and publish once under the job lease."""
 
 import json
+import logging
 from uuid import uuid4
 
 from sqlalchemy import Engine, update
@@ -152,6 +153,10 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
         # Recovery proofs belong to this immutable release. Never delete historical fences.
         session.merge(CurrentRelease(project_id=pid, release_id=version))
         session.flush()
+        if engine.dialect.name != "postgresql":
+            from ..distillation.evolution.verification import refresh_project_alignment
+
+            refresh_project_alignment(session, pid)
         complete_covered(session, build)
         _record_audit(
             session,
@@ -301,5 +306,19 @@ def _execute_pg(engine, settings, job, version, project, inputs, previous, base_
             live = project_for(session, job.project_id, actor, write=True)
             _check_inputs(session, settings, engine, live, job)
         _publish(builder, job, version, inputs, settings)
+        # Only the runtime role may write evolution records. Re-read current inputs
+        # under the project lock once the builder has committed its pointer.
+        try:
+            from ..distillation.evolution.verification import refresh_project_alignment
+
+            with create_session_factory(engine).begin() as session:
+                lock_project(session, job.project_id)
+                refresh_project_alignment(session, job.project_id)
+        except Exception as exc:
+            logging.getLogger(__name__).info(
+                "Post-publish alignment skipped project=%s code=%s",
+                job.project_id,
+                type(exc).__name__,
+            )
     finally:
         builder.dispose()
