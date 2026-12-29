@@ -32,6 +32,7 @@ import {
   fetchZoneBTableDetail,
   isValidGrainPage,
   type GrainDeclarationItem,
+  type TableAlignment,
   type ZoneBCatalogTreeData,
   type ZoneBTableDetailData,
 } from '../lib/warehouseApi';
@@ -52,6 +53,14 @@ interface LineageStep {
 }
 const defaultControls: LineageControls = { direction: 'both', hops: 2 };
 
+
+function coverageSummary(table: TableAlignment) {
+  function label(value: unknown) {
+    if (typeof value === 'number') return String(value);
+    return typeof value === 'string' && value.trim() ? value.trim() : '未知';
+  }
+  return `C 区覆盖 · ${label(table.c_coverage)}　实时风险 · ${label(table.live_risk ?? table.realtime_risk)}`;
+}
 
 interface ZoneBWarehousePanelProps {
   project: ProjectItem;
@@ -640,13 +649,15 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                                   <div className="my-0.5 ml-[13px] space-y-0.5 border-l border-[var(--line)] pl-[8px]">
                                     {(db.tables ?? []).map((tbl) => {
                                       const active = tbl.table_fqn === selectedFqn;
-                                      const isLineageOnly = tbl.query_policy !== 'queryable';
+                                      const policy = `${tbl.table_layer || '分层未知'} · ${tbl.query_policy} · 粒度 ${tbl.grain_status || '待核对'}`;
+                                      const coverage = coverageSummary(tbl);
                                       return (
                                         <Button
                                           variant="ghost" size="sm"
                                           key={tbl.table_fqn}
                                           data-testid={`zone-b-table-${tbl.table_fqn}`}
                                           aria-label={tbl.table_fqn}
+                                          aria-description={`${policy} · ${coverage}`}
                                           aria-pressed={active}
                                           title={`${tbl.table_fqn}${tbl.table_comment ? ` · ${tbl.table_comment}` : ''} · ${tbl.column_count} 列 · ${tbl.partition_count} 分区 · ${tbl.query_policy}`}
                                           onClick={(event) => {
@@ -669,21 +680,14 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                                               active ? 'text-[var(--accent)]' : 'text-[var(--muted)]'
                                             }`}
                                           />
-                                          <span className="min-w-0 flex-1 truncate font-mono text-[13px]">
-                                            {tbl.table_name}
+                                          <span className="min-w-0 flex-1 space-y-0.5 whitespace-normal [overflow-wrap:anywhere]">
+                                            <span className="block truncate font-mono text-[13px]">{tbl.table_name}</span>
+                                            <span className={`block text-xs ${tbl.query_policy === 'queryable' ? 'text-[var(--sub)]' : 'text-[var(--warning)]'}`}>
+                                              {policy}
+                                            </span>
+                                            <span className="block text-xs text-[var(--sub)]">{coverage}</span>
                                           </span>
-                                          {isLineageOnly ? (
-                                            <span className="shrink-0 text-[12px] font-medium text-[var(--warning)]">
-                                              仅血缘
-                                            </span>
-                                          ) : tbl.diff_count > 0 ? (
-                                            <span
-                                              title={`${tbl.diff_count} 项字段变更`}
-                                              className="shrink-0 text-[12px] font-medium text-[var(--accent)]"
-                                            >
-                                              +{tbl.diff_count}
-                                            </span>
-                                          ) : tbl.unknown_seq_count > 0 ? (
+                                          {tbl.unknown_seq_count > 0 ? (
                                             <span
                                               title={`${tbl.unknown_seq_count} 列分区/序号未知`}
                                               className="shrink-0 text-[12px] font-medium text-[var(--warning)]"
@@ -768,9 +772,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-[12px] text-[var(--sub)]">批次 <code>{detailData.batch_id}</code></span>
-                      {detailData.table_layer && (
-                        <StatusBadge tone="neutral">{detailData.table_layer}</StatusBadge>
-                      )}
+                      <StatusBadge tone="neutral">{detailData.table_layer || '分层未知'}</StatusBadge>
                       <span data-testid="zone-b-detail-policy">
                         <StatusBadge
                           tone={detailData.query_policy === 'queryable' ? 'green' : 'amber'}
@@ -820,9 +822,14 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                     {detailData.table_fqn}
                   </h2>
 
+                  <p data-testid="zone-b-detail-coverage" className="text-[13px] font-medium">
+                    {coverageSummary(detailData)}
+                  </p>
                   <div className="flex flex-wrap items-center gap-2 text-[13px] text-[var(--sub)]">
                     {detailData.grain_candidates?.length ? (
                       <span>B1 原生粒度（只读不可覆盖） · <code>{detailData.grain_candidates.join(', ')}</code></span>
+                    ) : detailData.grain_status ? (
+                      <span>粒度状态 · {detailData.grain_status}</span>
                     ) : <ManualGrainBadge key={detailData.table_fqn} detail={detailData} />}
                     <Button ref={grainTableBtnRef} variant="ghost" size="sm" className="text-[var(--accent)]" onClick={() => openGrain('table')}>
                       查看本表粒度
@@ -860,7 +867,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                   >
                     <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[var(--sub)] [&::-webkit-details-marker]:hidden">
                       <span className="truncate">
-                        可查询表
+                        物理策略允许查询，业务取数仍需已审 C 区绑定与实时校验
                       </span>
                       <span className="inline-flex shrink-0 items-center gap-1 text-[12px] font-medium text-[var(--accent)]">
                         <span>策略与快照详情</span>
@@ -940,19 +947,6 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                         </tbody>
                       </table>
                     </TableContainer>
-
-                    {(detailData.field_diffs ?? []).length > 0 && (
-                      <Panel data-testid="zone-b-field-diffs" title="字段变化（相对上一成功批次）">
-                        <div className="space-y-1 font-mono text-[12px] text-[var(--sub)]">
-                          {(detailData.field_diffs ?? []).map((d, idx) => (
-                            <div key={idx}>
-                              [{String(d.diff_kind)}] {String(d.column_name)}: before=
-                              {JSON.stringify(d.before)} → after={JSON.stringify(d.after)}
-                            </div>
-                          ))}
-                        </div>
-                      </Panel>
-                    )}
 
                     <ZoneBDiagnostics items={detailData.diagnostics} />
 

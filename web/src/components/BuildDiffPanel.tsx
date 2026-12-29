@@ -158,9 +158,11 @@ function Comparison({ projectId, jobId, canAlign, warehouse, onUnauthorized }: P
       <PageHeader title="快照差异" actions={
         <Button onClick={() => setQuery({ jobId, risk: '', cursors: [0] })}>刷新快照差异</Button>
       } />
+      <p className="text-[var(--sub)]">快照差异仅用于历史构建追溯，日常 B-C 变更请在 B-C 对齐工作台处理。</p>
       <Panel aria-label="当前生效发布影响" title="当前生效发布影响" className="space-y-3">
         <p>当前生效 B · {page.current?.b_version ?? '暂无快照'} · 发布号 {page.current?.release_id ?? '未发布'}</p>
-        <AssetImpacts items={page.impacts} verified={page.impacts_verified} />
+        <AssetImpacts items={page.impacts} verified={page.impacts_verified}
+          rootCauseGroups={page.root_cause_groups} rootCauseCount={page.root_cause_count} />
       </Panel>
       {job?.failure && <Notice tone="danger">{job.failure}</Notice>}
       {!report ? (

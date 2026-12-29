@@ -23,14 +23,49 @@ const categories = new Map([
 ]);
 const unknown = ['影响范围未知', '请核实未识别的原因代码并联系维护者。'];
 
-export function AssetImpacts({ items, verified }: { items: BuildPage['impacts']; verified?: BuildPage['impacts_verified'] }) {
+interface AssetImpactsProps {
+  items: BuildPage['impacts'];
+  verified?: BuildPage['impacts_verified'];
+  rootCauseGroups?: BuildPage['root_cause_groups'];
+  rootCauseCount?: BuildPage['root_cause_count'];
+}
+
+export function AssetImpacts({ items, verified, rootCauseGroups, rootCauseCount }: AssetImpactsProps) {
+  const [showAssets, setShowAssets] = useState(false);
+  const [expandedRoot, setExpandedRoot] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const prefix = useId();
   if (verified === false) return <Notice tone="danger">当前发布清单摘要无法核验，影响状态未知</Notice>;
-  if (!items?.length) return null;
+  if (!items?.length && !rootCauseGroups?.length) return null;
+  const grouped = !!rootCauseGroups?.length && !showAssets;
+  const title = grouped ? `根因故障 · ${rootCauseCount ?? rootCauseGroups.length}` : `资产影响 · ${items?.length ?? 0}`;
   return (
-    <Panel variant="section" title={`资产影响 · ${items.length}`} aria-label="资产影响" className="space-y-2 [overflow-wrap:anywhere]">
-      {items.map((asset, index) => {
+    <Panel variant="section" title={title} aria-label="资产影响" className="space-y-2 [overflow-wrap:anywhere]"
+      actions={!!rootCauseGroups?.length && <div className="flex flex-wrap gap-2">
+        <Button size="sm" aria-pressed={grouped} variant={grouped ? 'primary' : 'secondary'} onClick={() => setShowAssets(false)}>按根因聚合</Button>
+        <Button size="sm" aria-pressed={!grouped} variant={grouped ? 'secondary' : 'primary'} onClick={() => setShowAssets(true)}>按受影响资产明细</Button>
+      </div>}>
+      {grouped ? rootCauseGroups.map((group, index) => {
+        const groupKey = `${group.cause_code}::${group.root_ref}::${index}`;
+        const open = expandedRoot === groupKey;
+        const id = `${prefix}-root-${index}`;
+        const badgeLabel = group.label || categories.get(group.cause_code)?.[0] || group.cause_code;
+        return (
+          <article key={groupKey} className="wb-card space-y-2 p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <StatusBadge tone="danger">{badgeLabel}</StatusBadge>
+              <code>{group.root_ref}</code>
+            </div>
+            <p>{group.summary}</p>
+            <Button size="sm" aria-expanded={open} aria-controls={id} onClick={() => setExpandedRoot(open ? null : groupKey)}>
+              受影响资产数 · {group.affected_count}<ChevronDown aria-hidden size={16} className={open ? 'rotate-180' : ''} />
+            </Button>
+            <ul id={id} hidden={!open} className="space-y-1 font-mono">
+              {open && group.affected_refs.map(ref => <li key={ref}>{ref}</li>)}
+            </ul>
+          </article>
+        );
+      }) : !items?.length ? <p>暂无资产明细</p> : items.map((asset, index) => {
         const remaining = asset.causes.filter(c => !c.recovery_basis?.trim()).length;
         const recovered = asset.status === 'recovered' && remaining === 0 && asset.causes.length > 0;
         const label = recovered ? '已按依据恢复' : asset.status === 'hidden' ? '专题已隐藏' : '禁止取数';

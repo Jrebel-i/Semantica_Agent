@@ -2,7 +2,21 @@ import type { components } from '../api/schema.generated';
 import { apiRequest } from './apiClient';
 
 export type BuildItem = components['schemas']['BuildItem'];
-export type BuildPage = components['schemas']['BuildPage'];
+export interface RootCauseGroup {
+  cause_code: string;
+  label: string;
+  severity: string;
+  category: 'physical' | 'governance' | 'proof';
+  root_ref: string;
+  summary: string;
+  affected_count: number;
+  affected_refs: string[];
+}
+
+export type BuildPage = components['schemas']['BuildPage'] & {
+  root_cause_count?: number;
+  root_cause_groups?: RootCauseGroup[];
+};
 
 function jobs(projectId: string) {
   return `/api/v1/builds/${encodeURIComponent(projectId)}/jobs`;

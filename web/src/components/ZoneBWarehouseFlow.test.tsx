@@ -50,7 +50,9 @@ const treePayload = {
               column_count: 2,
               partition_count: 1,
               unknown_seq_count: 1,
-              diff_count: 1,
+              grain_status: '已确认',
+              c_coverage: '覆盖 2 个指标',
+              live_risk: '缺列',
               diagnostic_count: 1,
               b1_sha256: 'abc123',
             },
@@ -78,7 +80,6 @@ const treePayload = {
               column_count: 1,
               partition_count: 0,
               unknown_seq_count: 0,
-              diff_count: 0,
               diagnostic_count: 1,
               b1_sha256: 'def456',
             },
@@ -133,14 +134,8 @@ const detailsByFqn: Record<string, Record<string, unknown>> = {
     partition_columns: ['dt'],
     unknown_seq_columns: ['unmapped_col'],
     grain_candidates: ['order_id'],
-    field_diffs: [
-      {
-        column_name: 'amount',
-        diff_kind: 'type_changed',
-        before: { data_type: 'INT' },
-        after: { data_type: 'BIGINT' },
-      },
-    ],
+    c_coverage: '覆盖 2 个指标',
+    live_risk: '缺列',
     diagnostics: [
       {
         code: 'PARTITION_UNKNOWN_FROM_SEQ',
@@ -167,6 +162,7 @@ const detailsByFqn: Record<string, Record<string, unknown>> = {
     table_name: 'orders',
     table_fqn: 'doris.air_dw.orders',
     table_layer: 'ADS',
+    grain_status: '待复核',
     table_comment: 'Doris 仅血缘订单表',
     output_task_id: null,
     query_policy: 'lineage_only',
@@ -189,7 +185,6 @@ const detailsByFqn: Record<string, Record<string, unknown>> = {
     partition_columns: [],
     unknown_seq_columns: [],
     grain_candidates: [],
-    field_diffs: [],
     diagnostics: [],
     cross_table_candidates: [],
     b1_file_path: 'b_zone/doris/air_dw/orders.ossie.yaml',
@@ -237,7 +232,7 @@ describe('ZoneBWarehouseFlow', () => {
   });
 
   it(
-    'browses multi-catalog tables, copies FQN, inspects unknown partitions/diffs/policy, and resets on knowledge_only switch',
+    'browses multi-catalog tables, copies FQN, inspects unknown partitions/coverage/risk/policy, and resets on knowledge_only switch',
     async () => {
       const user = userEvent.setup();
       const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
@@ -259,7 +254,11 @@ describe('ZoneBWarehouseFlow', () => {
       expect(screen.getByRole('tab', { name: '个人取样', selected: true })).toHaveFocus();
       await user.keyboard('{Home}');
       expect(schema).toHaveFocus();
-      expect(screen.getByTestId('zone-b-field-diffs')).toHaveTextContent('type_changed');
+      const entry = screen.getByTestId('zone-b-table-hive.air_dw.orders');
+      expect(entry).toHaveTextContent(/DWD.*queryable.*粒度.*已确认/);
+      expect(entry).toHaveTextContent(/C 区覆盖.*覆盖 2 个指标.*实时风险.*缺列/);
+      expect(screen.getByTestId('zone-b-detail-coverage')).toHaveTextContent(/C 区覆盖.*覆盖 2 个指标.*实时风险.*缺列/);
+      expect(screen.getByText(/B1 原生粒度/)).toHaveTextContent('order_id');
       expect(screen.getByTestId('zone-b-diagnostics')).toHaveTextContent('PARTITION_UNKNOWN_FROM_SEQ');
       expect(screen.getByTestId('zone-b-b1-yaml')).toHaveTextContent('layer: zone_b_b1');
 
@@ -272,7 +271,10 @@ describe('ZoneBWarehouseFlow', () => {
       await waitFor(() => {
         expect(screen.getByTestId('zone-b-detail-fqn')).toHaveTextContent('doris.air_dw.orders');
       });
+      expect(screen.getByText('粒度状态 · 待复核')).toBeVisible();
       expect(screen.getByTestId('zone-b-detail-policy')).toHaveTextContent('lineage_only');
+      expect(screen.getByTestId('zone-b-table-doris.air_dw.orders')).toHaveTextContent(/ADS.*lineage_only.*粒度.*待核对/);
+      expect(screen.getByTestId('zone-b-detail-coverage')).toHaveTextContent(/C 区覆盖.*未知.*实时风险.*未知/);
 
       await user.click(screen.getByTestId('tab-zone-b-sample'));
       expect(screen.getByTestId('zone-b-sample-tab')).toHaveTextContent('lineage_only');
@@ -308,13 +310,14 @@ describe('ZoneBWarehouseFlow', () => {
   });
 
   it('keeps same-name database siblings distinct, rejects stale batches and restores focus', async () => {
-    const tree = structuredClone(treePayload);
-    const catalog = tree.catalogs[0];
+    const catalog = treePayload.catalogs[0];
     const other = structuredClone(catalog.databases[0]);
     const fqn = 'hive.hotel_dw.orders';
     other.database_name = 'hotel_dw';
     Object.assign(other.tables[0], { database_name: 'hotel_dw', table_fqn: fqn });
-    catalog.databases.push(other);
+    const tree = { ...treePayload, catalogs: [
+      { ...catalog, databases: [...catalog.databases, other] }, ...treePayload.catalogs.slice(1),
+    ] };
     const detail = { ...detailsByFqn['hive.air_dw.orders'], table_fqn: fqn, database_name: 'hotel_dw' };
     const fetch = warehouseFetch().mockResolvedValueOnce(jsonResponse({ code: 'OK', data: tree }));
     vi.stubGlobal('fetch', fetch);

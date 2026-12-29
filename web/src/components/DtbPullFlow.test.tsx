@@ -46,10 +46,36 @@ describe('DtbPullFlow integration', () => {
     const user = userEvent.setup();
     window.history.pushState({}, '', '/p/proj_dw/builds/dtb-pull');
 
-    const config = {
+    const config: Record<string, unknown> & {
+      project_id: string;
+      enabled: boolean;
+      max_deletions: number;
+      max_table_drop_ratio?: number;
+      max_column_drop_ratio?: number;
+      max_single_table_column_drop_ratio?: number;
+      auto_deliver_and_publish?: boolean;
+      scope_approval_required: boolean;
+      cron_expr: string;
+      timezone: string;
+      next_trigger_at_utc: string;
+      catalog_whitelist: string[];
+      include_lineage: boolean;
+      sync_dim_index: boolean;
+      dim_index_source: string | null;
+      approved_dim_index_sources: string[];
+      scope_hash: string;
+      pull_key_bound: boolean;
+      pull_key_masked: string;
+      gateway_base_url: string;
+      updated_at_utc: string;
+    } = {
       project_id: 'proj_dw',
       enabled: true,
       max_deletions: 2,
+      max_table_drop_ratio: 0.1,
+      max_column_drop_ratio: 0.15,
+      max_single_table_column_drop_ratio: 0.5,
+      auto_deliver_and_publish: true,
       scope_approval_required: false,
       cron_expr: '0 2 * * *',
       timezone: 'UTC',
@@ -197,6 +223,10 @@ describe('DtbPullFlow integration', () => {
         const body = JSON.parse(String(init?.body || '{}')) as {
           sync_dim_index: boolean;
           max_deletions: number;
+          max_table_drop_ratio: number;
+          max_column_drop_ratio: number;
+          max_single_table_column_drop_ratio: number;
+          auto_deliver_and_publish: boolean;
           confirm_scope_change?: boolean;
           catalog_whitelist: string[];
         };
@@ -215,6 +245,12 @@ describe('DtbPullFlow integration', () => {
             code: 'SCOPE_CONFIRMATION_REQUIRED', message: '范围变更需要核准', request_id: 'req_scope',
           }, 409);
         }
+        Object.assign(config, {
+          max_table_drop_ratio: body.max_table_drop_ratio,
+          max_column_drop_ratio: body.max_column_drop_ratio,
+          max_single_table_column_drop_ratio: body.max_single_table_column_drop_ratio,
+          auto_deliver_and_publish: body.auto_deliver_and_publish,
+        });
         config.max_deletions = body.max_deletions;
         config.catalog_whitelist = body.catalog_whitelist;
         config.scope_hash = 'hash_updated_9999';
@@ -280,6 +316,7 @@ describe('DtbPullFlow integration', () => {
         }
         const batch = batches[0];
         batch.snapshot_status = 'imported';
+        Object.assign(config, { current_batch_id: batch.batch_id });
         batch.build_status = 'queued';
         batch.build_job_id = 'job_candidate';
         return okResponse('req_ok', batch, 'imported');
@@ -295,6 +332,101 @@ describe('DtbPullFlow integration', () => {
       failReload: () => { failNextOverview = true; },
     };
   }
+
+  it('shows only the delivered B_latest and its scope epoch', async () => {
+    const { config, batches } = openPullPanel();
+    Object.assign(config, { current_batch_id: 'dtb_live', scope_epoch: 7, auto_deliver_and_publish: true });
+    batches.push({ ...batches[0], batch_id: 'dtb_live', status: 'succeeded', snapshot_status: 'imported' });
+    expect(await screen.findByLabelText('当前在线 B_latest')).toHaveTextContent('dtb_live');
+    expect(screen.getByLabelText('授权代次')).toHaveTextContent('7');
+    expect(screen.getByText('已交付（B_latest）')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '人工核对并放行导入' })).toBeNull();
+  });
+
+  it('hides manual import during normal auto-delivery waiting and for circuit-breaker batches', async () => {
+    const { config, batches } = openPullPanel();
+    Object.assign(batches[0], {
+      status: 'succeeded',
+      snapshot_status: 'staged_readonly',
+      manifest_sha256: 'e'.repeat(64),
+      failure_stage: null,
+      failure_category: null,
+      error_code: null,
+      error_message: null,
+    });
+    expect(await screen.findByText('只读暂存，等待自动交付')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '人工核对并放行导入' })).toBeNull();
+
+    cleanup();
+    const second = openPullPanel();
+    second.config.auto_deliver_and_publish = false;
+    Object.assign(second.batches[0], {
+      status: 'succeeded',
+      snapshot_status: 'staged_readonly',
+      manifest_sha256: 'e'.repeat(64),
+      failure_stage: 'verify_integrity',
+      failure_category: 'circuit_breaker',
+      error_code: 'CIRCUIT_BREAKER_TRIGGERED',
+      error_message: 'tables=10->1',
+    });
+    expect(await screen.findByText('已触发熔断，暂停交付')).toBeVisible();
+    expect(screen.getByText(/触发跌落比例熔断.*禁止手动放行/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: '人工核对并放行导入' })).toBeNull();
+    void config;
+  });
+
+  it('treats omitted policy fields from legacy backends as unknown and refuses false save confirmation', async () => {
+    const { user, config, fetchMock } = openPullPanel();
+    delete config.max_table_drop_ratio;
+    delete config.max_column_drop_ratio;
+    delete config.max_single_table_column_drop_ratio;
+    delete config.auto_deliver_and_publish;
+    expect(await screen.findByText('自动交付并发布')).toBeVisible();
+    expect(screen.getByText('自动交付并发布').parentElement).toHaveTextContent('未知');
+    await user.click(screen.getByTestId('btn-edit-dtb-config'));
+    fetchMock.mockResolvedValueOnce(okResponse('req_legacy', { ...config }, 'updated'));
+    await user.click(screen.getByTestId('btn-save-dtb-config'));
+    expect(await screen.findByTestId('dtb-pull-banner')).toHaveTextContent(/与草稿不一致/);
+  });
+
+  it.each(['ratio', 'delivery'])('protects unsaved %s changes on dismissal', async field => {
+    const { user } = openPullPanel();
+    await user.click(await screen.findByTestId('btn-edit-dtb-config'));
+    if (field === 'ratio') await user.clear(screen.getByLabelText('表数跌落比例'));
+    else await user.click(screen.getByRole('checkbox', { name: '自动交付并发布' }));
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('dialog', { name: '放弃未保存的更改？' })).toBeVisible();
+  });
+
+  it('validates all three ratios and saves manual delivery without writing online state', async () => {
+    const { user, fetchMock } = openPullPanel();
+    await user.click(await screen.findByTestId('btn-edit-dtb-config'));
+    const ratios = screen.getAllByRole('spinbutton', { name: /跌落比例/ });
+    expect(ratios).toHaveLength(3);
+    for (const [i, field] of ratios.entries()) {
+      expect(field).toHaveValue([0.1, 0.15, 0.5][i]);
+      await user.clear(field);
+      await user.type(field, '1.1');
+      expect(field).toBeInvalid();
+      await user.clear(field);
+      await user.type(field, ['0', '0.23', '1'][i]);
+      expect(field).toBeValid();
+    }
+    const auto = screen.getByRole('checkbox', { name: '自动交付并发布' });
+    expect(auto).toBeChecked();
+    await user.click(auto);
+    await user.click(screen.getByTestId('btn-save-dtb-config'));
+    expect(await screen.findByText('手动模式')).toBeVisible();
+    const request = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT');
+    const body = JSON.parse(String(request?.[1]?.body));
+    expect(body).toMatchObject({ max_table_drop_ratio: 0, max_column_drop_ratio: 0.23,
+      max_single_table_column_drop_ratio: 1, auto_deliver_and_publish: false });
+    expect(body).not.toHaveProperty('current_batch_id');
+    expect(body).not.toHaveProperty('scope_epoch');
+    await user.click(screen.getByTestId('btn-edit-dtb-config'));
+    expect(screen.getAllByRole('spinbutton', { name: /跌落比例/ })[0]).toHaveValue(0);
+    expect(screen.getByRole('checkbox', { name: '自动交付并发布' })).not.toBeChecked();
+  });
 
   it('refuses an overview from a different project before exposing any batches', async () => {
     const { config } = openPullPanel();
@@ -382,8 +514,9 @@ describe('DtbPullFlow integration', () => {
 
   it('retires a stale snapshot after a conflict and reloads scope before allowing another import', async () => {
     const { user, batches, fetchMock, config } = openPullPanel();
+    config.auto_deliver_and_publish = false;
     Object.assign(batches[0], { status: 'succeeded', snapshot_status: 'staged_readonly', manifest_sha256: 'f'.repeat(64) });
-    const confirm = await screen.findByRole('button', { name: '核验交付并提交候选构建' });
+    const confirm = await screen.findByRole('button', { name: '人工核对并放行导入' });
     config.scope_hash = 'new_scope';
     config.catalog_whitelist = ['hive.hotel_dw'];
     fetchMock.mockResolvedValueOnce(jsonResponse({ code: 'SNAPSHOT_STALE' }, 409));
@@ -405,7 +538,7 @@ describe('DtbPullFlow integration', () => {
     expect(fetchMock.mock.calls.at(-1)?.[1]?.method).toBe('GET');
   });
 
-  it.each(['all', 'except cron', 'except catalog', 'except lineage'])('reconciles a lost configuration response against persisted scope, match=%s', async match => {
+  it.each(['all', 'except cron', 'except catalog', 'except lineage', 'except threshold', 'except delivery'])('reconciles a lost configuration response against persisted scope, match=%s', async match => {
     const matches = match === 'all';
     const { user, config, fetchMock, failReload } = openPullPanel();
     await user.click(await screen.findByTestId('btn-edit-dtb-config'));
@@ -415,6 +548,8 @@ describe('DtbPullFlow integration', () => {
     if (match !== 'except cron') config.cron_expr = '0 4 * * *';
     if (match === 'except catalog') config.catalog_whitelist = ['hive.hotel_dw'];
     if (match === 'except lineage') config.include_lineage = false;
+    if (match === 'except threshold') Object.assign(config, { max_column_drop_ratio: 0.3 });
+    if (match === 'except delivery') Object.assign(config, { auto_deliver_and_publish: false });
     fetchMock.mockRejectedValueOnce(new TypeError('network'));
     failReload();
     await user.click(screen.getByTestId('btn-save-dtb-config'));
@@ -432,7 +567,8 @@ describe('DtbPullFlow integration', () => {
   });
 
   it('keeps a staged snapshot retryable until delivery and distinguishes queued builds from activation', async () => {
-    const { user, batches, deliver } = openPullPanel();
+    const { user, config, batches, deliver } = openPullPanel();
+    config.auto_deliver_and_publish = false;
     Object.assign(batches[0], {
       status: 'succeeded',
       snapshot_status: 'staged_readonly',
@@ -444,14 +580,16 @@ describe('DtbPullFlow integration', () => {
     });
     await user.click(await screen.findByTestId('btn-trigger-dtb-pull'));
     await user.click(await screen.findByTestId('btn-resume-dtb-batch-dtb_poll_01'));
-    const confirm = await screen.findByRole('button', { name: '核验交付并提交候选构建' });
+    const confirm = await screen.findByRole('button', { name: '人工核对并放行导入' });
     expect(screen.getByText('hive.air_dw.routes')).toBeInTheDocument();
     expect(screen.getByText(/清单 SHA-256 .*fff/)).toHaveTextContent('f'.repeat(64));
     await user.click(confirm);
     expect(await screen.findByRole('alert')).toHaveTextContent('SNAPSHOT_NOT_DELIVERED');
     expect(screen.queryByText(/候选构建已排队/)).toBeNull();
     deliver();
-    await user.click(await screen.findByRole('button', { name: '核验交付并提交候选构建' }));
+    await user.click(await screen.findByRole('button', { name: '人工核对并放行导入' }));
+    await waitFor(() => expect(screen.getByLabelText('当前在线 B_latest')).toHaveTextContent('dtb_poll_01'));
+    expect(screen.queryByText('已自动交付（B_latest）')).toBeNull();
     expect(await screen.findByText(/候选构建已排队/)).toHaveTextContent('job_candidate');
     expect(screen.getByText(/生效版本请查看/)).toBeInTheDocument();
     expect(confirm).not.toBeInTheDocument();
@@ -468,7 +606,7 @@ describe('DtbPullFlow integration', () => {
     expect(screen.getByText(/已暂停交付/)).toBeInTheDocument();
     await user.click(screen.getByText('删除候选（3）'));
     expect(screen.getByText('hive.air_dw.old_c')).toBeVisible();
-    expect(screen.queryByRole('button', { name: '核验交付并提交候选构建' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '人工核对并放行导入' })).toBeNull();
     await user.click(screen.getByTestId('btn-edit-dtb-config'));
     expect(screen.getByTestId('checkbox-dtb-dim-index')).toBeDisabled();
     expect(screen.getByTestId('btn-save-dtb-config')).toBeDisabled();

@@ -332,7 +332,7 @@ it('opens the chosen historical job, retries the same report and clears it after
     .mockResolvedValueOnce(response(null, 403, 'IAM_PERMISSION_DENIED'));
   vi.stubGlobal('fetch', fetch);
   const { rerender } = render(view('dw', 'active', true, 'pipeline', 'warehouse'));
-  const link = await screen.findByRole('link', { name: '查看快照差异' });
+  const link = await screen.findByRole('link', { name: '查看历史快照追溯' });
   expect(link).toHaveAttribute('href', '/p/dw/builds/diff?job_id=job_a');
   await userEvent.click(link);
   rerender(diff());
