@@ -1,10 +1,10 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { catalogWarehouse } from '../test/projectFixtures';
-import { okResponse } from '../test/httpFixtures';
+import { jsonResponse, okResponse } from '../test/httpFixtures';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
 import { ProposalContext } from './ReviewImpact';
-import { ReviewSummary, useReviewSummary } from './ReviewOverview';
+import { dispatchReviewSummaryRefresh, ReviewOverview, ReviewSummary, useReviewSummary } from './ReviewOverview';
 
 const project = catalogWarehouse('dw');
 const counts = { actionable_total: 3, outstanding_total: 5,
@@ -15,7 +15,7 @@ const row = {
   has_conflict:false, signal_count:1, requires_action:true,
 };
 
-function start(search='', item: Record<string,unknown>=row) {
+function start(search='', item: Record<string,unknown>=row, pages=1) {
   window.history.replaceState({}, '', '/p/dw/distillation/all'+search);
   const requests:URL[]=[];
   vi.stubGlobal('fetch', async(input:string) => {
@@ -23,7 +23,15 @@ function start(search='', item: Record<string,unknown>=row) {
     requests.push(url);
     const ok=(data:unknown)=>okResponse('review', data,'ok');
     if(url.pathname.endsWith('/inbox/summary')) return ok(counts);
-    if(url.pathname.endsWith('/inbox')) return ok({...counts,total:1,items:[item],page:1,total_pages:1,page_size:20,snapshot_id:'s1'});
+    if(url.pathname.endsWith('/inbox') && url.searchParams.get('source') === 'manual') {
+      return jsonResponse({code:'UNAVAILABLE', request_id:'filter-error', message:'读取失败'}, 503);
+    }
+    if(url.pathname.endsWith('/inbox')) {
+      const page = Number(url.searchParams.get('page')) || 1;
+      const work_id = pages === 1 ? item.work_id : `ref${page}`;
+      return ok({...counts,matched_total:pages,total:pages,items:[{work_key:`work:${work_id}`, ...item, work_id}],
+        page,total_pages:pages,page_size:20,snapshot_id:'s1'});
+    }
     if(url.pathname.endsWith('/synthesis-runs/run1')) return ok({
       project_id:'dw',task_id:'task',synthesis_run_id:'run1',version:3,target:'退款口径',phase:'blocked',
       release_id:'rel',available_actions:['resume'],coverage:{denominator:1,verified:0,merged:0,by_status:{CONFLICTED:1},blocked:true},
@@ -50,7 +58,8 @@ afterEach(()=>{vi.unstubAllGlobals();window.history.replaceState({},'','/');});
 it('默认待办包含未成稿事项，可按阶段和主动补充筛选，B-C 链接保留版本与定位', async()=>{
   const requests=start();
   await screen.findByTestId('distill-item-ref1');
-  expect(screen.getByRole('tab',{selected:true})).toHaveTextContent('统一待办');
+  expect(screen.queryByRole('tablist',{name:'审校范围'})).toBeNull();
+  expect(screen.getByRole('status')).toHaveTextContent('待我处理 3');
   expect(requests.some(url=>url.pathname.endsWith('/inbox') && url.searchParams.get('view')==='actionable')).toBe(true);
   const stages=within(screen.getByRole('group',{name:'按处理阶段查看'}));
   fireEvent.click(stages.getByRole('button',{name:/待补证 2/}));
@@ -60,12 +69,48 @@ it('默认待办包含未成稿事项，可按阶段和主动补充筛选，B-C 
   expect(requests.at(-1)?.searchParams.has('stage')).toBe(false);
   expect(screen.getByRole('link',{name:/提取知识/})).toHaveAttribute('href','/p/dw/distillation/conversation');
   fireEvent.click(await screen.findByTestId('distill-item-ref1'));
+  expect(await screen.findByText('B-C 持续对齐工作台')).toBeVisible();
   expect(screen.getByRole('link',{name:'核对 B-C 差异'})).toHaveAttribute('href','/p/dw/distillation/alignment?reconcile_side=c_live&alignment_id=ref1');
+});
+
+it('第二页读取对齐详情后保留页码并将焦点还给原事项', async () => {
+  const requests = start('', row, 2);
+  fireEvent.click(await screen.findByTestId('btn-inbox-next-page'));
+  const trigger = await screen.findByTestId('distill-item-ref2');
+  fireEvent.click(trigger);
+  const sides = await screen.findByRole('group',{name:'对账侧'});
+  await waitFor(() => expect(within(sides).getAllByRole('button')[0]).toBeEnabled());
+  fireEvent.click(screen.getByText('返回审校列表'));
+  await waitFor(() => expect(trigger).toHaveFocus());
+  expect(requests.filter(url => url.pathname.endsWith('/inbox'))).toHaveLength(2);
+});
+
+it('筛选失败恢复上次成功的来源和匹配数量，更多工具支持 Escape 返回焦点', async () => {
+  start();
+  const card = await screen.findByTestId('distill-item-ref1');
+  fireEvent.change(screen.getByLabelText('事项来源'), {target:{value:'manual'}});
+  await screen.findByText(/filter-error/);
+  expect(screen.getByLabelText('事项来源')).toHaveValue('');
+  expect(screen.getByRole('status')).not.toHaveTextContent('手工提案');
+  expect(screen.getByRole('status')).toHaveTextContent('匹配 1 项');
+  expect(card).toBeEnabled();
+  const trigger = screen.getByLabelText('更多工具');
+  fireEvent.click(trigger);
+  const option = screen.getByText('治理策略');
+  option.focus();
+  fireEvent.keyDown(option,{key:'Escape'});
+  expect(trigger).toHaveFocus();
 });
 
 it('迁移历史到工作台可直接填写缺失依据',async()=>{
   const requests=start('?migration=run1',{...row,work_id:'run1',work_kind:'migration',source_channels:['migration'],stage:'conflict'});
-  expect(await screen.findByLabelText('补充依据')).toBeVisible();
+  const input = await screen.findByLabelText('补充依据');
+  fireEvent.change(input,{target:{value:'未保存的补证'}});
+  const discard = vi.fn(() => false);
+  vi.stubGlobal('confirm',discard);
+  fireEvent.click(screen.getByText('历史提案查询'));
+  expect(discard).toHaveBeenCalledOnce();
+  expect(input).toHaveValue('未保存的补证');
   const url=requests.find(url=>url.pathname.endsWith('/inbox'));
   expect(url?.searchParams.get('search')).toBe('run1');
   expect(url?.searchParams.get('source')).toBe('migration');
@@ -74,8 +119,54 @@ it('迁移历史到工作台可直接填写缺失依据',async()=>{
 it('知识缺口可直接填写业务口径，无需生成空白提案',async()=>{
   start('',{...row,work_id:'g1',work_kind:'feedback',source_channels:['gaps'],feedback_channel:'gaps'});
   fireEvent.click(await screen.findByTestId('distill-item-g1'));
-  expect(await screen.findByLabelText('补充业务口径或依据')).toBeVisible();
+  const input = await screen.findByLabelText('补充业务口径或依据');
+  fireEvent.change(input,{target:{value:'未保存的反馈'}});
+  const discard = vi.fn(() => false);
+  vi.stubGlobal('confirm',discard);
+  fireEvent.click(screen.getByText('返回审校列表'));
+  expect(input).toHaveValue('未保存的反馈');
+  discard.mockReturnValue(true);
+  fireEvent.click(screen.getByText('返回审校列表'));
+  expect(discard).toHaveBeenCalledTimes(2);
+  expect(input).not.toBeInTheDocument();
   expect(screen.queryByTestId('btn-distill-approve')).toBeNull();
+});
+
+it('统计未知时保留筛选，重试和同项目通知同步更新计数且不移动焦点', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(jsonResponse({code:'UNAVAILABLE',message:'暂不可用',request_id:'summary-503'},503))
+    .mockResolvedValueOnce(okResponse('retry', counts, 'ok'))
+    .mockResolvedValueOnce(okResponse('refresh', {...counts, actionable_total: 1}, 'ok'));
+  vi.stubGlobal('fetch', fetch);
+  function Summary() {
+    const summary = useReviewSummary('dw', 'session');
+    return <ReviewSummary.Provider value={summary}>
+      <ReviewOverview active={{stage:'evidence'}} change={vi.fn()} disabled={false} />
+    </ReviewSummary.Provider>;
+  }
+  render(<Summary />);
+  await screen.findByText(/summary-503/);
+  expect(screen.getByRole('status')).toHaveTextContent('待办统计未知');
+  expect(screen.getByRole('button',{name:/待我处理/})).toHaveTextContent('—');
+  expect(screen.queryByRole('button',{name:/ 0$/})).toBeNull();
+  fireEvent.click(screen.getByRole('button',{name:'重试'}));
+  await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('待我处理 3'));
+  const selected = screen.getByRole('button',{name:/待补证 2/});
+  selected.focus();
+  act(() => dispatchReviewSummaryRefresh('another'));
+  expect(fetch).toHaveBeenCalledTimes(2);
+  act(() => dispatchReviewSummaryRefresh('dw'));
+  await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(/待我处理 1.*待补证 2/));
+  expect(selected).toHaveFocus();
+});
+
+it('完整交互从顶栏直接打开，手工创建引导至对齐扫描', async () => {
+  start();
+  fireEvent.click(await screen.findByRole('button', {name:'完整交互'}));
+  expect(screen.getByRole('dialog',{name:'完整交互'})).toBeVisible();
+  fireEvent.keyDown(document, {key:'Escape'});
+  fireEvent.click(screen.getByTestId('btn-open-new-proposal'));
+  expect(screen.getByRole('link', {name:'B-C 对齐扫描'})).toHaveAttribute('href','/p/dw/distillation/alignment');
+  expect(within(screen.getByRole('dialog')).queryByRole('option',{name:'B-C 对齐'})).toBeNull();
 });
 
 it('审校时展示共同来源、废弃原因和下游指标',()=>{

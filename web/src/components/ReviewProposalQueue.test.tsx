@@ -19,7 +19,6 @@ const proposal: DistillationProposalSummary = {
 
 function setup(overrides: Partial<ReviewProposalQueueProps> = {}) {
   const props: ReviewProposalQueueProps = {
-    activeTab: 'pending', onTabChange: vi.fn(), pendingCount: 1, allCount: 3, cluesCount: null,
     items: [proposal], selectedId: null, onSelect: vi.fn(), filters: empty, onFiltersChange: vi.fn(),
     page: 1, total: 1, onPageChange: vi.fn(), loading: false, warehouse: true, ...overrides,
   };
@@ -27,22 +26,10 @@ function setup(overrides: Partial<ReviewProposalQueueProps> = {}) {
   return { ...props, update: (next: Partial<ReviewProposalQueueProps>) => view.rerender(<ReviewProposalQueue {...props} {...next} />) };
 }
 
-it('切换审批与线索，未知数量留空，线索独立挂载', () => {
-  const { update, onTabChange } = setup({ cluesSlot: <div>原始问题列表</div> });
-  const tabs = within(screen.getByRole('tablist'));
-  expect(tabs.getByRole('tab', { selected: true })).toHaveTextContent('待审批 1');
-  expect(screen.queryByText('原始问题列表')).toBeNull();
-  fireEvent.click(tabs.getByRole('tab', { name: '全部提案 3' }));
-  update({ activeTab: 'all' });
-  fireEvent.click(tabs.getByRole('tab', { name: '统一待办' }));
-  update({ activeTab: 'clues', cluesCount: 0 });
-  expect(tabs.getByRole('tab', { selected: true })).toHaveTextContent('统一待办 0');
-  expect(screen.getByText('原始问题列表')).toBeVisible();
-  expect(screen.getByText('原始问题列表')).toBeVisible();
-  expect(screen.queryByText(proposal.title)).toBeNull();
-  expect(screen.queryByLabelText('提案关键词')).toBeNull();
-  fireEvent.click(tabs.getByRole('tab', { name: /待审批/ }));
-  expect(vi.mocked(onTabChange).mock.calls).toEqual([['all'], ['clues'], ['pending']]);
+it('历史查询直接显示提案和筛选，不嵌套队列页签', () => {
+  setup();
+  expect(screen.queryByRole('tablist')).toBeNull();
+  expect(screen.getByLabelText('提案关键词')).toBeVisible();
 });
 
 it('卡片显示单一审批状态、来源、分层文件数、责任链及编辑标记', () => {
@@ -56,7 +43,7 @@ it('卡片显示单一审批状态、来源、分层文件数、责任链及编�
   }
   expect(card).not.toHaveTextContent(/proposal-8172|abc123|def456|P[0-3]|线索/);
   expect(screen.getByTestId(`distill-blocking-badge-${id}`)).toHaveClass('sr-only');
-  update({ activeTab: 'all', items: [{ ...proposal, status: 'approved', approved_by_username: '王五',
+  update({ items: [{ ...proposal, status: 'approved', approved_by_username: '王五',
     commit_status: 'evidence_only', blocking_count: 2 }] });
   expect(screen.getByTestId(`distill-status-${id}`)).toHaveTextContent('已批准');
   expect(screen.getByText('张三提出 · 王五批准')).toBeVisible();
@@ -77,7 +64,7 @@ it.each([
 it('按回车提交关键词，清空时保留其他筛选，展开后可选择专题和重置', async () => {
   const user = userEvent.setup();
   const filters = { ...empty, source: 'manual' };
-  const { onFiltersChange, update } = setup({ activeTab: 'all', filters });
+  const { onFiltersChange, update } = setup({ filters });
   const input = screen.getByLabelText('提案关键词');
   await user.type(input, ' 退款 ');
   expect(onFiltersChange).not.toHaveBeenCalled();
@@ -98,12 +85,12 @@ it('按回车提交关键词，清空时保留其他筛选，展开后可选择�
   expect(onFiltersChange).toHaveBeenLastCalledWith(empty);
 });
 
-it('纯知识项目隐藏数仓层级和来源，待审批不提供状态筛选', () => {
+it('纯知识项目隐藏数仓层级和来源，支持状态筛选', () => {
   setup({ warehouse: false });
   fireEvent.click(screen.getByText('筛选'));
   expect(screen.getByRole('option', { name: '知识专题' })).toHaveValue('knowledge');
   expect(screen.queryByRole('option', { name: /映射|B-C 对齐|冷启动/ })).toBeNull();
-  expect(screen.queryByLabelText('提案状态')).toBeNull();
+  expect(screen.getByLabelText('提案状态')).toBeVisible();
 });
 
 it('注册与释放焦点引用，回传选中标识和页码', () => {
@@ -122,13 +109,13 @@ it('注册与释放焦点引用，回传选中标识和页码', () => {
   expect(screen.getByText('下一页')).toBeDisabled();
   fireEvent.click(screen.getByText('上一页'));
   expect(onPageChange).toHaveBeenLastCalledWith(1);
-  update({ activeTab: 'clues' });
+  update({ items: [] });
   expect(itemButtonRefs.size).toBe(0);
 });
 
 it('区分空队列、筛选无结果、加载与错误', () => {
   const { update, onFiltersChange } = setup({ items: [], total: 0 });
-  expect(screen.getByText('暂无待审提案')).toBeVisible();
+  expect(screen.getByText('暂无提案')).toBeVisible();
   expect(screen.queryByText('下一页')).toBeNull();
   update({ filters: { ...empty, keyword: '退款' } });
   fireEvent.click(screen.getByText('清空筛选'));
@@ -137,5 +124,5 @@ it('区分空队列、筛选无结果、加载与错误', () => {
   expect(screen.getByRole('status')).toHaveTextContent('加载');
   update({ error: <p>读取失败</p> });
   expect(screen.getByText('读取失败')).toBeVisible();
-  expect(screen.queryByText('暂无待审提案')).toBeNull();
+  expect(screen.queryByText('暂无提案')).toBeNull();
 });

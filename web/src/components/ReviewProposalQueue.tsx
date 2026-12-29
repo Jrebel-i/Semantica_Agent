@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Search, X } from 'lucide-react';
 import { formatShortTime, labelOf, PROPOSAL_STATUS_LABELS, SOURCE_CHANNEL_LABELS } from '../lib/reviewLabels';
 import { Button } from './ui/Button';
@@ -8,7 +8,7 @@ import { EmptyState } from './ui/EmptyState';
 import { StatusBadge } from './ui/StatusBadge';
 import type { DistillationProposalSummary } from '../lib/distillationApi';
 
-export type ReviewQueueTab = 'pending' | 'all' | 'clues';
+export type ReviewQueueTab = 'all' | 'inbox';
 export interface ReviewQueueFilters {
   keyword: string;
   source: string;
@@ -26,11 +26,6 @@ export interface QueueItemPresentation {
   evidenceOnly?: boolean;
 }
 export interface ReviewProposalQueueProps {
-  activeTab: ReviewQueueTab;
-  onTabChange: (tab: ReviewQueueTab) => void;
-  pendingCount: number | null;
-  allCount: number | null;
-  cluesCount: number | null;
   items: DistillationProposalSummary[];
   selectedId: string | null;
   onSelect: (proposalId: string) => void;
@@ -46,36 +41,16 @@ export interface ReviewProposalQueueProps {
   loading: boolean;
   error?: ReactNode;
   warehouse: boolean;
-  cluesSlot?: ReactNode;
   itemButtonRefs?: Map<string, HTMLButtonElement>;
   disabled?: boolean;
 }
 
 export function ReviewProposalQueue(props: ReviewProposalQueueProps) {
-  const { activeTab, onTabChange, pendingCount, allCount, cluesCount, disabled } = props;
-  const id = useId();
-  const tabs = [['pending', '待审批', pendingCount], ['all', '全部提案', allCount], ['clues', '统一待办', cluesCount]] as const;
-  return <aside aria-label="知识审校队列" className="min-w-0 space-y-3 text-sm text-[var(--ink)]">
-    <div role="tablist" aria-label="审校范围" className="wb-segment w-full text-xs">
-      {tabs.map(([tab, label, count], index) => <button key={tab} type="button" role="tab" id={`${id}-${tab}`}
-        disabled={disabled} aria-selected={activeTab === tab} aria-controls={id} tabIndex={activeTab === tab ? 0 : -1}
-        className={`wb-segment-btn px-1 ${activeTab === tab ? 'is-active' : ''}`} onClick={() => onTabChange(tab)}
-        onKeyDown={event => {
-          const next = { ArrowLeft: (index + 2) % 3, ArrowRight: (index + 1) % 3, Home: 0, End: 2 }[event.key];
-          if (next === undefined) return;
-          event.preventDefault();
-          event.currentTarget.parentElement?.querySelectorAll('button')[next]?.focus();
-          onTabChange(tabs[next][0]);
-        }}>
-        {label}{count !== null && ` ${count}`}
-      </button>)}
-    </div>
-    <div id={id} role="tabpanel" aria-labelledby={`${id}-${activeTab}`} className="space-y-2">
-      {activeTab === 'clues' ? <>
-        {props.cluesSlot}
-      </> : <ProposalList {...props} />}
-    </div>
-  </aside>;
+  return (
+    <aside aria-label="历史提案" className="min-w-0 space-y-2 text-sm text-[var(--ink)]">
+      <ProposalList {...props} />
+    </aside>
+  );
 }
 
 const statuses = { ...PROPOSAL_STATUS_LABELS, pending_review: '待审批' };
@@ -101,15 +76,17 @@ function defaultPresentation(item: DistillationProposalSummary): QueueItemPresen
     reviewerText = rejecter ? `${rejecter}驳回` : '已驳回';
     statusTone = 'danger';
   }
-  const paths = item.file_paths.map(path => path.replace(/^c_zone\//, ''));
+  const paths = item.file_paths.map((path) => path.replace(/^c_zone\//, ''));
   return {
-    statusLabel, statusTone, reviewerText,
+    statusLabel,
+    statusTone,
+    reviewerText,
     sourceLabel: labelOf(SOURCE_CHANNEL_LABELS, item.source, '未知来源'),
     proposerText: item.created_by_username ? `${item.created_by_username}提出` : '提出者未知',
     updatedAtText: formatShortTime(item.updated_at),
     evidenceOnly: item.commit_status === 'evidence_only',
     layers: layers.flatMap(({ layer, label, directory }) => {
-      const count = paths.filter(path => path.startsWith(`${directory}/`)).length;
+      const count = paths.filter((path) => path.startsWith(`${directory}/`)).length;
       return count ? [{ layer, label, count }] : [];
     }),
   };
@@ -118,12 +95,24 @@ function defaultPresentation(item: DistillationProposalSummary): QueueItemPresen
 const field = 'min-w-0 rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2 py-1.5 text-xs';
 
 function ProposalList(props: ReviewProposalQueueProps) {
-  const { filters, onFiltersChange, warehouse, activeTab, loading, disabled, error, items,
-    page, pageSize = 20, total, onPageChange, presentItem = defaultPresentation } = props;
+  const {
+    filters,
+    onFiltersChange,
+    warehouse,
+    loading,
+    disabled,
+    error,
+    items,
+    page,
+    pageSize = 20,
+    total,
+    onPageChange,
+    presentItem = defaultPresentation,
+  } = props;
   const [keyword, setKeyword] = useState(filters.keyword);
   const [expanded, setExpanded] = useState(false);
-  useEffect(() => setKeyword(filters.keyword), [filters.keyword, activeTab]);
-  const count = [filters.source, filters.layer, activeTab === 'all' && filters.status].filter(Boolean).length;
+  useEffect(() => setKeyword(filters.keyword), [filters.keyword]);
+  const count = [filters.source, filters.layer, filters.status].filter(Boolean).length;
   const filtered = count > 0 || !!filters.keyword;
   function reset() {
     setKeyword('');
@@ -133,73 +122,164 @@ function ProposalList(props: ReviewProposalQueueProps) {
     setKeyword(value);
     onFiltersChange({ ...filters, keyword: value });
   }
-  return <>
-    <form className="flex gap-1" onSubmit={event => { event.preventDefault(); search(keyword.trim()); }}>
-      <div className={`${field} flex flex-1 items-center gap-1 py-0 pr-0`}>
-        <input className="min-w-0 flex-1 bg-transparent py-2" aria-label="提案关键词" placeholder="搜索提案"
-          maxLength={200} disabled={disabled} value={keyword} onChange={event => setKeyword(event.target.value)} />
-        {(keyword || filters.keyword) && <IconButton size="sm" disabled={disabled}
-          label="清空搜索" onClick={() => search('')}><X size={14} /></IconButton>}
-        <IconButton size="sm" type="submit" disabled={disabled} label="搜索提案"><Search size={16} /></IconButton>
-      </div>
-      <Button disabled={disabled} className="shrink-0 px-2" aria-expanded={expanded}
-        onClick={() => setExpanded(!expanded)}>筛选{count > 0 && <StatusBadge tone="info">{count}</StatusBadge>}</Button>
-    </form>
-    {expanded && <fieldset disabled={disabled} className="grid min-w-0 grid-cols-2 gap-1.5">
-      <select className={field} aria-label="提案来源" value={filters.source}
-        onChange={event => onFiltersChange({ ...filters, source: event.target.value })}>
-        <option value="">全部来源</option>
-        {Object.entries(SOURCE_CHANNEL_LABELS).map(([value, label]) =>
-          warehouse || !['b_zone_alignment', 'coldstart'].includes(value)
-            ? <option key={value} value={value}>{label}</option> : null)}
-      </select>
-      <select className={field} aria-label="提案层级" value={filters.layer}
-        onChange={event => onFiltersChange({ ...filters, layer: event.target.value })}>
-        <option value="">全部层级</option>
-        {layers.map(({ layer, label }) => warehouse || layer === 'ontology' || layer === 'knowledge'
-          ? <option key={layer} value={layer}>{label}</option> : null)}
-      </select>
-      {activeTab === 'all' && <select className={field} aria-label="提案状态" value={filters.status}
-        onChange={event => onFiltersChange({ ...filters, status: event.target.value })}>
-        <option value="">全部状态</option>
-        {Object.entries(statuses).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-      </select>}
-      <Button variant="ghost" size="sm" className="text-[var(--accent)]" onClick={reset}>重置筛选</Button>
-    </fieldset>}
-    {error}
-    {loading ? <p role="status" className="wb-empty">正在加载提案…</p> : items.length ? items.map(item => {
-      const id = item.proposal_id;
-      const view = presentItem(item);
-      const blockers = item.blocking_count ?? item.unresolved_ambiguities_count;
-      return <button key={id} type="button" data-testid={`distill-item-${id}`} disabled={disabled}
-        aria-pressed={props.selectedId === id} onClick={() => props.onSelect(id)}
-        ref={node => {
-          if (node) props.itemButtonRefs?.set(id, node);
-          else props.itemButtonRefs?.delete(id);
+  return (
+    <>
+      <form
+        className="flex gap-1"
+        onSubmit={(event) => {
+          event.preventDefault();
+          search(keyword.trim());
         }}
-        className="block w-full space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3 text-left hover:border-[var(--control-border)] hover:bg-[var(--tint2)] aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-[var(--accent)]">
-        <span className="flex items-start justify-between gap-2">
-          <span className="min-w-0 font-semibold">{item.title}</span>
-          <span data-testid={`distill-status-${id}`}><StatusBadge tone={view.statusTone}>{view.statusLabel}</StatusBadge></span>
-        </span>
-        <span className="flex flex-wrap items-center gap-1 text-xs text-[var(--sub)]">
-          <span>{view.sourceLabel}</span>
-          {view.evidenceOnly ? <span className="wb-chip wb-chip-gray">仅证据</span> : view.layers.map(layer =>
-            <span key={layer.layer} className="wb-chip wb-chip-gray px-1.5">{layer.label} {layer.count}</span>)}
-          {props.dirtyIds?.has(id) && <span className="wb-chip wb-chip-amber">已改未存</span>}
-          {props.selectedBatchIds?.has(id) && <span className="wb-chip">已选批量</span>}
-          <span data-testid={`distill-blocking-badge-${id}`} className={blockers === 0 ? 'sr-only' : 'wb-chip wb-chip-amber'}>
-            {blockers == null ? '阻塞数未知' : `${blockers} 项阻塞`}
-          </span>
-        </span>
-        <span className="flex items-center justify-between gap-2 text-xs text-[var(--muted)]">
-          <span className="truncate">{[view.proposerText, view.reviewerText].filter(Boolean).join(' · ')}</span>
-          {view.updatedAtText && <span className="shrink-0">{view.updatedAtText}</span>}
-        </span>
-      </button>;
-    }) : !error && <EmptyState title={filtered ? '暂无匹配的提案' : activeTab === 'pending' ? '暂无待审提案' : '暂无提案'}
-      action={filtered && <Button disabled={disabled} onClick={reset}>清空筛选</Button>} />}
-    <PageControls prefix="distill" page={page} total={total} totalPages={Math.max(page, Math.ceil(total / pageSize))}
-      busy={disabled || loading} setPage={update => onPageChange(update(page))} />
-  </>;
+      >
+        <div className={`${field} flex flex-1 items-center gap-1 py-0 pr-0`}>
+          <input
+            className="min-w-0 flex-1 bg-transparent py-2"
+            aria-label="提案关键词"
+            placeholder="搜索提案"
+            maxLength={200}
+            disabled={disabled}
+            value={keyword}
+            onChange={(event) => setKeyword(event.target.value)}
+          />
+          {(keyword || filters.keyword) && (
+            <IconButton size="sm" disabled={disabled} label="清空搜索" onClick={() => search('')}>
+              <X size={14} />
+            </IconButton>
+          )}
+          <IconButton size="sm" type="submit" disabled={disabled} label="搜索提案">
+            <Search size={16} />
+          </IconButton>
+        </div>
+        <Button disabled={disabled} className="shrink-0 px-2" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          筛选{count > 0 && <StatusBadge tone="info">{count}</StatusBadge>}
+        </Button>
+      </form>
+      {expanded && (
+        <fieldset disabled={disabled} className="grid min-w-0 grid-cols-2 gap-1.5">
+          <select
+            className={field}
+            aria-label="提案来源"
+            value={filters.source}
+            onChange={(event) => onFiltersChange({ ...filters, source: event.target.value })}
+          >
+            <option value="">全部来源</option>
+            {Object.entries(SOURCE_CHANNEL_LABELS).map(([value, label]) =>
+              warehouse || !['b_zone_alignment', 'coldstart'].includes(value) ? (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ) : null
+            )}
+          </select>
+          <select
+            className={field}
+            aria-label="提案层级"
+            value={filters.layer}
+            onChange={(event) => onFiltersChange({ ...filters, layer: event.target.value })}
+          >
+            <option value="">全部层级</option>
+            {layers.map(({ layer, label }) =>
+              warehouse || layer === 'ontology' || layer === 'knowledge' ? (
+                <option key={layer} value={layer}>
+                  {label}
+                </option>
+              ) : null
+            )}
+          </select>
+          <select
+            className={field}
+            aria-label="提案状态"
+            value={filters.status}
+            onChange={(event) => onFiltersChange({ ...filters, status: event.target.value })}
+          >
+            <option value="">全部状态</option>
+            {Object.entries(statuses).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+          <Button variant="ghost" size="sm" className="text-[var(--accent)]" onClick={reset}>
+            重置筛选
+          </Button>
+        </fieldset>
+      )}
+      {error}
+      {loading ? (
+        <p role="status" className="wb-empty">
+          正在加载提案…
+        </p>
+      ) : items.length ? (
+        items.map((item) => {
+          const id = item.proposal_id;
+          const view = presentItem(item);
+          const blockers = item.blocking_count ?? item.unresolved_ambiguities_count;
+          return (
+            <button
+              key={id}
+              type="button"
+              data-testid={`distill-item-${id}`}
+              disabled={disabled}
+              aria-pressed={props.selectedId === id}
+              onClick={() => props.onSelect(id)}
+              ref={(node) => {
+                if (node) props.itemButtonRefs?.set(id, node);
+                else props.itemButtonRefs?.delete(id);
+              }}
+              className="block w-full space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3 text-left hover:border-[var(--control-border)] hover:bg-[var(--tint2)] aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-[var(--accent)]"
+            >
+              <span className="flex items-start justify-between gap-2">
+                <span className="min-w-0 font-semibold">{item.title}</span>
+                <span data-testid={`distill-status-${id}`}>
+                  <StatusBadge tone={view.statusTone}>{view.statusLabel}</StatusBadge>
+                </span>
+              </span>
+              <span className="flex flex-wrap items-center gap-1 text-xs text-[var(--sub)]">
+                <span>{view.sourceLabel}</span>
+                {view.evidenceOnly ? (
+                  <span className="wb-chip wb-chip-gray">仅证据</span>
+                ) : (
+                  view.layers.map((layer) => (
+                    <span key={layer.layer} className="wb-chip wb-chip-gray px-1.5">
+                      {layer.label} {layer.count}
+                    </span>
+                  ))
+                )}
+                {props.dirtyIds?.has(id) && <span className="wb-chip wb-chip-amber">已改未存</span>}
+                {props.selectedBatchIds?.has(id) && <span className="wb-chip">已选批量</span>}
+                <span data-testid={`distill-blocking-badge-${id}`} className={blockers === 0 ? 'sr-only' : 'wb-chip wb-chip-amber'}>
+                  {blockers == null ? '阻塞数未知' : `${blockers} 项阻塞`}
+                </span>
+              </span>
+              <span className="flex items-center justify-between gap-2 text-xs text-[var(--muted)]">
+                <span className="truncate">{[view.proposerText, view.reviewerText].filter(Boolean).join(' · ')}</span>
+                {view.updatedAtText && <span className="shrink-0">{view.updatedAtText}</span>}
+              </span>
+            </button>
+          );
+        })
+      ) : (
+        !error && (
+          <EmptyState
+            title={filtered ? '暂无匹配的提案' : '暂无提案'}
+            action={
+              filtered && (
+                <Button disabled={disabled} onClick={reset}>
+                  清空筛选
+                </Button>
+              )
+            }
+          />
+        )
+      )}
+      <PageControls
+        prefix="distill"
+        page={page}
+        total={total}
+        totalPages={Math.max(page, Math.ceil(total / pageSize))}
+        busy={disabled || loading}
+        setPage={(update) => onPageChange(update(page))}
+      />
+    </>
+  );
 }

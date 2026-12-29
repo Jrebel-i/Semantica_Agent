@@ -305,7 +305,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
     </div>;
   }
 
-  return <div className="flex h-dvh w-full min-w-[1152px]">
+  return <ReviewSummary.Provider value={summary}><div className="w-full overflow-x-auto"><div className="flex h-dvh w-full min-w-[1152px]">
     {collapsed ? <aside data-testid="desktop-sidebar-collapsed" className="flex w-[56px] shrink-0 flex-col items-center gap-3 border-r border-[var(--line)] bg-[var(--rail)] py-3">
       <IconButton ref={desktopToggle} label="展开侧栏" onClick={toggleSidebar}><PanelLeftOpen size={18} /></IconButton>
       {nav.ask && activeProject?.status === 'active' && <Link to={nav.ask.path} state={{ chatSelection: null }}
@@ -340,7 +340,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
           {theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}
         </button>
         <button className="relative" aria-label="我的待办" title={pendingReviews ? `有 ${pendingReviews} 条知识待办` : '我的待办'} aria-haspopup="dialog" onClick={event => { event.currentTarget.focus(); setDialog('tasks'); }}><Bell size={18} />{!!pendingReviews &&
-          <span aria-hidden="true" className="absolute right-1 top-1 size-2 rounded-full bg-[var(--danger)] ring-2 ring-[var(--paper)]"/>}</button>
+          <span aria-hidden="true" className="absolute -right-2 -top-1 min-w-4 rounded-full bg-[var(--danger)] px-1 text-center text-xs font-semibold tabular-nums text-[var(--paper)]">{pendingReviews}</span>}</button>
         </div>
       </header>
       {(outage || comparison.status === 'mismatch') && <div role="status" data-testid="system-alert-banner"
@@ -349,7 +349,9 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
           {readinessState?.requestId && ` request_id=${readinessState.requestId}`}</span>
         <button className="shrink-0 underline" disabled={isRefreshingStatus} onClick={onRefreshStatus}>重试检查</button>
       </div>}
-      <main className="workbench-page min-h-0 min-w-0 flex-1 overflow-auto"><ReviewSummary.Provider value={summary}>{children}</ReviewSummary.Provider></main>
+      <main className={`workbench-page min-h-0 min-w-0 flex-1 overflow-auto ${route.view === 'distillation' ? 'scroll-pb-52' : ''}`}>
+        {children}
+      </main>
     </div>
     <AccessibleModal open={dialog === 'projects'} title="切换项目" onClose={close}>
       <div data-testid="project-switcher-menu">
@@ -395,5 +397,5 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
         <dt>request_id</dt><dd>{versionState?.requestId} {readinessState?.requestId}</dd>
       </dl>
     </AccessibleModal>
-  </div>;
+  </div></div></ReviewSummary.Provider>;
 }

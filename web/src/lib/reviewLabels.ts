@@ -71,6 +71,7 @@ export const RISK_FLAG_LABELS = {
 };
 
 export const INBOX_ACTION_LABELS = {
+  recover_commit: '恢复提交', recover_build: '重试发布构建',
   wait_owner: '等待他人', wait_system: '等待系统', resolve_conflict: '裁决分歧',
   review_proposal: '核对提案', triage: '分派事项', none: '已验证闭环',
 } satisfies Record<InboxRow['next_action'], string>;

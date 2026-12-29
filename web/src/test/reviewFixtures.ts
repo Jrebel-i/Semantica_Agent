@@ -25,7 +25,8 @@ export function decisionResponse(proposal_id: string) {
   return okResponse('decision', { items: [{ proposal_id, ok: true, code: 'OK', message: 'approved' }] });
 }
 export function openClues() {
-  fireEvent.click(screen.getByRole('tab', { name: /统一待办/ }));
+  const history = screen.getByRole('button', { name: '历史提案查询' });
+  if (history.getAttribute('aria-pressed') === 'true') fireEvent.click(history);
 }
 export function openSource(filePath: string) {
   const file = within(screen.getByRole('region', { name: filePath }));

@@ -1,3 +1,4 @@
+import { dispatchReviewSummaryRefresh } from './ReviewOverview';
 import { askControl } from '../test/askSettings';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -173,6 +174,11 @@ describe('WorkbenchShell & App integration', () => {
     expect(screen.getByText('项目工作台')).toHaveAttribute('aria-expanded', 'false');
     expect(requests).toEqual(['/api/v1/distillation/dw/inbox/summary']);
     expect(screen.getByLabelText('我的待办')).toHaveAttribute('title', '有 37 条知识待办');
+    await user.click(screen.getByLabelText('我的待办'));
+    const dialog = within(await screen.findByRole('dialog', { name: '我的待办' }));
+    expect(await dialog.findByRole('link', { name: /知识待办/ })).toHaveTextContent('37');
+    expect(requests).toEqual(['/api/v1/distillation/dw/inbox/summary']);
+    await user.keyboard('{Escape}');
     await user.type(await askControl(user, '会话名称'), '未保存');
     for (const action of ['取消留在当前页', '放弃更改并离开']) {
       await user.click(screen.getByTestId('header-project-context'));
@@ -338,7 +344,7 @@ describe('WorkbenchShell & App integration', () => {
     render(<App />);
     await askControl(user, '会话名称');
     await user.click(screen.getByLabelText('我的待办'));
-    await screen.findByText('正在读取待办…');
+    await screen.findByText('正在读取待办统计…');
     // Browser navigation while the task dialog is still open.
     window.history.pushState({ idx: 1 }, '', '/p/b');
     fireEvent.popState(window, { state: window.history.state });
@@ -367,6 +373,42 @@ describe('WorkbenchShell & App integration', () => {
     await act(async () => checks[2].resolve(ok({ items: [projects[2]] })));
     expect(await screen.findByTestId('state-forbidden')).toBeVisible();
     expect(history).toEqual(['a', 'c']);
+  });
+
+  it('shares review failures and retries between the Bell and sidebar without reloading CLI counts', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/p/dw');
+    const { data } = await defaultSessionResponse().json();
+    data.user.permissions = ['ask:chat', 'distill:manage'];
+    data.authorized_projects = [{project_id:'dw', effective_permissions:data.user.permissions}];
+    let reads = 0;
+    let cliReads = 0;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.endsWith('/auth/session')) return okResponse('session',data);
+      if (url.endsWith('/projects')) return okResponse('projects',{items:[{project_id:'dw',type:'warehouse',name:'数仓',status:'active'}]});
+      if (url.endsWith('/inbox/summary')) return ++reads === 1
+        ? jsonResponse({code:'UNAVAILABLE',request_id:'review-error',message:'请求失败'},503)
+        : okResponse('review',{actionable_total:13,by_stage:{approval:13},by_source:{}});
+      if (url.includes('/cli-tasks/summary')) {
+        cliReads++;
+        return okResponse('cli',emptySummary('dw'));
+      }
+      return okResponse('ok',{ready:true,items:[],total:0});
+    });
+    render(<App />);
+    await user.click(await screen.findByRole('button',{name:'知识审校'}));
+    const link = screen.getByRole('link',{name:'演进工作台'});
+    const bell = screen.getByLabelText('我的待办');
+    await user.click(bell);
+    const tasks = within(screen.getByRole('dialog',{name:'我的待办'}));
+    await tasks.findByText(/review-error/);
+    expect(reads).toBe(1);
+    await user.click(tasks.getByRole('button',{name:'重试'}));
+    expect(await tasks.findByRole('link',{name:/知识待办/})).toHaveTextContent('13');
+    expect(bell).toHaveTextContent('13');
+    expect(link).toHaveTextContent('13');
+    expect(reads).toBe(2);
+    expect(cliReads).toBe(1);
   });
 
   it('hides platform project settings from a project manager in navigation and search', async () => {
@@ -410,6 +452,7 @@ describe('WorkbenchShell & App integration', () => {
     await user.type(await askControl(user, '会话名称'), '私人草稿');
     sessionChanged = true;
     await user.click(screen.getByLabelText('我的待办'));
+    act(() => dispatchReviewSummaryRefresh('dw'));
     if (mode === 'expired') {
       expect(await screen.findByTestId('login-expired-notice')).toHaveTextContent('denied');
       expect(localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)).toBeNull();
@@ -450,6 +493,7 @@ describe('WorkbenchShell & App integration', () => {
     await user.type(await askControl(user, '会话名称'), '待核验的输入');
     sessionChanged = true;
     await user.click(screen.getByLabelText('我的待办'));
+    act(() => dispatchReviewSummaryRefresh('dw'));
     await waitFor(() => expect(checks).toBe(2));
     expect(screen.getByDisplayValue('待核验的输入')).toBeVisible();
     await act(async () => finish(jsonResponse({ code: 'OK', data: { ...data, authorized_projects: [] } })));
