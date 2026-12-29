@@ -283,7 +283,10 @@ def _row(
         else "triage"
     )
     recovery_permission = "builds:manage" if problem == "build_failed" else "knowledge:assets"
-    if problem and {recovery_permission, "admin:platform"}.intersection(permissions):
+    can_recover = bool(
+        problem and {recovery_permission, "admin:platform"}.intersection(permissions)
+    )
+    if can_recover:
         waiting = others = False
         action = "recover_build" if problem == "build_failed" else "recover_commit"
     target = case.target_ref if case else None
@@ -295,7 +298,7 @@ def _row(
     return dict(
         work_key=f"proposal:{proposal.proposal_id}" if proposal else f"case:{case.case_id}",
         case_ids=[case.case_id] if case else [],
-        delivery_problem=problem,
+        delivery_problem=problem if can_recover else None,
         case_id=case.case_id if case else None,
         generation=case.generation if case else None,
         proposal_id=proposal.proposal_id if proposal else None,
