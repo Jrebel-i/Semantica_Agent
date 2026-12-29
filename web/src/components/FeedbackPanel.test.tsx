@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import {afterEach, expect, it, vi} from 'vitest';
 import type {components} from '../api/schema.generated';
 import {DistillationReviewPanel} from './DistillationReviewPanel';
-import {FeedbackPanel} from './FeedbackPanel';
+import {FeedbackPanel, RECEIPT_STATUS_LABELS} from './FeedbackPanel';
 import {ReviewWorkspace} from './ReviewBatch';
 
 const project = {project_id:'proj_dw',type:'warehouse',status:'active'} as components['schemas']['ProjectItem'];
@@ -21,9 +21,9 @@ function reply(data:unknown,status=200){
 afterEach(()=>{cleanup();vi.unstubAllGlobals();});
 
 it.each([
-  ['correction','mcp_correction','结构化纠错',null,null,'线上订单','线上订单'],
-  ['gaps','mcp_supplement','主动补充','business_rule','业务规则',{地区:'华东',渠道:'线上'},'地区：华东、渠道：线上'],
-  ['gaps','mcp_supplement','主动补充','metric','指标口径','全渠道','全渠道'],
+  ['correction','mcp_correction','MCP 纠错',null,null,'线上订单','线上订单'],
+  ['gaps','mcp_supplement','MCP 知识补充','business_rule','业务规则',{地区:'华东',渠道:'线上'},'地区：华东、渠道：线上'],
+  ['gaps','mcp_supplement','MCP 知识补充','metric','指标口径','全渠道','全渠道'],
 ] as const)('展示外部 MCP %s 来源与建议详情',async(channel,source_kind,source,contribution_kind,kind,scope,scopeText)=>{
   const user=userEvent.setup();
   const row={...gap,channel,source_kind,contribution_kind,requires_manual_review:true,domain_key:'订单域',scope,
@@ -31,11 +31,11 @@ it.each([
   vi.stubGlobal('fetch',vi.fn(async(path:string)=>reply(path.endsWith('/g1')?row:{items:[row],total:1})));
   render(<DistillationReviewPanel project={project} subView={channel}/>);
   const card=await screen.findByRole('button',{name:/有效订单如何计算/});
-  expect(card).toHaveTextContent(`外部 MCP · ${source}`);
+  expect(card).toHaveTextContent(source);
   expect(card).toHaveTextContent('强制人工审校');
   await user.click(card);
   const detail=await screen.findByRole('article');
-  for(const text of [`外部 MCP · ${source}`,...(kind?[kind]:[]),'强制人工审校','订单域',scopeText,row.effective_from,row.effective_to]) {
+  for(const text of [source,...(kind?[kind]:[]),'强制人工审校','订单域',scopeText,row.effective_from,row.effective_to]) {
     expect(detail).toHaveTextContent(text);
   }
 });
@@ -134,7 +134,7 @@ it('clears all sources and evidence when retry loses project permission',async()
   await user.click(await screen.findByRole('button',{name:/有效订单如何计算/}));
   await user.type(await screen.findByLabelText('专家提示'),'核对出票时间');
   await user.click(await screen.findByText('重试生成初稿'));
-  expect(await screen.findByRole('alert')).toHaveTextContent('无权');
+  expect(await screen.findByRole('alert')).toHaveTextContent(/无权.*code ERROR.*request_id r/);
   expect(screen.queryByText('有效订单如何计算')).toBeNull();
   expect(screen.queryByText('v2#orders')).toBeNull();
 });
@@ -184,7 +184,7 @@ it('在详情旁保持选中反馈与筛选条件，保留键盘操作并限制�
 
 it('从事项直接打开待分诊缺口，须有补充口径才能起草且不会自动批准',async()=>{
   const user=userEvent.setup();
-  const row={...gap,status:'pending_triage',source_kind:'mcp_gap',requires_manual_review:true};
+  const row={...gap,status:'pending_triage',job_id:null,source_kind:'mcp_gap',requires_manual_review:true};
   const url='/api/v1/distillation/proj_dw/gaps/items/g1';
   const writes:unknown[]=[];
   const onDone=vi.fn();
@@ -192,7 +192,7 @@ it('从事项直接打开待分诊缺口，须有补充口径才能起草且不�
     if(path===url) return reply(row);
     if(path===url+'/retry' && init.method==='POST'){
       writes.push(JSON.parse(String(init.body)));
-      return reply({...row,status:'open'});
+      return writes.length===1?reply(null,500):reply({...row,status:'open'});
     }
     return reply(null,404);
   }));
@@ -203,14 +203,46 @@ it('从事项直接打开待分诊缺口，须有补充口径才能起草且不�
   expect(screen.queryByLabelText('问题或编号')).toBeNull();
   const field=screen.getByLabelText('补充业务口径或依据');
   const submit=screen.getByRole('button',{name:'确认缺口并生成初稿'});
+  expect(screen.getByText('专家提示补证')).toBeVisible();
   expect(field).toBeRequired();
   await user.type(field,'   ');
-  expect(submit).toBeDisabled();
+  await user.click(submit);
+  expect(await screen.findByRole('alert')).toHaveTextContent('请填写专家提示');
+  expect(writes).toEqual([]);
   await user.type(field,'只统计已支付订单{Enter}按支付日归属');
   await user.click(submit);
+  const alert=await screen.findByRole('alert');
+  expect(alert).toHaveTextContent(/code.*ERROR.*request_id.*r/);
+  expect(field).toHaveValue('   只统计已支付订单\n按支付日归属');
+  expect(onDone).not.toHaveBeenCalled();
+  await user.click(screen.getByRole('button',{name:'重试生成初稿'}));
   expect(await screen.findByText('正在等待初稿，请稍后刷新。')).toBeVisible();
   expect(onDone).toHaveBeenCalledTimes(1);
-  expect(writes).toEqual([{expert_hint:'只统计已支付订单\n按支付日归属'}]);
+  expect(writes).toEqual(Array(2).fill({expert_hint:'只统计已支付订单\n按支付日归属'}));
+});
+
+it.each([
+  ['adopted_effective','已采纳生效'],['topic_updated','专题已更新'],['rolled_back','已随发布回滚'],
+  ['superseded','已被后续版本替代'],['not_adopted','未采纳'],['in_review','审校中'],['submitted','已提交'],
+] as const)('本人回执状态 %s 显示为 %s',(status,label)=>{
+  expect(RECEIPT_STATUS_LABELS[status]).toBe(label);
+});
+
+it('对话渠道标明用户纠错来源',async()=>{
+  const row={...gap,channel:'conversation',source_kind:'correction'};
+  vi.stubGlobal('fetch',vi.fn(async(path:string)=>reply(path.endsWith('/scans')?[]:{items:[row],total:1})));
+  render(<DistillationReviewPanel project={project} subView="conversation"/>);
+  expect(await screen.findByRole('button',{name:/有效订单如何计算/})).toHaveTextContent('用户纠错');
+});
+
+it('共享反馈的核验结果不能证明本人建议已采纳',async()=>{
+  const row={...gap,status:'RESOLVED',source_kind:'mcp_supplement'};
+  vi.stubGlobal('fetch',vi.fn(async()=>reply({items:[row],total:1})));
+  render(<DistillationReviewPanel project={project} subView="gaps"/>);
+  const card=await screen.findByRole('button',{name:/有效订单如何计算/});
+  expect(card).toHaveTextContent('已完成核验');
+  expect(card).toHaveTextContent('需本人核验');
+  expect(card).not.toHaveTextContent(/个人回执|已采纳生效/);
 });
 
 it('按来源筛选用户主动补充，沿用原建议且不需要重复输入',async()=>{

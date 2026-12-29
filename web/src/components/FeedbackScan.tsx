@@ -1,7 +1,8 @@
-import {maxBatchBytes,scanWindow,sqlBatch} from '../lib/feedbackScan';
+import {maxBatchBytes,normalizeScanCounters,scanWindow,sqlBatch} from '../lib/feedbackScan';
 import {useEffect,useRef,useState} from 'react';
 import type {components} from '../api/schema.generated';
 import {apiRequest, RequestGenerationGuard, type ApiRequestOptions} from '../lib/apiClient';
+import type {DenialInfo} from './ReviewBatch';
 
 import { Button } from './ui/Button';
 import { EmptyState } from './ui/EmptyState';
@@ -28,16 +29,18 @@ const buckets=new Map([
 function receipt(row:Report,channel:Report['channel']):Report|null {
   if(!row || row.channel!==channel || typeof row.scan_id!=='string' || !row.scan_id || typeof row.release_id!=='string' ||
     ![row.start,row.end,row.created_at].every(value=>typeof value==='string' && Number.isFinite(Date.parse(value)))) return null;
-  const {scan_id,release_id,start,end,created_at,mode,scanned=0,deduplicated=0,queued=0,drafted=0,failed=0,skipped=0,
+  const counts=normalizeScanCounters(row);
+  if(!counts) return null;
+  const {scan_id,release_id,start,end,created_at,mode,
     discovered=0,qualified=0,failures=[],structured_failures=[],error_buckets={}}=row;
   if(mode!=null && (channel==='conversation'?mode!=='interaction':mode!=='discovery' && mode!=='mapped')) return null;
   if(!error_buckets || typeof error_buckets!=='object' || Array.isArray(error_buckets) ||
-    ![scanned,deduplicated,queued,drafted,failed,skipped,discovered,qualified,...Object.values(error_buckets)]
+    ![discovered,qualified,...Object.values(error_buckets)]
       .every(n=>Number.isSafeInteger(n) && n>=0) ||
     !Array.isArray(failures) || !failures.every(reason=>typeof reason==='string') ||
     !Array.isArray(structured_failures) || !structured_failures.every(item=>item && Number.isSafeInteger(item.index) &&
       item.index>0 && typeof item.code==='string' && buckets.has(item.code))) return null;
-  return {scan_id,channel,release_id,start,end,created_at,mode,scanned,deduplicated,queued,drafted,failed,skipped,discovered,qualified,
+  return {scan_id,channel,release_id,start,end,created_at,mode,...counts,discovered,qualified,
     failures:channel==='conversation'?failures:[],
     error_buckets:Object.fromEntries(Object.entries(error_buckets).filter(([code])=>buckets.has(code))),
     structured_failures:structured_failures.map(({index,code})=>({index,code}))};
@@ -46,7 +49,7 @@ type Props={
   project:components['schemas']['ProjectItem'];
   channel:'conversation'|'coldstart';
   canScan:boolean;
-  onDenied:()=>void;
+  onDenied:(info?:DenialInfo)=>void;
   onScanned:()=>void;
   onUnauthorized?:ApiRequestOptions['onUnauthorized'];
 };
@@ -83,10 +86,14 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
     void apiRequest<Report[]>(base+'/scans',{signal,onUnauthorized,cache:'no-store'}).then(result=>{
       if(signal.aborted) return;
       setLoading(false);
-      if([401,403].includes(result.httpStatus)) return onDenied();
+      if([401,403].includes(result.httpStatus)) {
+        setReports([]);
+        clearBatch();
+        return onDenied({code:result.code,requestId:result.requestId});
+      }
       const rows=result.ok && Array.isArray(result.data)?result.data.map(row=>receipt(row,channel)):null;
       if(!rows || !rows.every(row=>row!==null)){
-        setProblem('扫描记录加载失败，请刷新重试。');
+        setProblem(`扫描记录加载失败，请刷新重试。code ${result.ok?'INVALID_RESPONSE':result.code} · request_id ${result.requestId || '未知'}`);
         return;
       }
       setReports(rows);
@@ -108,10 +115,9 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
     const end=String(input.get('end'));
     const limit=Number(input.get('limit'));
     const file=upload.current?.files?.[0];
-    if(sql) clearBatch();
+    setAuthorized(false);
     const range=scanWindow(start,end,limit);
     if(!range) return setProblem('请核对时间窗和扫描上限。结束须晚于开始，跨度不能超过 90 天。');
-    setAuthorized(false);
     setProblem('');
     setBusy(true);
     const {signal}=guard.current.next();
@@ -131,16 +137,26 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
       setBusy(false);
       return setProblem('请求超过 1 MiB，请减少记录。');
     }
+    // Hide pasted SQL while the scan is in flight. Restore only for a current, authorized failure.
+    if(body && batchText.current) batchText.current.value='';
     const result=body?await scanColdstart(project.project_id,body,signal,onUnauthorized)
       :await apiRequest<Report>(base+'/extract',{method:'POST',body:interaction?{...range,mode:'interaction'}:range,signal,onUnauthorized});
     if(signal.aborted) return;
     setBusy(false);
-    if([401,403].includes(result.httpStatus)) return onDenied();
+    if([401,403].includes(result.httpStatus)) {
+      clearBatch();
+      setReports([]);
+      return onDenied({code:result.code,requestId:result.requestId});
+    }
+    function fail(message:string){
+      if(body && batchText.current) batchText.current.value=String(input.get('batch') ?? '');
+      setProblem(`${message} code ${result.ok?'INVALID_RESPONSE':result.code} · request_id ${result.requestId || '未知'}`);
+    }
     const row=result.ok && result.data?receipt(result.data,channel):null;
-    if(sql && result.httpStatus===409) return setProblem('请核对当前 B 区基线及发布状态后重新扫描。');
-    if(result.httpStatus===413) return setProblem('请求超过 1 MiB，请减少记录。');
-    if(result.httpStatus===422) return setProblem('请检查时间窗、授权范围和扫描参数。');
-    if(!row || (sql ? row.mode!==mode : (row.mode==='interaction')!==interaction)) return setProblem('无法确认扫描结果，请先刷新记录。');
+    if(sql && result.httpStatus===409) return fail('请核对当前 B 区基线及发布状态后重新扫描。');
+    if(result.httpStatus===413) return fail('请求超过 1 MiB，请减少记录。');
+    if(result.httpStatus===422) return fail('请检查时间窗、授权范围和扫描参数。');
+    if(!row || (sql ? row.mode!==mode : (row.mode==='interaction')!==interaction)) return fail('无法确认扫描结果，请先刷新记录。');
     clearBatch();
     setReports(previous=>[row,...previous.filter(item=>item.scan_id!==row.scan_id)].slice(0,20));
     onScanned();
@@ -171,7 +187,7 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
           </SelectField>
           <TextField label="最低模板频次" type="number" min={1} max={100} {...parameter('min_frequency')}/>
           </div>
-          <p>上传或粘贴 UTF-8 JSON 数组，1–100 条，请求最多 1 MiB。请移除结果行、凭据和个人信息。提交后立即清空输入，失败需重新提供批次。</p>
+          <p>上传或粘贴 UTF-8 JSON 数组，1–100 条，请求最多 1 MiB。请移除结果行、凭据和个人信息。成功后清空输入，失败后请核对批次并重新确认授权。</p>
           <p>{mode==='discovery'?'发现模式允许混合方言，dialect 为 1–64 个字符，由服务端逐条分析并分桶。':'已映射模式仅支持 Doris 或 Presto。'}</p>
           <details>
             <summary className="cursor-pointer text-[var(--accent)]">查看 JSON 格式</summary>
@@ -199,7 +215,7 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
         guard.current.abort();setBusy(false);clearBatch();setProblem('已取消等待，请刷新记录核对结果。');
       }}>取消等待</Button>}
     </form>:<Notice tone="warning">扫描需要同时具备问数与审校权限。</Notice>)}
-    <Toolbar className="border-t border-[var(--line)] pt-3" actions={<Button size="sm" disabled={busy || loading} onClick={()=>setRevision(n=>n+1)}>刷新记录</Button>}>
+    <Toolbar className="border-t border-[var(--line)] pt-3" actions={<Button size="sm" disabled={busy || loading} onClick={()=>setRevision(n=>n+1)}>{problem?'重试读取记录':'刷新记录'}</Button>}>
       <h3 className="font-semibold">最近扫描</h3>
     </Toolbar>
     {problem && <Notice tone="danger">{problem}</Notice>}
@@ -208,9 +224,41 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
     {reports[0] && <Summary row={reports[0]}/>}
     {reports.length>1 && <details>
       <summary className="cursor-pointer text-[var(--accent)]">更早的扫描（{reports.length-1}）</summary>
-      {reports.slice(1).map(row=><Summary key={row.scan_id} row={row}/>)}
+      <ScanHistory rows={reports.slice(1)}/>
     </details>}
   </Panel>;
+}
+
+const counters=[['scanned','扫描'],['registered','登记'],['queued','入队'],['deduplicated','去重'],
+  ['budget_blocked','预算阻塞'],['drafted','成稿'],['failed','失败'],['skipped','跳过']] as const;
+const budgetWarning='部分条目因当日自动起草额度或调查预算受限暂未成稿，请查看对应条目的受限原因后重试。';
+
+function ScanHistory({rows}:{rows:Report[]}) {
+  return <div className="overflow-x-auto" tabIndex={0}>
+    <table aria-label="扫描历史" className="w-full text-right text-[13px] tabular-nums [&_th]:p-2 [&_td]:p-2">
+      <thead className="whitespace-nowrap bg-[var(--tint2)]"><tr><th className="text-left">扫描编号与时间</th>
+        {counters.map(([key,label])=><th key={key}>{label}</th>)}
+      </tr></thead>
+      <tbody>{rows.map(row=><tr key={row.scan_id} className="border-b border-[var(--line)] align-top">
+        <th scope="row" className="min-w-48 text-left font-normal">
+          <details><summary className="cursor-pointer text-[var(--accent)]">{row.scan_id} · {row.created_at}</summary>
+            <p>发布版本 {row.release_id} · {row.start} 至 {row.end}</p>
+            {row.channel==='conversation' && <p>{row.mode==='interaction'?'完整交互':'摘要线索'}</p>}
+            <ScanDiagnostics row={row}/>
+          </details>
+          {row.budget_blocked>0 && <p className="text-[var(--warning)]">{budgetWarning}</p>}
+        </th>
+        {counters.map(([key])=><td key={key}><Counter row={row} name={key}/></td>)}
+      </tr>)}</tbody>
+    </table>
+  </div>;
+}
+
+function Counter({row,name,label}:{row:Report;name:typeof counters[number][0];label?:string}) {
+  const text=label ? `${name==='scanned' && row.mode==='interaction'?'完整交互 · ':''}${label} ${row[name]}` : row[name];
+  if(name==='budget_blocked' && row[name]>0) return <StatusBadge tone="amber">{text}</StatusBadge>;
+  if(name==='drafted' || name==='failed') return <StatusBadge tone={!row[name]?'neutral':name==='drafted'?'green':'danger'}>{text}</StatusBadge>;
+  return <span>{text}</span>;
 }
 
 function Summary({row}:{row:Report}){
@@ -218,12 +266,17 @@ function Summary({row}:{row:Report}){
     <p>{row.scan_id} · 发布版本 {row.release_id} · {row.created_at}</p>
     <p className="text-[12px] text-[var(--muted)]">{row.start} 至 {row.end}</p>
     <p className="flex flex-wrap gap-x-4 gap-y-1 font-medium" role="status">
-      <span>{row.mode==='interaction'?'完整交互 · ':''}扫描 {row.scanned}</span><span>去重 {row.deduplicated}</span><span>入队 {row.queued}</span>
-      <StatusBadge tone={row.drafted?'green':'neutral'}>成稿 {row.drafted}</StatusBadge><StatusBadge tone={row.failed?'danger':'neutral'}>失败 {row.failed}</StatusBadge><span>跳过 {row.skipped}</span>
-      {row.channel==='coldstart' && <><span>{row.mode==='discovery'?'发现模式':row.mode==='mapped'?'已映射模式':'未记录扫描模式'}</span>
-        <span>发现 {row.discovered??0}</span><StatusBadge tone="info">达标 {row.qualified??0}</StatusBadge></>}
+      {counters.map(([name,label])=><Counter key={name} row={row} name={name} label={label}/>)}
     </p>
+    {row.budget_blocked>0 && <Notice tone="warning">{budgetWarning}</Notice>}
+    <ScanDiagnostics row={row}/>
+  </div>;
+}
+
+function ScanDiagnostics({row}:{row:Report}) {
+  return <div>
     {row.channel==='coldstart' && <>
+      <p>{row.mode==='discovery'?'发现模式':row.mode==='mapped'?'已映射模式':'未记录扫描模式'} · <span>发现 {row.discovered??0}</span> <StatusBadge tone="info">达标 {row.qualified??0}</StatusBadge></p>
       <h4 className="pt-2 font-medium">错误分桶</h4>
       <ul className="grid gap-2 text-sm grid-cols-3">
         {Array.from(buckets,([code,label])=><li key={code} className="flex justify-between gap-2 border-b border-[var(--line)] py-2">

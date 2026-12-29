@@ -1,6 +1,18 @@
 import {expect,it} from 'vitest';
-import {parseBatch,scanWindow,sqlBatch} from './feedbackScan';
 import {isWarehouseOnlySubView} from './projectsApi';
+import {normalizeScanCounters,parseBatch,scanWindow,sqlBatch} from './feedbackScan';
+
+const counters={scanned:10,registered:6,queued:4,deduplicated:3,budget_blocked:2,drafted:1,failed:2,skipped:1};
+it.each([0,2])('保留登记与预算阻塞数 %i',budget_blocked=>{
+  const report={...counters,budget_blocked};
+  expect(normalizeScanCounters(report)).toEqual(report);
+});
+it.each([{registered:-1},{budget_blocked:0.5},{registered:NaN},{budget_blocked:Infinity}])('拒绝异常扫描计数 %j',invalid=>{
+  expect(normalizeScanCounters({...counters,...invalid})).toBeNull();
+});
+it('对旧扫描记录使用契约定义的零值',()=>{
+  expect(normalizeScanCounters({scanned:3})).toMatchObject({scanned:3,registered:0,budget_blocked:0});
+});
 
 const entry={source_id:'d-1',occurred_at:'2026-01-01T12:00:00Z',dialect:'Doris',sql:'SELECT count(*) FROM t'};
 it.each([

@@ -5,7 +5,7 @@ import { Notice } from './ui/Notice';
 import { PageControls } from './ui/PageControls';
 import { Panel } from './ui/Panel';
 import { Toolbar } from './ui/Toolbar';
-import {useReview} from './ReviewBatch';
+import {useReview, type DenialInfo} from './ReviewBatch';
 import {ReviewAuditDetails} from './ReviewAuditDetails';
 import {ReviewMarkdownView} from './ReviewMarkdownView';
 import {StatusBadge} from './ui/StatusBadge';
@@ -14,9 +14,20 @@ import {FeedbackScan} from './FeedbackScan';
 import {ColdstartWizard} from './ColdstartWizard';
 import {useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
 import type {components} from '../api/schema.generated';
-import {apiRequest, RequestGenerationGuard, type ApiRequestOptions} from '../lib/apiClient';
+import {apiRequest, RequestGenerationGuard, type ApiRequestOptions, type ApiResult} from '../lib/apiClient';
 
+type ReceiptStatus=components['schemas']['PersonalCorrection']['status'];
+export const RECEIPT_STATUS_LABELS:Readonly<Record<ReceiptStatus,string>>={
+  adopted_effective:'已采纳生效',topic_updated:'专题已更新',rolled_back:'已随发布回滚',
+  superseded:'已被后续版本替代',not_adopted:'未采纳',in_review:'审校中',submitted:'已提交',
+};
+const sourceLabels={...SOURCE_KIND_LABELS,mcp_supplement:'MCP 知识补充',mcp_correction:'MCP 纠错',
+  gaps:'知识缺口',web_gap:'Web · 知识缺口',web_correction:'用户纠错'};
+// A shared feedback item alone cannot establish the current user's adoption outcome.
 type Feedback = components['schemas']['FeedbackItem'];
+function requestError(message:string,result:ApiResult<unknown>) {
+  return `${message} code ${result.ok?'INVALID_RESPONSE':result.code} · request_id ${result.requestId || '未知'}`;
+}
 type Page = components['schemas']['FeedbackPage'];
 type Props = {
   project: components['schemas']['ProjectItem'];
@@ -34,10 +45,9 @@ type Props = {
 
 function FeedbackBadges({item}:{item:Feedback}) {
   const personal=item.source_kind==='mcp_correction' || item.source_kind==='mcp_supplement';
+  const source=labelOf(sourceLabels,item.source_kind || item.channel,channelLabels[item.channel]);
   return <span className="my-1 flex flex-wrap gap-1">
-    {item.source_kind==='web_gap' ? <StatusBadge tone="info">Web · 知识缺口</StatusBadge>
-      : item.source_kind ? <StatusBadge tone="info">{labelOf(SOURCE_KIND_LABELS,item.source_kind,'其他')}</StatusBadge>
-      : item.channel==='gaps' && <StatusBadge tone="neutral">知识缺口</StatusBadge>}
+    <StatusBadge tone="info">{source}</StatusBadge>
     {item.contribution_kind && <StatusBadge tone="neutral">建议类型 · {labelOf(CONTRIBUTION_KIND_LABELS,item.contribution_kind,'其他')}</StatusBadge>}
     {personal && <StatusBadge tone="amber">需本人核验</StatusBadge>}
     {item.requires_manual_review && <StatusBadge tone="amber">强制人工审校</StatusBadge>}
@@ -70,11 +80,12 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
   const [loading,setLoading]=useState(false);
   const [error,setError]=useState('');
   const [hint,setHint]=useState('');
+  const [invalidHint,setInvalidHint]=useState(false);
   const [expanded,setExpanded]=useState<boolean|null>(null);
   const guard=useRef(new RequestGenerationGuard());
-  const deny=useCallback(()=>{
+  const deny=useCallback((result?:DenialInfo)=>{
     guard.current.abort();
-    denyReview();
+    denyReview({code:result?.code,requestId:result?.requestId});
     setDenied(true);
     setLoading(false);
     setStale(false);
@@ -82,7 +93,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
     setItem(null);
     setSelected('');
     setHint('');
-    setError('当前无权访问此来源，请检查项目权限。');
+    setError('');
   },[denyReview]);
   useEffect(()=>{
     expand.current?.focus();
@@ -98,15 +109,16 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
     setSelected('');
     setItem(null);
     setHint('');
+    setInvalidHint(false);
     setError('');
     if(initialItemId){
       void apiRequest<Feedback>(root+'/'+encodeURIComponent(initialItemId),{signal,onUnauthorized,cache:'no-store'}).then(result=>{
         if(signal.aborted) return;
         setLoading(false);
-        if(result.httpStatus===403 || result.httpStatus===401) return deny();
+        if(result.httpStatus===403 || result.httpStatus===401) return deny(result);
         const row=result.data;
         if(!result.ok || !row || row.item_id!==initialItemId || row.channel!==channel){
-          return setError('详情加载失败，请刷新重试。');
+          return setError(requestError('详情加载失败，请刷新重试。',result));
         }
         setItem(row);
         setHint(row.expert_hint);
@@ -117,9 +129,9 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
     void apiRequest<Page>(root+'?'+params,{signal,onUnauthorized,cache:'no-store'}).then(result=>{
       if(signal.aborted) return;
       setLoading(false);
-      if(result.httpStatus===403 || result.httpStatus===401) return deny();
+      if(result.httpStatus===403 || result.httpStatus===401) return deny(result);
       if(!result.ok || !result.data || result.data.items.some(row=>row.channel!==channel)) {
-        return setError('列表加载失败，请刷新重试。');
+        return setError(requestError('列表加载失败，请刷新重试。',result));
       }
       setDenied(false);
       setPage(result.data);
@@ -135,6 +147,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
     setLoading(true);
     setError('');
     setExpanded(null);
+    setInvalidHint(false);
     if(!retry) setItem(null);
     const result=await apiRequest<Feedback>(root+'/'+encodeURIComponent(id)+(retry?'/retry':''),{
       signal,onUnauthorized,cache:'no-store',
@@ -142,12 +155,13 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
     });
     if(signal.aborted) return;
     setLoading(false);
-    if(result.httpStatus===403 || result.httpStatus===401) return deny();
+    if(result.httpStatus===403 || result.httpStatus===401) return deny(result);
     const row=result.data;
     if(!result.ok || !row || row.channel!==channel || row.item_id!==id) {
-      if(result.httpStatus===409) return setError('反馈状态已变化，请刷新查看。');
-      if(retry && item?.status==='pending_triage') return setError('起草失败，请检查补充内容或稍后再试。');
-      return setError(retry?'重试失败，请检查专家提示或稍后再试。':'详情加载失败，请重新选择问题。');
+      const message=result.httpStatus===409?'反馈状态已变化，请刷新查看。'
+        : !retry?'详情加载失败，请重新选择问题。'
+        : item?.status==='pending_triage'?'起草失败，请检查补充内容或稍后重试。':'重试失败，请检查专家提示或稍后再试。';
+      return setError(requestError(message,result));
     }
     if(retry) onDone?.();
     if(!initialItemId && query.status && row.status!==query.status) {
@@ -160,8 +174,12 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
   }
 
   const inline=channel==='gaps';
-  const triage=item?.status==='pending_triage';
   const needsHint=inline && item?.source_kind!=='mcp_supplement';
+  const triage=needsHint && item?.status==='pending_triage';
+  const failure=error && !item && <Notice tone="danger" action={<Button size="sm" onClick={()=>{
+    if(selected) void inspect(selected);
+    else setQuery({...query});
+  }}>重试</Button>}>{error}</Notice>;
   const detail=item && <article hidden={wide} className="min-w-0 space-y-4 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4">
         <header className="space-y-2">
           <h3 className="text-[20px] font-semibold leading-[30px]">{item.question}</h3>
@@ -226,16 +244,24 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
         : item.status==='open' ? <Notice>正在等待初稿，请稍后刷新。</Notice>
         : item.status==='closed' ? <Notice>该缺口已关闭，沿用现有知识。</Notice>
         : !canRetry ? <Notice tone="warning">生成初稿需要同时具备问数与审校权限。</Notice>
-        : project.status==='active' && <form className="space-y-2" onSubmit={e=>{
+        : project.status==='active' && <form noValidate className="space-y-2" onSubmit={e=>{
           e.preventDefault();
+          if(needsHint && !hint.trim()) {
+            setInvalidHint(true);
+            e.currentTarget.querySelector('textarea')?.focus();
+            return;
+          }
           void inspect(item.item_id,true);
         }}>
+          {triage && <h4 className="font-semibold">专家提示补证</h4>}
           {triage && <Notice>请先核对已有知识和检索范围。需要新增口径时，用自然语言写明定义、适用范围或依据。初稿须经人工审校后才能提交。</Notice>}
           <TextareaField id={`${channel}-hint`} label={triage?'补充业务口径或依据':'专家提示'} rows={3} maxLength={400} value={hint}
-            required={needsHint}
-            hint={`${needsHint?'必填':'选填'}，最多 400 字。请勿填写结果行、附件内容或凭据。`} disabled={loading} onValue={setHint}/>
-          <Button type="submit" variant="primary" disabled={loading || (needsHint && !hint.trim())}>
-            {triage?'确认缺口并生成初稿':'重试生成初稿'}
+            required={needsHint} error={invalidHint?'请填写专家提示，说明缺失的定义、范围或依据。':undefined}
+            hint={`${needsHint?'必填':'选填'}，最多 400 字。请勿填写结果行、附件内容或凭据。`} disabled={loading}
+            onValue={value=>{setHint(value);if(value.trim()) setInvalidHint(false);}}/>
+          {error && <Notice tone="danger">{error}</Notice>}
+          <Button type="submit" variant="primary" disabled={loading}>
+            {loading?'正在提交…':triage && !error?'确认缺口并生成初稿':'重试生成初稿'}
           </Button>
         </form>}
         <ReviewAuditDetails subtitle="反馈编号与发布版本" items={[
@@ -247,7 +273,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
       {renderProposal?.(item.proposal_id,deny)}
     </div>;
   if(initialItemId) return <>
-    {error && <Notice tone="danger">{error}</Notice>}
+    {failure}
     {loading && <p role="status">请求处理中…</p>}
     {item?.item_id===initialItemId && <>{detail}{proposal}</>}
   </>;
@@ -291,7 +317,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
         <Button size="sm" onClick={()=>setQuery({...query})}>刷新</Button>
       </Toolbar>
     </form>
-    {error && <Notice tone="danger">{error}</Notice>}
+    {failure}
     {loading && <p role="status">请求处理中…</p>}
     {page && <div className={inline?'space-y-3':wide?'hidden':'grid gap-4 grid-cols-[minmax(0,1fr)_minmax(0,2fr)]'}>
       <div className="space-y-2">
@@ -302,7 +328,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
             className={'w-full space-y-1 whitespace-normal p-3 text-left aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold '+(wide?'hidden':'block')}
             onClick={()=>void inspect(row.item_id)}>
             <span className="block text-sm">{row.question}</span>
-            {(channel==='gaps' || channel==='correction') && <FeedbackBadges item={row}/>}
+            <FeedbackBadges item={row}/>
             <span className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--sub)]">
               <StatusBadge tone={PENDING_STATUS_META[row.status as keyof typeof PENDING_STATUS_META]?.tone ?? 'neutral'}>{labelOf(statusLabels,row.status)}</StatusBadge>
               {row.proposal_id && <StatusBadge tone="info">已有提案</StatusBadge>}
