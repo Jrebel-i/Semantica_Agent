@@ -167,7 +167,7 @@ export function AccessibleModal({
 
   return (
     <div
-      className={`fixed inset-0 ${resolvedZIndexClass} flex items-center justify-center p-2 sm:p-5`}
+      className={`fixed inset-0 ${resolvedZIndexClass} flex items-center justify-center p-5`}
       style={fallbackZStyle}
     >
       <div
@@ -184,9 +184,9 @@ export function AccessibleModal({
         aria-describedby={description ? `${titleId}-description` : undefined}
         tabIndex={-1}
         data-testid={testId}
-        className={`relative z-10 flex max-h-[94dvh] sm:max-h-[85dvh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface-raised)] text-[var(--ink)] shadow-surface-lg`}
+        className={`relative z-10 flex max-h-[85dvh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface-raised)] text-[var(--ink)] shadow-surface-lg`}
       >
-        <div className={`flex shrink-0 items-center justify-between gap-3 border-b border-[var(--line)] px-4 py-3 sm:px-5 ${tone === 'danger' ? 'bg-[var(--rose)] text-[var(--danger)]' : ''}`}>
+        <div className={`flex shrink-0 items-center justify-between gap-3 border-b border-[var(--line)] px-5 py-3 ${tone === 'danger' ? 'bg-[var(--rose)] text-[var(--danger)]' : ''}`}>
           <div className="min-w-0">
             <h2 id={titleId} className="text-[18px] font-semibold">
               {title}
@@ -197,8 +197,8 @@ export function AccessibleModal({
           </div>
           <IconButton label="关闭弹窗" onClick={() => onCloseRef.current()}><X size={18} /></IconButton>
         </div>
-        <div className="min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5">{children}</div>
-        {footer && <div className="flex max-h-[35dvh] shrink-0 flex-wrap items-center justify-end gap-2 overflow-auto border-t border-[var(--line)] bg-[var(--tint2)] px-4 py-3 sm:px-5">{footer}</div>}
+        <div className="min-h-0 overflow-y-auto overscroll-contain p-5">{children}</div>
+        {footer && <div className="flex max-h-[35dvh] shrink-0 flex-wrap items-center justify-end gap-2 overflow-auto border-t border-[var(--line)] bg-[var(--tint2)] px-5 py-3">{footer}</div>}
       </div>
     </div>
   );

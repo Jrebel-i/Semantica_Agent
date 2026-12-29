@@ -40,7 +40,7 @@ export function ScenarioDelivery({detail, refresh}: {detail:Pick<DistillationPro
     detail.status==='approved'?'已批准':detail.status==='rejected'?'已驳回':'待审校';
   return <section aria-label="交付进度" className="space-y-2 break-all rounded-xl bg-[var(--tint)] p-3 text-xs">
     <h4 className="font-semibold">交付进度 · {progress}</h4>
-    <div className="grid gap-2 sm:grid-cols-2">
+    <div className="grid gap-2 grid-cols-2">
       <p>审批 · {detail.status === 'approved' ? '已批准' : detail.status === 'rejected' ? '已驳回' : '待审校'} {detail.approved_by_username}</p>
       <p>Git 提交 · {evidenceOnly ? '沿用原提交' : detail.committed_sha || detail.commit_status || '未提交'}</p>
       <p>构建 · {row.state || '未登记'} {row.stage} {row.job_id} {row.failure}</p>

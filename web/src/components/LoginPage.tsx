@@ -54,12 +54,12 @@ export function LoginPage({ clientBuild, apiVersion, expiredNotice, returnTo, on
   };
 
   return <div className="flex min-h-dvh flex-col bg-[var(--paper)] text-[var(--ink)]">
-    <header className="flex min-h-[63px] items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--sheet)] px-4 sm:px-6">
+    <header className="flex min-h-[63px] items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--sheet)] px-6">
       <div className="flex items-center gap-2 text-[20px] font-bold tracking-tight">
         <span className="wb-brand-mark"><Layers3 size={18} /></span>Semantica
       </div>
       <div className="flex min-w-0 items-center gap-3">
-        <span className="hidden truncate font-mono text-[12px] text-[var(--muted)] sm:inline-block">
+        <span className="inline-block truncate font-mono text-[12px] text-[var(--muted)]">
           {apiVersion?.build_id ?? clientBuild?.build_id ?? 'dev'}
         </span>
         <div className="wb-segment text-[13px]" role="group" aria-label="背景颜色切换">
@@ -68,7 +68,7 @@ export function LoginPage({ clientBuild, apiVersion, expiredNotice, returnTo, on
             const Icon = mode === 'light' ? Sun : Moon;
             return <button type="button" key={mode} onClick={() => setTheme(mode)} aria-pressed={theme === mode}
               aria-label={label} className="wb-segment-btn flex items-center gap-1">
-              <Icon size={16} /><span className="hidden sm:inline">{label}</span>
+              <Icon size={16} /><span>{label}</span>
             </button>;
           })}
         </div>

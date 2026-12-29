@@ -158,11 +158,8 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
   }
   function goBack() {
     if (previous) navigate(back(history));
-    else if (entry && !ledger && file) filter({ path: file.file_path, page });
-    else if (detail && !ledger) {
-      const offsets = scrollers(index.current).map(node => node.scrollTop);
-      navigate({ current: { ...view, path: '', entry: '' }, stack: [], restore: { focus: view.path, offsets } });
-    } else switchTab(tab);
+    else if (file) filter({ path: file.file_path, page });
+    else switchTab(tab);
   }
   const restore = history.restore;
   useLayoutEffect(() => {
@@ -193,13 +190,9 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
           ? '返回文件内容'
           : previous?.repository
             ? '返回搜索结果'
-            : '返回文件列表';
-  const mobileOnlyBack = backLabel === '返回文件列表';
-  const backButton = (
-    <Button variant="ghost" className={mobileOnlyBack ? 'min-[721px]:hidden' : ''}
-      data-testid="btn-zone-c-mobile-back"
-      onClick={goBack}
-    >
+            : null;
+  const backButton = backLabel && (
+    <Button variant="ghost" onClick={goBack}>
       <ArrowLeft size={15} />
       <span>{backLabel}</span>
     </Button>
@@ -234,7 +227,6 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
   const firstPath = directory?.[0]?.file_path;
   // Keep implicit selection local. Restored lists and cross-model lookups own their navigation.
   useLayoutEffect(() => {
-    if (typeof window !== 'undefined' && window.innerWidth <= 720) return;
     if (tab === 'contract' || tab === 'scenarios' || repository || ledger || detail || previous || restore ||
         loading || error || denied || !firstPath) return;
     setHistory(current => current === history
@@ -393,7 +385,7 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                 </Button>
               </Notice>
             )}
-            <SplitPane mobileShowDetail={detail} className="min-[721px]:max-h-[max(24rem,calc(100dvh-240px))]" master={
+            <SplitPane className="max-h-[max(24rem,calc(100dvh-240px))]" master={
               <div
                 ref={index}
                 tabIndex={-1}
@@ -495,11 +487,8 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                             content.current?.focus();
                             return;
                           }
-                          const siblingFromList = (!history.stack.length && (history.implicit || (view.path && !entry))) ||
-                            (history.stack.length === 1 && !previous?.path && !previous?.entry && !previous?.repository && previous?.tab === tab);
-                          if (siblingFromList) {
-                            const base: History = { current: { ...view, path: '', entry: '' }, stack: [] };
-                            navigate(descend(base, { ...view, path: f.file_path, entry: '' }, f.file_path, scrollers(index.current).map(n => n.scrollTop)));
+                          if (!previous && !entry) {
+                            navigate({ current: { ...view, path: f.file_path }, stack: [] });
                           } else {
                             visit({ path: f.file_path, entry: '' }, f.file_path);
                           }

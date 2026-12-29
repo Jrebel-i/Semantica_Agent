@@ -60,7 +60,7 @@ function Details({ row, visit }: { row: ScenarioDetail; visit: (asset: Destinati
     </Panel>
     {!!row.overview.length && <section>
       <h4 className={heading}>概览指标</h4>
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+      <div className="grid gap-3 grid-cols-2 xl:grid-cols-3">
         {row.overview.map(m => <div className={card} key={m.ref}>
           {assetButton(m,'overview-'+m.ref)}
           {m.binding_status === 'pending_binding' && <p>本项未取数</p>}
@@ -220,7 +220,7 @@ function PinnedScenarios(props: Props) {
       {!items.total && <EmptyState title={query.search ? '未找到匹配的业务场景' : target ? '该版本暂无所属场景' : '当前版本暂无业务场景'} />}
       {groupPaths(items.items).map(([path,hits]) => <section key={path} className="space-y-2">
         <h4 className="font-mono text-xs">{path}</h4>
-        <div className="grid gap-3 md:grid-cols-2">
+        <div className="grid gap-3 grid-cols-2">
         {hits.map(item => <button key={item.ref} type="button" data-location={item.ref}
           aria-pressed={item.ref===selected} className={card+' text-left hover:border-[var(--accent)] aria-pressed:border-[var(--accent)]'}
           onClick={() => {

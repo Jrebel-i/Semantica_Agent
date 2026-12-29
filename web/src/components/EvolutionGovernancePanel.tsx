@@ -34,7 +34,7 @@ export function RequestFeedback({ request, children }: { request: Recovery; chil
 export function EvolutionGovernancePanel(props: Props) {
   const { project } = props;
   return <section key={`${project.project_id}:${project.status}:${project.type}:${props.canAlign}`}
-    aria-label="治理策略" className="grid items-start gap-4 text-sm [overflow-wrap:anywhere] lg:grid-cols-2">
+    aria-label="治理策略" className="grid items-start gap-4 text-sm [overflow-wrap:anywhere] grid-cols-2">
     <PolicyCard {...props} />
     <DomainOwners {...props} />
   </section>;
@@ -173,7 +173,7 @@ function PolicyCard({ project, canAlign, onUnauthorized, onDenied }: Props) {
         </section>}
         <section className={group}>
           <h3 className="font-semibold">每日预算与上限</h3>
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 grid-cols-2">
             <TextField id="llm-budget" label="每日 LLM 调用预算" type="number" required min={0} max={1000000} value={form.budget} onValue={budget => change({ budget })} />
             {warehouse && <TextField id="alignment-cap" label="每日自动对齐上限" type="number" required min={0} max={10000} value={form.cap} onValue={cap => change({ cap })} />}
           </div>

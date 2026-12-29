@@ -59,19 +59,11 @@ export function PersonalSettingsPanel(props: Props) {
   function returnToAsk() {
     navigate(buildWorkbenchPath({ projectId, view: 'ask' }));
   }
-  const back = <><ArrowLeft size={16} aria-hidden="true" />返回问数</>;
   return <div data-testid="personal-settings-panel" className="mx-auto w-full min-w-0 max-w-[900px] space-y-5 text-[14px] text-[var(--ink)] [overflow-wrap:anywhere]">
     <PageHeader title={<span className="text-[26px] leading-9">个人设置</span>} actions={
-      <Button variant="ghost" className="max-[720px]:hidden" data-testid="btn-settings-return-desktop" onClick={returnToAsk}>{back}</Button>
+      <Button variant="ghost" data-testid="btn-settings-return-desktop" onClick={returnToAsk} leadingIcon={<ArrowLeft size={16} aria-hidden="true" />}>返回问数</Button>
     } />
-    <div data-testid="settings-mobile-bar" className="flex items-center justify-between gap-2 min-[721px]:hidden">
-      <Button data-testid="btn-settings-return-workbench" onClick={returnToAsk}>{back}</Button>
-      <select aria-label="切换设置页面" data-testid="settings-mobile-select" className="wb-field min-w-0 max-w-44"
-        value={section} onChange={e => switchSection(e.target.value as Section)}>
-        {tabs.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-      </select>
-    </div>
-    <div className="space-y-5 max-[720px]:[&>div:first-child]:hidden">
+    <div className="space-y-5">
       <WorkbenchTabs label="个人设置栏目" tabs={labelsByTab} testPrefix="settings-tab-"
         active={section} select={id => switchSection(id as Section)}>
       {section === 'account' && session && <Account session={session} onLogout={props.onLogout} />}
@@ -103,7 +95,7 @@ function Account({ session, onLogout }: { session: SessionData; onLogout: Props[
       {onLogout && <Button onClick={onLogout}>退出当前会话</Button>}
     </Panel>
     <Panel data-testid="settings-appearance-section" title="工作台外观" description="选择后立即应用，并保存在当前浏览器。">
-      <div role="group" aria-label="显示模式" className="appearance flex gap-[18px] max-[720px]:gap-2.5">
+      <div role="group" aria-label="显示模式" className="appearance flex gap-[18px]">
         {(['light', 'dark'] as const).map(mode => <button key={mode} onClick={() => setTheme(mode)}
           className="min-w-0 w-[180px] rounded-[11px] border border-[var(--line)] p-1.5 pb-px text-sm aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold aria-pressed:text-[var(--accent)]"
           aria-pressed={theme === mode} data-testid={`settings-theme-${mode}`}>

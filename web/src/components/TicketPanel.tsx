@@ -204,7 +204,7 @@ function ProjectTickets({project,canEvolve,canEvaluate=false,onUnauthorized}:Pro
                 {row.references.map(ref=><code key={ref}>{ref}</code>)}
               </div>
               {project.type==='warehouse' && <TicketSql ticket={row}/>}
-              <div className="grid gap-3 lg:grid-cols-2">
+              <div className="grid gap-3 grid-cols-2">
                 {(row.case_id || (row.status==='approved' && canEvaluate && project.status==='active')) &&
                   <Panel variant="subtle" title="评测题库" className="space-y-3">
                     {row.case_id?<p role="status">评测题 {row.case_id} · 转入时待审未启用，当前状态请到题库核对。</p>:<>

@@ -264,7 +264,7 @@ export function ScenarioEditor(props: Props) {
     {message && <p role="status" className="mt-3 text-[var(--accent)]">{message}</p>}
     {error && <Notice tone="danger" className="mt-3 whitespace-pre-wrap">{error}</Notice>}
     {conflict && <Panel variant="subtle" title="对照场景修订" className="mt-3 space-y-2">
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid gap-3 grid-cols-2">
         <div className="min-w-0">我的输入<pre tabIndex={0} className="max-h-80 overflow-auto rounded-lg bg-[var(--rail)] p-3 text-[13px] leading-relaxed">{source ? yaml : JSON.stringify(doc,null,2)}</pre></div>
         <div className="min-w-0">最新修订 {conflict.base_commit} · 重载后请人工复核<pre tabIndex={0} className="max-h-80 overflow-auto rounded-lg bg-[var(--rail)] p-3 text-[13px] leading-relaxed">{conflict.yaml_content ?? '基准已变化，请刷新目录'}</pre></div>
       </div>

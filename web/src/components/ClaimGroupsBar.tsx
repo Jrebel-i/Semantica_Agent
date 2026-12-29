@@ -7,7 +7,6 @@ import { StatusBadge } from './ui/StatusBadge';
 import { actOnEvolutionCase, getEvolutionCase, type CaseAction, type DistillationProposalDetail as Detail, type EvolutionCase, type InboxRow, type ResolutionOp } from '../lib/distillationApi';
 import type { ApiResult } from '../lib/apiClient';
 import { field, type SideDraft } from './ReviewBatch';
-import { AccessibleModal } from './AccessibleModal';
 import { object } from './semanticBrowser';
 
 const secondary = 'min-w-0 whitespace-normal';
@@ -159,13 +158,7 @@ export function ClaimGroupsBar({row,detail,projectId,disabled,resolve,denied,don
 }) {
   const [data,setData]=useState<EvolutionCase>();
   const [error,setError]=useState('');
-  const [open,setOpen]=useState(false);
-  const [narrow,setNarrow]=useState(()=>window.innerWidth<=1120);
   const caseId=row?.case_id;
-  useEffect(()=>{
-    const resize=()=>{setNarrow(window.innerWidth<=1120);if(window.innerWidth>1120) setOpen(false);};
-    window.addEventListener('resize',resize);return ()=>window.removeEventListener('resize',resize);
-  },[]);
   useEffect(()=>{
     if(!caseId) return;
     const controller=new AbortController();
@@ -185,7 +178,7 @@ export function ClaimGroupsBar({row,detail,projectId,disabled,resolve,denied,don
     }
   }
   const verified = [...sources.keys()].filter(id => Object.hasOwn(editor.draft.conclusions, id)).length;
-  const content=<section className="min-w-0 space-y-3 text-sm [overflow-wrap:anywhere]">
+  return <section className="min-w-0 space-y-3 text-sm [overflow-wrap:anywhere]">
     <h3 className="font-semibold">立场与证据</h3>
     {sources.size > 0 && <label className="grid gap-1 text-xs font-medium text-[var(--accent)]">
       核验进度 {verified} / {sources.size}
@@ -221,9 +214,4 @@ export function ClaimGroupsBar({row,detail,projectId,disabled,resolve,denied,don
       {detail?.status==='pending_review' && (!caseId || data) && <Resolutions {...editor} sources={sources} data={data} detail={detail} resolve={resolve}/>}
     </fieldset>
   </section>;
-  if(!narrow || !row?.proposal_id && row?.case_id) return content;
-  return <><Button onClick={()=>setOpen(true)}>查看立场与证据
-    {sources.size > 0 && <StatusBadge tone="green">核验 {verified} / {sources.size}</StatusBadge>}
-  </Button>
-    <AccessibleModal open={open} title="事项依据" maxWidthClass="ml-auto max-w-md" onClose={()=>setOpen(false)}>{content}</AccessibleModal></>;
 }

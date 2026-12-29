@@ -408,7 +408,7 @@ describe('DistillationReviewFlow', () => {
 
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" canAlign />);
     await user.click(await screen.findByTestId('distill-item-prop_delay'));
-    const backBtn = await screen.findByTestId('btn-mobile-back-to-list');
+    const backBtn = await screen.findByRole('button', { name: '返回审校列表' });
     expect(backBtn).toBeEnabled();
     await user.click(await screen.findByText('更多依据'));
     const isolated = within(screen.getByRole('list', { name: '隔离来源' }));

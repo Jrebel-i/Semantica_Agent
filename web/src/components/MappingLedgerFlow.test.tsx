@@ -58,7 +58,7 @@ it.each<Record<string,string>>([{commit_sha:version.commit_sha},{batch_id:versio
   expect(Object.fromEntries(reads[0])).toEqual(pins);
 });
 
-it('filters mappings, keeps the search on return, and shows unverified join conditions', async () => {
+it('keeps the filtered mapping list beside details and shows unverified join conditions', async () => {
   const { user } = openLedger(ledger, '/p/proj_dw/knowledge/mapping');
   expect(screen.getByRole('tab',{name:'映射模型'})).toHaveAttribute('aria-selected','true');
   await user.click(screen.getByRole('button',{name:/映射台账/}));
@@ -70,7 +70,8 @@ it('filters mappings, keeps the search on return, and shows unverified join cond
   expect(detail).toHaveTextContent("os_type = 'android'");
   await user.click(screen.getByTestId('mapping-yaml'));
   expect(detail).toHaveTextContent('field: os_type');
-  await user.click(screen.getByTestId('mapping-back'));
+  expect(screen.getByTestId('mapping-binding-' + binding)).toHaveAttribute('aria-current', 'true');
+  expect(search).toBeVisible();
   expect(search).toHaveValue('os_type');
   await user.clear(search);
   await user.click(screen.getByTestId('tab-mapping-joins'));

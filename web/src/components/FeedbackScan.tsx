@@ -157,14 +157,14 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
           <option value="interaction">完整交互 · 提问、回答与 SQL</option>
           <option value="summary">摘要线索 · 澄清、纠错与转交工单</option>
         </SelectField>}
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3 [&>div]:min-w-0" onChange={()=>setAuthorized(false)}>
+        <div className="grid gap-3 grid-cols-2 xl:grid-cols-3 [&>div]:min-w-0" onChange={()=>setAuthorized(false)}>
           <TextField label="开始时间（UTC）" type="datetime-local" {...parameter('start')}/>
           <TextField label="结束时间（UTC）" type="datetime-local" {...parameter('end')}/>
           <TextField label="扫描上限" type="number" min={1} max={100} {...parameter('limit')}/>
         </div>
         <p className="text-[13px] text-[var(--sub)]">包含开始时间，不包含结束时间。最多 90 天，每次 1–100 条。</p>
         {sql && <div className="space-y-2" onChange={()=>setAuthorized(false)}>
-          <div className="grid gap-3 sm:grid-cols-2 [&>div]:min-w-0">
+          <div className="grid gap-3 grid-cols-2 [&>div]:min-w-0">
           <SelectField id="history-mode" label="扫描模式" value={mode} onChange={e=>setMode(e.target.value==='mapped'?'mapped':'discovery')}>
             <option value="discovery">发现模式 · 从已发布 B1 提取模板</option>
             <option value="mapped">已映射模式 · 按现有映射校验</option>
@@ -225,7 +225,7 @@ function Summary({row}:{row:Report}){
     </p>
     {row.channel==='coldstart' && <>
       <h4 className="pt-2 font-medium">错误分桶</h4>
-      <ul className="grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-3">
+      <ul className="grid gap-2 text-sm grid-cols-3">
         {Array.from(buckets,([code,label])=><li key={code} className="flex justify-between gap-2 border-b border-[var(--line)] py-2">
           {label} <strong>{row.error_buckets?.[code]??0}</strong>
         </li>)}

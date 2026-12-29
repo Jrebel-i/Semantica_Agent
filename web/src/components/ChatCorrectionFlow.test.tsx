@@ -59,7 +59,8 @@ it.each([
     return ok({channel:'correction',item_id:'fix',receipt_id:'receipt1',registration_kind,auto_draft_triggered});
   });
   fireEvent.click((await screen.findAllByText(/查看引用/))[0]);
-  fireEvent.click(screen.getByText('纠正这条定义'));
+  const evidence=screen.getByRole('complementary',{name:'本轮引用'});
+  fireEvent.click(within(evidence).getByText('纠正这条定义'));
   const target=screen.getByLabelText('纠错目标');
   expect(target).toBeDisabled();
   expect(target).toHaveValue(ref);
@@ -69,11 +70,8 @@ it.each([
   for(const text of reasons) expect((reason as HTMLTextAreaElement).value).toContain(text);
   fireEvent.change(reason,{target:{value:'退票未排除'}});
   fireEvent.change(screen.getByLabelText('期望定义'),{target:{value:'按出票日\n排除退票'}});
-  if (registration_kind==='created') {
-    vi.stubGlobal('innerWidth',1366);
-    fireEvent(window,new Event('resize'));
-    expect(screen.getByLabelText('期望定义')).toHaveValue('按出票日\n排除退票');
-  }
+  expect(within(screen.getByRole('dialog')).getByLabelText('期望定义')).toHaveValue('按出票日\n排除退票');
+  expect(evidence).toBeInTheDocument();
   fireEvent.click(screen.getByText('提交纠错'));
   expect(await screen.findByText(new RegExp(label))).toHaveTextContent(draft);
   expect(writes).toEqual([[root+'/s1/corrections',{message_id:'m1',target_entity_ref:ref,reason:'退票未排除',expected_definition:'按出票日\n排除退票'}]]);

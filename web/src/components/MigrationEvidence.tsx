@@ -154,7 +154,7 @@ export function MigrationEvidence(props:Props){
     {busy && <Notice>正在读取证据…</Notice>}
     {error && <Notice tone="danger">{error} <Button onClick={()=>void load()}>重试</Button></Notice>}
     {data && !data.items.length && <p>没有符合条件的出处。</p>}
-    <div className="grid gap-3 md:grid-cols-2">
+    <div className="grid gap-3 grid-cols-2">
       {data?.items.map(item=><Source {...props} key={item.fingerprint} item={item}
         reason={drafts[item.fingerprint] ?? ''} onReasonChange={value=>updateDraft(item.fingerprint,value)}/>)}
     </div>

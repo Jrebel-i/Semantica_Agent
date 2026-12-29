@@ -90,7 +90,7 @@ export function ReviewRegenerate({detail:d,platformAdmin,canGenerate,canMigrate,
     {preview?.status==='queued' && <p role="status">正在重生成，已有修订保持不变。</p>}
     {preview?.status==='failed' && <p role="alert">重生成失败 · {preview.error_code}，人工稿未更改。</p>}
     {draft && <div className="space-y-2 rounded-xl bg-[var(--tint)] p-3">
-      <div className="grid gap-3 lg:grid-cols-2">
+      <div className="grid gap-3 grid-cols-2">
         <section className="min-w-0"><h4>已保存 rev {expected_revision}</h4>
           <p>{d.title} · {d.summary}</p><SavedFiles detail={d}/><p>{d.evidence_refs?.join('、')}</p>
           {d.evidence_items?.map((item,i)=><p key={i}>{anchor(item)}</p>)}

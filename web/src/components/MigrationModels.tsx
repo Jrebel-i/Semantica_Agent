@@ -145,7 +145,7 @@ export function PlatformModels({models,disabled}:{models:ReturnType<typeof usePl
         {config.default_distill_model && (!config.default_verify_model || config.default_verify_model===config.default_distill_model) && '（两步使用同一模型）'}</p>
       {issues.length>0 && <Notice tone="danger">跨篇合成受阻 · {issues.join('、')}。请在下方修改模型，凭据和预算请到平台设置核对。</Notice>}
       {dirty && <p>以下为未保存的模型草稿，请与上方平台配置核对。</p>}
-      <div className="grid gap-2 md:grid-cols-3">
+      <div className="grid gap-2 grid-cols-3">
         <label>推理模型<input className="wb-field min-h-9 py-2" maxLength={128} value={displayValue('default_distill_model')}
           placeholder={protectedSlot('default_distill_model') ? '保留当前模型（受保护）' : undefined}
           onChange={e=>editSlot('default_distill_model',e.target.value)}/></label>

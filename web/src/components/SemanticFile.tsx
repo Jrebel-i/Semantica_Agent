@@ -515,7 +515,7 @@ export function SemanticFile(props: Props) {
                   <strong>{group.label}</strong>
                   <StatusBadge tone="neutral">{group.rows.length}</StatusBadge>
                 </summary>
-                <div className="mb-3 min-[721px]:ml-4">
+                <div className="mb-3 ml-4">
                   {group.rows.map(({ key, title: rowTitle, owner, value, ref }) => {
                     const count = records(value.relationships).length;
                     const hint = [

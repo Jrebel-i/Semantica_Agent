@@ -600,7 +600,7 @@ function ServiceAccounts({
       <ActionBanner banner={banner} testId="mcp-sa-action-banner" />
 
       {/* Search & Status Filter */}
-      <div className="grid gap-3 sm:grid-cols-[1fr_12rem]">
+      <div className="grid gap-3 grid-cols-[1fr_12rem]">
         <TextField id="sa-search" size="medium" type="search" label="搜索服务账号"
           data-testid="input-sa-search"
           value={searchInput}
@@ -649,7 +649,7 @@ function ServiceAccounts({
                 <div
                   key={item.sa_id}
                   data-testid={`sa-row-${item.sa_id}`}
-                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-5"
+                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
                 >
                   <div className="min-w-0 flex-auto basis-72 space-y-2">
                     <div className="flex flex-wrap items-center gap-2">

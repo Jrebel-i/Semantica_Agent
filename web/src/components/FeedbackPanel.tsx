@@ -71,20 +71,12 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
   const [error,setError]=useState('');
   const [hint,setHint]=useState('');
   const [expanded,setExpanded]=useState<boolean|null>(null);
-  const [mobileDetail,setMobileDetail]=useState(false);
-  const activeButton=useRef<HTMLButtonElement>(null);
-  const backButton=useRef<HTMLButtonElement>(null);
-  useEffect(()=>{
-    if(mobileDetail) backButton.current?.focus();
-    else activeButton.current?.focus({preventScroll:true});
-  },[mobileDetail]);
   const guard=useRef(new RequestGenerationGuard());
   const deny=useCallback(()=>{
     guard.current.abort();
     denyReview();
     setDenied(true);
     setLoading(false);
-    setMobileDetail(false);
     setStale(false);
     setPage(null);
     setItem(null);
@@ -101,7 +93,6 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
     const requests=guard.current;
     const {signal}=requests.next();
     setLoading(true);
-    setMobileDetail(false);
     setStale(false);
     setPage(null);
     setSelected('');
@@ -138,7 +129,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
 
   async function inspect(id:string,retry=false){
     if(retry && (loading || !canRetry)) return;
-    if(!retry && item?.item_id===id) return setMobileDetail(true);
+    if(!retry && item?.item_id===id) return;
     const {signal}=guard.current.next();
     setSelected(id);
     setLoading(true);
@@ -165,16 +156,13 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
     }
     setPage(prev=>prev && {...prev,items:prev.items.map(old=>old.item_id===id?row:old)});
     setItem(row);
-    if(!retry) setMobileDetail(true);
     setHint(row.expert_hint);
   }
 
   const inline=channel==='gaps';
   const triage=item?.status==='pending_triage';
   const needsHint=inline && item?.source_kind!=='mcp_supplement';
-  const detail=item && <article className={'min-w-0 space-y-4 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4 '+(wide?'hidden':mobileDetail || initialItemId?'':'hidden lg:block')}>
-        {!initialItemId && <Button ref={backButton} className="lg:hidden"
-          onClick={()=>setMobileDetail(false)}>返回问题列表</Button>}
+  const detail=item && <article hidden={wide} className="min-w-0 space-y-4 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4">
         <header className="space-y-2">
           <h3 className="text-[20px] font-semibold leading-[30px]">{item.question}</h3>
           <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--muted)]">
@@ -185,7 +173,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
             <FeedbackBadges item={item}/>
           </div>
         </header>
-        {(item.reason || item.expected_definition) && <div className={'grid gap-3 '+(item.reason && item.expected_definition ? 'min-[721px]:grid-cols-2' : '')}>
+        {(item.reason || item.expected_definition) && <div className={'grid gap-3 '+(item.reason && item.expected_definition ? 'grid-cols-2' : '')}>
           {item.reason && <section className="min-w-0 space-y-2 rounded-xl bg-[var(--warm)] p-3">
             <h4 className="font-medium text-[var(--warning)]">{channel==='correction'?'纠错原因':'登记原因'}</h4>
             <ReviewMarkdownView compact text={item.reason}/>
@@ -254,7 +242,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
           {label:'反馈编号',value:item.item_id}, {label:'发布版本',value:item.release_id},
         ]}/>
       </article>;
-  const proposal=item?.proposal_id && expanded!==null && <div hidden={!expanded} className={!expanded?undefined:!mobileDetail?'hidden lg:block':wide?'':'lg:ml-6 lg:border-l-2 lg:border-[var(--line)] lg:pl-3'}>
+  const proposal=item?.proposal_id && expanded!==null && <div hidden={!expanded} className={wide?undefined:'ml-6 border-l-2 border-[var(--line)] pl-3'}>
       <Button ref={expand} onClick={()=>setWide(!wide)}>{wide?'返回问题详情':'宽屏编辑'}</Button>
       {renderProposal?.(item.proposal_id,deny)}
     </div>;
@@ -305,13 +293,13 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
     </form>
     {error && <Notice tone="danger">{error}</Notice>}
     {loading && <p role="status">请求处理中…</p>}
-    {page && <div className={inline?'space-y-3':wide?'hidden':'grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]'}>
-      <div className={!inline && mobileDetail && item ? 'hidden space-y-2 lg:block' : 'space-y-2'}>
+    {page && <div className={inline?'space-y-3':wide?'hidden':'grid gap-4 grid-cols-[minmax(0,1fr)_minmax(0,2fr)]'}>
+      <div className="space-y-2">
         {!page.items.length && <div role="status"><EmptyState title="没有符合条件的问题。"/></div>}
-        <div className={inline?"space-y-3":"max-h-60 space-y-2 overflow-y-auto lg:max-h-[65vh]"}>
+        <div className={inline?"space-y-3":"max-h-[65vh] space-y-2 overflow-y-auto"}>
           {page.items.map(row=><div key={row.item_id} className="space-y-2">
-          <Button ref={selected===row.item_id?activeButton:null} aria-pressed={selected===row.item_id}
-            className={'w-full space-y-1 whitespace-normal p-3 text-left aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold '+(wide?'hidden':inline && mobileDetail?'hidden lg:block':'block')}
+          <Button aria-pressed={selected===row.item_id}
+            className={'w-full space-y-1 whitespace-normal p-3 text-left aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold '+(wide?'hidden':'block')}
             onClick={()=>void inspect(row.item_id)}>
             <span className="block text-sm">{row.question}</span>
             {(channel==='gaps' || channel==='correction') && <FeedbackBadges item={row}/>}
@@ -324,7 +312,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
           {inline && item?.item_id===row.item_id && <>{detail}{proposal}</>}
           </div>)}
         </div>
-        <div className={wide?'hidden':inline && mobileDetail?'hidden lg:block':'block'}>
+        <div hidden={wide}>
           {currentPage>totalPages && currentPage>1 ? <Button size="sm" onClick={()=>setQuery({...query,offset:query.offset-limit})}>上一页</Button>
             : totalPages>1 ? <PageControls prefix={`feedback-${channel}`} page={currentPage} totalPages={totalPages} total={page.total}
               setPage={update=>setQuery({...query,offset:(update(currentPage)-1)*limit})}/>
@@ -339,7 +327,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,initialIt
 
 function Field({title,value}:{title:string;value?:string|string[]}) {
   if(!value?.length) return null;
-  return <div className="grid gap-1 sm:grid-cols-[9rem_1fr]">
+  return <div className="grid gap-1 grid-cols-[9rem_1fr]">
     <dt className="text-[var(--muted)]">{title}</dt>
     <dd className="whitespace-pre-wrap">{Array.isArray(value)?value.join('、'):value}</dd>
   </div>;

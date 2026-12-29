@@ -103,6 +103,15 @@ it('filters corrections and opens only the linked revision, preserving it until 
   await user.click(screen.getByText('查看候选定义与修订'));
   const title=await screen.findByText('候选订单口径');
   expect(title).toBeVisible();
+  const wide=screen.getByRole('button',{name:'宽屏编辑'});
+  wide.focus();
+  await user.keyboard('{Enter}');
+  expect(screen.getByRole('button',{name:'返回问题详情'})).toHaveFocus();
+  expect(screen.getByLabelText('问题或编号')).not.toBeVisible();
+  expect(title).toBeVisible();
+  await user.keyboard('{Enter}');
+  expect(wide).toHaveFocus();
+  expect(screen.getByLabelText('问题或编号')).toBeVisible();
   await user.click(screen.getByText('收起候选定义与修订'));
   expect(title).toBeInTheDocument();
   expect(title).not.toBeVisible();
@@ -148,7 +157,7 @@ it('ignores a late gap detail after switching projects',async()=>{
   expect(screen.queryByText('v2#orders')).toBeNull();
 });
 
-it('restores focus and filters after inspecting timeout evidence without retry rights',async()=>{
+it('在详情旁保持选中反馈与筛选条件，保留键盘操作并限制无权限重试',async()=>{
   const user=userEvent.setup();
   const detail={...gap,evidence_items:[
     {source_type:'zone_a',doc_id:'doc-2',target_ref:'订单',version_id:'version-3',start_line:9,end_line:11,excerpt:'按支付完成时间计算'},
@@ -164,8 +173,12 @@ it('restores focus and filters after inspecting timeout evidence without retry r
   expect(screen.getByText(/doc-2/)).toHaveTextContent('version-3 · L9–L11');
   expect(screen.queryByText('内部表结构')).toBeNull();
   expect(screen.queryByText('重试生成初稿')).toBeNull();
-  await user.click(screen.getByRole('button',{name:'返回问题列表'}));
+  expect(trigger).toBeVisible();
+  expect(trigger).toHaveAttribute('aria-pressed','true');
+  trigger.focus();
+  await user.keyboard('{Enter}');
   expect(trigger).toHaveFocus();
+  expect(screen.getByText('按支付完成时间计算')).toBeVisible();
   expect(screen.getByLabelText('问题或编号')).toHaveValue('订单');
 });
 

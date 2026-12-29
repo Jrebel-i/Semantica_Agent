@@ -260,10 +260,10 @@ describe('SystemEventsPanel', () => {
     const scrollContainer = screen.getByTestId('events-list-scroll');
     scrollContainer.scrollTop = 120;
 
-    vi.stubGlobal('innerWidth',390);
     const origin=screen.getByRole('button', { name: /第二页事件/ });
-    await user.click(origin);
-    expect(screen.getByRole('button',{name:'返回列表'})).toHaveFocus();
+    origin.focus();
+    await user.keyboard('{Enter}');
+    expect(origin).toHaveFocus();
     await waitFor(() => {
       expect(screen.getByTestId('event-detail-card')).toHaveTextContent('详细正文');
     });

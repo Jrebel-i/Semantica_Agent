@@ -265,19 +265,19 @@ function ProposalReviewPanel({
     deepId ? { projectId: project.project_id, proposalId: deepId } : null
   );
   const selectedId = fixedId ?? (selection?.projectId === project.project_id ? selection.proposalId : null);
-  const [mobileShowDetail, setMobileShowDetail] = useState<boolean>(!!deepId);
+  const hasSelection = Boolean(selectedId || currentRow);
 
   const detailPanelRef = useRef<HTMLDivElement>(null);
   const returning = useRef<string | null>(null);
   useEffect(() => {
-    if (mobileShowDetail) detailPanelRef.current?.focus({ preventScroll: true });
-  }, [mobileShowDetail]);
+    if (hasSelection) detailPanelRef.current?.focus({ preventScroll: true });
+  }, [hasSelection]);
   useEffect(() => {
-    if (!mobileShowDetail && returning.current && !listLoading) {
+    if (!hasSelection && returning.current && !listLoading) {
       rowButtons.current.get(returning.current)?.focus();
       returning.current = null;
     }
-  }, [mobileShowDetail, selectedId, listLoading]);
+  }, [hasSelection, listLoading]);
   const [detail, setDetail] = useState<DistillationProposalDetail | null>(null);
   const [inspectedRevision, setInspectedRevision] = useState<DistillationRevisionDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
@@ -526,7 +526,6 @@ function ProposalReviewPanel({
         restoredCase.current = undefined;
         if (restored && !active) {
           setCurrentRow(restored);
-          setMobileShowDetail(true);
           if (restored.proposal_id) setSelection({ projectId: project.project_id, proposalId: restored.proposal_id });
         }
         if (match) reconcileRow(match);
@@ -708,12 +707,10 @@ function ProposalReviewPanel({
   useEffect(() => {
     setChecking(false);
     if (selectedId) {
-      setMobileShowDetail(true);
       void loadDetail(selectedId);
     } else {
       detailGuardRef.current.abort();
       setDetailLoading(false);
-      if (!activeRow.current) setMobileShowDetail(false);
       setDetail(null);
       setInspectedRevision(null);
     }
@@ -1058,7 +1055,6 @@ function ProposalReviewPanel({
     setDetail(res.data);
     syncDraftBuffers(res.data);
     setSelection({ projectId: project.project_id, proposalId: res.data.proposal_id });
-    setMobileShowDetail(true);
     setActionNotice('已登记审校提案。');
     refreshQueue();
   };
@@ -1273,7 +1269,6 @@ function ProposalReviewPanel({
       setFocus(focused);
       returning.current = null;
       setSelection({ projectId: project.project_id, proposalId: id });
-      setMobileShowDetail(true);
     } else returning.current = selectedId;
   }
   function selectRow(item?: InboxRow) {
@@ -1284,7 +1279,6 @@ function ProposalReviewPanel({
     setVerificationNotice('');
     setCurrentRow(item);
     setSelection(item?.proposal_id ? { projectId: project.project_id, proposalId: item.proposal_id } : null);
-    setMobileShowDetail(!!item);
     if (!item) setFocus(false);
   }
   async function saveChange(op: ResolutionOp | ResolutionOp[]) {
@@ -1546,7 +1540,7 @@ function ProposalReviewPanel({
           </>}>
             <h2 className="text-xl font-semibold">演进工作台</h2>
             {!!pendingTotal && <StatusBadge tone="amber">{pendingTotal} 条待审批</StatusBadge>}
-            <Button size="sm" variant="ghost" aria-pressed={focus} className="max-[720px]:hidden" onClick={() => setFocus(!focus)}>
+            <Button size="sm" variant="ghost" aria-pressed={focus} onClick={() => setFocus(!focus)}>
               {focus ? '展开队列' : '专注模式'}
             </Button>
           </Toolbar>
@@ -1564,17 +1558,13 @@ function ProposalReviewPanel({
         </>
       )}
       {verificationNotice && <p role="status">{verificationNotice}</p>}
-      {listError && (focus || mobileShowDetail) && (
-        <p role="alert" className={focus ? '' : 'min-[721px]:hidden'}>
-          {listError.message} {listError.requestId && `request_id ${listError.requestId}`}
-        </p>
-      )}
       <div
-        className={`grid min-w-0 items-start gap-4 xl:gap-6 [overflow-wrap:anywhere] ${focus || fixedId ? 'grid-cols-1' : 'min-[721px]:grid-cols-[clamp(254px,28%,380px)_minmax(0,1fr)]'}`}
+        className={`grid min-w-0 items-start gap-4 xl:gap-6 [overflow-wrap:anywhere] ${focus || fixedId ? 'grid-cols-1' : 'grid-cols-[clamp(254px,28%,380px)_minmax(0,1fr)]'}`}
       >
         {!fixedId && (
           <div
-            className={`min-w-0 min-[721px]:sticky min-[721px]:top-0 min-[721px]:max-h-[calc(100dvh-160px)] min-[721px]:overflow-auto min-[721px]:overscroll-contain min-[721px]:p-1 ${focus ? 'min-[721px]:hidden' : ''} ${mobileShowDetail ? 'max-[720px]:hidden' : ''}`}
+            className="sticky top-0 max-h-[calc(100dvh-160px)] min-w-0 overflow-auto overscroll-contain p-1"
+            hidden={focus}
           >
             <ReviewProposalQueue
               activeTab={tab}
@@ -1656,13 +1646,18 @@ function ProposalReviewPanel({
         <div
           ref={detailPanelRef}
           tabIndex={-1}
-          className={`min-w-0 space-y-3 text-sm focus:outline-none ${!fixedId && !mobileShowDetail ? 'max-[720px]:hidden' : ''}`}
+          className="min-w-0 space-y-3 text-sm focus:outline-none"
           data-testid={selectedCase ? 'distill-case-panel' : 'distill-detail-panel'}
         >
+          {listError && (focus || hasSelection) && (
+            <Notice role="alert" tone="warning">
+              {listError.message} {listError.requestId && `request_id ${listError.requestId}`}
+            </Notice>
+          )}
           {!fixedId && (selectedId || selectedCase) && (
             <Button
-              className={`${selectedCase ? '' : 'min-[721px]:hidden'}`}
-              data-testid="btn-mobile-back-to-list"
+              variant="ghost"
+              size="sm"
               disabled={submitting}
               onClick={() => (row ? selectRow() : selectProposal())}
             >
@@ -1784,7 +1779,7 @@ function ProposalReviewPanel({
                   {fixedId ? '重新加载关联提案' : '重新加载提案'}
                 </Button>
               ) : (
-                <div className="min-w-0 space-y-4 [&_:focus]:scroll-mb-48 sm:[&_:focus]:scroll-mb-32" key={JSON.stringify([selectedId, revision])}>
+                <div className="min-w-0 space-y-4 [&_:focus]:scroll-mb-32" key={JSON.stringify([selectedId, revision])}>
                   {!isHistoricalView && detail.status !== 'pending_review' && dirty && <p role="status">存在未保存修改，请核对后再重开。</p>}
                   {older && (
                     <div role="alert" className="wb-note wb-note-amber space-y-2 text-sm">
@@ -2293,7 +2288,7 @@ function ProposalReviewPanel({
                     ]}
                   />
                   {!isHistoricalView && project.status === 'active' && (dirty || pending || reopenableStatus) && (
-                    <div role="group" aria-label="审校操作" className="wb-decision-bar z-10 justify-end rounded-t-xl border-x border-[var(--line)] bg-[var(--surface-raised)] px-3 shadow-surface-lg sm:px-4">
+                    <div role="group" aria-label="审校操作" className="wb-decision-bar z-10 justify-end rounded-t-xl border-x border-[var(--line)] bg-[var(--surface-raised)] px-4 shadow-surface-lg">
                       {dirty ? (
                         <>
                           <input
@@ -2422,7 +2417,7 @@ function ProposalReviewPanel({
           setActionError(null);
         }}>
           {actionError && <RequestStateView state={actionError} />}
-          <div className="grid gap-2 sm:grid-cols-2">
+          <div className="grid gap-2 grid-cols-2">
             <label>
               <span className="text-[var(--muted)]">渠道</span>
               <select
@@ -2501,7 +2496,7 @@ function ProposalReviewPanel({
                 />
               </label>
               {newSource === 'b_zone_alignment' && (
-                <div className="grid gap-2 sm:grid-cols-2">
+                <div className="grid gap-2 grid-cols-2">
                   <label>
                     <span className="text-[var(--muted)]">旧字段（可选）</span>
                     <input

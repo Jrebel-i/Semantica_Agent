@@ -408,7 +408,7 @@ export function ProjectsPanel({
               title={`${formError.code}: ${formError.message}`}>
               {formError.requestId && <code>request_id: {formError.requestId}</code>}
             </Notice>}
-            <div className={editing ? '' : 'grid gap-3 sm:grid-cols-2'}>
+            <div className={editing ? '' : 'grid gap-3 grid-cols-2'}>
               {!editing && <TextField id="create-project-id" label="项目标识 (project_id)" size="large" mono
                 required value={projectIdInput} onValue={setProjectIdInput} placeholder="例如 air_dw" hint="仅小写字母、数字和下划线" />}
               <TextField id="create-project-name" label="项目名称" size="large" required value={nameInput}
@@ -419,14 +419,14 @@ export function ProjectsPanel({
             {!editing && <>
               <fieldset>
                 <legend className="mb-2 text-[13px] font-medium">项目类型</legend>
-                <div className="grid gap-2 sm:grid-cols-2">
+                <div className="grid gap-2 grid-cols-2">
                   {(['warehouse', 'knowledge_only'] as const).map(type => <Button key={type}
                     aria-pressed={typeInput === type} variant={typeInput === type ? 'primary' : 'secondary'}
                     data-testid={type === 'warehouse' ? 'btn-type-warehouse' : 'btn-type-knowledge'}
                     onClick={() => setTypeInput(type)}>{TYPE_LABEL[type]} ({type})</Button>)}
                 </div>
               </fieldset>
-              {typeInput === 'warehouse' && <div className="grid gap-3 rounded-xl bg-[var(--rail)] p-3 sm:grid-cols-[1fr_2fr]">
+              {typeInput === 'warehouse' && <div className="grid gap-3 rounded-xl bg-[var(--rail)] p-3 grid-cols-[1fr_2fr]">
                 <SelectField id="create-project-dialect" label="默认 SQL 方言" size="large" value={dialectInput}
                   onChange={e => setDialectInput(e.target.value as SqlDialect)}>
                   <option value="Doris">Doris</option><option value="Presto">Presto</option>

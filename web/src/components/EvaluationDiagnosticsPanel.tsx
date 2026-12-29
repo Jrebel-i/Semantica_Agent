@@ -280,7 +280,7 @@ function Comparison({data,baseline,report}:{data:Schema['ComparisonReport'];base
     {!rows.length && <p role="status">暂无符合条件的对比结果。</p>}
     {rows.map(({item,change})=><article key={item.case_id} className={card}>
       <h4 className="font-semibold">{item.case_id} · <StatusBadge tone={change==='regressed'?'danger':change==='improved'?'green':change==='case_drifted'?'amber':'neutral'}>{changes[change]}</StatusBadge></h4>
-      <div className="grid gap-2 sm:grid-cols-2">
+      <div className="grid gap-2 grid-cols-2">
         <Side item={item} side="baseline" release={baseline_run.release_id} failed={baseErrors.has(item.case_id)}/>
         <Side item={item} side="candidate" release={candidate_run.release_id} failed={currentErrors.has(item.case_id)}/>
       </div>

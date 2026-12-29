@@ -65,14 +65,14 @@ export function ReviewOverview({active, disabled, change}: Props) {
     暂时无法读取待办统计
     <Button size="sm" onClick={state.refresh}>重新读取</Button>
   </div>;
-  return <div className="grid grid-cols-2 gap-2 lg:grid-cols-4 lg:gap-3" role="group" aria-label="按处理阶段查看">
+  return <div className="grid grid-cols-4 gap-3" role="group" aria-label="按处理阶段查看">
     {(['conflict','evidence','approval','delivery'] as const).map(stage => {
       const { title, hint, icon: Icon, color } = STAGES[stage];
       const count = state.counts ? state.counts.by_stage?.[stage] ?? 0 : '…';
       return <button key={stage} type="button" disabled={disabled} aria-pressed={active?.stage === stage}
         onClick={() => change(active?.stage === stage ? {view:'actionable'} : {stage})}
-        className="group flex min-w-0 items-center gap-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] px-3 py-3 text-left transition-colors hover:border-[var(--control-border)] aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint2)] sm:px-4">
-        <span className={'hidden size-9 shrink-0 items-center justify-center rounded-[10px] sm:flex ' + color}><Icon aria-hidden size={18}/></span>
+        className="group flex min-w-0 items-center gap-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] px-4 py-3 text-left transition-colors hover:border-[var(--control-border)] aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint2)]">
+        <span className={'flex size-9 shrink-0 items-center justify-center rounded-[10px] ' + color}><Icon aria-hidden size={18}/></span>
         <span className="min-w-0 grow">
           <span className="flex flex-wrap items-center justify-between gap-x-2 font-medium">
             <span className="text-sm">{title}</span><span className="text-xl font-semibold tabular-nums">{count}</span>
@@ -88,13 +88,13 @@ export function ReviewSources({change, disabled, warehouse}: Omit<Props, 'active
   const state = useContext(ReviewSummary);
   if (!state?.counts) return null;
   const { by_source, actionable_total } = state.counts;
-  return <section aria-label="按来源处理" className="space-y-4 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 sm:p-5">
+  return <section aria-label="按来源处理" className="space-y-4 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-5">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="text-base font-semibold">知识来源</h3>
       <Button size="sm" disabled={disabled} onClick={() => change({view:'actionable'})}
         trailingIcon={<ArrowUpRight aria-hidden size={15}/>}>待我处理 {actionable_total}</Button>
     </div>
-    <div className="grid gap-x-5 sm:grid-cols-2">
+    <div className="grid gap-x-5 grid-cols-2">
       {Object.entries({...SOURCE_CHANNEL_LABELS, mcp_supplement:'用户主动补充'}).map(([id, title]) =>
         !warehouse && (id === 'b_zone_alignment' || id === 'coldstart') ? null :
         <button key={id} type="button" disabled={disabled} onClick={() => change({source:id})}

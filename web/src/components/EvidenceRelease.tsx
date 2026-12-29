@@ -125,7 +125,7 @@ export function ReplaceEvidence({ projectId, release, row, base }: { projectId: 
       <p className="break-all text-xs">送审发布 {review.release} · 最新审批基准 {review.base}</p>
       <p>请填写替换后的全部来源。批准后沿用原提交构建。</p>
       <fieldset disabled={busy || sent} className="space-y-2">
-        {spans.map((span, i) => <div className="grid gap-2 sm:grid-cols-2" key={i}>
+        {spans.map((span, i) => <div className="grid gap-2 grid-cols-2" key={i}>
           {(['doc_id', 'version_id', 'start_line', 'end_line'] as const).map((key, n) => <label key={key} className="grid">
             {['来源文档 ID', '来源版本', '起始行', '结束行'][n]}
             <input className={control} required value={span[key]} type={n < 2 ? 'text' : 'number'} min={key === 'end_line' ? span.start_line : 1}

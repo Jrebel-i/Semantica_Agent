@@ -54,11 +54,9 @@ function startGuarded(handler:(url:string,body:unknown)=>Response|Promise<Respon
 }
 const click=(label:string)=>fireEvent.click(screen.getByRole('button',{name:label}));
 async function open(){fireEvent.click(await screen.findByTestId('distill-item-a'));await screen.findByText('定义 a');}
-const width=window.innerWidth;
 afterEach(()=>{vi.unstubAllGlobals();window.history.replaceState({},'','/');});
-function resize(value:number){vi.stubGlobal('innerWidth',value);fireEvent.resize(window);}
 
-it('去重、冻结分页，409 后刷新及跨断点、切项时保留编辑',async()=>{
+it('去重、冻结分页，409 后刷新及切项时保留编辑',async()=>{
   const app=start(url=>{
     if(url.includes('page=2')) return jsonResponse({code:'INBOX_SNAPSHOT_EXPIRED',message:'过期'},409);
     if(url.startsWith('inbox')) return ok({...inbox([row('a'),row('a'),row('b')]),total:25,total_pages:2});
@@ -68,7 +66,7 @@ it('去重、冻结分页，409 后刷新及跨断点、切项时保留编辑',a
   expect(screen.getByText(/不可相加/)).toBeVisible();
   const editor=openSource(path);
   fireEvent.change(editor,{target:{value:'草稿内容'}});
-  resize(1366);resize(1120);resize(390);resize(width);
+  expect(screen.getByTestId('distill-item-a')).toBeVisible();
   expect(editor).toHaveValue('草稿内容');
   click('下一页');
   expect(await screen.findByText(/草稿已保留/)).toBeVisible();
@@ -162,7 +160,6 @@ it.each([[ref,'description',true],['concept:missing','description',false],[ref,'
 it.each([true,false])('立场与制度分列，按是否有稿提交互斥裁决或事项动作 %s',async hasProposal=>{
   const summary=row(hasProposal?'a':'','c1');
   const writes:unknown[]=[];
-  resize(1366);
   start((url,body)=>{
     if(url.startsWith('inbox')) return ok(inbox([summary]));
     if(url==='cases/c1') return ok({...summary,claim_groups:[{claim:'排除取消订单',unique_reporters:2,trigger_count:5,signal_ids:['s1'],authority_signal_ids:['s1']},
@@ -275,11 +272,15 @@ it.each(['断网','服务异常','缺失快照'])('首次%s后重试仍走事项
   expect(app.fetch.mock.calls.slice(1).every(([url])=>url.includes('/inbox'))).toBe(true);
 });
 
-it('切项后返回队列恢复当前触发行焦点，隐藏面板不处理快捷键',async()=>{
+it('键盘切项时左侧队列和右侧详情保持同步，隐藏面板不处理快捷键',async()=>{
   const app=start();await open();
   fireEvent.keyDown(document,{key:'j'});await screen.findByText('定义 b');
-  click('返回审校列表');expect(screen.getByTestId('distill-item-b')).toHaveFocus();
-  await open();openSource(path);
+  expect(screen.getByTestId('distill-item-b')).toBeVisible();
+  expect(screen.getByTestId('distill-item-b')).toHaveAttribute('aria-pressed','true');
+  fireEvent.keyDown(document,{key:'k'});
+  expect(await screen.findByText('定义 a')).toBeVisible();
+  expect(screen.getByTestId('distill-item-a')).toHaveAttribute('aria-pressed','true');
+  openSource(path);
   fireEvent.change(screen.getByTestId('textarea-distill-yaml'),{target:{value:'未保存'}});
   app.container.hidden=true;
   for(const key of ['s','j','k','e','d','v','Enter']) fireEvent.keyDown(document,{key,ctrlKey:key==='s'||key==='Enter'});
@@ -289,7 +290,6 @@ it('切项后返回队列恢复当前触发行焦点，隐藏面板不处理快�
 });
 
 it('仅逐条核验需要个人核验的主动补充，排除传统缺口与明确免核验的纠错',async()=>{
-  resize(1366);
   const revision_sources=[
     {source_channel:'gaps',source_kind:'mcp_supplement',source_id:'supp',requires_personal_verification:true},
     {source_channel:'gaps',source_kind:'mcp_gap',source_id:'gap'},
@@ -320,7 +320,6 @@ it('仅逐条核验需要个人核验的主动补充，排除传统缺口与明�
 });
 
 it.each([false,true])('同立场多人、相反立场按冻结信号一次核验，全部驳回=%s',async reject=>{
-  resize(1366);
   const a=row('a','c');
   const signals=['甲建议','乙建议','丙建议'].map((summary,i)=>({summary,signal_id:`s${i}`}));
   const revision_sources=signals.map(({signal_id},i)=>({source_channel:'correction',source_id:`r${i}`,signal_id}));
@@ -347,8 +346,7 @@ it.each([false,true])('同立场多人、相反立场按冻结信号一次核验
     ['accepted','partially_accepted','unrelated'].map((conclusion,i)=>({op:'verify_correction',source_refs:[`r${i}`],conclusion}))})]);
 });
 
-it('裁决、核验和无稿处置在切项、断点和过期刷新后恢复，重置只清当前事项',async()=>{
-  resize(1366);
+it('裁决、核验和无稿处置在切项和过期刷新后恢复，重置只清当前事项',async()=>{
   const rows=[row('a','c'),row('','d')];
   start(url=>{
     if(url.includes('page=2')) return jsonResponse({},409);
@@ -365,9 +363,9 @@ it('裁决、核验和无稿处置在切项、断点和过期刷新后恢复，�
   await change('负责人','张三');await change('业务域','航旅');await change('处置理由','核实');
   click('下一页');fireEvent.click(await screen.findByText('刷新列表'));
   await waitFor(()=>expect(screen.queryByText('刷新列表')).toBeNull());
-  resize(1120);fireEvent.keyDown(document,{key:'k'});await screen.findByText('定义 a');
+  fireEvent.keyDown(document,{key:'k'});await screen.findByText('定义 a');
   expect(await screen.findByLabelText('核验说明')).toHaveValue('保留说明');
-  expect(within(screen.getByTestId('verify-source-r')).getByRole('radio',{name:'采纳'})).toBeChecked();resize(1366);
+  expect(within(screen.getByTestId('verify-source-r')).getByRole('radio',{name:'采纳'})).toBeChecked();
   click('重置核验');expect(screen.getByLabelText('核验说明')).toHaveValue('');
   fireEvent.click(screen.getByTestId('distill-item-d'));
   expect(await screen.findByLabelText('负责人')).toHaveValue('张三');expect(screen.getByLabelText('业务域')).toHaveValue('航旅');
@@ -463,7 +461,6 @@ it('批量提交等待响应时禁止重复点击，无资产或构建权限不�
 });
 
 it('B4: 409 刷新同步重载详情；仅 revision 变化也能检出旧右栏草稿、禁用覆写、支持恢复或舍弃并释放未保存保护',async()=>{
-  resize(1366);
   let rev=1;
   let sources=[{source_channel:'correction',source_id:'r'},{source_channel:'correction',source_id:'old_src'}];
   startGuarded(url=>{

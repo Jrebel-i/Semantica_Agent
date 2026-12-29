@@ -449,8 +449,8 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
       expect(screen.getByTestId('detail-status')).toHaveTextContent('approved');
     });
 
-    // Mobile back button resets detail drawer while preserving queue filter
-    const back = screen.getByTestId('btn-mobile-back-to-list');
+    // Returning to the queue clears selection and preserves the queue filter.
+    const back = screen.getByRole('button', { name: '返回审校列表' });
     expect(back).toHaveAccessibleName('返回审校列表');
     await user.click(back);
     fireEvent.click(screen.getByRole('tab', { name: /全部提案/ }));
@@ -458,9 +458,9 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
     await user.selectOptions(screen.getByLabelText('提案状态'), 'pending_review');
     await user.click(await screen.findByTestId('distill-item-prop_air_multi'));
     await waitFor(() => {
-      expect(screen.getByTestId('btn-mobile-back-to-list')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '返回审校列表' })).toBeInTheDocument();
     });
-    await user.click(screen.getByTestId('btn-mobile-back-to-list'));
+    await user.click(screen.getByRole('button', { name: '返回审校列表' }));
     expect(screen.getByTestId('distill-item-prop_air_multi')).toHaveFocus();
     expect(screen.queryByRole('region',{name:'提案概览'})).toBeNull();
     expect(screen.getByTestId('distill-detail-panel')).toHaveTextContent('请从左侧队列');

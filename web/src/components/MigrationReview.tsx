@@ -73,7 +73,7 @@ function ReviewPage({access,proposal,revision}:{access:Access;proposal:string;re
     }} maxWidthClass="max-w-3xl">
       {execution && <MigrationRun key={execution} access={access} id={execution} onChange={setExecution}/>}
     </AccessibleModal>
-    <div className="grid gap-3 md:grid-cols-2">
+    <div className="grid gap-3 grid-cols-2">
       {data?.items.map((item,i)=><section key={item.fingerprint+i} className="min-w-0 rounded-lg border border-[var(--line)] p-3 [overflow-wrap:anywhere]">
         <h4>{item.anchor.doc_id} · {item.anchor.version_id} · {item.anchor.section_id} · 第 {item.anchor.start_line}–{item.anchor.end_line} 行</h4>
         {item.status==='EXCLUDED'?<p>已排除 · {item.reason}</p>:item.rules.length?<StatementRoutes item={item} projectId={access.projectId}/>:<p>待核实 · {item.reason}</p>}

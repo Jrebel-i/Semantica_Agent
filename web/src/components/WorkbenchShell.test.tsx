@@ -496,46 +496,25 @@ describe('WorkbenchShell & App integration', () => {
     expect(screen.queryByText('原项目')).toBeNull();
   });
 
-  it.each(['password', 'dingtalk'])('cycles focus in the mobile drawer and announces %s on both sidebars', async method => {
+  it.each(['password', 'dingtalk'])('announces %s in the sidebar and lets Tab reach the header', async method => {
     const user = userEvent.setup();
     window.history.pushState({}, '', '/');
-
     stubEmptyWorkspace(() => okResponse('req_ok', { ...version, ...ready, detail: 'ready' }, 'ok'), method);
-
     render(<App />);
 
-    const trigger = await screen.findByRole('button', { name: '打开导航抽屉' });
-    await user.click(trigger);
-
-    const drawer = screen.getByTestId('mobile-nav-drawer');
-    expect(drawer).toHaveAttribute('aria-modal', 'true');
-    for (const sidebar of [screen.getByTestId('desktop-sidebar'), drawer]) {
-      const label = method === 'password' ? '账号密码登录' : '钉钉登录';
-      expect(within(sidebar).getByText(label)).toHaveClass('sr-only');
-    }
-    const nav = within(drawer);
-    const first = nav.getByRole('link', { name: 'Semantica' });
-    const last = nav.getByRole('button', { name: '退出登录' });
-    expect(nav.getByRole('button', { name: '关闭导航抽屉' })).toHaveFocus();
-    await user.tab({ shift: true });
-    expect(first).toHaveFocus();
-    await user.tab({ shift: true });
-    expect(last).toHaveFocus();
+    const nav = within(await screen.findByTestId('desktop-sidebar'));
+    const label = method === 'password' ? '账号密码登录' : '钉钉登录';
+    expect(nav.getByText(label)).toHaveClass('sr-only');
+    const logout = nav.getByRole('button', { name: '退出登录' });
+    logout.focus();
     await user.tab();
-    expect(first).toHaveFocus();
-
-    const controls = Array.from(drawer.querySelectorAll<HTMLElement>('a[href], button:not(:disabled)'));
-    for (const shift of [false, true]) {
-      for (let i = 1; i <= controls.length; i++) {
-        await user.tab({ shift });
-        const index = shift ? controls.length - i : i % controls.length;
-        expect(controls[index]).toHaveFocus();
-      }
-    }
-
+    expect(screen.getByTestId('header-project-context')).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(logout).toHaveFocus();
+    await user.keyboard('{Control>}k{/Control}');
+    expect(screen.getByRole('searchbox')).toHaveFocus();
     await user.keyboard('{Escape}');
-    expect(screen.queryByTestId('mobile-nav-drawer')).not.toBeInTheDocument();
-    expect(trigger).toHaveFocus();
+    expect(logout).toHaveFocus();
   });
 
   it('shows readiness outage banner with request_id and recovers when retried', async () => {

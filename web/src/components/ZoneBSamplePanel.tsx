@@ -78,7 +78,7 @@ export function ZoneBSamplePanel({ detail, onUnauthorized }: Props) {
           <summary className="cursor-pointer font-medium text-[var(--ink)]">
             选择列 · {columns.length ? `已选 ${columns.length} / 15` : '自动选取最多 15 列'}
           </summary>
-          <div className="mt-2.5 grid max-h-44 gap-2 overflow-auto border-t border-[var(--line)] pt-2.5 sm:grid-cols-2">
+          <div className="mt-2.5 grid max-h-44 gap-2 overflow-auto border-t border-[var(--line)] pt-2.5 grid-cols-2">
             {detail.columns?.map(({ column_name: name }) => (
               <label key={name} className="flex items-center gap-2 break-all font-mono text-[12px]">
                 <input type="checkbox" checked={columns.includes(name)}

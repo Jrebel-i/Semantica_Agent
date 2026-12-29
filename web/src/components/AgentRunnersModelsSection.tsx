@@ -544,7 +544,7 @@ export function AgentRunnersModelsSection({
         onClose={exit.dismiss}
       >
         <form onChange={()=>setDirty(true)} onSubmit={(e) => void handleRegisterSubmit(e)} className="space-y-3">
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 grid-cols-2">
             <TextField
               id="reg-runner-id" data-testid="input-reg-runner-id" label="运行器标识 (agent_id)" mono
               value={regId} onValue={setRegId}

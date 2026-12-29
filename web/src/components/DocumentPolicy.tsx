@@ -70,7 +70,7 @@ function PolicyForm({ preview, draft, update, stale, busy, locked, onSubmit }: F
           {preview.pending_mode && <Notice tone="warning">构建中 · {labels[preview.pending_mode]}，请等待发布后重新预览。</Notice>}
           {preview.pending_mode === 'frozen' && <p>冻结候选已提交，文档写入已暂停。</p>}
         </Panel>
-        <div className="grid items-end gap-3 sm:grid-cols-2">
+        <div className="grid items-end gap-3 grid-cols-2">
           <SelectField id="policy-mode" label="目标模式" size="medium" value={mode}
             onChange={event => selectTarget(event.target.value as PolicyChange['mode'], event.target.value === 'bootstrap')}>
             {Object.entries(labels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -118,7 +118,7 @@ function PolicyForm({ preview, draft, update, stale, busy, locked, onSubmit }: F
             </div>
           ))}
         </section>
-        {!online && <div className="grid gap-3 sm:grid-cols-[1fr_9rem]">
+        {!online && <div className="grid gap-3 grid-cols-[1fr_9rem]">
           <TextareaField id="policy-regression" label="人工金标回归记录" maxLength={500} required placeholder="填写题集、核对范围和结论"
             value={regression} onValue={regression => update({ regression })} />
           <TextField id="policy-differences" label="回归差异数" type="number" min={0} step={1} required value={differences}

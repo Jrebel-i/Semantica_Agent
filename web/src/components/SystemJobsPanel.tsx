@@ -234,8 +234,8 @@ function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
         </Notice>
       )}
       </Panel>
-      <div className={`grid gap-4 ${isReadingDetail ? 'lg:grid-cols-[minmax(0,1fr)_minmax(320px,34%)]' : ''}`}>
-        <div className={`min-w-0 space-y-3 ${isReadingDetail ? 'hidden lg:block' : ''}`}>
+      <div className={`grid gap-4 ${isReadingDetail ? 'grid-cols-[minmax(0,1fr)_minmax(320px,34%)]' : ''}`}>
+        <div className="min-w-0 space-y-3">
           <Toolbar>
             <form onSubmit={handleLookupSubmit} className="flex min-w-0 flex-wrap items-end gap-2">
               <TextField type="search" id="job-lookup" ref={focus.filter} label="按任务编号查询" mono
@@ -281,7 +281,7 @@ function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
                 <SystemIdentifier label="业务幂等键" value={job.dedupe_key} />
               </dl>
 
-              <dl className="mt-4 grid grid-cols-1 gap-3 text-[13px] sm:grid-cols-2">
+              <dl className="mt-4 grid grid-cols-2 gap-3 text-[13px]">
                 <div>
                   <dt className="text-[var(--muted)]">尝试次数</dt>
                   <dd className="mt-0.5 font-mono">

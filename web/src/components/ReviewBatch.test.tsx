@@ -382,12 +382,12 @@ it('returns focus to the same row and ignores a late decision for a previous pro
   expect(screen.getByRole('button',{name:'返回审校列表'})).toBeDisabled();
   visit('conversation');
   visit('review');
-  await user.click(await screen.findByTestId('btn-mobile-back-to-list'));
+  await user.click(await screen.findByRole('button', { name: '返回审校列表' }));
   const trigger=()=>screen.getByTestId('distill-item-b');
   await waitFor(()=>expect(trigger()).toBeVisible());
   await user.click(trigger());
   await screen.findByRole('heading',{name:'定义 b'});
-  await user.click(screen.getByTestId('btn-mobile-back-to-list'));
+  await user.click(screen.getByRole('button', { name: '返回审校列表' }));
   expect(trigger()).toHaveFocus();
   finish(reply({items:[{proposal_id:'a',ok:true}]}));
   await user.click(trigger());

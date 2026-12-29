@@ -243,7 +243,7 @@ function CloneForm({project,models,share,invalidate,onStateChange}:CloneProps & 
     <p>克隆后可在自己的会话中继续追问。仅复制摘要，使用本人的模型与权限。</p>
     {!runners.length ? <p>{models.pending?'正在读取个人配置…':'暂无可用运行器，请检查个人模型配置。'}
       <Link className="ml-2 text-[var(--accent)] underline" to={buildWorkbenchPath({projectId,view:'settings'})}>问数设置</Link>
-    </p> : <fieldset disabled={cloning || !!models.pending} className="grid min-w-0 items-end gap-3 sm:grid-cols-2">
+    </p> : <fieldset disabled={cloning || !!models.pending} className="grid min-w-0 items-end gap-3 grid-cols-2">
       <SelectField id="clone-runner" size="medium" label="克隆运行器" value={runner?.agent_id ?? ''}
         onChange={e=>setChoice({agent:e.target.value})}>
         {!runner && <option value="" disabled>运行器已停用，请重选</option>}
@@ -264,7 +264,7 @@ function CloneForm({project,models,share,invalidate,onStateChange}:CloneProps & 
       {staleLevel && !levels.length && <Button onClick={()=>setChoice({...choice,level:undefined})}>改用标准推理</Button>}
       {warehouse && <SelectField id="clone-dialect" size="medium" label="克隆问数方言" value={dialect}
         onChange={e=>setDialect(e.target.value==='Doris'?'Doris':'Presto')}><option>Doris</option><option>Presto</option></SelectField>}
-      <Button variant="primary" className="justify-self-end sm:col-span-2" loading={cloning} disabled={!model || staleLevel || project.status!=='active'} onClick={()=>void clone()}>
+      <Button variant="primary" className="justify-self-end col-span-2" loading={cloning} disabled={!model || staleLevel || project.status!=='active'} onClick={()=>void clone()}>
         {cloning?'正在克隆…':'克隆到我的会话'}
       </Button>
     </fieldset>}
