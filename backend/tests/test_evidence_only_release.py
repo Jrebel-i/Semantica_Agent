@@ -217,6 +217,43 @@ def test_repeat_metric_after_another_target_changed(warehouse, sources):
         assert response.status_code == 409 and response.json()["code"] == "EVIDENCE_MULTIPLE_OWNERS"
 
 
+def test_partial_evidence_replacement_removes_publication_from_inbox(warehouse, sources):
+    client = warehouse[0]
+    prepare(warehouse)
+    amount, column, revised = sources("指标口径"), sources("字段口径"), sources("更新指标")
+    endpoint = REVIEW + "/proposals"
+    initial = data(client.post(endpoint, json=dict(title="GMV", files=files(tree()))))
+    commit(client, initial)
+    catalog = read(client, build_release(client))
+    field = next(
+        entry["entity_ref"]
+        for entry in catalog["evidence_manifest"]
+        if entry["entity_ref"].startswith("field:")
+    )
+    payload = dict(
+        title="指标与字段依据",
+        evidence_release_id=catalog["release_id"],
+        evidence_base_sha256=catalog["evidence_base_sha256"],
+        evidence_items=[
+            dict(target_ref=GMV, **amount),
+            dict(target_ref=field, **column),
+        ],
+    )
+    pair = approve(client, data(client.post(endpoint, json=payload)))["proposal_id"]
+
+    def published():
+        rows = data(client.get(REVIEW + "/inbox"))["items"]
+        return {r["proposal_id"] for r in rows if r["stage"] == "published"}
+
+    run(client)
+    assert pair in published()
+    replacement = approve(client, metric(client, revised))
+    latest = read(client, run(client))
+    owners = {e["entity_ref"]: e["proposal_id"] for e in latest["evidence_manifest"]}
+    assert owners[field] == pair and owners[GMV] == replacement["proposal_id"]
+    assert pair not in published()
+
+
 def test_pending_reviews_follow_release(warehouse, sources):
     from test_zone_a_policy import change
 
@@ -263,6 +300,8 @@ def _check_uncovered_reviews(client, factory, url, rid, proposal):
         snapshot = data(client.get(url))
         response = client.post(url, json=change(snapshot))
         assert (snapshot["pending_reviews"], response.status_code) == (1, 409), coverage
+        rows = data(client.get(REVIEW + "/inbox"))["items"]
+        assert next(r for r in rows if r["proposal_id"] == proposal)["stage"] != "published"
     replace_manifest(manifest)
 
 
@@ -294,13 +333,15 @@ def test_revoke_after_validation(warehouse, sources, monkeypatch):
         with factory.begin() as db:
             db.get(IamRole, "editor").permissions_json = json.dumps(perms)
 
-    original = usecases.approved_evidence.check_parents
+    # Revoke after request authorization, just before the locked permission recheck.
+    # By check_parents SQLite already holds the database-wide writer lock.
+    original = usecases.lock_revision_actor
 
     def revoke(*args):
         grant(["distill:manage"])
         return original(*args)
 
-    monkeypatch.setattr(usecases.approved_evidence, "check_parents", revoke)
+    monkeypatch.setattr(usecases, "lock_revision_actor", revoke)
     for method, path, body in [
         ("POST", "/proposals", workbench(catalog, b)),
         (
@@ -408,6 +449,10 @@ def test_race_crash_and_replay(warehouse, sources, monkeypatch):
     assert second["delivery"]["waiting_reason"] == "dispatch_pending"
     failed = data(client.get(REVIEW + "/items/" + first["proposal_id"]))["delivery"]
     assert failed["waiting_reason"] == "build_failed"
+    rows = data(client.get(REVIEW + "/inbox"))["items"]
+    problems = {r["proposal_id"]: r["delivery_problem"] for r in rows}
+    assert problems[first["proposal_id"]] == "build_failed"
+    assert problems[second["proposal_id"]] is None
     with factory() as db:
         for p in [first, second]:
             assert db.get(BackgroundJob, p["build_job_id"]).state == "pending_dispatch"

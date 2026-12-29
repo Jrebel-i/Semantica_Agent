@@ -3,10 +3,11 @@
 from collections import defaultdict
 from typing import Literal
 
-from sqlalchemy import and_, case, or_, select
+from sqlalchemy import and_, or_, select
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.iam.usecases import _as_utc
+from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.projects.models import Project
 
 from ..evidence_ledger import Run as Migration
@@ -24,10 +25,13 @@ def feedback_links(db, pid):
     """Only send the stable item ID. Feedback text is read from its authorized route."""
     links = defaultdict(list)
     labels = defaultdict(set)
+    reporters = defaultdict(set)
     query = (
         select(
             c.Link.case_id,
             c.Signal.channel.label("source_channel"),
+            c.Signal.actor_user_id,
+            c.Signal.evidence_role,
             Feedback.item_id,
             Feedback.channel,
             Feedback.status,
@@ -58,9 +62,11 @@ def feedback_links(db, pid):
     )
     for record in db.execute(query):
         labels[record.case_id].add(record.source_channel)
+        if record.actor_user_id and record.evidence_role == "USAGE_HINT":
+            reporters[record.case_id].add(record.actor_user_id)
         if record.item_id:
             links[record.case_id].append(record)
-    return labels, links
+    return labels, links, reporters
 
 
 def link_feedback(row, links):
@@ -83,8 +89,64 @@ def link_feedback(row, links):
             row.update(requires_action=False, next_action="wait_system")
 
 
+def build_states(db, pid, proposals):
+    """Resolve event pointers and file-commit retries in batches, as in proposal detail."""
+    from semantica_agent.modules.builds.delivery import merged_build_covers
+
+    from ..usecases import _page_builds, _parse_event_outcome, _parse_json_dict
+
+    inputs = {
+        p.build_job_id: {"commit": p.committed_sha}
+        for p in proposals
+        if p.build_job_id and p.status == "approved"
+    }
+    if not inputs:
+        return {}
+    job = BackgroundJob
+    events = db.execute(
+        select(job.job_id, job.state, job.error_code, job.payload_json, job.result_json).where(
+            job.project_id == pid, job.kind == "s07_build", job.job_id.in_(inputs)
+        )
+    )
+    states, targets, payloads, outcomes = {}, {}, {}, {}
+    for key, state, error_code, raw, result in events:
+        outcome = _parse_event_outcome(result)
+        if outcome is None:
+            continue
+        payload = _parse_json_dict(raw)
+        states[key] = "revoked" if state == "failed" and error_code == "SOURCE_REVOKED" else state
+        payloads[key], outcomes[key] = payload, outcome
+        targets[key] = outcome.get("merged_into") or (
+            outcome.get("attempt_job_id") if "base_commit_sha" in payload else key
+        )
+    builds, latest = _page_builds(db, pid, inputs, targets, payloads, outcomes)
+    for key, target in targets.items():
+        payload = payloads[key]
+        evidence = "base_commit_sha" in payload
+        build = builds.get(target)
+        commit = inputs[key]["commit"]
+        if evidence or outcomes[key].get("merged_into"):
+            if not build or not merged_build_covers(
+                db,
+                pid,
+                payload,
+                commit or payload.get("base_commit_sha"),
+                build.c_commit,
+                build.manifest,
+                build.kind,
+                target_digest=build.published_digest,
+                target_stage=build.stage,
+            ):
+                continue
+        if not evidence:
+            build = latest.get((build and build.c_commit) or commit)
+        if build and build.kind == "s07_build":
+            states[key] = build.state
+    return states
+
+
 def proposal_rows(db, pid):
-    """Read only gate metadata, never load the file contents or unbounded evidence lists."""
+    """Read metadata within the evolution scope established by _read_synced."""
     from ..usecases import _json_objects, _parse_json_dict, explicit_review_counts
 
     query = (
@@ -95,12 +157,9 @@ def proposal_rows(db, pid):
             Proposal.title,
             Proposal.status,
             Proposal.commit_status,
-            case(
-                (
-                    Revision.impact_summary_json.contains('"merged_sources":'),
-                    Revision.impact_summary_json,
-                )
-            ).label("merged"),
+            Proposal.build_job_id,
+            Proposal.committed_sha,
+            Revision.impact_summary_json,
             Revision.pending_items_json,
             Revision.conflicts_json,
             Revision.ambiguous_candidates_json,
@@ -114,17 +173,41 @@ def proposal_rows(db, pid):
         )
         .where(Proposal.project_id == pid, Proposal.status.in_(("pending_review", "approved")))
     )
-    origins = {}
+    origins = defaultdict(set)
+    sources = (
+        select(c.Source.proposal_id, c.Source.source_type)
+        .join(
+            Revision,
+            (Revision.project_id == pid) & (Revision.revision_id == c.Source.revision_id),
+        )
+        .join(
+            Proposal,
+            (Proposal.project_id == pid)
+            & (Proposal.proposal_id == c.Source.proposal_id)
+            & (Proposal.current_revision == Revision.revision),
+        )
+        .where(
+            c.Source.project_id == pid,
+            Revision.proposal_id == c.Source.proposal_id,
+            Proposal.status.in_(("pending_review", "approved")),
+            c.Source.source_type.not_in(("zone_a", "zone_b", "zone_c")),
+        )
+        .distinct()
+    )
+    for key, channel in db.execute(sources):
+        origins[key].add(channel)
     stages = {}
     proposals = {}
     for item in db.execute(query):
         proposals[item.proposal_id] = item
-        if item.merged:
-            origins[item.proposal_id] = {
-                entry["source"]
-                for entry in _parse_json_dict(item.merged).get("merged_sources", [])
-                if isinstance(entry, dict) and isinstance(entry.get("source"), str)
-            }
+        if item.proposal_id not in origins:
+            merged = _parse_json_dict(item.impact_summary_json).get("merged_sources")
+            if isinstance(merged, list):
+                origins[item.proposal_id].update(
+                    entry["source"]
+                    for entry in merged
+                    if isinstance(entry, dict) and isinstance(entry.get("source"), str)
+                )
         if item.status != "pending_review" or not item.pending_items_json:
             continue
         pending = _json_objects(item.pending_items_json)
@@ -161,6 +244,7 @@ def _unlinked(kind, key, channel, updated, stage, **extra):
         case_id=None,
         generation=None,
         proposal_id=None,
+        work_key=f"{kind}:{key}",
         work_kind=kind,
         work_id=key,
         priority="P1" if conflict else "P2",
@@ -244,13 +328,25 @@ def unlinked_rows(db, pid, uid, permissions, *, ids=None):
             Migration.target,
             Migration.phase,
             Migration.blocker,
+            Migration.blocker_kind,
             Migration.proposal_id,
             Migration.updated_at,
-        ).where(Migration.project_id == pid, pending_migration_review())
+        ).where(
+            Migration.project_id == pid,
+            or_(
+                and_(Migration.blocker_kind.is_(None), pending_migration_review()),
+                and_(
+                    Migration.source == "migration",
+                    Migration.phase == "blocked",
+                    Migration.proposal_id.is_(None),
+                    Migration.blocker_kind.in_(("evidence", "conflict")),
+                ),
+            ),
+        )
         if ids is not None:
             query = query.where(Migration.run_id.in_(ids))
         for run in db.execute(query):
-            kind = migration_review_kind(run)
+            kind = run.blocker_kind or migration_review_kind(run)
             if kind:
                 yield (
                     _unlinked("migration", run.run_id, "migration", run.updated_at, kind),

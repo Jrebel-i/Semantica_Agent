@@ -16,7 +16,7 @@ from semantica_agent.core.envelope import as_utc
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.builds.events import covered
-from semantica_agent.modules.builds.models import Build
+from semantica_agent.modules.builds.models import Build, CurrentRelease
 from semantica_agent.modules.builds.policy import iter_published_summaries
 from semantica_agent.modules.chat.models import ChatEvent, ChatRun
 from semantica_agent.modules.iam.authz import require_permission
@@ -612,7 +612,52 @@ def history(db, pid, case_id):
     return History(items=list(rows))
 
 
-def _published(db, pid, *, since=None, release_id=None, proposal_id=None):
+def current_effective_proposals(db, pid, proposal_ids=None) -> set[str]:
+    """Combine inherited revision ownership with events covered by the live release."""
+    current = db.get(CurrentRelease, pid)
+    if not current:
+        return set()
+    return effective_proposals_in_release(db, pid, current.release_id, proposal_ids)
+
+
+def effective_proposals_in_release(db, pid, release_id, proposal_ids=None) -> set[str]:
+    """File ownership can survive another commit. Evidence needs complete event coverage."""
+    if not release_id:
+        return set()
+    query = select(Proposal.proposal_id, Proposal.committed_revision, Proposal.commit_status).where(
+        Proposal.project_id == pid,
+        Proposal.status == "approved",
+        Proposal.commit_status.in_(("committed", "evidence_only")),
+    )
+    if proposal_ids is not None:
+        query = query.where(Proposal.proposal_id.in_(proposal_ids))
+    rows = db.execute(query).all()
+    files = {key: revision for key, revision, status in rows if status == "committed"}
+    effective = inherited_file_proposals(db, pid, files, release_id=release_id)
+    remaining = {key for key, _, _ in rows} - effective
+    if remaining:
+        effective.update(_published(db, pid, release_id=release_id, proposal_ids=remaining))
+    return effective
+
+
+def inherited_file_proposals(db, pid, files, *, release_id=None):
+    """Match committed file owners in one release, or across history for alignment recurrence."""
+    if not files:
+        return set()
+    effective = set()
+    for build, summary in iter_published_summaries(db, pid, release_id=release_id):
+        view = summary.delivery
+        if view.get("project_id") != pid or view.get("c_commit") != build.c_commit:
+            continue
+        effective.update(
+            key for key, revision in summary.approval_keys or () if files.get(key) == revision
+        )
+        if len(effective) == len(files):
+            break
+    return effective
+
+
+def _published(db, pid, *, since=None, release_id=None, proposal_id=None, proposal_ids=None):
     """Match immutable approvals to frozen S07 inputs, including coalesced events."""
     approvals = (
         select(
@@ -646,6 +691,8 @@ def _published(db, pid, *, since=None, release_id=None, proposal_id=None):
     )
     if proposal_id is not None:
         approvals = approvals.where(Proposal.proposal_id == proposal_id)
+    if proposal_ids is not None:
+        approvals = approvals.where(Proposal.proposal_id.in_(proposal_ids))
     events = {}
     for row in db.execute(approvals):
         try:
@@ -730,7 +777,7 @@ def verify(db, pid, case_id, uid, payload):
         or case.state not in {"APPROVED", "COMMITTED", "PUBLISHED_UNVERIFIED", "VERIFIED_RESOLVED"}
         or not proposal_id
         or proposal_id
-        not in _published(db, pid, release_id=payload.release_id, proposal_id=proposal_id)
+        not in effective_proposals_in_release(db, pid, payload.release_id, [proposal_id])
     ):
         raise AppError.conflict("CASE_NOT_PUBLISHED", "该发布未交付当前事项修订或事项已重开")
     if db.scalar(

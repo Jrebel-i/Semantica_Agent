@@ -86,6 +86,7 @@ def is_traditional_gap(channel, details):
 
 
 def await_gap_triage(row):
+    row.job_id = None
     row.status = "pending_triage"
     row.details = dict(
         row.details,
@@ -686,25 +687,6 @@ def register(
     shared_job = clustering.active_operation_job(db, row) if created and not rejected else None
     if triage and changed and row.status != "open":
         await_gap_triage(row)
-        if created:
-            # Feedback has a non-null job FK. Intake is complete, with no draft or outbox.
-            row.job_id = "job_" + uuid4().hex
-            db.add(
-                BackgroundJob(
-                    job_id=row.job_id,
-                    project_id=pid,
-                    kind="feedback.intake",
-                    dedupe_key=row.item_id,
-                    state="succeeded",
-                    user_id=uid,
-                    input_version="1",
-                    payload_json=json.dumps({"item_id": row.item_id}),
-                    result_json=json.dumps({"status": row.status}),
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            db.flush()
     elif shared_job:
         row.job_id = shared_job
         row.status = "open"
@@ -714,8 +696,7 @@ def register(
             enqueue(db, row, uid)
             triggered = True
         else:
-            # Feedback has a mandatory job FK. Record a terminal admission failure,
-            # never a dispatchable job or outbox event.
+            # Record a terminal admission failure without dispatching it.
             row.status = "UNRESOLVED" if rejected else "BUDGET_EXHAUSTED"
             row.details = dict(
                 row.details,
@@ -755,8 +736,18 @@ def register(
     return row, receipt
 
 
+INTERACTION_LABEL = "完整交互采集"
+
+
 def item(row, *, detail=True):
     details = redact_contacts(row.details)
+    if (
+        row.channel == "conversation"
+        and details.get("source_kind") == "interaction"
+        and not details.get("trace_id")
+    ):
+        details["question"] = INTERACTION_LABEL
+        details["missing_concepts"] = []
     if row.status == "closed":
         details["remaining"] = []
     details["requires_manual_review"] = requires_manual_review(row.channel, details)

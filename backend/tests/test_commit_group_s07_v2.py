@@ -1713,6 +1713,9 @@ def test_r3_head_drift_revoked_approver_reconcile_and_post_seal_conflict(
         )
         c = db.get(EvolutionCase, "case_r3")
         assert c.state == "CONFLICTED" and c.conflict_flag is True
+    inbox = response_data(client.get(ROOT + "/inbox", headers=reconciler))
+    conflict = next(item for item in inbox["items"] if "case_r3" in item["case_ids"])
+    assert conflict["status"] == "CONFLICTED" and conflict["requires_action"]
 
     # B1: final HEAD drift right before DB commit cleanly transitions to NEEDS_RECONCILE
     # without crashing on tuple unpacking.

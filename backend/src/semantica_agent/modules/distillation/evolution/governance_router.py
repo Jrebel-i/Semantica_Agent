@@ -92,7 +92,6 @@ def _write(request, pid):
 
 
 def _policy_data(request, row):
-    # Old project switches are retained in storage for historical audits only.
     data = (
         {name: getattr(row, name) for name in PolicyData.model_fields if name != "approval_mode"}
         if row

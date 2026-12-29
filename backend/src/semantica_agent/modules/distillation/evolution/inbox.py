@@ -35,13 +35,14 @@ from . import clustering as c
 from .review_work import (
     Stage,
     WorkKind,
+    build_states,
     feedback_links,
     link_feedback,
     proposal_rows,
     stage_for,
     unlinked_rows,
 )
-from .verification import _published
+from .verification import current_effective_proposals
 
 router = APIRouter()
 MAX_TOKEN = 24576
@@ -66,7 +67,10 @@ _VALID_CASE_STATUSES = frozenset(
 _VALID_LAYERS = frozenset({"ontology", "mappings", "semantic", "scenarios", "knowledge"})
 _VALID_PRIORITIES = frozenset({"P0", "P1", "P2", "P3"})
 _VALID_NEXT_ACTIONS = frozenset(
-    {"wait_system", "wait_owner", "resolve_conflict", "review_proposal", "triage", "none"}
+    {
+        "wait_system", "wait_owner", "resolve_conflict", "review_proposal", "triage", "none",
+        "recover_commit", "recover_build",
+    }
 )
 # Align target_ref prefix ownership with docs/specs/contracts.md and mapping_types.py:
 # - ontology/*.ontology.yaml: concept, rule, pending_metric (scenarios use "scenarios")
@@ -91,6 +95,9 @@ _TARGET_LAYER = {
 
 
 class InboxRow(BaseModel):
+    work_key: str
+    case_ids: list[str] = Field(default_factory=list)
+    delivery_problem: Literal["failed", "needs_reconcile", "conflict", "build_failed"] | None = None
     stage: Stage | None = None
     work_kind: WorkKind | None = None
     work_id: str | None = None
@@ -101,7 +108,8 @@ class InboxRow(BaseModel):
     proposal_id: str | None
     priority: Literal["P0", "P1", "P2", "P3"]
     next_action: Literal[
-        "wait_system", "wait_owner", "resolve_conflict", "review_proposal", "triage", "none"
+        "wait_system", "wait_owner", "resolve_conflict", "review_proposal", "triage", "none",
+        "recover_commit", "recover_build",
     ]
     requires_action: bool
     source_channels: list[str]
@@ -119,6 +127,8 @@ class InboxPageData(BaseModel):
     page: int
     page_size: int
     total: int
+    matched_total: int
+    snapshot_total: int
     total_pages: int
     actionable_total: int = 0
     by_stage: dict[str, int] = Field(default_factory=dict)
@@ -224,15 +234,38 @@ def _inbox_title(proposal_title, summary, target, *, has_proposal: bool) -> str:
 
 
 def _row(
-    case, channels, proposal, uid, published, *, summary=None, hydrate_title=False, permissions=()
+    case,
+    channels,
+    proposal,
+    uid,
+    published,
+    *,
+    summary=None,
+    hydrate_title=False,
+    permissions=(),
+    build_state=None,
 ):
     conflict = bool(case and case.conflict_flag)
     state = case.state if case else proposal.status
-    if proposal and proposal.status == "approved" and not conflict:
-        if not case:
-            state = "APPROVED"
-        if state in ("APPROVED", "COMMITTED") and proposal.proposal_id in published:
-            state = "PUBLISHED_UNVERIFIED"
+    problem = None
+    if (
+        proposal
+        and proposal.status == "approved"
+        and not conflict
+        and (
+            not case
+            or state in ("APPROVED", "COMMITTED", "PUBLISHED_UNVERIFIED", "VERIFIED_RESOLVED")
+        )
+    ):
+        if proposal.proposal_id in published:
+            if state != "VERIFIED_RESOLVED":
+                state = "PUBLISHED_UNVERIFIED"
+        else:
+            state = "COMMITTED" if proposal.commit_status == "committed" else "APPROVED"
+            if proposal.commit_status in ("failed", "needs_reconcile", "conflict"):
+                problem = proposal.commit_status
+            elif build_state == "failed":
+                problem = "build_failed"
     resolved = state == "VERIFIED_RESOLVED"
     waiting = state in ("INVESTIGATING", "APPROVED", "COMMITTED", "PUBLISHED_UNVERIFIED")
     others = state == "DEFERRED" or bool(case and case.owner_user_id and case.owner_user_id != uid)
@@ -249,17 +282,10 @@ def _row(
         if proposal
         else "triage"
     )
-    # A stopped commit needs a human decision even though approval already succeeded.
-    if (
-        proposal
-        and proposal.status == "approved"
-        and proposal.commit_status in ("failed", "needs_reconcile", "conflict")
-        and state in ("APPROVED", "COMMITTED")
-        and not others
-        and ("knowledge:assets" in permissions or "admin:platform" in permissions)
-    ):
-        waiting = False
-        action = "review_proposal"
+    recovery_permission = "builds:manage" if problem == "build_failed" else "knowledge:assets"
+    if problem and {recovery_permission, "admin:platform"}.intersection(permissions):
+        waiting = others = False
+        action = "recover_build" if problem == "build_failed" else "recover_commit"
     target = case.target_ref if case else None
     if target:
         try:
@@ -267,6 +293,9 @@ def _row(
         except AppError:
             target = None
     return dict(
+        work_key=f"proposal:{proposal.proposal_id}" if proposal else f"case:{case.case_id}",
+        case_ids=[case.case_id] if case else [],
+        delivery_problem=problem,
         case_id=case.case_id if case else None,
         generation=case.generation if case else None,
         proposal_id=proposal.proposal_id if proposal else None,
@@ -295,16 +324,48 @@ def _row(
     )
 
 
+def _unify(rows, reporters):
+    """Keep one navigable representative per decision, preferring actionable cases."""
+    groups = {}
+    for row in rows:
+        groups.setdefault(row["work_key"], []).append(row)
+    result = []
+    for group in groups.values():
+        if len(group) == 1:
+            result.append(group[0])
+            continue
+        primary = min(
+            group,
+            key=lambda r: (
+                not r["requires_action"],
+                r["status"] == "VERIFIED_RESOLVED",
+                not r["has_conflict"],
+                r["priority"],
+                r["case_id"],
+            ),
+        )
+        primary.update(
+            _search_targets=sorted({r["target_ref"] for r in group if r["target_ref"]}),
+            case_ids=sorted(r["case_id"] for r in group),
+            source_channels=sorted({s for r in group for s in r["source_channels"]}),
+            signal_count=sum(r["signal_count"] for r in group),
+            unique_reporters=len({uid for r in group for uid in reporters[r["case_id"]]}),
+            priority=min(r["priority"] for r in group),
+            updated_at=max(r["updated_at"] for r in group),
+            has_conflict=any(r["has_conflict"] for r in group),
+        )
+        result.append(primary)
+    return result
+
+
 def _snapshot(db, pid, uid, permissions, *, counts_only=False):
-    labels, links = feedback_links(db, pid)
+    labels, links, reporters = feedback_links(db, pid)
     proposals, stages, origins = proposal_rows(db, pid)
+    attempts = build_states(db, pid, proposals.values())
     rows = []
     linked_proposal_ids = set()
-    has_published_candidates = any(
-        p.status == "approved" and p.commit_status in ("committed", "evidence_only")
-        for p in proposals.values()
-    )
-    published = _published(db, pid) if has_published_candidates else set()
+    approved = any(p.status == "approved" for p in proposals.values())
+    published = current_effective_proposals(db, pid) if approved else set()
     case_rows = db.execute(
         select(
             c.Case.case_id,
@@ -326,7 +387,15 @@ def _snapshot(db, pid, uid, permissions, *, counts_only=False):
             linked_proposal_ids.add(case.active_proposal_id)
             labels[case.case_id].add(proposal.source)
         rows.append(
-            _row(case, labels[case.case_id], proposal, uid, published, permissions=permissions)
+            _row(
+                case,
+                labels[case.case_id],
+                proposal,
+                uid,
+                published,
+                permissions=permissions,
+                build_state=attempts.get(proposal.build_job_id) if proposal else None,
+            )
         )
     # A regressed case releases its proposal so a new draft can be created.
     if proposals:
@@ -339,7 +408,15 @@ def _snapshot(db, pid, uid, permissions, *, counts_only=False):
             )
         )
     rows.extend(
-        _row(None, [p.source], p, uid, published, permissions=permissions)
+        _row(
+            None,
+            [p.source],
+            p,
+            uid,
+            published,
+            permissions=permissions,
+            build_state=attempts.get(p.build_job_id),
+        )
         for key, p in proposals.items()
         if key not in linked_proposal_ids
     )
@@ -348,6 +425,8 @@ def _snapshot(db, pid, uid, permissions, *, counts_only=False):
         if sources := origins.get(row["proposal_id"]):
             row["source_channels"] = sorted(set(row["source_channels"]) | sources)
         link_feedback(row, links.get(row["case_id"]))
+    rows = _unify(rows, reporters)
+    for row in rows:
         row["stage"] = stage_for(row, stages)
     for row, title in unlinked_rows(db, pid, uid, permissions):
         rows.append(row)
@@ -483,6 +562,7 @@ def _load_case_summaries(db, pid, case_ids):
 
 def _serialize_snapshot_row(row):
     serialized = dict(row)
+    serialized.pop("_search_targets", None)
     updated = serialized["updated_at"]
     if isinstance(updated, datetime):
         serialized["updated_at"] = updated.isoformat().replace("+00:00", "Z")
@@ -503,7 +583,7 @@ def _page(
     # Membership is frozen in the snapshot token; deleted or foreign rows invalidate the page.
     # Titles are hydrated per page so business text never inflates or leaks through snapshot_id.
     if verify_membership:
-        case_ids = {row["case_id"] for row in entries if row["case_id"]}
+        case_ids = {key for row in entries for key in row.get("case_ids", [])}
         proposal_ids = {row["proposal_id"] for row in entries if row["proposal_id"]}
         if case_ids:
             existing_cases = set(
@@ -745,7 +825,14 @@ def _build_initial_page(
                 continue
             if term and not any(
                 term in (v or "").lower()
-                for v in (title, r["target_ref"], r["proposal_id"], r["case_id"], r.get("work_id"))
+                for v in (
+                    title,
+                    r["target_ref"],
+                    r["proposal_id"],
+                    r.get("work_id"),
+                    *r.get("case_ids", []),
+                    *r.get("_search_targets", []),
+                )
             ):
                 continue
             filtered.append(r)
@@ -756,6 +843,7 @@ def _build_initial_page(
         cutoff_ts=cutoff,
         exp=cutoff + 300,
         **_counts(rows),
+        matched_total=len(matches),
         rows=[_serialize_snapshot_row(r) for r in matches[:500]],
     )
     while True:
@@ -832,7 +920,7 @@ def inbox(
         ).hexdigest()[:16]
 
     key = hmac.digest(
-        request.app.state.settings.auth_secret_key.encode(), b"semantica/inbox/v1", "sha256"
+        request.app.state.settings.auth_secret_key.encode(), b"semantica/inbox/v2", "sha256"
     )
     if page > 1 and snapshot_id is None:
         raise expired()
@@ -880,6 +968,8 @@ def inbox(
             page=page,
             page_size=page_size,
             total=total,
+            matched_total=payload["matched_total"],
+            snapshot_total=total,
             total_pages=ceil(total / page_size),
             actionable_total=payload["actionable_total"],
             by_stage=payload["by_stage"],
@@ -919,7 +1009,14 @@ def detail(request: Request, project_id: str, case_id: str) -> ApiEnvelope[CaseD
             select(Proposal).filter_by(project_id=project_id, proposal_id=case.active_proposal_id)
         )
         published = (
-            _published(db, project_id, proposal_id=case.active_proposal_id) if proposal else set()
+            current_effective_proposals(db, project_id, [proposal.proposal_id])
+            if proposal
+            else set()
+        )
+        build_state = (
+            build_states(db, project_id, [proposal]).get(proposal.build_job_id)
+            if proposal
+            else None
         )
         summary = next(
             (cleaned for s in signals if (cleaned := _safe_title(s.redacted_summary))), None
@@ -932,6 +1029,7 @@ def detail(request: Request, project_id: str, case_id: str) -> ApiEnvelope[CaseD
             published,
             summary=summary,
             hydrate_title=True,
+            build_state=build_state,
             permissions=get_project_effective_permissions(actor, project_id),
         )
         row.update(

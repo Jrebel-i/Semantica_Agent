@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 
 from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.errors import AppError
@@ -21,6 +21,7 @@ from semantica_agent.modules.iam.dependencies import require_actor
 
 from . import feedback_receipts
 from .feedback import (
+    INTERACTION_LABEL,
     Channel,
     Correction,
     Feedback,
@@ -246,8 +247,15 @@ def list_sources(
     if status:
         query = query.where(Feedback.status == status)
     if keyword.strip():
+        question = Feedback.details["question"].as_string()
+        if channel == "conversation":
+            # Keyword matches must not reveal private text hidden by the item projection.
+            legacy = (Feedback.details["source_kind"].as_string() == "interaction") & (
+                func.coalesce(Feedback.details["trace_id"].as_string(), "") == ""
+            )
+            question = case((legacy, INTERACTION_LABEL), else_=question)
         query = query.where(
-            Feedback.details["question"].as_string().contains(keyword.strip(), autoescape=True)
+            question.contains(keyword.strip(), autoescape=True)
             | Feedback.item_id.contains(keyword.strip(), autoescape=True)
         )
     with database_session(request.app.state.engine) as db:

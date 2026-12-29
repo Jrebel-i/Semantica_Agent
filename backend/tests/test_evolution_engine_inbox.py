@@ -20,6 +20,75 @@ from semantica_agent.modules.distillation.evolution import clustering, inbox
 from semantica_agent.modules.distillation.evolution.resolution import TargetResolution
 
 
+def test_secondary_target_search_and_delivery_permissions(chat, monkeypatch):
+    from test_bc1_distill_inbox_perf import _seed_case_and_proposal
+
+    from semantica_agent.modules.distillation.models import DistillationProposal
+    from semantica_agent.modules.iam.usecases import _utc_now
+    from semantica_agent.modules.jobs.models import BackgroundJob
+    from semantica_agent.modules.projects.models import Project
+
+    client, _, _ = setup(chat)
+    engine = client.app.state.engine
+    pid = "kb_gamma"
+    with Session(engine) as db, db.begin():
+        owner = db.get(Project, pid).created_by
+        first, key = _seed_case_and_proposal(
+            db,
+            pid=pid,
+            owner=owner,
+            idx=1,
+            state="APPROVED",
+            proposal_status="approved",
+            target_ref="metric:air__primary",
+        )
+        second, _ = _seed_case_and_proposal(
+            db,
+            pid=pid,
+            owner=owner,
+            idx=2,
+            state="APPROVED",
+            proposal_status=None,
+            target_ref="metric:air__secondary",
+        )
+        db.get(clustering.Case, second).active_proposal_id = key
+        db.get(DistillationProposal, key).commit_status = "failed"
+    url = ROOT + "/inbox"
+    (item,) = data(client.get(url, params={"keyword": "air__secondary"}))["items"]
+    assert item["case_id"] == first and item["case_ids"] == [first, second]
+    assert "_search_targets" not in item
+    permissions = ["distill:manage"]
+    monkeypatch.setattr(inbox, "get_project_effective_permissions", lambda *_: permissions)
+
+    def action(permission):
+        permissions[:] = ["distill:manage", permission]
+        return data(client.get(url))["items"][0]["next_action"]
+
+    assert action("builds:manage") == "wait_system"
+    assert action("knowledge:assets") == "recover_commit"
+    with Session(engine) as db, db.begin():
+        db.add(
+            BackgroundJob(
+                job_id="failed",
+                project_id=pid,
+                kind="s07_build",
+                state="failed",
+                user_id=owner,
+                input_version="1",
+                dedupe_key=key,
+                payload_json="{}",
+                created_at=_utc_now(),
+                updated_at=_utc_now(),
+            )
+        )
+        db.flush()
+        proposal = db.get(DistillationProposal, key)
+        proposal.commit_status = "committed"
+        proposal.build_job_id = "failed"
+    assert action("knowledge:assets") == "wait_system"
+    assert action("builds:manage") == "recover_build"
+
+
 def test_fixed_release_identity_and_owner(baseline):
     docs = {path: f.structured_doc for path, f in baseline.items()}
     resolver = TargetResolution(
@@ -334,6 +403,31 @@ def test_inbox_title_fallback_chain_target_cap_and_page_capacity(chat):
     )
     assert "指标口径修订" not in zlib.decompress(full_raw[32:]).decode()
 
+    with Session(engine) as db, db.begin():
+        for idx in range(401):
+            db.add(
+                inbox.Proposal(
+                    proposal_id=f"extra_{idx}",
+                    project_id=pid,
+                    source="manual",
+                    status="pending_review",
+                    current_revision=1,
+                    title="指标口径修订",
+                    summary="",
+                    evidence_fingerprint=f"extra_{idx}",
+                    created_by_user_id=owner,
+                    created_by_username="admin",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+    params = dict(source="manual", keyword="指标口径修订", page_size=100)
+    capped = data(client.get(ROOT + "/inbox", params=params))
+    assert capped["truncated"] and capped["matched_total"] == 501
+    assert capped["total"] == capped["snapshot_total"] == 500
+    params.update(page=2, snapshot_id=capped["snapshot_id"])
+    assert data(client.get(ROOT + "/inbox", params=params))["matched_total"] == 501
+
 
 def test_personal_inbox_snapshot_and_generation(chat, monkeypatch):
     client, _, path = setup(chat)
@@ -604,7 +698,27 @@ def test_e2e_opposing_receipts_only_selected_claim_becomes_effective(chat, monke
     assert data(client.get(path + "/corrections"))["items"][0]["status"] == "in_review"
     execute(client, approved["commit_job_id"])
     drain(engine, chat[1])
+    from semantica_agent.modules.builds.dispatch import dispatch
+    from semantica_agent.modules.builds.models import CurrentRelease
+    from semantica_agent.modules.distillation.feedback import Mention
+
     execute(client, data(client.get(proposal))["build_job_id"])
+    query = select(Mention).filter_by(receipt_id=a["receipt_id"])
+    with Session(engine) as db, db.begin():
+        release = db.get(CurrentRelease, "kb_gamma").release_id
+        accepted = db.scalar(query)
+        assert accepted.adopted_release_id == release
+        # Simulate a committed pointer followed by a missed runtime transaction.
+        accepted.adopted_release_id = None
+    monkeypatch.setattr(
+        "semantica_agent.modules.builds.dispatch.dispatch_job_via_celery", lambda *_: None
+    )
+    for _ in range(2):
+        dispatch(engine, chat[1])
+        with Session(engine) as db:
+            assert db.scalar(query).adopted_release_id == release
+            rejected = db.scalar(select(Mention).filter_by(receipt_id=b["receipt_id"]))
+            assert rejected.adopted_release_id is None
     (mine,) = data(client.get(path + "/corrections"))["items"]
     (theirs,) = data(client.get(other + "/corrections", headers=peer))["items"]
     assert (
@@ -618,8 +732,6 @@ def test_e2e_opposing_receipts_only_selected_claim_becomes_effective(chat, monke
         and not theirs["adopted_release_id"]
     )
     assert "proposal_id" not in mine and b["receipt_id"] not in str(mine)
-    from semantica_agent.modules.distillation.feedback import Mention
-
     with Session(engine) as db:
         assert (
             db.scalar(select(Mention.adopted_release_id).filter_by(receipt_id=a["receipt_id"]))
@@ -1070,12 +1182,12 @@ def test_r2_rejected_resubmit_does_not_poison_project_sync_and_reopen_preserves_
     published_detail = data(client.get(proposal_url))
     execute(client, published_detail["build_job_id"])
 
-    # R2-#7 (B10): Edit BEFORE user calls GET /corrections -> adopted_release_id persisted!
+    # Publication must persist adoption before a Web read or a follow-up edit.
     with Session(engine) as db:
-        assert (
-            db.scalar(select(Mention.adopted_release_id).filter_by(receipt_id=a["receipt_id"]))
-            is None
+        adopted = db.scalar(
+            select(Mention.adopted_release_id).filter_by(receipt_id=a["receipt_id"])
         )
+        assert adopted
     reopened = data(
         client.patch(
             proposal_url + "/draft",
@@ -1104,7 +1216,7 @@ def test_r2_rejected_resubmit_does_not_poison_project_sync_and_reopen_preserves_
     (mine_after_reopen,) = data(client.get(path + "/corrections"))["items"]
     assert mine_after_reopen["adoption"] == "accepted"
     assert mine_after_reopen["status"] == "adopted_effective"
-    assert mine_after_reopen["adopted_release_id"]
+    assert mine_after_reopen["adopted_release_id"] == adopted
     # Rejecting follow-up draft rev 3 must NOT erase the prior published effective adoption.
     data(
         client.post(

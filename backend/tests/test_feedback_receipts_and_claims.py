@@ -60,6 +60,18 @@ def draft(kb, worker, earlier_release):
             return result
 
         worker.load = published_sources
+        run = worker.run
+
+        def triage_and_run(*, source_id, user_id):
+            from semantica_agent.modules.distillation.feedback import enqueue
+
+            gap = db.get(Feedback, source_id)
+            assert gap.status == "pending_triage" and gap.job_id is None
+            gap.details = dict(gap.details, expert_hint=CLAIM)
+            enqueue(db, gap, user_id, retry=True)
+            return run(source_id=source_id, user_id=user_id, expert_hint=CLAIM)
+
+        worker.run = triage_and_run
         owner = db.get(Project, "proj_kb").created_by
         rev, _, _, row = _revision(db, owner, worker, release)
         mention = db.scalars(select(Mention).filter_by(item_id=row.item_id)).one()
@@ -459,6 +471,69 @@ def test_supplement_review_delivery_and_explicit_snapshot(earlier_release, draft
     )
     db.flush()
     assert compute_personal_receipt(db, accepted, row)["status"] == "rolled_back"
+
+
+@pytest.mark.parametrize("publish_first", [True, False])
+def test_inherited_claim_keeps_first_adoption_release(kb, publish_first):
+    from test_build_incremental import execute
+    from test_build_rollback import _first_release, current
+    from test_chat_sessions import data
+    from test_commit_group_s07_v2 import draft as file_draft
+    from test_review_batch import decision
+    from test_snapshot_approval import QUEUE
+
+    from semantica_agent.core.envelope import utc_now
+    from semantica_agent.modules.builds.events import drain
+
+    client, settings = kb
+    engine = client.app.state.engine
+    _, base = _first_release(client, settings)
+
+    def commit(number):
+        item = file_draft(client, "proj_kb", number)
+        url = QUEUE + "/items/" + item["proposal_id"]
+        approved = data(client.post(url + "/decide", json=decision(item)))
+        execute(client, approved["commit_job_id"])
+        return data(client.get(url))
+
+    def publish_commit(item):
+        drain(engine, settings)
+        execute(client, item["build_job_id"])
+        return current(client)
+
+    first = commit(1)
+    with Session(engine) as db, db.begin():
+        row = Feedback(
+            item_id="claim",
+            project_id="proj_kb",
+            channel="correction",
+            scope_key="claim",
+            release_id=base,
+            status="closed",
+            trigger_count=1,
+            details={},
+            created_at=utc_now(),
+        )
+        db.add(row)
+        db.flush()
+        mention = _mention(
+            db,
+            row,
+            db.get(Project, "proj_kb").created_by,
+            "e",
+            "claim",
+            approved_proposal_id=first["proposal_id"],
+            approved_revision=1,
+        )
+        mention.personal_disposition = "accepted"
+    original = publish_commit(first) if publish_first else None
+    latest = publish_commit(commit(2))
+    with Session(engine) as db:
+        accepted = db.get(Mention, "e" * 64)
+        assert accepted.adopted_release_id == (original or latest)
+        receipt = compute_personal_receipt(db, accepted, db.get(Feedback, "claim"))
+        assert receipt["status"] == "adopted_effective"
+        assert receipt["adopted_release_id"] == (original or latest)
 
 
 def test_mcp_gap_triage_and_closure_are_visible_on_the_original_receipt(chat):
