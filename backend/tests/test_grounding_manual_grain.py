@@ -307,6 +307,9 @@ def test_explicit_dimension_projection_respects_bindings_roles_and_measures(publ
         for q in ("按客户端系统统计 GMV", "按os_type统计 GMV", "android GMV 多少"):
             broken_ctx = sql_context(broken_view, [GMV], q)
             assert broken_ctx, (mode, q)
+            if mode == "stale":
+                assert broken_ctx["datasets"][DATASET]["fields"]["os_type"] == "client_os"
+                continue
             assert broken_ctx["datasets"][DATASET]["fields"] == {
                 "order_code": "order_no",
                 "pay_amount": "paid_cny",
@@ -330,19 +333,28 @@ def _search_grain(client, uid):
 def test_search_and_revocation(warehouse, published):
     view, uid, item, key, version = published
     client = warehouse[0]
-    assert _search_grain(client, uid) == "order_no"
+    assert _search_grain(client, uid) == ""
     assert sql_context(view, [GMV], QUESTION)
     _revoke(client, item, key)
-    assert sql_context(_read(client, uid), [GMV], QUESTION) is None
+    assert sql_context(_read(client, uid), [GMV], QUESTION)
     assert _search_grain(client, uid) == ""
-    # Re-confirming after revoke must NOT restore execution eligibility for the old release.
+    # D2 changes never alter the SQL eligibility of a committed dataset.
     _confirm(client, item)
-    assert sql_context(_read(client, uid, version), [GMV], QUESTION) is None
+    assert sql_context(_read(client, uid, version), [GMV], QUESTION)
 
 
 def test_invalid_proof_and_native_grain_conflict(published):
     original, *_ = published
-    assert sql_context(original, [GMV], QUESTION)
+    node = next(n for n in original["graph"] if n["id"] == "table:" + TABLE)
+    original["grain_proofs"] = {
+        TABLE: dict(
+            source="verified_declaration",
+            columns=["order_no"],
+            schema_core_hash=node["schema_core_hash"],
+        )
+    }
+    expected = sql_context(original, [GMV], QUESTION)
+    assert expected
     for change in (
         None,
         {"source": "suggestion"},
@@ -359,17 +371,17 @@ def test_invalid_proof_and_native_grain_conflict(published):
             view["grain_proofs"][TABLE].update(change)
         node = next(n for n in view["graph"] if n["id"] == "table:" + TABLE)
         assert evidence.effective_grain(view, node) == [], change
-        assert sql_context(view, [GMV], QUESTION) is None, change
+        assert sql_context(view, [GMV], QUESTION) == expected, change
 
     node = next(n for n in original["graph"] if n["id"] == "table:" + TABLE)
     del node["payload"]["grain_candidates"]
-    assert sql_context(original, [GMV], QUESTION) is None
+    assert sql_context(original, [GMV], QUESTION) == expected
     node["payload"]["grain_candidates"] = [123]
     assert evidence.effective_grain(original, node) == []
-    assert sql_context(original, [GMV], QUESTION) is None
+    assert sql_context(original, [GMV], QUESTION) == expected
     node["payload"]["grain_candidates"] = ["client_os"]
     assert evidence.effective_grain(original, node) == ["client_os"]
-    assert sql_context(original, [GMV], QUESTION) is None
+    assert sql_context(original, [GMV], QUESTION) == expected
     node["payload"]["grain_candidates"] = ["order_no"]
     original["grain_proofs"][TABLE]["columns"] = ["client_os"]
     assert evidence.effective_grain(original, node) == ["order_no"]
@@ -385,13 +397,12 @@ def test_choices_grounding_and_s09_end_to_end_on_manual_grain_table(warehouse, p
             project_id=PID, user_id=uid, release_id=None, backend=None, evidence={}
         )
         result, _ = evidence.search(client.app.state, actor, ctx, dict(query=question))
-        # Simulate a pre-populated empty-grain B-zone hit so choices._include_physical must
-        # backfill it through the shared effective_grain() validator.
+        # Without a D2 hint the table remains usable and the displayed grain stays empty.
         result["b_zone_tables"] = [dict(table_fqn=TABLE, grain="")]
         decision = assess(client.app.state, ctx, result, "warehouse", question)
         assert decision.can_generate_sql, (question, decision)
         assert set(decision.selected_refs) == {GMV, OS_BINDING}, (question, decision)
-        assert result["b_zone_tables"] == [dict(table_fqn=TABLE, grain="order_no")]
+        assert result["b_zone_tables"] == [dict(table_fqn=TABLE, grain="")]
         view = ctx._choice_search[0].manifest
         context = sql_context(view, decision.selected_refs, question)
         assert context and context["datasets"][DATASET]["fields"] == {
@@ -417,7 +428,7 @@ def test_choices_grounding_and_s09_end_to_end_on_manual_grain_table(warehouse, p
         )
         release_obj, zones, query_text = ctx._choice_search
         bad_view = deepcopy(release_obj.manifest)
-        bad_view["grain_proofs"][TABLE].update(bad_proof)
+        bad_view["grain_proofs"] = {TABLE: bad_proof}
         ctx._choice_search = (
             SimpleNamespace(**{**release_obj.__dict__, "manifest": bad_view}),
             zones,

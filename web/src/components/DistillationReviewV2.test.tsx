@@ -787,6 +787,8 @@ it('恢复初稿或新建提案后清除旧驳回理由，不会带入后续审�
     ...proposal,
     proposal_id: 'created_1',
     title: '新建提案甲',
+    summary: '',
+    revisions: [{ revision: 1, summary_note: '初始提交' }],
     current_revision: 1,
     manifest_sha256: 'man_created',
     evidence_sha256: 'ev_created',

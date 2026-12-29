@@ -69,15 +69,15 @@ def test_rollback_pins_readers_rechecks_stores_and_keeps_newer_work(kb, monkeypa
     assert client.get(path.replace("proj_kb", "wrong")).status_code in (403, 404)
 
 
-def test_rollback_retains_newer_disables_and_pauses_pending(warehouse):
+def test_rollback_pauses_pending_and_preserves_pinned_releases(warehouse):
     from native_adp_helpers import commit_adp, native_files, prepare
     from warehouse_build_helpers import _next
 
-    metric = "metric:air__gmv"
-
     from semantica_agent.modules.builds.events import drain
+    from semantica_agent.modules.builds.models import Build
     from semantica_agent.modules.builds.views import read_release
     from semantica_agent.modules.jobs.models import BackgroundJob
+    from semantica_agent.modules.warehouse.models import DtbPullBatch
 
     client, gateway, factory, _ = warehouse
     state = client.app.state
@@ -103,10 +103,11 @@ def test_rollback_retains_newer_disables_and_pauses_pending(warehouse):
     execute(client, submit(client, url=url))
     new = read()
     gateway.tables_rows[0]["table_comment"] = "新变更"
-    _next(warehouse)
+    pending_batch = _next(warehouse)["b_version"]
     path = _rollback_url(old, url)
     preview = client.get(path).json()["data"]
-    assert metric in preview["disabled"] and metric in preview["dependencies"]
+    assert set(preview) == {"current", "target", "dependencies", "pending"}
+    assert preview["pending"] and preview["target"]["integrity"] == "verified"
     assert preview["target"]["mapping_sha256"] == base.manifest["mapping_sha256"]
     assert client.post(path, json=dict(expected_release_id=new.release_id)).is_success
     drain(state.engine, state.settings)
@@ -117,12 +118,26 @@ def test_rollback_retains_newer_disables_and_pauses_pending(warehouse):
     assert (
         restored.release_id == old and restored.manifest["b_version"] == base.manifest["b_version"]
     )
-    assert not restored.manifest["evidence"][metric]["sql_eligible"]
     latest = submit(client, url=url)
-    assert (
-        client.get(url, params={"job_id": latest}).json()["data"]["report"]["base_release_id"]
-        == old
-    )
+    with factory() as session:
+        event_id = session.get(DtbPullBatch, pending_batch).build_job_id
+        event = session.get(BackgroundJob, event_id)
+        assert (event.state, event.error_code) == ("needs_reconcile", "ROLLBACK_PAUSED")
+        assert session.get(Build, latest).base_release == old
+
+
+def test_rollback_cannot_change_document_policy(kb):
+    from test_zone_a_policy import API, change, preview
+
+    client, settings = kb
+    _, old = _first_release(client, settings)
+    result = client.post(API, json=change(preview(client)))
+    assert result.is_success, result.text
+    execute(client, result.json()["data"]["job_id"])
+    frozen = current(client)
+    response = client.post(_rollback_url(old), json=dict(expected_release_id=frozen))
+    assert response.status_code == 409 and response.json()["code"] == "ZONE_A_POLICY_CONFLICT"
+    assert current(client) == frozen
 
 
 def test_roll_forward_reuses_verified_release_and_records_each_switch(kb):
@@ -130,6 +145,7 @@ def test_roll_forward_reuses_verified_release_and_records_each_switch(kb):
 
     from semantica_agent.db.engine import create_session_factory
     from semantica_agent.modules.builds.models import Rollback
+    from semantica_agent.modules.iam.models import AuthAuditLog
 
     client, settings = kb
     old, new = _two_releases(client, settings)
@@ -141,8 +157,12 @@ def test_roll_forward_reuses_verified_release_and_records_each_switch(kb):
             duplicate = client.post(URL, json=dict(mode="full", trigger_reason="恢复"))
             assert duplicate.json()["code"] == "RELEASE_ALREADY_BUILT"
     with create_session_factory(client.app.state.engine)() as session:
-        history = session.scalars(select(Rollback).order_by(Rollback.created_at))
+        history = session.scalars(select(Rollback).order_by(Rollback.created_at)).all()
         assert [(r.previous, r.target) for r in history] == [(new, old), (old, new)]
+        audited = session.scalars(
+            select(AuthAuditLog.reason_code).filter_by(action="build_rollback", outcome="success")
+        )
+        assert set(audited) == {r.rollback_id for r in history}
 
 
 def test_rollback_requires_valid_credentials_on_both_endpoints(kb):

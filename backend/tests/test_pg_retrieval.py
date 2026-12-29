@@ -162,6 +162,48 @@ def test_pg_candidates_filter_before_limit_and_use_the_pinned_vocabulary(stores,
     assert all(not hit.sql_eligible for hit in result.hits)
 
 
+def test_legacy_restored_metric_is_searchable_without_published_chunks(stores):
+    from semantica_agent.modules.builds.release_projection import project_release
+
+    pid, owner, reader, builder = stores
+    ref = "metric:air__refund"
+    old = "metric:air__old_refund"
+    item = dict(
+        file_path="air.yaml",
+        sources=[],
+        sql_eligible=False,
+        payload=dict(display_name="退票张数", expression=dict(sql="sum(refunds)")),
+    )
+    data = store._build(
+        stores,
+        overlay=dict(
+            build_contract_version="s17.5",
+            evidence={ref: item, old: item},
+            quarantine={ref: ["缺少粒度证明"], old: ["已废弃：口径变更"]},
+            dictionary=["退票张数"],
+        ),
+    )
+    job, version, inputs = data
+    write_candidate(builder, *data, lambda texts: [[1, 0] for _ in texts])
+    store._publish(stores, *data)
+    release = ReleaseView(
+        pid,
+        version,
+        project_release(inputs),
+        None,
+        "postgresql",
+        job.input_version,
+        member_count=len(inputs["graph"]) + len(inputs["chunks"]),
+    )
+    request = DebugSearch(
+        query="退票张数", zones=["C"], channels=["exact", "lexical"], rerank_enabled=False
+    )
+    (hit,) = ranking.rank(reader, None, release, request, user_id=owner).hits
+    assert hit.ref == ref and hit.sql_eligible and not hit.reasons
+    assert hit.source_path == "c_zone/air.yaml" and "sum(refunds)" in hit.snippet
+    assert set(hit.scores) == {"exact", "lexical"}
+
+
 def test_pg_sentence_terms_keep_identifier_boundaries(stores):
     pid, owner, reader, builder = stores
     graph = [

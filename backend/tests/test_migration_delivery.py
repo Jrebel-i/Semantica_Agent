@@ -401,6 +401,23 @@ def deliver_channel(warehouse, source, monkeypatch):
                 ),
             )
         )
+    claims = [
+        entry["source_id"]
+        for entry in item["revision_sources"]
+        if entry["requires_personal_verification"]
+    ]
+    if claims:
+        item = ok(
+            client.patch(
+                path + "/draft",
+                json=dict(
+                    expected_revision=item["current_revision"],
+                    resolution_ops=[
+                        dict(op="verify_correction", conclusion="accepted", source_refs=claims)
+                    ],
+                ),
+            )
+        )
     stale = client.patch(
         path + "/draft",
         json=dict(expected_revision=item["current_revision"] - 1, summary="并发编辑"),

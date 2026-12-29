@@ -20,7 +20,7 @@ def test_missing_evidence_reports_exactly_once(chat, monkeypatch):
 
     from semantica_agent.modules.chat import choices
 
-    monkeypatch.setattr(choices, "assess", lambda *args: choices.Decision())
+    monkeypatch.setattr(choices, "assess", lambda *args, dialect=None: choices.Decision())
     monkeypatch.setattr(evidence, "search", empty)
     response = client.post(path + "/messages", json=BODY)
     frames = events(response)
@@ -38,7 +38,7 @@ def paused(chat, monkeypatch, request):
     client, pi, path = setup(chat)
     from semantica_agent.modules.chat import choices
 
-    def decide(state, ctx, result, kind, question):
+    def decide(state, ctx, result, kind, question, *, dialect=None):
         a = result["a_zone_chunks"][0]
         ref = a["file_path"] + "#" + a["line_range"]
         return choices.Decision(
@@ -146,7 +146,7 @@ def test_cannot_resume_cancelled_or_wrong_scope(paused):
     assert data(client.get(path))["runs"][0]["status"] == "cancelled"
 
 
-def test_published_choices_limit_sql_and_quarantine_wins(warehouse):
+def test_published_choices_limit_sql_and_drift_keeps_prior_share_visible(warehouse):
     from native_query_helpers import GMV, OTHER, QUESTION, ambiguous, chat_path, sql
     from warehouse_build_helpers import _next
 
@@ -244,16 +244,16 @@ def test_published_choices_limit_sql_and_quarantine_wins(warehouse):
         "refund_new"
     )
     _next(warehouse)
-    stale = client.patch(path, json={"share": previews[0]})
-    assert stale.status_code == 409 and stale.json()["code"] == "CHAT_SHARE_PREVIEW_STALE"
-    assert not data(client.get(path))["shares"]
+    shared = client.patch(path, json={"share": previews[0]})
+    assert shared.is_success, shared.text
+    assert data(client.get(path))["shares"]
     response = client.post(
         path + "/messages",
         json=dict(
             BODY, client_request_id="isolation", content="统计一月出票成交额", dialect="Doris"
         ),
     )
-    assert "run.completed" in response.text and "隔离" in response.text
+    assert "run.completed" in response.text and "B-C 对齐工作台" in response.text
     assert "gap.reported" not in response.text and "仅说明出票成交额口径" in response.text
     assert (
         "sql.validated" not in response.text

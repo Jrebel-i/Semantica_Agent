@@ -2,26 +2,15 @@ import type { components } from '../api/schema.generated';
 import { apiRequest } from './apiClient';
 
 export type BuildItem = components['schemas']['BuildItem'];
-export interface RootCauseGroup {
-  cause_code: string;
-  label: string;
-  severity: string;
-  category: 'physical' | 'governance' | 'proof';
-  root_ref: string;
-  summary: string;
-  affected_count: number;
-  affected_refs: string[];
-}
-
-export type BuildDiff = components['schemas']['BuildDiff'];
-export type BuildPage = components['schemas']['BuildPage'];
+export type BuildPage = Pick<components['schemas']['BuildPage'],
+  'items' | 'page' | 'page_size' | 'total' | 'total_pages' | 'current' | 'active_job_id'>;
 
 function jobs(projectId: string) {
   return `/api/v1/builds/${encodeURIComponent(projectId)}/jobs`;
 }
 
 export function listBuilds(projectId: string, page: number, signal: AbortSignal) {
-  return apiRequest<BuildPage>(`${jobs(projectId)}?page=${page}&page_size=20`, { signal });
+  return apiRequest<BuildPage>(`${jobs(projectId)}?page=${page}&page_size=20`, { signal, cache: 'no-store' });
 }
 
 export type BuildMode = components['schemas']['BuildInput']['mode'];

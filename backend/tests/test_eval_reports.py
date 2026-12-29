@@ -16,7 +16,6 @@ from test_job_properties import engine as engine
 from test_postgres_projects import pg as pg
 
 from semantica_agent.core.errors import AppError
-from semantica_agent.modules.builds.models import Build, RuntimeDisable
 from semantica_agent.modules.chat import sandbox
 from semantica_agent.modules.chat.models import ChatEvent, ChatRun
 from semantica_agent.modules.evaluation import runs, scoring
@@ -99,7 +98,7 @@ def test_rejected_actions_do_not_fetch_any_journal_or_other_case(chat):
         )
 
 
-def test_report_sources_follow_turn_identity_cursor_and_current_withdrawals(chat, monkeypatch):
+def test_report_sources_follow_turn_identity_and_cursor_ignoring_legacy_ledger(chat, monkeypatch):
     client, pi, _ = setup(chat)
     gold = Gold(question="订单口径", references=["a"])
     key = approve(client, gold.model_dump())["case_id"]
@@ -136,13 +135,6 @@ def test_report_sources_follow_turn_identity_cursor_and_current_withdrawals(chat
             return [s.ref for s in item.sources]
 
         assert refs() == ["a", "b"]
-        job = db.scalar(select(Build.job_id).filter_by(release_id=run.release_id))
-        db.add(
-            RuntimeDisable(
-                project_id=batch.project_id, ref="b", reasons='["已禁用"]', source_job_id=job
-            )
-        )
-        assert refs() == ["a"]
         db.commit()
         assert _score(client.app.state, batch, task, gold)[0] == "completed"
         old = SimpleNamespace(turn_id=task.turn_id, case_id="replaced")
@@ -165,7 +157,7 @@ def test_report_sources_follow_turn_identity_cursor_and_current_withdrawals(chat
                     _score(client.app.state, batch, task, gold)
                 assert exc.value.code == "EVAL_SNAPSHOT_CHANGED"
             setattr(run, name, original)
-            assert refs() == ["a"]
+            assert refs() == ["a", "b"]
         run.seq += 1
         db.add(
             ChatEvent(
@@ -175,7 +167,7 @@ def test_report_sources_follow_turn_identity_cursor_and_current_withdrawals(chat
                 payload=dict(citations=[dict(source, ref="c"), source]),
             )
         )
-        assert refs() == ["a", "c", "a"]
+        assert refs() == ["a", "b", "c", "a"]
         report = runs.report(db, batch, client.app.state.settings)
         assert report.total == report.recall.denominator == 1
 

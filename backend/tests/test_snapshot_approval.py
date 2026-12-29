@@ -68,13 +68,11 @@ def test_revision_must_replace_stale_evidence_before_approval(kb):
     assert_stale(client, proposal(client, evidence_items=[anchor(old)]))
 
     draft = f"{QUEUE}/items/{item['proposal_id']}/draft"
-    edited = client.patch(draft, json={"expected_revision": 1, "title": "仅修改标题"}).json()[
-        "data"
-    ]
-    assert edited["a_snapshot_ref"] == item["a_snapshot_ref"]
-    assert_stale(client, edited)
+    edited = client.patch(draft, json={"expected_revision": 1, "title": "仅修改标题"})
+    assert edited.status_code == 409 and edited.json()["code"] == "A_EVIDENCE_STALE"
+    assert_stale(client, item)
     replaced = client.patch(
-        draft, json={"expected_revision": 2, "evidence_items": [anchor(new)]}
+        draft, json={"expected_revision": 1, "evidence_items": [anchor(new)]}
     ).json()["data"]
     assert replaced["a_snapshot_ref"] != item["a_snapshot_ref"]
     assert approve(client, replaced).status_code == 200

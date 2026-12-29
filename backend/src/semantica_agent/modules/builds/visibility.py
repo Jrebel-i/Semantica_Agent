@@ -13,7 +13,7 @@ def withdrawals(db, pid, docs):
         return {}
     event = ZoneASnapshotEvent
     earliest = min(meta.get("event_id", 0) for meta in docs.values())
-    snapshot = db.info.get("impact_snapshot", {})
+    snapshot = db.info.get("source_snapshot", {})
     key = "withdrawals", pid
     # A lower cutoff includes all events needed by a later cutoff. Refilter for each release.
     if key not in snapshot or earliest < snapshot[key][0]:
@@ -50,8 +50,73 @@ def effective_recall(db, view, release_id=None):
     return recall_enabled(baseline(db, pid, current))
 
 
+def withdrawn_anchor_docs(db, pid, view):
+    """Find withdrawn doc_ids referenced by pinned anchors even when absent from documents."""
+    anchor_docs = {
+        doc for row in view.get("evidence_manifest", ()) for doc, _ in row.get("anchors", ())
+    }
+    missing = anchor_docs - view.get("documents", {}).keys()
+    if not missing:
+        return set()
+    event = ZoneASnapshotEvent
+    rows = db.scalars(
+        select(event.doc_id)
+        .where(event.project_id == pid, event.kind == "withdrawn", event.doc_id.in_(missing))
+        .distinct()
+    )
+    return set(rows)
+
+
+def withdrawn_refs(view, withdrawn):
+    """Resolve pinned anchors without opening the evidence snapshots."""
+    return {
+        row["entity_ref"]
+        for row in view.get("evidence_manifest", ())
+        if any(doc in withdrawn for doc, _ in row.get("anchors", ()))
+    }
+
+
+def visible_commit_topics(db, pid, sha, assets):
+    """A commit alone attests only topics visible in every publication of that commit."""
+    from .models import Build, CurrentRelease
+    from .policy import baseline, verified_manifest
+    from .release_projection import project_release
+    from .views import live_source_restrictions
+
+    current = db.get(CurrentRelease, pid)
+    live = None if current else False
+    selected = None
+    blocked = {}
+    topics = {ref for ref, asset in assets.items() if asset.kind == "knowledge"}
+    visible = None
+    releases = (
+        select(Build.release_id, Build.manifest, Build.published_digest)
+        .filter_by(project_id=pid, c_commit=sha, stage="published")
+        .execution_options(yield_per=16)
+    )
+    for row in db.execute(releases):
+        view = verified_manifest(row)
+        pinned = recall_enabled(view)
+        is_current = bool(current and row.release_id == current.release_id)
+        if pinned and live is None:
+            live = is_current or recall_enabled(baseline(db, pid, current.release_id))
+        _, restrictions = live_source_restrictions(
+            db, pid, view, online_recall=pinned and bool(live), permission="knowledge:assets"
+        )
+        if visible is None:
+            visible = topics.copy()
+        visible.intersection_update(view.get("topics", {}))
+        visible.difference_update(restrictions)
+        if is_current:
+            selected, blocked = project_release(view), restrictions
+    hidden = topics - (visible or set())
+    if selected is not None:
+        hide_topics(selected, hidden)
+    return selected, blocked, hidden
+
+
 def source_failures(db, view, *, online_recall):
-    """Verify pinned approvals, never substitute a more recent draft or document."""
+    """Report withdrawals and transient verification failures for this read only."""
     from ..distillation.models import DistillationDecision as D
     from ..distillation.models import DistillationProposal as P
     from ..distillation.models import DistillationRevision as R
@@ -66,8 +131,8 @@ def source_failures(db, view, *, online_recall):
     revoked = withdrawals(db, pid, docs)
     # A proposal has at most one approved revision. The files behind its anchors
     # are outside the database snapshot and must still be verified for each release.
-    approved = db.info.get("impact_snapshot", {}).setdefault(("approvals", pid), {})
-    owners = {r["proposal_id"] for r in records} - approved.keys()
+    approved = db.info.get("source_snapshot", {}).setdefault(("approvals", pid), {})
+    owners = {r["proposal_id"] for r in records if r.get("proposal_id")} - approved.keys()
     if owners:
         found = dict.fromkeys(owners)
         for rev in db.scalars(
@@ -100,11 +165,12 @@ def source_failures(db, view, *, online_recall):
     checked = {}
     for row in records:
         ref = row["entity_ref"]
-        if type(row.get("revision")) is not int or approved[row["proposal_id"]] != (
-            row["revision"],
-            row["evidence_sha256"],
+        prop_id = row.get("proposal_id")
+        if type(row.get("revision")) is not int or approved.get(prop_id) != (
+            row.get("revision"),
+            row.get("evidence_sha256"),
         ):
-            failures[ref].add(("evidence_damaged", row["evidence_sha256"]))
+            failures[ref].add(("evidence_damaged", row.get("evidence_sha256") or "missing"))
         for doc, version in row["anchors"]:
             if doc in revoked:
                 failures[ref].add(("source_withdrawn", str(revoked[doc])))
@@ -116,7 +182,7 @@ def source_failures(db, view, *, online_recall):
                 try:
                     verified_payload(db, pid, doc, version, docs[doc]["snapshot_sha256"])
                     checked[anchor] = True
-                except (KeyError, AppError):
+                except (KeyError, AppError, OSError):
                     checked[anchor] = False
             if not checked[anchor]:
                 failures[ref].add(("evidence_damaged", row["source_evidence_sha256"]))
@@ -144,19 +210,25 @@ def hide_topics(view, hidden):
     for ref in hidden:
         view["topics"].pop(ref)
     view["evidence_manifest"] = [
-        r for r in view["evidence_manifest"] if r["entity_ref"] not in hidden
+        r for r in view.get("evidence_manifest", ()) if r["entity_ref"] not in hidden
     ]
 
-    for node in [*view["graph"], *view["evidence"].values()]:
+    view["graph"] = [node for node in view["graph"] if node["id"] not in hidden]
+    view["chunks"] = [chunk for chunk in view.get("chunks", ()) if chunk["source"] not in hidden]
+    for node in [*view["graph"], *view.get("evidence", {}).values()]:
+        for key in ("sources", "reverse_refs"):
+            if key in node:
+                node[key] = [ref for ref in node[key] if ref not in hidden]
         clean_links(node.get("payload"), hidden)
     from .public_assets import definition
     from .sources import _CHUNK_SIZE
 
     nodes = {n["id"]: n for n in view["graph"] if n["zone"] == "C"}
+    # Restored graph nodes may have no published chunk. Only re-render indexed sources.
+    sources = {chunk["source"] for chunk in view["chunks"]}
     texts = {
-        n["id"]: json.dumps(definition(n, nodes), ensure_ascii=False, sort_keys=True)
-        for n in view["graph"]
-        if n["zone"] == "C" and n["id"] not in view["topics"]
+        ref: json.dumps(definition(nodes[ref], nodes), ensure_ascii=False, sort_keys=True)
+        for ref in (sources & nodes.keys()) - view["topics"].keys()
     }
     for chunk in view["chunks"]:
         if chunk["source"] in texts:

@@ -568,4 +568,4 @@ def test_validated_sql_uses_persisted_answer_slot(warehouse):
     assert client.post(
         QUEUE + "/items/" + proof["proposal_id"] + "/revoke-join", json=request
     ).is_success
-    assert not read()
+    assert [item["ticket_id"] for item in read()] == [key]

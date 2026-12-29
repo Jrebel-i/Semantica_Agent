@@ -50,6 +50,31 @@ def test_evaluation_slots_require_the_original_turn_and_stay_out_of_web_history(
                     assert error.value.code == "QUERY_PLAN_STALE"
 
 
+def test_bounded_table_selection_merges_refs_physical_scope_and_sql():
+    from semantica_agent.modules.query.plans import referenced_tables
+
+    view = {
+        "graph": [
+            {"id": "table:hive.dw.Mixed"},
+            {"id": "dataset:dw.mixed", "payload": {"table_ref": "hive.dw.Mixed"}},
+            {"id": "dataset:dw.b", "payload": {"table_ref": "hive.dw.b"}},
+        ]
+    }
+    args = dict(
+        selected_refs=["table:hive.dw.metric"],
+        physical_scope=[{"table": "hive.dw.physical", "columns": ["id"]}],
+        dialect="Presto",
+    )
+    expected = {"hive.dw.metric", "hive.dw.physical"}
+    assert referenced_tables(view, sql="SELECT FROM (", **args) == expected
+    sql = (
+        'WITH a AS (SELECT id FROM "HIVE"."dw"."MIXED") '
+        "SELECT a.id FROM a JOIN hive.dw.b b ON a.id=b.id "
+        "JOIN hive.dw.unmodeled u ON a.id=u.id"
+    )
+    assert referenced_tables(view, sql=sql, **args) == expected | {"hive.dw.Mixed", "hive.dw.b"}
+
+
 def approved_cli(warehouse):
     approved_pair(warehouse)
     return _choose(warehouse[0])
@@ -63,11 +88,22 @@ def _choose(client):
 
 def test_join_proof_and_invalidation_agree_at_all_three_query_boundaries(warehouse):
     """#50, #105, #121. Moving an equality is fine, dropping or duplicating it is not."""
-    from semantica_agent.modules.query.plans import QueryPlan
+    from semantica_agent.modules.query.plans import QueryPlan, live_schema_for
     from semantica_agent.modules.query.validation import validate
 
     client, _, factory, _ = warehouse
-    manifest = approved_pair(warehouse)[0]().manifest
+    release = approved_pair(warehouse)[0]()
+    manifest = release.manifest
+    with factory() as db:
+        schema = live_schema_for(
+            db,
+            client.app.state.settings,
+            "proj_dw",
+            manifest,
+            selected_refs={TOTAL},
+            sql=SQL,
+            dialect="Doris",
+        )
     ask = _choose(client)
     url = pair_message(client) + "/revalidate-sql"
     on = "a.order_no=b.order_no"
@@ -75,7 +111,14 @@ def test_join_proof_and_invalidation_agree_at_all_three_query_boundaries(warehou
     for dialect, predicate in product(("Doris", "Presto"), predicates):
         args = dict(sql=SQL.replace(on, predicate), dialect=dialect)
         expected = predicate in predicates[:2]
-        business, _ = validate(manifest, **args, selected_refs={TOTAL})
+        business, _ = validate(
+            manifest,
+            **args,
+            selected_refs={TOTAL},
+            live_schema=schema,
+            release_id=release.release_id,
+            published_digest=release.manifest_digest,
+        )
         mcp = ask("validate_sql", **args)["structuredContent"]
         web = client.post(url, json=args)
         assert business["valid"] == mcp["valid"] == web.is_success == expected
@@ -121,13 +164,13 @@ def test_cli_revalidates_same_release_and_revocation_without_personal_key(wareho
         plan = db.query(QueryPlan).one()
         assert plan.mcp_session and plan.release_id
         db.expunge(plan)
-    assert recheck(client.app.state, plan)["valid"]
+    from semantica_agent.modules.query.web import ValidationResult
+
+    checked = recheck(client.app.state, plan)
+    assert ValidationResult.model_validate(dict(checked, warnings=["关联唯一性尚未核验"])).valid
     report(client, kind="sample")
-    with pytest.raises(AppError):
-        recheck(client.app.state, plan)
-    assert not validate(SQL)["valid"]
-    with factory() as db:
-        assert db.query(QueryPlan).one().validation is None
+    assert recheck(client.app.state, plan)["valid"]
+    assert validate(SQL)["valid"]
 
 
 def test_public_summary_filters_future_fields_across_web_cli_and_replay(warehouse, monkeypatch):

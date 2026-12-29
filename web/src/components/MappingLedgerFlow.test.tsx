@@ -76,7 +76,7 @@ it('filters mappings, keeps the search on return, and shows unverified join cond
   await user.click(screen.getByTestId('tab-mapping-joins'));
   expect(screen.getByTestId('mapping-detail')).toHaveTextContent('air.tickets.day_num = air.terminals.day_num');
   expect(screen.getByTestId('mapping-detail')).toHaveTextContent('待核验');
-  expect(screen.getByTestId('mapping-detail')).toHaveTextContent('不可用于自动生成 SQL');
+  expect(screen.getByTestId('mapping-detail')).toHaveTextContent('请核对下方问题。问数时将校验关联路径和最新表结构，缺少证明本身不会阻断取数。');
 });
 
 it('prevents duplicate bindings and invalidates the preview when the predicate changes', async () => {

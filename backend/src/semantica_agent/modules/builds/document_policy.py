@@ -116,12 +116,8 @@ def _coverage(view):
 
     active = {node["id"] for node in view["graph"] if node["zone"] == "C" and relevant(node)}
     invalid = {
-        ref
-        for ref, item in view["evidence"].items()
-        if ref in view["quarantine"] and relevant(item)
+        ref for review in view["reviews"].values() for ref in review.get("stale_targets", ())
     }
-    for review in view["reviews"].values():
-        invalid.update(review.get("stale_targets", ()))
     return active, invalid
 
 

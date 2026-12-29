@@ -26,15 +26,15 @@ NEW = "refund_ticket_num"
 CONTROL = "net_sales_amt"
 
 
-def check_access(client, headers, view, calls, allowed):
+def check_access(client, headers, view, calls, allowed, latest_batch):
     for column in (OLD, NEW):
         sql = f"SELECT SUM({column}) FROM {SALES} WHERE day_num BETWEEN '20261101' AND '20261130'"
         result = call(client, headers, "validate_sql", URL, sql=sql, dialect="Presto")
+        assert not result["isError"], result
+        checked = result["structuredContent"]
+        assert checked["valid"] is (column == allowed)
         if allowed is None:
-            assert result["isError"] and "QUERY_PLAN_STALE" in result["content"][0]["text"]
-        else:
-            assert not result["isError"]
-            assert result["structuredContent"]["valid"] is (column == allowed)
+            assert checked["errors"] and "plan_summary" not in checked
     for column in (OLD, NEW, CONTROL):
         count = len(calls)
         result = call(
@@ -48,7 +48,7 @@ def check_access(client, headers, view, calls, allowed):
         sample = result["structuredContent"]
         assert sample["columns"] == [column] and sample["rows"] == [["1"]]
         assert sample["release_id"] == view.release_id
-        assert sample["batch_id"] == view.manifest["b_version"]
+        assert sample["batch_id"] == latest_batch
         assert len(calls) == count + 2
 
 
@@ -121,17 +121,18 @@ def test_rename_requires_republication_and_rollback_keeps_old_column_blocked(
         evidence = view.manifest["evidence"]
         assert evidence[NET]["sql_eligible"]
         for ref in METRICS:
-            assert evidence[ref]["sql_eligible"] is (allowed is not None)
+            assert evidence[ref]["sql_eligible"]
         web = web_grant(client, factory, view, question=REFUND)
         for credential in (cli, web):
             headers = search_warehouse(client, credential, REFUND)
-            check_access(client, headers, view, calls, allowed)
+            check_access(client, headers, view, calls, allowed, latest_batch)
 
     baseline = current()
+    latest_batch = baseline.manifest["b_version"]
     verify(baseline.release_id, OLD)
     next(r for r in gateway.tables_rows if r["column_name"] == OLD)["column_name"] = NEW
     gateway.poll_query_result = poll_metadata
-    _next(pg_warehouse)
+    latest_batch = _next(pg_warehouse)["b_version"]
     gateway.poll_query_result = sample
     release(pg_warehouse, "incremental")
     drift = current()

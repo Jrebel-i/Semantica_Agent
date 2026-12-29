@@ -274,6 +274,10 @@ def test_recovery_keeps_id_attempt_pairs_scope_and_renewals(engine):
 
 
 def test_commit_dispatch_requires_the_exact_approved_revision(monkeypatch):
+    from semantica_agent.modules.semantics import commit_groups
+
+    monkeypatch.setattr(business, "resolve_job_actor", lambda *args, **kw: object())
+    monkeypatch.setattr(commit_groups, "reject_held", lambda *args: None)
     row = SimpleNamespace(kind="zone_c_commit", project_id="p", job_id="j", user_id="u")
     proposal = SimpleNamespace(approved_revision=1)
     db = SimpleNamespace(get=lambda _, key: proposal if key == "proposal" else None)
@@ -513,7 +517,7 @@ def test_review_events_bind_the_exact_revision_and_all_approved_fields(monkeypat
     approval = dict(review, build_job_id="job", user_id="u", base_c_commit="c")
     row = SimpleNamespace(project_id="p", job_id="job", user_id="u")
     run = SimpleNamespace(**review, commit_sha="c", committed_by_user_id="u")
-    db = SimpleNamespace(scalar=lambda _: run)
+    db = SimpleNamespace(scalar=lambda _: run, scalars=lambda _: [])
     coverage = dict(review, base_commit_sha="c")
     del coverage["proposal_id"]
     inputs = dict(c_commit="c", commit_review=review, evidence_coverage={"proposal": coverage})
@@ -747,6 +751,7 @@ def test_mapping_writes_match_both_head_and_latest_approved_scope(engine):
             db.add(
                 DtbPullBatch(
                     **dict(common, created_at=created),
+                    snapshot_status="imported",
                     batch_id=name,
                     scope_hash=scope,
                     status=status,
@@ -760,6 +765,7 @@ def test_mapping_writes_match_both_head_and_latest_approved_scope(engine):
             )
         for scope, pending, head in product(("a", "b", "missing"), (False, True), (None, "head")):
             cfg.scope_hash, cfg.baseline_pending, project.git_head = scope, pending, head
+            cfg.approved_scope_hash = scope
             db.flush()
             expected = {"a": "a2", "b": "b1"}.get(scope)
             for batch, commit in product(
@@ -939,10 +945,7 @@ def test_replay_and_share_strip_details_using_only_current_citation_scope():
         )
         visible = not removed and (
             mode in ("clear", "dependency")
-            or (
-                path == {"source_path": None}
-                and (mode == "quarantine" or mode == "blocked" and not share)
-            )
+            or (path == {"source_path": None} and mode == "quarantine")
         )
         if not visible:
             assert event.data["citations"] == [] and event.data["citations_hidden"]
@@ -1445,7 +1448,7 @@ def test_multicolumn_matching_covers_every_four_by_four_graph():
 
 
 def test_unresolved_metrics_are_exactly_cycles_missing_parents_and_their_consumers():
-    from semantica_agent.modules.builds.impacts import dependencies
+    from semantica_agent.modules.builds.graph_utils import manifest_dependencies
 
     def invalid(ref, path, arguments):
         if ref in path or ref not in arguments:
@@ -1470,7 +1473,7 @@ def test_unresolved_metrics_are_exactly_cycles_missing_parents_and_their_consume
             evidence[ref] = dict(
                 sources=parents[3:] + parents[:1] + ["knowledge:k"], payload=payload
             )
-        actual, unknown = dependencies(dict(evidence=evidence))
+        actual, unknown = manifest_dependencies(dict(evidence=evidence))
         for parent in choices + ["knowledge:k"]:
             assert actual.get(parent, set()) == {r for r in nodes if parent in arguments[r]}
 

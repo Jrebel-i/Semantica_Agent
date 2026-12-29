@@ -44,7 +44,7 @@ def test_history_requires_an_explicit_field_with_current_mapping_even_in_ctes(re
     for projection in ("*", "1", "COUNT(*)", "unpublished"):
         with pytest.raises(ValueError):
             extract(f"SELECT {projection} FROM {SALES}", "Doris", release)
-    release["quarantine"]["field:air_order.orders.pay_amount"] = ["已隔离"]
+    release["quarantine"]["field:air_order.orders.pay_amount"] = ["项目来源已撤回"]
     with pytest.raises(ValueError):
         extract(query, "Doris", release)
 
@@ -90,17 +90,17 @@ def test_history_requires_reviewed_join_keys_and_unambiguous_field_origins(wareh
 def test_two_competing_approved_mappings_cannot_mint_one_candidate(release):
     original = "field:air_order.orders.pay_amount"
     other = "field:air_order.orders.alternate_amount"
-    release["evidence"][other] = dict(release["evidence"][original])
+    evidence = {**release["evidence"], other: dict(release["evidence"][original])}
     old = next(node for node in release["graph"] if node["id"] == original)
     duplicate = {**old, "id": other}
     for dialect in ("Presto", "Doris"):
         expected = extract(QUERY, dialect, release)
         for graph in ([*release["graph"], duplicate], [duplicate, *release["graph"]]):
-            view = {**release, "graph": graph}
+            view = {**release, "graph": graph, "evidence": evidence}
             with pytest.raises(ValueError):
                 extract(QUERY, dialect, view)
             for inactive in (original, other):
-                view["quarantine"] = {**release["quarantine"], inactive: ["已隔离"]}
+                view["quarantine"] = {**release["quarantine"], inactive: ["项目来源已撤回"]}
                 assert extract(QUERY, dialect, view) == expected
 
 

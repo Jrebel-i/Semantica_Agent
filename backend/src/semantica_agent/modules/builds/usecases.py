@@ -3,29 +3,15 @@
 import json
 
 from sqlalchemy import Engine, func, select
-from sqlalchemy.orm import Session, defer, undefer
+from sqlalchemy.orm import Session, defer
 
 from semantica_agent.config import Settings
 from semantica_agent.core.envelope import project_row
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
-from semantica_agent.modules.builds.diff import B_HISTORICAL_CAUSES
-from semantica_agent.modules.builds.impacts import LABELS, impact_snapshot
+from semantica_agent.db.engine import create_session_factory, read_snapshot
 from semantica_agent.modules.builds.models import Build, CurrentRelease
-from semantica_agent.modules.builds.policy import (
-    assess,
-    baseline,
-    digest,
-    publication_blocked,
-    record_disables,
-    report_for,
-)
-from semantica_agent.modules.builds.schemas import (
-    BuildInput,
-    BuildItem,
-    BuildPage,
-    RootCauseImpactGroup,
-)
+from semantica_agent.modules.builds.policy import assess, baseline, digest
+from semantica_agent.modules.builds.schemas import BuildInput, BuildItem, BuildPage
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import SessionData, _format_utc, _record_audit, _utc_now
 from semantica_agent.modules.jobs.models import BackgroundJob
@@ -33,49 +19,6 @@ from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.warehouse.models import DtbPullConfig
 from semantica_agent.modules.warehouse.publication import lock_project
-
-
-def root_cause_groups(impacts):
-    """Group active findings before projecting cause codes for older clients."""
-    groups = {}
-    for ref, causes in sorted(impacts.items()):
-        for item in causes:
-            if item.get("recovery_basis"):
-                continue
-            code = item["cause_code"]
-            root = item.get("root_ref", item["ref"])
-            identity = item["id"]
-            if code in B_HISTORICAL_CAUSES or code == "physical":
-                table = item.get("table_fqn") or root.removeprefix("table:")
-                root = "table:" + table.strip().casefold()
-                identity = item.get("column") or ""
-            elif code == "grain_proof" and item.get("table_fqn"):
-                root = "table:" + item["table_fqn"]
-                identity = item["trigger_evidence"].removesuffix("/" + item["ref"])
-            if code == "source_withdrawn" and item["reason"].startswith("A 区已审依据失效 · "):
-                root = item["reason"].partition(" · ")[2]
-            summary, refs = groups.setdefault((code, root, identity), (item["reason"], set()))
-            refs.add(ref)
-    result = []
-    for (code, root, _), (summary, refs) in sorted(groups.items()):
-        category = "governance"
-        if code in B_HISTORICAL_CAUSES or code == "physical":
-            category = "physical"
-        elif code in {"grain_proof", "join_proof"}:
-            category = "proof"
-        result.append(
-            RootCauseImpactGroup(
-                cause_code=code,
-                label=LABELS.get(code, code),
-                severity="error",
-                category=category,
-                root_ref=root,
-                summary=summary,
-                affected_count=len(refs),
-                affected_refs=sorted(refs),
-            )
-        )
-    return result
 
 
 def project_for(session: Session, pid: str, actor: SessionData, *, write=False) -> Project:
@@ -128,36 +71,20 @@ def _item(build: Build, job: BackgroundJob) -> BuildItem:
     )
 
 
-def _history(pid: str, *, include_manifest: bool = False, include_report: bool = False):
-    stmt = (
+def _history(pid: str):
+    return (
         select(Build, BackgroundJob)
         .join(BackgroundJob)
         .options(defer(BackgroundJob.payload_json), defer(BackgroundJob.result_json))
         .where(Build.project_id == pid)
     )
-    if include_manifest:
-        stmt = stmt.options(undefer(Build.manifest))
-    if include_report:
-        stmt = stmt.options(undefer(Build.report_json))
-    return stmt
 
 
-def list_builds(
-    engine: Engine,
-    pid: str,
-    actor: SessionData,
-    page: int,
-    size: int,
-    *,
-    settings: Settings,
-    job_id: str | None = None,
-    cause_version: int = 2,
-    include_details: bool = True,
-) -> BuildPage:
-    with impact_snapshot(engine) as session:
-        project = project_for(session, pid, actor)
+def list_builds(engine: Engine, pid: str, actor: SessionData, page: int, size: int) -> BuildPage:
+    with read_snapshot(engine) as session:
+        project_for(session, pid, actor)
         current = session.execute(
-            _history(pid, include_manifest=include_details).join(
+            _history(pid).join(
                 CurrentRelease,
                 (CurrentRelease.project_id == pid)
                 & (Build.release_id == CurrentRelease.release_id),
@@ -170,67 +97,7 @@ def list_builds(
         offset = (page - 1) * size
         query = _history(pid).order_by(BackgroundJob.created_at.desc(), Build.job_id.desc())
         rows = session.execute(query.offset(offset).limit(size)).all() if offset < total else []
-        target = None
-        if include_details:
-            if job_id:
-                target = session.execute(
-                    _history(pid, include_report=True).where(Build.job_id == job_id)
-                ).first()
-            elif total:
-                target = session.execute(
-                    _history(pid, include_report=True)
-                    .order_by(BackgroundJob.created_at.desc(), Build.job_id.desc())
-                    .limit(1)
-                ).first()
-            if job_id and not target:
-                raise AppError.not_found("BUILD_NOT_FOUND", "未找到指定构建")
-        elif job_id:
-            exists = session.scalar(
-                select(Build.job_id).where(Build.project_id == pid, Build.job_id == job_id)
-            )
-            if not exists:
-                raise AppError.not_found("BUILD_NOT_FOUND", "未找到指定构建")
-        from .schemas import AssetImpact
-        from .views import runtime_impacts
-        from .visibility import effective_recall
-
-        affected = []
-        groups = []
-        version = current[0].release_id if current else None
-        verified = (not current) or (
-            include_details and current[0].published_digest == digest(current[0].manifest)
-        )
-        if include_details and current and verified:
-            view = json.loads(current[0].manifest)
-            pinned = version if current[0].stage == "published" else None
-            impacts = runtime_impacts(
-                session,
-                settings,
-                project,
-                view,
-                online_recall=effective_recall(session, view, pinned),
-                actor_user_id=actor.user.user_id,
-                permission="builds:manage",
-            )
-            groups = root_cause_groups(impacts)
-            for ref, causes in sorted(impacts.items()):
-                status = "hidden" if ref in view.get("topics", {}) else "quarantine"
-                if all(c["recovery_basis"] for c in causes) and ref not in view["quarantine"]:
-                    status = "recovered"
-                if cause_version == 1:
-                    causes = [
-                        dict(c, cause_code="physical")
-                        if c["cause_code"] in B_HISTORICAL_CAUSES
-                        else c
-                        for c in causes
-                    ]
-                affected.append(AssetImpact(ref=ref, status=status, causes=causes))
         return BuildPage.page_of(
-            impacts_verified=verified,
-            impacts=affected,
-            root_cause_count=len(groups),
-            root_cause_groups=groups,
-            report=report_for(target, version) if include_details else None,
             items=[_item(*row) for row in rows],
             page=page,
             page_size=size,
@@ -254,7 +121,7 @@ def compile_manifest(
     mode: str,
     change=None,
     actor_id=None,
-) -> tuple[str, dict | None]:
+) -> str:
     from .indexes import index_config
     from .sources import compile_sources
 
@@ -287,12 +154,12 @@ def compile_manifest(
         from .document_policy import apply_policy, check_coverage
 
         apply_policy(inputs, previous, change, actor_id)
-        delta = assess(session, project, previous, inputs, mode, settings.build_strict_isolation)
+        assess(session, project, previous, inputs, mode)
         if change and not change.online_recall:
             check_coverage(previous, inputs)
         return json.dumps(
             inputs, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
-        ), delta
+        )
     except (ValueError, OSError, KeyError, TypeError) as exc:
         raise AppError.conflict(
             "BUILD_INPUT_INVALID", "无法核验构建来源或索引配置，请检查快照与平台设置"
@@ -337,7 +204,7 @@ def submit_build(
 
             authorize(actor, pid)
             validate(session, project, change)
-        manifest, delta = compile_manifest(
+        manifest = compile_manifest(
             session,
             settings,
             engine,
@@ -382,9 +249,6 @@ def submit_build(
         if current_id(session, pid) != base:
             raise AppError.conflict("BUILD_BASE_CHANGED", "生效版本已变更，请重试")
         now = _utc_now()
-        blocked = publication_blocked(inputs, delta, settings.build_strict_isolation)
-        if blocked:
-            existing = None
         if existing and rebuild and existing[0].release_id == prior:
             # Preserve history and never overwrite either store of a previous version.
             existing[0].stage = "missing_index"
@@ -400,8 +264,9 @@ def submit_build(
         if coldstart:
             from .events import require_coldstart_event
 
-            require_coldstart_event(session, live, inputs)
+            # B_latest excludes unauthorized batches. Preserve the scope error on revocation.
             check_scope(session, settings, pid, inputs)
+            require_coldstart_event(session, live, inputs)
         check_approvals(session, pid, inputs)
         job = None
         if event_ids:
@@ -446,7 +311,6 @@ def submit_build(
             base_release=base,
             mode=payload.mode,
             reused_chunks=0,
-            report_json=json.dumps(delta, ensure_ascii=False, sort_keys=True) if delta else None,
             a_version=inputs["a_version"],
             b_version=inputs["b_version"],
             c_commit=inputs["c_commit"],
@@ -459,14 +323,6 @@ def submit_build(
         )
         session.add(build)
         session.flush()
-        if delta:
-            record_disables(session, build, delta)
-        if blocked:
-            row = session.get(BackgroundJob, job.job_id)
-            row.state = "failed"
-            row.error_code = "BUILD_POLICY_BLOCKED"
-            build.stage = "failed"
-            session.flush()
         _record_audit(
             session,
             action="zone_a_policy_requested" if change else "build_submitted",

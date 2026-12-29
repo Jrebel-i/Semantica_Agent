@@ -459,7 +459,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
 
   it('offers repair for a skill that cannot mount and keeps the question on return', async () => {
     const {skills} = setup();
-    skills.push({skill_id:'charts', version:2, name:'图表', enabled:true, files:[{path:'image.png',is_text:false}]});
+    skills.push({skill_id:'charts', version:2, name:'图表', enabled:true, files:[{path:'image.png',size_bytes:128,is_text:false}]});
     const user = userEvent.setup();
     render(<App />);
     await user.type(await screen.findByLabelText('问数草稿'), '分析趋势');

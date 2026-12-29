@@ -64,6 +64,10 @@ def assert_mapped_schema(engine):
     extra = (
         {"alembic_version", "fixture_indexes"} if dialect.name == "sqlite" else {"alembic_version"}
     )
+    # ADR 0005 keeps both storage objects during the rollback window.
+    extra.add("knowledge_disables")
+    assert schema.tables["knowledge_disables"].primary_key.columns.keys() == ["project_id", "ref"]
+    assert schema.tables["knowledge_builds"].c.report_json.nullable
     assert schema.tables.keys() == {stored_name(n) for n in Base.metadata.tables} | extra
 
     def references(table):
@@ -302,7 +306,7 @@ def test_account_index_replays_preserve_existing_sessions(kb):
 
     client, settings = kb
     cfg = build_alembic_config(settings.database_url)
-    older, current = "0062_per_request_checkpoints", "0064_user_directory"
+    older = "0062_per_request_checkpoints"
     headers = initialize(client, account(client)[0])
     before = rpc(client, headers, "tools/list").json()["result"]
     for mark in (False, True, False):
@@ -311,7 +315,8 @@ def test_account_index_replays_preserve_existing_sessions(kb):
             command.stamp(cfg, older)
         else:
             command.downgrade(cfg, older)
-        command.upgrade(cfg, current)
+        # Resume the current application only after restoring its complete schema.
+        command.upgrade(cfg, "head")
         with client.app.state.engine.connect() as db:
             keys = db.exec_driver_sql("PRAGMA index_xinfo(ix_mcp_service_accounts_owner_page)")
             assert [(r[2], r[3]) for r in keys if r[5]] == [

@@ -1,8 +1,7 @@
-import { listWarehouseBuilds, startColdstartBuild } from '../lib/promotionApi';
+import { startColdstartBuild } from '../lib/promotionApi';
 import { useDraftDismissal } from './useDraftDismissal';
 import { Link } from 'react-router-dom';
 import { buildWorkbenchPath } from '../lib/routes';
-import { AssetImpacts } from './AssetImpacts';
 import { ArrowRight, Files, Layers, RefreshCw, Send } from 'lucide-react';
 import { EmptyState } from './ui/EmptyState';
 import { PageHeader } from './ui/PageHeader';
@@ -10,7 +9,7 @@ import { StatusBadge } from './ui/StatusBadge';
 import { useEffect, useRef, useState } from 'react';
 import { RequestGenerationGuard, type ApiRequestOptions, type ApiResult } from '../lib/apiClient';
 import {
-  listBuilds, rollbackRelease, startBuild, type RollbackPreview, type BuildMode, type BuildItem, type BuildPage, type BuildDiff,
+  listBuilds, rollbackRelease, startBuild, type RollbackPreview, type BuildMode, type BuildItem, type BuildPage,
 } from '../lib/buildsApi';
 import type { ProjectItem } from '../lib/projectsApi';
 import { DocumentPolicy, policyLabel } from './DocumentPolicy';
@@ -39,40 +38,6 @@ function ReleaseChecks({ release }: { release: BuildItem | RollbackPreview['targ
       <p>复用向量 {release.reused_chunks ?? '未记录'}</p>
       <p>完整性 · {release.integrity ? integrityLabels[release.integrity] : '未记录'}</p>
     </>
-  );
-}
-
-const gates: Record<string, string> = { blocked: '全局阻断', failed: '构建失败', ready: '待发布', published: '已发布' };
-
-function Values({ title, rows }: { title: string; rows: string[] }) {
-  return (
-    <div>
-      <h4 className="font-semibold">{title}</h4>
-      {rows.length ? (
-        <ul className="max-h-44 list-disc space-y-1 overflow-auto pl-5">
-          {rows.map((row, index) => <li key={index}>{row}</li>)}
-        </ul>
-      ) : <p className="text-[var(--muted)]">暂无记录</p>}
-    </div>
-  );
-}
-
-function BuildImpact({ report }: { report: BuildDiff }) {
-  const disabled = Object.entries(report.disabled).map(([ref, reasons]) => `${ref} · ${reasons.join('、')}`);
-  return (
-    <Panel className="space-y-3" title={`影响范围 · ${report.job_id}`} badge={
-      <StatusBadge tone={report.gate === 'published' ? 'green' : report.gate === 'ready' ? 'info' : 'danger'}>
-        {gates[report.gate] ?? report.gate}
-      </StatusBadge>
-    }>
-      {report.stale && <Notice tone="warning">报告已过期，仅供追溯。</Notice>}
-      {!report.impact_known && <Notice tone="warning">影响范围未知，以下仅列出已确认的对象。</Notice>}
-      <div className="grid gap-4 md:grid-cols-2">
-        {report.documents.length > 0 && <Values title="A 区文档变更" rows={report.documents} />}
-        <Values title="受影响对象" rows={report.affected} />
-        {disabled.length > 0 && <Values title="禁用的 SQL 路径及原因" rows={disabled} />}
-      </div>
-    </Panel>
   );
 }
 
@@ -125,7 +90,6 @@ function ReleaseComparison({ preview, warehouse }: { preview: RollbackPreview; w
         ))}
       </div>
       <p>依赖变化 · {preview.dependencies.join('、') || '无'}</p>
-      <p>仍然禁用 · {preview.disabled.join('、') || '无'}</p>
       {preview.pending && <p>回滚后仍有待发布的来源变更。</p>}
     </div>
   );
@@ -200,8 +164,7 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
   useEffect(() => {
     const requests = guard.current;
     const { generation, signal } = requests.next();
-    const load = warehouse ? listWarehouseBuilds : listBuilds;
-    void load(project.project_id, request.page, signal).then(result => {
+    void listBuilds(project.project_id, request.page, signal).then(result => {
       if (!requests.isCurrent(generation)) return;
       setChecking(false);
       if (!result.ok || !result.data) {
@@ -237,7 +200,7 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
       window.clearTimeout(poll.current);
       requests.abort();
     };
-  }, [project.project_id, request, warehouse]);
+  }, [project.project_id, request]);
 
   useEffect(() => {
     if (focusId && history?.items.some(job => job.job_id === focusId) && target.current) {
@@ -362,7 +325,7 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
   const job = history.items.find(item => item.job_id === (focusId ?? selectedId)) ?? active ?? history.items[0];
   return (
     <section className="min-w-0 space-y-5 text-[13px] [overflow-wrap:anywhere]">
-      <PageHeader title="双轨构建" subtitle="仅证据修订可沿用同一提交。请按发布号核对生效内容，候选失败不会替换原发布。"
+      <PageHeader title="双轨构建" subtitle="将知识编译为图索引和向量索引。完整性校验通过后原子切换生效版本，失败时保留原版本。"
         actions={<Button leadingIcon={<RefreshCw size={16} aria-hidden />} disabled={submitting} loading={checking}
           onClick={() => { setChecking(true); setRequest({ page: history.page }); }}>刷新构建记录</Button>} />
       <Panel className="space-y-4">
@@ -388,7 +351,7 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
         {history.current && <BuildDiagram job={history.current} warehouse={warehouse} />}
       </Panel>
       <div className={`grid gap-4 ${history.current ? 'lg:grid-cols-2' : ''}`}>
-        <Panel title={history.current ? '常规更新' : '首次发布'} description={history.current ? '复用未变向量，重新校验受影响对象。' : '首次全量构建将生成图索引和向量索引。'}>
+        <Panel title={history.current ? '常规更新' : '首次发布'} description={history.current ? '更新图索引和向量索引，复用未变内容的向量。' : '首次全量构建将生成图索引和向量索引。'}>
           <Toolbar>
             {!history.current && fullBuild}
             <Button variant={history.current ? 'primary' : 'secondary'} disabled={locked || !history.current}
@@ -398,7 +361,7 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
           </Toolbar>
           {canColdstart && !history.current && <p className="mt-2 text-[var(--sub)]">仅限首次发布。A、C 区为空时，可用 R0 仅发布已确认的 B1/B2/B3 与粒度，跳过空 C 区校验。发布成功后即可使用历史 SQL 发现与冷启动。</p>}
         </Panel>
-        {history.current && <Panel title="全量重建与策略" badge={<StatusBadge tone="amber">需核对影响</StatusBadge>}
+        {history.current && <Panel title="全量重建与策略"
           description="校验通过后整版切换。回滚请在构建记录中选择历史版本并核对差异。">
           <Toolbar>
             {fullBuild}
@@ -414,12 +377,9 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
           </Toolbar>
         </Panel>}
       </div>
-      {!currentUnverified && <AssetImpacts items={history.impacts} verified={history.impacts_verified}
-        rootCauseGroups={history.root_cause_groups} rootCauseCount={history.root_cause_count} />}
       {rollbackError && <Notice tone="danger">{rollbackError}</Notice>}
       {notice && <Notice>{notice}</Notice>}
       {problem && <RequestStateView state={problem} />}
-      {!warehouse && history.report && <BuildImpact report={history.report} />}
       <Panel variant="section" title={`构建记录 · ${history.total}`} className="space-y-3">
         {!job ? <EmptyState icon={<Layers size={24} />} title="暂无构建记录"
           description="首次发布请点击「全量构建」，通过校验后自动切换为生效版本。" /> : <>
@@ -478,7 +438,7 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
       <AccessibleModal open={reason !== null} title={mode === 'full' ? '全量构建' : '增量构建'}
         description={mode === 'full'
           ? '将按当前来源重建图索引和向量索引。完整性校验通过后统一切换，失败时保留原生效版本。'
-          : '以当前生效版本为基准，复用未变向量并重验受影响对象。完整性校验后按策略发布，受损路径可能被隔离。'}
+          : '以当前生效版本为基准更新图索引和向量索引，复用未变内容的向量。完整性校验通过后原子切换生效版本。'}
         onClose={editor.dismiss}>
         <form className="space-y-4" onSubmit={event => { event.preventDefault(); void submit(); }}>
           <TextField id="build-reason" label="触发原因" size="medium" maxLength={200} required value={reason ?? ''}

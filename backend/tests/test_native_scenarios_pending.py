@@ -21,7 +21,6 @@ from test_document_migration import _FakeDualModelClient
 from test_document_snapshots import publish_version, put_migration_models
 from test_zone_b_publication import warehouse as warehouse
 
-from semantica_agent.modules.builds import diff
 from semantica_agent.modules.builds.policy import baseline
 from semantica_agent.modules.builds.sources import compile_sources
 from semantica_agent.modules.projects.models import Project
@@ -507,14 +506,19 @@ def test_withdrawal_after_scene_rename(warehouse, source):
     stale = after["reviews"][ONTOLOGY]["stale_targets"]
     assert target in stale and ADP not in stale
     assert (OTHER in stale) == (source == "refs")
-    published = release(warehouse, build_release(client))
-    assert "binding:air__order_code" in published["quarantine"]
+    from semantica_agent.modules.builds.views import read_release
+
+    rid = build_release(client)
+    with factory() as session:
+        uid = session.get(Project, "proj_dw").created_by
+    published = read_release(state.engine, state.settings, "proj_dw", user_id=uid, release_id=rid)
+    binding = "binding:air__order_code"
+    assert "项目来源已撤回" in published.manifest["quarantine"][binding]
+    assert not published.manifest["evidence"][binding]["sql_eligible"]
 
 
 @pytest.mark.parametrize("new_name", ("new_metric", "profit"))
-def test_split_promotion_still_requires_dependencies_and_physical_proof(
-    warehouse, monkeypatch, new_name
-):
+def test_split_promotion_still_requires_dependencies_and_physical_proof(warehouse, new_name):
     client = warehouse[0]
     prepare(warehouse)
     docs = tree()
@@ -556,35 +560,21 @@ def test_split_promotion_still_requires_dependencies_and_physical_proof(
             json=dict(expected_revision=1, files=request()["files"]),
         )
     )
-    data(
-        client.post(
-            f"{REVIEW}/items/{proposed['proposal_id']}/decide",
-            json=dict(
-                action="approve",
-                expected_revision=2,
-                expected_manifest_sha256=patched["manifest_sha256"],
-            ),
-        )
-    )
-    data(client.post(ZONE + "/commits", json=dict(proposal_id=proposed["proposal_id"], revision=2)))
-    from semantica_agent.modules.builds import policy
-
-    original = policy.restrict
-
-    def lose_node(inputs, disabled):
-        original(inputs, disabled)
-        inputs["graph"] = [n for n in inputs["graph"] if n["id"] != PROFIT]
-
-    monkeypatch.setattr(policy, "restrict", lose_node)
-    denied = client.post(JOBS, json={"mode": "full", "trigger_reason": "转正节点缺失"})
-    assert denied.status_code == 409 and denied.json()["code"] == "BUILD_INPUT_INVALID"
+    # A corrected physical column alone does not prove the original business formula.
+    assert patched["current_revision"] == 2
+    denied = decide(client, proposed["proposal_id"], 2)
+    assert denied.status_code == 409 and denied.json()["code"] == "PROMOTION_UNVERIFIED"
     assert data(client.get(JOBS))["current"]["release_id"] == empty
 
 
-def test_promote_requires_approval_physical_proof_and_preserves_downstream(warehouse, monkeypatch):
+def test_promote_requires_approval_physical_proof_and_preserves_downstream(warehouse):
     client = warehouse[0]
     prepare(warehouse)
     docs = tree()
+    docs[MODEL]["datasets"][0]["fields"][1]["display_name"] = "支付金额"
+    root(docs[ONTOLOGY])["pending_metrics"][0].update(
+        business_formula="汇总支付金额", unit="元", scope="订单"
+    )
     commit_adp(client, files(docs))
     before = build_release(client)
     ds = docs[MODEL]["datasets"][0]
@@ -618,30 +608,21 @@ def test_promote_requires_approval_physical_proof_and_preserves_downstream(wareh
     )
     assert client.post(ZONE + "/commits", json=dict(proposal_id=pid, revision=2)).status_code == 409
     assert data(client.get(JOBS))["current"]["release_id"] == before
-    data(
-        client.post(
-            f"{REVIEW}/items/{pid}/decide",
-            json=dict(
-                action="approve",
-                expected_revision=2,
-                expected_manifest_sha256=proposal["manifest_sha256"],
-            ),
-        )
-    )
-    data(client.post(ZONE + "/commits", json=dict(proposal_id=pid, revision=2)))
-    compare = diff.compare
+    assert proposal["current_revision"] == 2
+    assert decide(client, pid, 2).json()["code"] == "PROMOTION_UNVERIFIED"
+    from test_coldstart_b3_promotion import promotion_request
 
-    def disable_after_analysis(*args):
-        delta = compare(*args)
-        delta["disabled"][PROFIT] = ["故障注入：依赖失效"]
-        return delta
-
-    with monkeypatch.context() as patch:
-        patch.setattr(diff, "compare", disable_after_analysis)
-        for mode in ("full", "incremental"):
-            rejected = client.post(JOBS, json={"mode": mode, "trigger_reason": "隔离转正项"})
-            assert rejected.status_code == 409 and rejected.json()["code"] == "BUILD_INPUT_INVALID"
-            assert data(client.get(JOBS))["current"]["release_id"] == before
+    payload = promotion_request(PROFIT, "profit", "汇总支付金额", "SUM(pay_amount)")
+    plan = data(client.post(REVIEW + "/promotions/plan", json=payload))
+    assert plan["ready"], plan["blockers"]
+    promoted = data(client.post(REVIEW + "/promotions", json=payload))
+    pid = promoted["proposal_id"]
+    data(client.post(f"{REVIEW}/items/{pid}/decide", json=dict(
+        action="approve", expected_revision=1,
+        expected_manifest_sha256=promoted["manifest_sha256"],
+        expected_evidence_sha256=promoted["evidence_sha256"],
+    )))
+    data(client.post(ZONE + "/commits", json=dict(proposal_id=pid, revision=1)))
     current = release(warehouse, build_release(client))
     graph = {n["id"]: n for n in current["graph"]}
     assert graph[PROFIT]["sql_eligible"] and graph[PROFIT]["kind"] == "metric"

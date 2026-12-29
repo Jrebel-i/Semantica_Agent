@@ -128,7 +128,6 @@ def test_cached_graph_and_pg_candidates_follow_each_change_in_visibility(monkeyp
         if len(zones) == 2:
             assert {h.ref for h in actual.hits} == {
                 "concept:x",
-                "concept:off",
                 "table:t0",
                 f"table:t{target}",
             }

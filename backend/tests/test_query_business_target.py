@@ -8,7 +8,7 @@ from io import BytesIO, StringIO
 from zipfile import ZipFile
 
 import pytest
-from native_adp_helpers import REVIEW, build_release, data, prepare
+from native_adp_helpers import build_release, data, prepare
 from native_query_helpers import chat_path
 from native_search_helpers import SALES
 from sqlalchemy import select
@@ -18,9 +18,9 @@ from test_native_knowledge_topics import commit, propose
 from test_native_scenarios_pending import GMV, files, tree
 from test_native_scoped_metrics import SELECT, TOTAL, derived, prepare_tables
 from test_project_mcp import ACCOUNTS, call
+from test_query_execution import damage_evidence
 from test_query_sample import KEY
 from test_zone_b_publication import warehouse as warehouse
-from warehouse_build_helpers import _next
 
 from semantica_agent.modules.jobs.usecases import run_claimed_job
 from semantica_agent.modules.query import worker
@@ -100,21 +100,21 @@ def publish(warehouse, docs=None):
     commit(client, proposal)
     version = build_release(client)
 
-    def disable(code="missing_exception", ref=GMV):
-        return data(
-            client.post(
-                f"{REVIEW}/items/{proposal['proposal_id']}/metric-impact",
-                json=dict(
-                    ref=ref,
-                    release_id=version,
-                    cause_code=code,
-                    revision=1,
-                    evidence_sha256=proposal["evidence_sha256"],
-                ),
-            )
-        )
+    def damage(code="missing_exception", ref=GMV):
+        # Shared callers still name the former impact reasons. Exercise a live withdrawal.
+        assert code in {"missing_exception", "business_conflict"}
+        from semantica_agent.modules.distillation.models import DistillationRevision
 
-    return disable
+        with warehouse[2].begin() as db:
+            revision_id, original = damage_evidence(db, version, ref)
+
+        def repair():
+            with warehouse[2].begin() as db:
+                db.get(DistillationRevision, revision_id).evidence_sha256 = original
+
+        return repair
+
+    return damage
 
 
 def cli_query(client, query):
@@ -137,8 +137,9 @@ def cli_query(client, query):
     return lambda name, **kw: call(client, headers, name, url=URL, **kw)
 
 
-def test_query_and_cli_only_depend_on_reachable_grain_proofs():
+def test_query_and_cli_ignore_grain_proofs_but_track_structure():
     from semantica_agent.modules.query.cli_business import _proofs
+    from semantica_agent.modules.query.live_schema import catalog_from_manifest
     from semantica_agent.modules.query.targets import dependencies
 
     item = dict(status="valid", sql_eligible=True, batch_id="b", payload={}, sources=[])
@@ -152,7 +153,8 @@ def test_query_and_cli_only_depend_on_reachable_grain_proofs():
     )
 
     def digests():
-        return dependencies(view, [GMV]), _proofs(view, GMV)["grain_proof_digest"]
+        schema = catalog_from_manifest(view)
+        return dependencies(view, [GMV]), _proofs(view, GMV, [], schema)["grain_proof_digest"]
 
     original = digests()
     other = dict(source="verified_b1", columns=["id"], table_fqn="hive.dw.other",
@@ -165,7 +167,7 @@ def test_query_and_cli_only_depend_on_reachable_grain_proofs():
     assert digests() == original
     sales = dict(manual, table_fqn="hive.dw.sales", affected_refs=[GMV])
     view["grain_proofs"]["hive.dw.sales"] = sales
-    assert all(a != b for a, b in zip(digests(), original, strict=True))
+    assert digests() == original
     for broken in (
         None, [], {}, {k: v for k, v in other.items() if k != "source"},
         dict(other, source="invalid"), dict(other, columns=[]), dict(other, columns=["id"] * 2),
@@ -181,7 +183,66 @@ def test_query_and_cli_only_depend_on_reachable_grain_proofs():
           for missing in ("declaration_id", "version", "grain_digest", "schema_core_hash")),
     ):
         view["grain_proofs"] = {"hive.dw.other": broken}
-        assert all(a != b for a, b in zip(digests(), original, strict=True)), broken
+        assert digests() == original, broken
+    view["evidence"]["dataset:sales"]["payload"] = {"grain": ["order_no"]}
+    query, cli = digests()
+    assert query != original[0] and cli != original[1]
+
+
+def deliver_latest(warehouse):
+    from test_live_schema_validation import _deliver
+    from test_zone_b_publication import pull
+
+    batch = pull(warehouse[0])["batch_id"]
+    _deliver(warehouse, batch)
+    return batch
+
+
+def drop_payment_column(warehouse):
+    # Replace one column so the three-column fixture stays above the delivery circuit breaker.
+    gateway = warehouse[1]
+    gateway.tables_rows = [
+        dict(row, column_name="replacement") if row["column_name"] == "paid_cny" else row
+        for row in gateway.tables_rows
+    ]
+    return deliver_latest(warehouse)
+
+
+def test_live_drop_blocks_confirmation_and_restoration_allows_new_validation(warehouse, queries):
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.query import plans
+
+    client, gateway, factory, _ = warehouse
+    ask, calls, _ = queries
+    publish(warehouse)
+    base, frames = ask("GMV", SELECT)
+    _, body = plan(frames)
+    state = client.app.state
+    with factory() as db:
+        saved = db.scalars(select(QueryPlan)).one()
+        db.expunge(saved)
+    rows = gateway.tables_rows
+    drop_payment_column(warehouse)
+    with pytest.raises(AppError) as error:
+        plans.recheck(state, saved)
+    assert error.value.code == "QUERY_TARGET_INVALID"
+    with factory() as db, pytest.raises(AppError) as error:
+        plans.verify_submission(db, state.settings, saved)
+    assert error.value.code == "QUERY_PLAN_STALE"
+    assert client.post(base + "/execute-query", json=body).status_code == 409
+    args = dict(sql=SELECT, dialect="Presto")
+    failed = client.post(base + "/revalidate-sql", json=args)
+    assert failed.status_code == 422 and f"{SALES}.paid_cny" in failed.text
+    gateway.tables_rows = rows
+    restored = deliver_latest(warehouse)
+    assert data(client.post(base + "/revalidate-sql", json=args))["valid"]
+    with factory() as db:
+        fresh = db.get(QueryPlan, saved.slot)
+        assert fresh.release_id == saved.release_id
+        assert fresh.validation["batch"] == restored != saved.validation["batch"]
+        assert fresh.validation["dependency_digest"] != saved.validation["dependency_digest"]
+        plans.verify_submission(db, state.settings, fresh)
+    assert not calls
 
 
 def test_cli_table_search_does_not_authorize_physical_execution(warehouse, queries):
@@ -200,9 +261,11 @@ def test_cli_table_search_does_not_authorize_physical_execution(warehouse, queri
     assert not ask("search_knowledge", query="GMV")["isError"]
     matched = ask("validate_sql", **args)["structuredContent"]
     assert matched["target_refs"] == [GMV] and "plan_summary" not in matched
-    disable()
-    assert "必要例外未落实" in str(ask("search_knowledge", query="GMV"))
+    repair = disable()
+    result = ask("search_knowledge", query="GMV")
+    assert not result["isError"] and not result["structuredContent"]["c_zone_hits"]
     assert ask("validate_sql", **args)["isError"]
+    repair()
     assert not ask("search_knowledge", query=SALES)["isError"]
     assert "plan_summary" not in ask("validate_sql", **args)["structuredContent"]
     assert not data(client.get("/api/v1/chat/plans?project_id=proj_dw"))["items"]
@@ -234,12 +297,12 @@ def test_healthy_reference_pending_and_independent_physical_export(warehouse, qu
     assert run(key) == "succeeded" and len(calls) == 1
     row = data(client.get(base + "/queries"))["executions"][0]
     assert row["result"]["preview"] == [{"amount": "40"}]
-    disable("business_conflict")
+    repair = disable()
     assert client.post(base + "/execute-query", json=body).status_code == 409
     _, frames = ask("昨天 GMV 多少")
-    assert (
-        "业务口径冲突" in str(frames) and "ready_to_execute" not in str(frames) and len(calls) == 1
-    )
+    assert any(f.get("gap_id") for f in frames)
+    assert "ready_to_execute" not in str(frames) and len(calls) == 1
+    repair()
     question = f"独立物理核查 {SALES} paid_cny"
     for wrong in [
         SELECT.replace(" FROM", " AS GMV FROM"),
@@ -284,26 +347,30 @@ def test_healthy_reference_pending_and_independent_physical_export(warehouse, qu
 
 
 @pytest.mark.parametrize("questions", [("统计利润率", "查询GMV"), ("查询利润率", "统计GmV")])
-def test_approved_meaning_survives_execution_refusal(warehouse, queries, questions):
+def test_pending_meaning_is_visible_but_damaged_evidence_is_withheld(warehouse, queries, questions):
     from test_native_scenarios_pending import RATE
 
     ask, calls, _ = queries
     disable = publish(warehouse)
     for question, ref, meaning, notice in [
         (questions[0], RATE, "利润除以成交金额", "待绑定"),
-        (questions[1], GMV, "汇总符合统计范围的订单支付金额", "必要例外未落实"),
+        (questions[1], GMV, "汇总符合统计范围的订单支付金额", "缺少可核验证据"),
     ]:
         if ref == GMV:
             disable()
         seen = []
         _, frames = ask(question, explain=seen)
+        assert not any("plan_summary" in f for f in frames) and calls == []
+        if ref == GMV:
+            gap = next(f for f in frames if "gap_id" in f)
+            assert notice in gap["reason"] and ref not in gap["reason"]
+            assert not seen and meaning not in str(frames)
+            continue
+        assert not any("gap_id" in f for f in frames)
         assert len(seen) == 1 and not seen[0]["b_zone_tables"]
         hit = next(h for h in seen[0]["c_zone_hits"] if h["entity_ref"] == ref)
         assert meaning in hit["detail"] and notice in seen[0]["notice"]
-        if ref == RATE:
-            assert "business_formula" in hit["detail"] and hit["anchor"] == RATE
-        else:
-            assert not hit["source_path"] and "paid_cny" not in str(hit)
+        assert "business_formula" in hit["detail"] and hit["anchor"] == RATE
         answer = "".join(f.get("delta", "") for f in frames)
         assert "已核对定义" in answer and meaning in answer and notice in answer
         assert any(
@@ -311,7 +378,6 @@ def test_approved_meaning_survives_execution_refusal(warehouse, queries, questio
             for f in frames
             for c in f.get("citations", [])
         )
-        assert not any("gap_id" in f or "plan_summary" in f for f in frames) and calls == []
     with warehouse[2]() as db:
         assert db.scalar(select(QueryPlan)) is None and db.scalar(select(Execution)) is None
 
@@ -373,8 +439,6 @@ def test_dependency_digest_is_recomputed_before_owner_confirmation(warehouse, qu
 
 
 def test_durable_intent_does_not_freeze_eligibility(warehouse, queries, monkeypatch):
-    from semantica_agent.modules.builds.models import Build, RuntimeDisable
-
     ask, calls, run = queries
     publish(warehouse)
     base, frames = ask("GMV")
@@ -385,12 +449,7 @@ def test_durable_intent_does_not_freeze_eligibility(warehouse, queries, monkeypa
     def withdraw(db, row, stage, outcome):
         audit(db, row, stage, outcome)
         if stage == "submit":
-            job = db.scalar(select(Build.job_id).where(Build.release_id == summary["release_id"]))
-            db.add(
-                RuntimeDisable(
-                    project_id="proj_dw", ref=GMV, reasons='["必要例外未落实"]', source_job_id=job
-                )
-            )
+            damage_evidence(db, summary["release_id"], GMV)
 
     monkeypatch.setattr(worker, "audit", withdraw)
     assert run(key) == "failed" and calls == []
@@ -398,9 +457,11 @@ def test_durable_intent_does_not_freeze_eligibility(warehouse, queries, monkeypa
         assert db.get(Execution, key).status == "failed"
 
 
-@pytest.mark.parametrize("change", ["exception", "double", "digest", "empty", "upstream"])
-def test_disabled_or_changed_target_stops_queued_execution_and_replay(warehouse, queries, change):
-    client, gateway, factory, _ = warehouse
+@pytest.mark.parametrize("change", ["batch", "double", "digest", "empty", "upstream"])
+def test_disabled_or_changed_target_stops_queued_execution_and_replay(
+    warehouse, queries, change
+):
+    client, _, factory, _ = warehouse
     ask, calls, run = queries
     upstream = change == "upstream"
     disable = publish(warehouse, derived() if upstream else None)
@@ -421,20 +482,22 @@ def test_disabled_or_changed_target_stops_queued_execution_and_replay(warehouse,
                 p.validation = dict(p.validation, dependency_digest="0" * 64)
             else:
                 p.selected_refs = []
+    elif change == "upstream":
+        disable(ref="metric:air__profit")
+    elif change == "double":
+        drop_payment_column(warehouse)
     else:
-        disable(ref="metric:air__profit" if upstream else GMV)
-        if change == "double":
-            next(c for c in gateway.tables_rows if c["column_name"] == "paid_cny")[
-                "column_name"
-            ] = "withdrawn"
-            _next(warehouse)
+        deliver_latest(warehouse)
     assert client.post(base + "/execute-query", json=body).status_code == 409
     assert run(key) == "failed" and calls == []
     assert client.post(base + "/execute-query", json=body).status_code == 409
     if change != "digest":
         edit = client.post(base + "/revalidate-sql", json=dict(sql=SELECT, dialect="Presto"))
-        assert edit.status_code in (409, 422)
-        if change == "exception":
-            assert "必要例外未落实" in edit.text
+        if change == "batch":
+            assert data(edit)["valid"]
+        else:
+            assert edit.status_code in (409, 422)
+            if change == "double":
+                assert f"物理列已不存在于最新数仓快照 · {SALES}.paid_cny" in edit.text
         assert client.post(base + "/execute-query", json=body).status_code == 409
     assert calls == []

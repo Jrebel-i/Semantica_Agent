@@ -5,7 +5,7 @@ import os
 
 import pytest
 from native_adp_helpers import JOBS, build_release, commit_adp, data, native_files, prepare
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_build_incremental import submit
@@ -358,7 +358,23 @@ def _read(client, uid, version=None):
     ).manifest
 
 
-def test_same_batch_revocation_and_reconfirmation_never_restore_old_release(warehouse):
+def _with_frozen_declaration(db, manifest, item, uid):
+    """Exercise legacy proof verification separately from the proof-free release."""
+    name = item["table_fqn"]
+    proof = resolve_grain_proof(
+        db, project_id=PID, actor_user_id=uid, permission="knowledge:assets",
+        raw_grain_candidates=[], batch_id=item["batch_id"], table_fqn=name,
+        scope_hash=item["scope_hash"], schema_core_hash=item["schema_core_hash"],
+    )
+    assert proof is not None
+    frozen = dict(
+        vars(proof), table_fqn=name, schema_core_hash=item["schema_core_hash"],
+        affected_refs=[node["id"] for node in manifest["graph"] if node["zone"] == "C"],
+    )
+    return dict(manifest, grain_proofs={name: frozen})
+
+
+def test_same_batch_revocation_and_reconfirmation_preserve_release(warehouse):
     client, uid, item = _empty(warehouse)
     wrong, = _confirm(client, dict(item, schema_core_hash="stale"))
     duplicate, = _confirm(client, dict(item, columns=["order_no"] * 2))
@@ -375,25 +391,25 @@ def test_same_batch_revocation_and_reconfirmation_never_restore_old_release(ware
     commit_adp(client, native_files())
     old = build_release(client)
     manifest = _read(client, uid)
-    proof, = manifest["grain_proofs"].values()
-    assert proof["declaration_id"] == key
-    metric = next(ref for ref in proof["affected_refs"] if ref.startswith("metric:"))
+    assert not manifest.get("grain_proofs")
+    metric = next(ref for ref in manifest["evidence"] if ref.startswith("metric:"))
     assert manifest["evidence"][metric]["sql_eligible"]
+    statements = []
+
+    @event.listens_for(client.app.state.engine, "before_cursor_execute")
+    def record_sql(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement.lower())
+
     _revoke(client, item, key)
-    blocked = _read(client, uid)
-    assert not blocked["evidence"][metric]["sql_eligible"]
-    assert not blocked["grain_proofs"]
+    assert _read(client, uid) == manifest
     new_key = _confirm(client, item)[0]["declaration_id"]
     assert new_key != key
-    assert not _read(client, uid, old)["evidence"][metric]["sql_eligible"]
-    new = build_release(client)
-    assert _read(client, uid)["evidence"][metric]["sql_eligible"]
-    response = data(client.post(_rollback_url(old, JOBS), json=dict(expected_release_id=new)))
-    assert metric in response["disabled"]
-    assert not _read(client, uid)["evidence"][metric]["sql_eligible"]
+    assert _read(client, uid, old) == manifest
+    event.remove(client.app.state.engine, "before_cursor_execute", record_sql)
+    assert not any("knowledge_disables" in sql for sql in statements)
 
 
-def test_stale_without_a_disable_record_still_blocks_same_batch(warehouse):
+def test_stale_declaration_changes_governance_only(warehouse):
     from copy import deepcopy
 
     from semantica_agent.modules.builds.policy import restrict
@@ -407,13 +423,16 @@ def test_stale_without_a_disable_record_still_blocks_same_batch(warehouse):
     before = _read(client, uid, version)
     name = item["table_fqn"]
     table = next(row["payload"] for row in before["graph"] if row["kind"] == "table")
-    metadata, _ = _describe(before, {name: table}, [name])
+    with warehouse[2]() as db:
+        frozen = _with_frozen_declaration(db, before, item, uid)
+        assert not active_grain_blocks(db, PID, frozen)
+    metadata, _ = _describe(frozen, {name: table}, [name])
     described = metadata["tables"][0]
     assert described["raw_grain_candidates"] == []
     assert described["grain"] == ["order_no"]
     assert described["grain_source"] == "verified_declaration"
-    refs = before["grain_proofs"][name]["affected_refs"]
-    left, right = deepcopy(before), deepcopy(before)
+    refs = frozen["grain_proofs"][name]["affected_refs"]
+    left, right = deepcopy(frozen), deepcopy(frozen)
     first = {ref: ["one"] for ref in refs[::2]}
     second = {ref: ["two"] for ref in refs[1::2]}
     restrict(left, first)
@@ -423,12 +442,9 @@ def test_stale_without_a_disable_record_still_blocks_same_batch(warehouse):
     with warehouse[2].begin() as db:
         db.get(ZoneBGrainDeclaration, key).state = "STALE"
     after = _read(client, uid, version)
-    assert after["b_version"] == before["b_version"]
-    assert not after["grain_proofs"]
-    assert set(refs) <= after["quarantine"].keys()
-    assert all(
-        not after["evidence"][ref]["sql_eligible"] for ref in refs if ref in after["evidence"]
-    )
+    assert after == before
+    with warehouse[2]() as db:
+        assert active_grain_blocks(db, PID, frozen)
     metadata, _ = _describe(after, {name: table}, [name])
     assert metadata["tables"][0]["grain"] == []
 
@@ -502,19 +518,20 @@ def test_revoke_after_recompile_before_switch(warehouse, monkeypatch):
 
     monkeypatch.setattr(worker, "_publish", interleave)
     state = client.app.state
-    assert run_claimed_job(state.engine, job, settings=state.settings) == "failed"
-    assert reached and not data(client.get(JOBS))["current"]
+    assert run_claimed_job(state.engine, job, settings=state.settings) == "succeeded"
+    assert reached and data(client.get(JOBS))["current"]
 
 
-def test_rollback_rechecks_after_index_verification(warehouse, monkeypatch):
+def test_revocation_during_rollback_preserves_verified_release(warehouse, monkeypatch):
     client, uid, item = _empty(warehouse)
     key = _confirm(client, item)[0]["declaration_id"]
     commit_adp(client, native_files())
     old = build_release(client)
+    original = _read(client, uid, old)
     monkeypatch.setattr(sources, "_CHUNK_SIZE", 1300)
     new = build_release(client)
     path = _rollback_url(old, JOBS)
-    assert not data(client.get(path))["disabled"]
+    assert data(client.get(path))["target"]["release_id"] == old
     verify = rollback.verify_published
 
     def interleave(*args):
@@ -523,9 +540,11 @@ def test_rollback_rechecks_after_index_verification(warehouse, monkeypatch):
         return result
 
     monkeypatch.setattr(rollback, "verify_published", interleave)
-    disabled = data(client.post(path, json=dict(expected_release_id=new)))["disabled"]
-    metric = next(ref for ref in disabled if ref.startswith("metric:"))
-    assert not _read(client, uid)["evidence"][metric]["sql_eligible"]
+    assert (
+        data(client.post(path, json=dict(expected_release_id=new)))["target"]["release_id"] == old
+    )
+    assert data(client.get(JOBS))["current"]["release_id"] == old
+    assert _read(client, uid) == original
 
 
 def test_snapshot_drift_and_sql_catalog(warehouse):
@@ -547,19 +566,23 @@ def test_snapshot_drift_and_sql_catalog(warehouse):
     _confirm(client, item)
     commit_adp(client, native_files())
     old = build_release(client)
+    original = _read(client, uid, old)
     warehouse[1].tables_rows[1]["data_type"] = "STRING"
     _next(warehouse)
     assert _confirm(client, item)[0]["error_code"] == "GRAIN_SNAPSHOT_CHANGED"
-    assert _read(client, uid, old)["grain_proofs"][item["table_fqn"]]["columns"] == ["order_no"]
+    assert _read(client, uid, old) == original
     current, = data(client.get(URL))["items"]
     assert current["state"] == "CONFIRMED"
     assert current["columns"] == ["order_no"]
     assert current["batch_id"] != item["batch_id"]
     new = build_release(client)
-    proof = _read(client, uid, new)["grain_proofs"][item["table_fqn"]]
-    assert proof["declaration_id"] == current["declaration_id"]
+    published = _read(client, uid, new)
+    with factory() as db:
+        frozen = _with_frozen_declaration(db, published, current, uid)
+        proof = frozen["grain_proofs"][item["table_fqn"]]
+        assert proof["declaration_id"] == current["declaration_id"]
     _revoke(client, current, current["declaration_id"])
-    assert not _read(client, uid, new)["grain_proofs"]
+    assert _read(client, uid, new) == published
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -625,6 +648,8 @@ def test_scope_round_trip_fences_declaration_and_old_proof(warehouse):
     _confirm(client, item)
     commit_adp(client, native_files())
     manifest = _read(client, uid, build_release(client))
+    with warehouse[2]() as db:
+        manifest = _with_frozen_declaration(db, manifest, item, uid)
     for scope in (["hive.air_dw"], ["hive"]):
         data(client.put(BASE + "/config", json=dict(
             CONFIG, catalog_whitelist=scope, confirm_scope_change=True
@@ -648,6 +673,8 @@ def test_damaged_frozen_proofs_and_unknown_authorization_block(warehouse):
     commit_adp(client, native_files())
     manifest = _read(client, uid, build_release(client))
     name = item["table_fqn"]
+    with warehouse[2]() as db:
+        manifest = _with_frozen_declaration(db, manifest, item, uid)
     proof = manifest["grain_proofs"][name]
     args = {k: v for k, v in item.items() if k != "columns"}
     from semantica_agent.modules.warehouse.grain import _declarations, _verified_columns
@@ -711,7 +738,12 @@ def test_native_grain_takes_precedence_and_epoch_fences_manual_proofs(warehouse)
     _next(warehouse)
     commit_adp(client, native_files())
     manifest = _read(client, uid, build_release(client))
-    assert manifest["grain_proofs"][item["table_fqn"]]["source"] == "verified_b1"
+    from semantica_agent.modules.mcp.metadata import _describe
+
+    name = item["table_fqn"]
+    table = next(row["payload"] for row in manifest["graph"] if row["kind"] == "table")
+    metadata, _ = _describe(manifest, {name: table}, [name])
+    assert metadata["tables"][0]["grain_source"] == "verified_b1"
     with warehouse[2].begin() as db:
         db.get(DtbPullConfig, PID).scope_epoch += 1
     assert data(client.get(URL))["items"][0]["state"] == "UNCONFIRMED"
@@ -875,7 +907,6 @@ def test_pg_grain_consumers_ledger_join_promotion_and_distillation(
     import test_mapping_ledger as mapping
     from native_air import MODEL, air_docs, air_tree, reviewed
 
-    from semantica_agent.modules.builds.join_guard import join_blocks
     from semantica_agent.modules.iam.models import IamRole
     from semantica_agent.modules.semantics.ledger import analyze, require_promotions
     from semantica_agent.modules.warehouse.models import DtbPullBatch
@@ -917,8 +948,6 @@ def test_pg_grain_consumers_ledger_join_promotion_and_distillation(
         with Session(runtime) as db, db.begin():
             batch = db.get(DtbPullBatch, f"b{n}")
             batch.snapshot_status = "imported"
-            if n == 1:
-                db.add(_config(pid, scope_hash=batch.scope_hash))
             batch.manifest_sha256 = str(n) * 64
         items = data(client.get(endpoint))["items"]
         assert len(items) == len(columns) and all(not t["raw_grain_candidates"] for t in items)
@@ -994,14 +1023,6 @@ def test_pg_grain_consumers_ledger_join_promotion_and_distillation(
     finally:
         with Session(runtime) as db, db.begin():
             db.get(IamRole, "user").permissions_json = original_perms
-    pinned_view = dict(
-        c_commit="older", b_version="b1", manifest_sha256="1" * 64,
-        join_proofs={joins.JOIN: proof}, evidence={},
-    )
-    with Session(state.engine) as db:
-        assert not join_blocks(
-            db, db.get(Project, pid), pinned_view, actor_user_id=uid, permission="ask:chat"
-        )
     deliver(2)
     head = data(client.get(mapping.URL))["commit_sha"]
     change = mapping._remap("b2", head, "refund_ticket_num")
@@ -1055,12 +1076,11 @@ def test_pg_synthesis_materializes_and_rechecks_manual_grain(pg_warehouse):
     ))
     version = build_release(client)
     manifest = _read(client, context[1], version)
-    proof = manifest["grain_proofs"][TABLE]
-    assert proof["declaration_id"] == declaration["declaration_id"]
-    metric = next(r for r in proof["affected_refs"] if r.startswith("metric:"))
+    assert not manifest.get("grain_proofs")
+    metric = next(r for r in manifest["evidence"] if r.startswith("metric:"))
     assert manifest["evidence"][metric]["sql_eligible"]
     _revoke(client, item, declaration["declaration_id"])
-    assert not _read(client, context[1], version)["evidence"][metric]["sql_eligible"]
+    assert _read(client, context[1], version) == manifest
 
 
 @real_pg
@@ -1071,7 +1091,6 @@ def test_pg_builder_checks_only_granted_columns_and_hidden_rows_block(
 
     from semantica_agent.modules.builds import indexes
     from semantica_agent.modules.builds.usecases import compile_manifest
-    from semantica_agent.modules.builds.views import runtime_impacts
     from semantica_agent.modules.distillation.evolution_models import ProjectEvolutionPolicy
     from semantica_agent.modules.semantics.baselines import parse_file
 
@@ -1112,7 +1131,7 @@ def test_pg_builder_checks_only_granted_columns_and_hidden_rows_block(
         view.update(b_version=item["batch_id"], scope_hash=item["scope_hash"])
         nodes["table:" + name] = dict(
             id="table:" + name, zone="B", kind="table", sources=[],
-            schema_core_hash=item["schema_core_hash"],
+            schema_core_hash=item["schema_core_hash"], payload=dict(table_fqn=name),
         )
 
     docs = {
@@ -1123,21 +1142,18 @@ def test_pg_builder_checks_only_granted_columns_and_hidden_rows_block(
     monkeypatch.setattr(sources, "_reviewed_links", lambda *_: defaultdict(set))
     monkeypatch.setattr(indexes, "index_config", lambda *_: dict(backend="postgresql"))
     with Session(runtime) as db:
-        body, _ = compile_manifest(
+        body = compile_manifest(
             db, client.app.state.settings, runtime, db.get(Project, PID), None, "full", actor_id=uid
         )
-        manifest = json.loads(body)
+        manifest = _with_frozen_declaration(db, json.loads(body), item, uid)
         proof = manifest["grain_proofs"][name]
         assert proof["declaration_id"] == key
         metric = next(ref for ref in proof["affected_refs"] if ref.startswith("metric:"))
         assert manifest["evidence"][metric]["sql_eligible"]
     # An ask:chat-only member can verify live grain proofs without gaining access to policies.
     with Session(runtime) as db, db.begin():
-        project = db.get(Project, PID)
-        assert not runtime_impacts(
-            db, client.app.state.settings, project, manifest,
-            actor_user_id=ask_uid, permission="ask:chat",
-        )
+        authorize_grain_scope(db, project_id=PID, actor_user_id=ask_uid, permission="ask:chat")
+        assert not active_grain_blocks(db, PID, manifest)
         assert not db.scalars(select(ProjectEvolutionPolicy)).all()
     # Dirty Session must remain unflushed across PinnedZoneBCatalog.from_session on PostgreSQL.
     with Session(runtime) as db:
@@ -1182,13 +1198,8 @@ def test_pg_builder_checks_only_granted_columns_and_hidden_rows_block(
     assert revoked["state"] == "REVOKED"
     assert duplicate["error_code"] == "GRAIN_DUPLICATE_TABLE"
     with Session(runtime) as db, db.begin():
-        project = db.get(Project, PID)
-        revoked_impacts = runtime_impacts(
-            db, client.app.state.settings, project, manifest,
-            actor_user_id=ask_uid, permission="ask:chat",
-        )
-        assert metric in revoked_impacts
-        assert any(c["cause_code"] == "grain_proof" for c in revoked_impacts[metric])
+        authorize_grain_scope(db, project_id=PID, actor_user_id=ask_uid, permission="ask:chat")
+        assert metric in active_grain_blocks(db, PID, manifest)
         assert not db.scalars(select(ProjectEvolutionPolicy)).all()
     with Session(builder) as db, db.begin():
         authorize_evolution_scope(db, project_id=PID, actor_user_id=uid, action="build")

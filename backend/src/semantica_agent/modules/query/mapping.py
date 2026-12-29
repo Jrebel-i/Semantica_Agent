@@ -4,31 +4,39 @@ from collections import defaultdict
 
 from sqlglot.errors import SqlglotError
 
+from .live_schema import (
+    aggregate_error,
+    blocked_reason,
+    catalog_from_manifest,
+    missing_message,
+    numeric_fields,
+)
 from .metrics import Review
 from .scopes import Analysis
 
 
 class Mapping:
-    def __init__(self, manifest, selected=frozenset(), dialect=None, joins=frozenset()):
+    def __init__(
+        self, manifest, selected=frozenset(), dialect=None, joins=frozenset(), *, live_schema=None
+    ):
         self.index = manifest.get("metric_index", {})
         self.dialect = (dialect or manifest["policy"]["dialect"]).lower()
-        if not manifest["b_version"]:
-            raise ValueError("缺少物理映射版本")
+        self.schema = live_schema or catalog_from_manifest(manifest)
         self.used = set()
-        self.nodes = {node["id"]: node for node in manifest["graph"]}
+        self.nodes = {node["id"]: node for node in manifest.get("graph", [])}
         if any(self.nodes.get(ref, {}).get("kind") == "pending_metric" for ref in selected):
             raise ValueError("待绑定指标不能取数")
+        for ref in selected | joins:
+            if reason := blocked_reason(manifest, ref):
+                raise ValueError(f"{ref} 已禁用 · {reason}")
         self.items = {
             ref: item
             for ref, item in manifest["evidence"].items()
-            if item["sql_eligible"] is True
-            and item["status"] == "valid"
-            and item["batch_id"] == manifest["b_version"]
-            and ref not in manifest["quarantine"]
-            and ref in self.nodes
-            and self.nodes[ref]["sql_eligible"] is True
-            and self.nodes[ref]["payload"] == item["payload"]
+            if not blocked_reason(manifest, ref)
         }
+        for ref, item in self.items.items():
+            if ref not in self.nodes:
+                self.nodes[ref] = dict(item, id=ref, kind=ref.partition(":")[0])
         models = {self.items[r]["payload"]["model"] for r in selected | joins}
         if len(models) > 1:
             raise ValueError("不能混用不同模型的指标、切片、角色或关联证明")
@@ -52,10 +60,7 @@ class Mapping:
                 not scopes or ref.removeprefix("dataset:") in scopes
             ):
                 table = item["table_ref"]
-                if (
-                    f"table:{table}" not in manifest["quarantine"]
-                    and self.nodes[f"table:{table}"]["payload"]["query_policy"] == "queryable"
-                ):
+                if self.schema.get_table(table) and not blocked_reason(manifest, "table:" + table):
                     self.datasets[table].add(ref)
             if ref.startswith("field:") and not item["payload"].get("extended_metadata", {}).get(
                 "hidden"
@@ -71,6 +76,10 @@ class Mapping:
             raise ValueError("指标发布索引与定义不符")
         if self.dialect in data.get("blocked_dialects", []):
             raise ValueError("无法证明目标方言与标准口径等价")
+        for field in sorted(numeric_fields(data, self.dialect)):
+            table, column = self.origin(data["dataset"], field)
+            if reason := aggregate_error(self.schema.get_table(table), column):
+                raise ValueError(reason)
         return data
 
     def payload(self, ref):
@@ -82,11 +91,19 @@ class Mapping:
     def table(self, dataset):
         return self.payload("dataset:" + dataset)["table_ref"]
 
+    def _physical(self, table, column=None):
+        schema = self.schema.get_table(table)
+        if schema is None:
+            raise ValueError(missing_message(table))
+        if column is not None and column not in schema.column_names:
+            raise ValueError(missing_message(table, column))
+
     def origin(self, dataset, field, *, record=True):
         ref = f"field:{dataset}.{field}"
-        if record:
-            self.used.update({ref, "dataset:" + dataset})
         key = self.items["dataset:" + dataset]["table_ref"], self.items[ref]["column"]
+        if record:
+            self._physical(*key)
+            self.used.update({ref, "dataset:" + dataset})
         if ref not in self.fields[key]:
             raise ValueError("字段映射失效")
         return key
@@ -100,10 +117,12 @@ class Mapping:
 
     def check_origins(self, analysis):
         for table in analysis.tables:
+            self._physical(table)
             if not self.datasets[table]:
                 raise ValueError(f"物理表没有可用数据集 · {table}")
             self.used.update(self.datasets[table])
         for origin in set(analysis.columns.values()):
+            self._physical(*origin)
             fields = self.mapped_fields(origin)
             if not fields:
                 raise ValueError(f"物理列未映射或已隔离 · {origin[0]}.{origin[1]}")
@@ -119,10 +138,12 @@ def check_mapping(
     dialect=None,
     joins=frozenset(),
     hits=None,
+    live_schema=None,
 ) -> set[str]:
     try:
         mapping = Mapping(
-            manifest, set(selected_refs), dialect or manifest["policy"]["dialect"], joins
+            manifest, set(selected_refs), dialect or manifest["policy"]["dialect"], joins,
+            live_schema=live_schema,
         )
         mapping.check_origins(analysis)
         if selected_refs:

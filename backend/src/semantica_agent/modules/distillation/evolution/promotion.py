@@ -9,8 +9,9 @@ from sqlalchemy import select
 from semantica_agent.core.errors import AppError
 
 from ...builds.policy import baseline
+from ...builds.release_projection import project_release
 from ...builds.usecases import check_scope, current_id
-from ...builds.views import runtime_impacts
+from ...builds.views import live_source_restrictions
 from ...iam.authz import require_permission
 from ...iam.usecases import _utc_now, resolve_job_actor
 from ...projects.models import Project
@@ -38,7 +39,7 @@ from ...semantics.promotions import (
     reviewed_operand,
     upstream_verified,
 )
-from ...warehouse.grain import resolve_grain_proof
+from ...warehouse.grain import load_grain_declarations, resolve_grain_proof
 from ...warehouse.lineage_features import published_features
 from ...warehouse.models import ZoneBTableSnapshot
 from ...warehouse.publication import latest_success
@@ -84,7 +85,7 @@ class PromotionPlanner:
         batch = latest_success(db, pid)
         if not release or not batch or self.project.project_type != "warehouse":
             raise AppError.conflict("PROMOTION_NOT_READY", "缺少已发布的数仓快照")
-        self.view = baseline(db, pid, release)
+        self.view = project_release(baseline(db, pid, release))
         check_scope(db, self.settings, pid, self.view)
         self.files = load_baseline_file_records(db, pid)
         if (
@@ -94,18 +95,10 @@ class PromotionPlanner:
             != self.view.get("c_file_sha256", {})
         ):
             raise AppError.conflict("PROMOTION_STALE", "请先发布最新 B/C 基线")
-        self.blocked = {
-            ref
-            for ref, rows in runtime_impacts(
-                db,
-                self.settings,
-                self.project,
-                self.view,
-                actor_user_id=self.uid,
-                permission="distill:manage",
-            ).items()
-            if any(not row["recovery_basis"] for row in rows)
-        }
+        _, restricted = live_source_restrictions(
+            db, self.pid, self.view, actor_user_id=self.uid, permission="distill:manage"
+        )
+        self.blocked = set(restricted)
 
     def discover(self):
         self._load()
@@ -250,22 +243,28 @@ class PromotionPlanner:
                     if len(bindings) != len(fields):
                         blockers.append("B1_BINDING_UNVERIFIED")
                 raw = json.loads(row.grain_candidates_json)
-                proofs = self.view.get("grain_proofs")
-                frozen = proofs.get(table) if isinstance(proofs, dict) else None
-                if not raw and (
-                    not isinstance(frozen, dict)
-                    or frozen.get("source") != "verified_declaration"
-                    or not resolve_grain_proof(
+                declarations = (
+                    {}
+                    if raw
+                    else load_grain_declarations(
                         self.db,
-                        project_id=self.pid,
-                        batch_id=row.batch_id,
-                        table_fqn=table,
-                        scope_hash=self.view["scope_hash"],
-                        schema_core_hash=row.schema_core_hash,
-                        raw_grain_candidates=raw,
-                        frozen_proof=frozen,
+                        self.pid,
+                        self.view["b_version"],
+                        self.view["scope_hash"],
+                        [table],
                         actor_user_id=self.uid,
                     )
+                )
+                if not resolve_grain_proof(
+                    self.db,
+                    project_id=self.pid,
+                    batch_id=self.view["b_version"],
+                    table_fqn=table,
+                    scope_hash=self.view["scope_hash"],
+                    schema_core_hash=row.schema_core_hash,
+                    raw_grain_candidates=raw,
+                    declarations=declarations,
+                    actor_user_id=self.uid,
                 ):
                     blockers.append("SQL_GRAIN_UNVERIFIED")
             expected_bindings = self._reviewed_fields(original, model, dataset)

@@ -133,9 +133,10 @@ def confirm(state, db, uid, run_id, token):
         _check(db, state, run, plan)
     if token != _card(run, *pair)["token"]:
         raise plans.stale()
-    manifest = plans.submission_scope(db, state.settings, pair[0])
+    tables = plans.frozen_tables(pair[0]) | plans.frozen_tables(pair[1])
+    scope = plans.submission_scope(db, state.settings, pair[0], tables=tables)
     for plan in pair:
-        plans.verify_scope(plan, manifest)
+        plans.verify_scope(plan, scope)
     if saved := _saved_pair(db, uid, slots, replay=True):
         return [row.query_exec_id for row, _ in saved]
     _, marker = execution.personal(state.engine, state.settings, uid)

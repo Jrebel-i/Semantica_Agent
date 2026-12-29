@@ -246,9 +246,6 @@ class PinnedZoneBCatalog(_Pinned):
 
             from ..warehouse.publication import latest_delivered_batch
 
-            if latest_delivered_batch(db, project_id) != (b_snapshot_ref, batch_scope_hash):
-                raise ValueError("the requested B snapshot is stale")
-
             release_id = db.scalar(
                 select(CurrentRelease.release_id).where(CurrentRelease.project_id == project_id)
             )
@@ -280,6 +277,10 @@ class PinnedZoneBCatalog(_Pinned):
                     raise ValueError(
                         "the requested B snapshot does not match the current DTB baseline"
                     )
+
+            # The delivery selector also filters by scope. Report a baseline mismatch first.
+            if latest_delivered_batch(db, project_id) != (b_snapshot_ref, batch_scope_hash):
+                raise ValueError("the requested B snapshot is stale")
 
             rows = (
                 db.execute(

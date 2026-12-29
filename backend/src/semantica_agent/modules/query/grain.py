@@ -1,11 +1,10 @@
-"""Check JOINs against an already authenticated, runtime-filtered S07 release."""
-
-from datetime import UTC, datetime
-from types import SimpleNamespace
+"""Check SQL JOINs against committed paths and current physical keys."""
 
 from sqlglot import exp
 
-from semantica_agent.modules.semantics.join_proofs import Report, scope
+from semantica_agent.modules.semantics.physical import matches_value_type
+
+from .live_schema import blocked_reason, catalog_from_manifest
 
 
 def _require(ok, reason):
@@ -13,106 +12,68 @@ def _require(ok, reason):
         raise ValueError("fanout_grain_check · " + reason)
 
 
-def _eligible(view, ref):
-    row = view["evidence"][ref]
-    _require(
-        ref not in view["quarantine"]
-        and row["sql_eligible"] is True
-        and row["batch_id"] == view["b_version"],
-        "关联或映射未获同版许可",
-    )
-    return row
+def _compatible(left, right):
+    a, b = (value.partition("(")[0].strip().lower() for value in (left, right))
+    if not a or not b or "unknown" in (a, b):
+        return False
+    return a == b or (matches_value_type(a, "Integer") and matches_value_type(b, "Integer"))
 
 
-def _dataset(view, join, side, table):
-    # S07 publishes each field separately. Rebuild the exact mapping S06 hashed.
-    name = join[side]
-    ds = _eligible(view, "dataset:" + name)["payload"]
-    prefix = "field:" + name + "."
-    fields = {
-        k[len(prefix) :]: v["payload"] for k, v in view["evidence"].items() if k.startswith(prefix)
-    }
-    ref = "table:" + table
-    physical = next((n["payload"] for n in view["graph"] if n["id"] == ref), None)
-    _require(
-        physical
-        and ref not in view["quarantine"]
-        and physical["query_policy"] == "queryable"
-        and ds["table_ref"] == table,
-        "物理表或映射不可用",
-    )
-    pairs = list(join["join_keys"])
+def declared_join(view, left, right, model, *, live_schema=None):
+    schema = live_schema or catalog_from_manifest(view)
+    evidence = view["evidence"]
+    sides = ("from", "to")
+    choices = []
+    for ref, row in evidence.items():
+        if not ref.startswith("join:") or blocked_reason(view, ref):
+            continue
+        join = row["payload"]
+        if join.get("is_default_join") is not True:
+            continue
+        if model is not None and join.get("model") != model:
+            continue
+        datasets = ["dataset:" + join[side] for side in sides]
+        tables = [evidence.get(ds, {}).get("payload", {}).get("table_ref") for ds in datasets]
+        if tables == [left, right] and not any(blocked_reason(view, ds) for ds in datasets):
+            choices.append((ref, join))
+    _require(len(choices) == 1, "未找到唯一且方向一致的默认关联路径")
+    ref, join = choices[0]
+    _require(join["cardinality"] in ("OneToOne", "ManyToOne"), "不支持的关联基数")
+    _require(join["join_keys"], "缺少关联键")
     alignment = join.get("partition_alignment")
-    partitions = [fields[alignment[side]]["column"]] if alignment else []
-    _require(pairs and partitions == physical["partition_columns"], "分区未对齐")
-    if alignment:
-        pairs.append(alignment)
-    keys = set()
-    for pair in pairs:
-        field = _eligible(view, prefix + pair[side])
-        _require(field["column"] == fields[pair[side]]["column"], "物理键不一致")
-        keys.add(field["column"])
-    _require(len(keys) == len(pairs), "重复关联键")
-    if side == "to" or join["cardinality"] == "OneToOne":
-        grain = {fields[key]["column"] for key in ds["grain"]}
-        _require(grain and grain <= keys, "关联键未覆盖唯一侧粒度")
-    return SimpleNamespace(payload=dict(ds, fields=fields))
+    pairs = [*join["join_keys"], *([alignment] if alignment else [])]
+    columns = []
+    types = []
+    for side, name in zip(sides, (left, right), strict=True):
+        table = schema.get_table(name)
+        _require(table and not blocked_reason(view, "table:" + name), "物理表或映射不可用")
+        types.append(table.column_types)
+        keys = []
+        for pair in pairs:
+            field = f"field:{join[side]}.{pair[side]}"
+            _require(field in evidence and not blocked_reason(view, field), "关联字段不可用")
+            row = evidence[field]
+            column = row["payload"]["column"]
+            _require(
+                column in table.column_names and row.get("column", column) == column
+                and row.get("table_ref") in (None, name),
+                "物理键不一致",
+            )
+            keys.append(column)
+        _require(len(set(keys)) == len(keys), "重复关联键")
+        _require(table.partition_columns == ((keys[-1],) if alignment else ()), "分区未对齐")
+        columns.append(keys)
+    keys = [list(pair) for pair in zip(*columns, strict=True)]
+    for a, b in keys:
+        _require(_compatible(types[0].get(a, ""), types[1].get(b, "")), "关联键类型不兼容")
+    aligned = keys.pop() if alignment else None
+    return dict(
+        ref=ref, direction=[join[side] for side in sides], tables=[left, right],
+        keys=keys, alignment=aligned, cardinality=join["cardinality"],
+    )
 
 
-def _proof(view, left, right, model):
-    choices = [
-        ref
-        for ref, proof in view.get("join_proofs", {}).items()
-        if proof["scope"]["tables"] == [left, right]
-        and (model is None or view["evidence"][ref]["payload"]["model"] == model)
-    ]
-    _require(len(choices) == 1, "未找到唯一且方向一致的已审路径")
-    ref = choices[0]
-    proof = view["join_proofs"][ref]
-    row = _eligible(view, ref)
-    join = row["payload"]
-    review = view["reviews"][row["file_path"]]
-    _require(
-        join["is_default_join"] is True
-        and join["quality_report_sha256"] == proof["report_sha256"]
-        and proof["decision_id"]
-        and proof["reviewer_user_id"]
-        and proof["proposal_id"]
-        and proof["revision"] > 0
-        and proof["manifest_sha256"]
-        and proof["commit"] == review["commit"]
-        and proof["evidence_sha256"] == review["evidence_sha256"]
-        and review["b_snapshot"] == view["b_version"],
-        "关联缺少同版审批",
-    )
-    datasets = {
-        "dataset:" + join[side]: _dataset(view, join, side, table)
-        for side, table in (("from", left), ("to", right))
-    }
-    batch = SimpleNamespace(
-        project_id=view["project_id"],
-        batch_id=view["b_version"],
-        manifest_sha256=view["manifest_sha256"],
-    )
-    expected = scope(batch, SimpleNamespace(ref=ref, payload=join), datasets)
-    _require(expected == proof["scope"], "关联与已审映射或来源不符")
-    report = Report.model_validate({k: v for k, v in proof.items() if k in Report.model_fields})
-    _require(
-        datetime.fromisoformat(report.verified_at)
-        <= datetime.now(UTC)
-        < datetime.fromisoformat(report.expires_at),
-        "关联证明已过期或未生效",
-    )
-    _require(expected["cardinality"] in ("OneToOne", "ManyToOne"), "不支持的关联基数")
-    for side in [report.right] + ([report.left] if expected["cardinality"] == "OneToOne" else []):
-        _require(
-            side
-            and side.rows == side.distinct_keys
-            and not side.null_keys
-            and not side.overlapping_intervals,
-            "关联键不唯一或时间重叠",
-        )
-    return expected
+_proof = declared_join
 
 
 def _keys(condition, left, right, columns):
@@ -157,7 +118,7 @@ def _relation(node, analysis):
     return table, group
 
 
-def _check_join(join, analysis, view, model):
+def _check_join(join, analysis, view, model, schema):
     query = join.parent
     _require(
         isinstance(query, exp.Select)
@@ -170,7 +131,7 @@ def _check_join(join, analysis, view, model):
     left, lgroup = _relation(source, analysis)
     right, rgroup = _relation(join.this, analysis)
     _require(left != right, "不支持自关联")
-    proof = _proof(view, left, right, model)
+    proof = declared_join(view, left, right, model, live_schema=schema)
     expected = list(proof["keys"])
     if proof["alignment"]:
         expected.append(proof["alignment"])
@@ -205,7 +166,9 @@ def _check_join(join, analysis, view, model):
     return proof["ref"]
 
 
-def check_grain(tree, analysis, manifest, *, model=None) -> set[str]:
+def check_grain(
+    tree, analysis, manifest, *, model=None, live_schema=None, warnings=None
+) -> set[str]:
     try:
         for query in tree.find_all(exp.Select):
             if query is tree or isinstance(query.parent, exp.CTE):
@@ -215,8 +178,15 @@ def check_grain(tree, analysis, manifest, *, model=None) -> set[str]:
                 and isinstance(query.parent.parent, (exp.From, exp.Join)),
                 "无法验证谓词或标量子查询的关联路径，请使用已审 JOIN",
             )
-        return {_check_join(join, analysis, manifest, model) for join in tree.find_all(exp.Join)}
+        schema = live_schema or catalog_from_manifest(manifest)
+        refs = {_check_join(j, analysis, manifest, model, schema) for j in tree.find_all(exp.Join)}
+        warning = "关联唯一性尚未核验"
+        if warnings is not None and warning not in warnings and refs.difference(
+            manifest.get("join_proofs") or {}
+        ):
+            warnings.append(warning)
+        return refs
     except (KeyError, TypeError, ValueError, AttributeError, RecursionError) as exc:
         if str(exc).startswith("fanout_grain_check"):
             raise
-        raise ValueError("fanout_grain_check · 无法核对关联键或审批依据") from exc
+        raise ValueError("fanout_grain_check · 无法核对关联键或声明") from exc

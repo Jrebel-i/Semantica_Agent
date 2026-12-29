@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { components } from '../api/schema.generated';
-import type { BuildDiff, BuildPage } from '../lib/buildsApi';
+import type { BuildPage } from '../lib/buildsApi';
 import type { ProjectItem } from '../lib/projectsApi';
 import { parseWorkbenchPath, sanitizeWorkbenchSearch } from '../lib/routes';
 import { WorkbenchView } from './WorkbenchView';
@@ -27,13 +27,10 @@ function response(data: unknown, status = 200, code = 'OK') {
   return Response.json({ code, request_id: 'req_build', message: code, data }, { status });
 }
 
-function page(items: BuildItem[] = [], current: BuildItem | null = null,
-  report: BuildPage['report'] = null, verified = true) {
+function page(items: BuildItem[] = [], current: BuildItem | null = null) {
   return response({
-    root_cause_count: 0,
-    impacts_verified: verified,
     items, page: 1, page_size: 20, total: items.length, total_pages: items.length ? 1 : 0,
-    active_job_id: items.find(job => job.status === 'running')?.job_id ?? null, current, report,
+    active_job_id: items.find(job => job.status === 'running')?.job_id ?? null, current,
   } satisfies BuildPage);
 }
 
@@ -94,10 +91,12 @@ it('focuses an already-loaded active job locally without issuing an extra GET re
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
-it('shows the unknown impact warning on an unverifiable release', async () => {
-  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([published], published, null, false)));
+it('shows the warehouse index pipeline and explains incremental publication', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([published], published)));
   render(view('dw', 'active', true, 'pipeline', 'warehouse'));
-  expect(await screen.findByText('当前发布清单摘要无法核验，影响状态未知')).toBeVisible();
+  expect(await screen.findByRole('article')).toHaveTextContent(/来源快照.*索引构建.*生效发布/);
+  await userEvent.click(screen.getByRole('button', { name: '增量构建' }));
+  expect(screen.getByRole('dialog')).toHaveTextContent(/复用未变内容的向量.*完整性校验通过后原子切换/);
 });
 
 async function startBuild(name = '全量构建') {
@@ -242,16 +241,9 @@ it('keeps the previous page visible but disables writes on read failures, then r
 const failed: BuildItem = {
   ...running, mode: 'incremental', status: 'failed', stage: 'failed', failure: '分区失效', reused_chunks: 3,
 };
-const report: BuildDiff = {
-  job_id: failed.job_id, base_release_id: published.release_id!, base_snapshot_id: null,
-  target_snapshot_id: null, scope_hash: null, c_commit: 'commit_a', a_snapshot: 'docs_a',
-  rules_version: 'v1', policy_version: 'strict', generated_at: created, gate: 'blocked', stale: true,
-  counts: {}, disabled: {}, affected: ['metric.sales'], impact_known: false,
-  documents: ['撤回 docs_old'],
-};
 
-it('submits incremental builds, preserves the reason when a full rebuild is required and shows document impact', async () => {
-  const fetch = vi.fn().mockResolvedValueOnce(page([failed], published, report))
+it('submits incremental builds and preserves the reason when a full rebuild is required', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(page([failed], published))
     .mockResolvedValueOnce(response(null, 409, 'FULL_BUILD_REQUIRED'))
     .mockResolvedValueOnce(response(running)).mockResolvedValueOnce(page([running], published));
   vi.stubGlobal('fetch', fetch);
@@ -263,11 +255,8 @@ it('submits incremental builds, preserves the reason when a full rebuild is requ
   await userEvent.click(screen.getByRole('button', { name: '取消' }));
   await userEvent.click(screen.getByRole('button', { name: '放弃更改' }));
   expect(screen.getByText(/复用向量 3/)).toBeVisible();
-  expect(screen.getByText('影响范围 · job_a')).toBeVisible();
-  expect(screen.getByText(/报告已过期/)).toBeVisible();
+  expect(screen.getByText('分区失效')).toBeVisible();
   expect(screen.queryByRole('link', { name: '前往 B-C 对齐工作台' })).toBeNull();
-  expect(screen.getByText(/撤回 docs_old/)).toBeVisible();
-  expect(screen.getByText(/metric.sales/)).toBeVisible();
   await userEvent.click(screen.getByRole('button', { name: '重试增量构建' }));
   await userEvent.click(screen.getByRole('button', { name: '开始构建' }));
   expect(fetch.mock.calls[2][1].body).toEqual(fetch.mock.calls[1][1].body);
@@ -289,8 +278,8 @@ const preview = {
     release_id: 'release_previous', a_version: 'docs_a', b_version: 'snapshot_previous', c_commit: 'commit_previous',
     mapping_sha256: 'mapping_previous', graph_version: 'graph_previous', vector_version: 'vector_previous',
   },
-  dependencies: ['metric.sales → orders'], disabled: ['metric.cost'], pending: true,
-} satisfies components['schemas']['RollbackPreview'];
+  dependencies: ['metric.sales → orders'], pending: true,
+} satisfies Pick<components['schemas']['RollbackPreview'], 'current' | 'target' | 'dependencies' | 'pending'>;
 
 it('links to the exact release for dimension checks only while debug is granted', async () => {
   const job = { ...published, release_id: 'a'.repeat(32) };
@@ -372,7 +361,8 @@ it('compares both complete releases before rollback and refreshes the current re
       expect(dialog).toHaveTextContent(value!);
     }
   }
-  for (const text of ['冷启动 · 在线召回开启', 'Mapping', 'metric.sales → orders', 'metric.cost', '草稿', '待发布']) {
+  expect(dialog).not.toHaveTextContent('仍然禁用');
+  for (const text of ['冷启动 · 在线召回开启', 'Mapping', 'metric.sales → orders', '草稿', '待发布']) {
     expect(dialog).toHaveTextContent(text);
   }
   const url = '/api/v1/builds/dw/snapshots/release_previous/rollback';
@@ -382,7 +372,7 @@ it('compares both complete releases before rollback and refreshes the current re
     method: 'POST', body: JSON.stringify({ expected_release_id: 'release_new' }),
   })]);
   expect(await screen.findByText('当前生效版本 · release_previous')).toBeVisible();
-  expect(fetch.mock.calls[3][0]).toBe('/api/v1/builds/dw/jobs?page=1&page_size=20&cause_version=2');
+  expect(fetch.mock.calls[3][0]).toBe('/api/v1/builds/dw/jobs?page=1&page_size=20');
   expect(screen.getByRole('status')).toHaveTextContent('待发布');
   expect(screen.queryByRole('dialog')).toBeNull();
 });

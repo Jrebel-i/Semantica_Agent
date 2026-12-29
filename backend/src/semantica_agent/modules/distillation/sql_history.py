@@ -158,11 +158,8 @@ def _hint(tree, dialect, manifest, mode):
         raise PatternError("SQL_COLUMN_NOT_FOUND")
     if mode == "mapped":
         try:
-            check_grain(tree, analysis, manifest)
-        except (AppError, ValueError):
-            raise PatternError("SQL_GRAIN_UNVERIFIED") from None
-        try:
-            refs = check_mapping(tree, analysis, manifest, set(), dialect=dialect)
+            joins = check_grain(tree, analysis, manifest)
+            refs = check_mapping(tree, analysis, manifest, set(), dialect=dialect, joins=joins)
             mapped_fields = sum(ref.startswith("field:") for ref in refs)
             datasets = sum(ref.startswith("dataset:") for ref in refs)
             if mapped_fields != len(set(analysis.columns.values())) or datasets != len(

@@ -152,44 +152,11 @@ def _verify_sources(state, ctx, options):
     )
     evidence.bind(ctx, release)
     view = release.manifest
-    issued = (ctx.decision or {}).get("options", [])
     refs = set()
-    isolated_refs = set()
     for item in options:
         ref = item["evidence_ref"]
         if ref.startswith(("concept:", "metric:", "segment:", "binding:")):
-            if (
-                not item["can_generate_sql"]
-                and not item["selected_refs"]
-                and ref in view["quarantine"]
-                and any(
-                    (o.get("key"), o.get("evidence_ref")) == (item["key"], ref)
-                    and not o.get("can_generate_sql")
-                    and not o.get("selected_refs")
-                    for o in issued
-                )
-            ):
-                ev = view["evidence"].get(ref)
-                if (
-                    not ev
-                    or ev.get("file_path") not in view.get("reviews", {})
-                    or "deprecated" in ev.get("payload", {})
-                    or ev.get("status") == "deprecated"
-                ):
-                    raise invalid()
-                from semantica_agent.modules.builds.impacts import LABELS
-                from semantica_agent.modules.chat.choices import _isolation_causes
-
-                damage, other = _isolation_causes(view, ref)
-                explainable = other and other <= {
-                    LABELS["business_conflict"],
-                    LABELS["missing_exception"],
-                }
-                if (other and not explainable) or not (damage or explainable):
-                    raise invalid()
-                isolated_refs.add(ref)
-            else:
-                refs.add(ref)
+            refs.add(ref)
             continue
         path, sep, _ = ref.rpartition("#")
         if not sep or not release.a_recall_enabled:
@@ -202,10 +169,10 @@ def _verify_sources(state, ctx, options):
             for c in view["chunks"]
         ):
             raise invalid()
-    if not refs and not isolated_refs:
+    if not refs:
         return
     nodes = {node["id"]: node for node in view["graph"] if node["zone"] == "C"}
-    if refs and (
+    if (
         not refs <= nodes.keys()
         or not refs <= ctx.evidence.keys()
         or refs.intersection(view["quarantine"])

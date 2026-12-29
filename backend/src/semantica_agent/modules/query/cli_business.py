@@ -18,8 +18,9 @@ from semantica_agent.modules.projects.models import ProjectMember
 from semantica_agent.modules.workspace.models import McpServiceAccount
 
 from . import cli_plans, plans
+from .live_schema import referenced_tables_for_refs, upstream_refs
 from .mapping import Mapping
-from .targets import KIND, relevant_grain_proofs, upstream_refs
+from .targets import KIND
 
 NOTICE = (
     "请本人在工作台顶栏铃铛确认本次业务指标目的，随后单独确认 SQL 执行计划。"
@@ -135,12 +136,11 @@ def _source(db, ctx, plan, *, now=None):
     )
 
 
-def _live_grain_evidence(manifest, ref):
-    """Collect live published grain sources (datasets/tables/join_proofs) and D2 declarations."""
+def _live_grain_evidence(manifest, refs, live_schema):
+    """Bind only the declared structure and the live tables used by this query."""
     evidence = manifest.get("evidence", {})
-    graph = {n["id"]: n.get("payload", {}) for n in manifest.get("graph", [])}
     seen, datasets, joins = set(), {}, {}
-    todo = [ref]
+    todo = list(refs)
     while todo:
         cur = todo.pop()
         if cur in seen or cur not in evidence:
@@ -150,41 +150,37 @@ def _live_grain_evidence(manifest, ref):
         payload = item.get("payload", {})
         if cur.startswith("dataset:"):
             table_ref = item.get("table_ref") or payload.get("table_ref")
-            table = graph.get(f"table:{table_ref}", {}) if table_ref else {}
-            datasets[cur] = dict(
-                table_ref=table_ref,
-                grain=payload.get("grain", []),
-                grain_candidates=table.get("grain_candidates", []),
-                partition_columns=table.get("partition_columns", []),
-            )
+            datasets[cur] = dict(table_ref=table_ref, grain=payload.get("grain", []))
         elif cur.startswith("join:"):
-            joins[cur] = manifest.get("join_proofs", {}).get(cur)
+            joins[cur] = payload
         todo.extend(upstream_refs(item))
     return dict(
-        declarations=relevant_grain_proofs(manifest, seen),
         datasets=datasets,
-        join_proofs=joins,
+        joins=joins,
+        schema_digest=live_schema.digest_for(referenced_tables_for_refs(manifest, refs)),
     )
 
 
-def _proofs(manifest, ref):
+def _proofs(manifest, ref, refs, live_schema):
     return dict(
         mapping_commit=manifest["c_commit"],
-        batch_id=manifest["b_version"],
+        batch_id=live_schema.batch_id,
         definition_digest=_hash(manifest["evidence"][ref]["payload"]),
-        grain_proof_digest=_hash(_live_grain_evidence(manifest, ref)),
+        grain_proof_digest=_hash(_live_grain_evidence(manifest, {ref, *refs}, live_schema)),
     )
 
 
-def verify_proofs(meta, manifest):
+def verify_proofs(meta, scope):
     ref = meta["target_refs"][0]
-    if ref not in manifest["evidence"] or any(
-        meta.get(k) != v for k, v in _proofs(manifest, ref).items()
-    ):
+    manifest = scope.manifest
+    if meta["manifest_digest"] != scope.published_digest or ref not in manifest["evidence"]:
+        raise plans.stale()
+    proofs = _proofs(manifest, ref, meta["refs"], scope.live_schema)
+    if any(meta.get(k) != v for k, v in proofs.items()):
         raise plans.stale()
 
 
-def business_purpose_candidate(db, context, plan, release, result, sql, refs):
+def business_purpose_candidate(db, context, plan, release, result, sql, refs, *, live_schema):
     """Called only after validate has proved the full output and required predicates."""
     ctx = db.get(McpSession, plan.mcp_session)
     if not ctx or ctx.revision != context.revision or not result["valid"] or plan.validation:
@@ -207,7 +203,8 @@ def business_purpose_candidate(db, context, plan, release, result, sql, refs):
         manifest_digest=release.manifest_digest,
         dependency_digest=result["dependency_digest"],
         refs=refs,
-        **_proofs(release.manifest, source["target_refs"][0]),
+        tables=result["checks"]["catalog_schema"]["tables_verified"],
+        **_proofs(release.manifest, source["target_refs"][0], refs, live_schema),
         created_at=now.isoformat(),
         expires_at=int(now.timestamp()) + 900,
         status="pending",
@@ -286,10 +283,12 @@ def check_pending(db, plan, *, now=None):
     _check(db, ctx, plan, now=now)
 
 
-def verify_pending(plan, manifest):
+def verify_pending(plan, scope):
     m = plan.cli_request
-    verify_proofs(m, manifest)
-    result, _ = plans.validate(manifest, m["sql"], m["dialect"], set(plan.selected_refs))
+    verify_proofs(m, scope)
+    result, _ = plans.validate(
+        scope.manifest, m["sql"], m["dialect"], set(plan.selected_refs), **scope.validation_args()
+    )
     if (
         not result["valid"]
         or result["normalized_sql"] != m["sql"]
@@ -298,10 +297,12 @@ def verify_pending(plan, manifest):
         raise plans.stale()
 
 
-def _meaning(manifest, plan):
+def _meaning(scope, plan):
     # Use the validated mapping and both dependency edges followed by Review.formula.
     m = plan.cli_request
-    mapping = Mapping(manifest, set(plan.selected_refs), m["dialect"])
+    mapping = Mapping(
+        scope.manifest, set(plan.selected_refs), m["dialect"], live_schema=scope.live_schema
+    )
     target = m["target_refs"][0]
     todo = [target]
     formulas = {}
@@ -345,17 +346,15 @@ def _meaning(manifest, plan):
 
 def listing(db, settings, uid, pid):
     items = []
-    manifest = None
     for plan in db.scalars(pending(uid, pid)):
         try:
             check_pending(db, plan)
-            if manifest is None:
-                manifest = plans.submission_scope(db, settings, plan)
-            verify_pending(plan, manifest)
+            scope = plans.submission_scope(db, settings, plan)
+            verify_pending(plan, scope)
         except AppError:
             continue
         m = plan.cli_request
-        evidence = manifest["evidence"]
+        evidence = scope.manifest["evidence"]
         ref = m["target_refs"][0]
         payload = evidence[ref]["payload"]
         items.append(
@@ -368,7 +367,7 @@ def listing(db, settings, uid, pid):
                 target_refs=[ref],
                 metric_name=payload.get("display_name") or payload["name"],
                 definition=payload.get("description") or "",
-                **_meaning(manifest, plan),
+                **_meaning(scope, plan),
                 dialect=m["dialect"],
                 sql_sha256=m["sql_sha256"],
                 sha256=m["purpose_sha256"],

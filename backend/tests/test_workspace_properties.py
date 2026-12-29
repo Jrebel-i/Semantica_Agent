@@ -492,7 +492,8 @@ def test_full_length_client_ids_survive_listing_and_revocation(pg):
     for project in ("other", pid + "\x00"):
         data = client.get(ACCOUNTS, headers=headers, params=dict(project_id=project)).json()["data"]
         assert data["total"] == 0 and data["items"] == []
-    for page in (1, 10**25):
+    assert client.get(ACCOUNTS, headers=headers, params=dict(page=10**25)).status_code == 422
+    for page in (1, 2_147_483_647):
         data = client.get(ACCOUNTS, headers=headers, params=dict(page=page)).json()["data"]
         assert (data["total"], data["page"]) == (len(expected), page)
         assert {r["sa_id"]: r["client_id"] for r in data["items"]} == (

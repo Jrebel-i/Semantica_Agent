@@ -1,4 +1,4 @@
-"""Gate comparable releases and fence physical paths independently of the current pointer."""
+"""Verify published releases and check incremental compatibility."""
 
 import copy
 import hashlib
@@ -11,16 +11,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
-from semantica_agent.modules.iam.usecases import _format_utc
+from semantica_agent.modules.documents.models import ZoneASnapshotEvent
+from semantica_agent.modules.documents.snapshots import _snapshot_ref
 from semantica_agent.modules.jobs.models import BackgroundJob as Job
 from semantica_agent.modules.projects.models import Project
-from semantica_agent.modules.semantics.promotions import dependencies_match, pending_history
 from semantica_agent.modules.warehouse.models import DtbPullBatch
 from semantica_agent.modules.warehouse.publication import BATCH_SUMMARY, scope_reset_since
 
-from .impacts import carry_pending, changes, entries, publication_proofs, save
 from .models import Build
-from .schemas import BuildDiff
 
 
 def digest(manifest: str) -> str:
@@ -256,146 +254,47 @@ def restrict(inputs: dict, disabled: dict[str, list[str]]) -> None:
     inputs["chunks"] = [c for c in inputs["chunks"] if c["source"] not in blocked]
 
 
-def _require_promotions(session, inputs, promotions):
-    from ..semantics.promotions import promotion_verified, reviewed_revision
-
-    if not promotions:
-        return
-    nodes = {node["id"]: node for node in inputs["graph"]}
-    for ref, original in promotions.items():
-        node = nodes.get(ref)
-        evidence = inputs["evidence"].get(ref)
-        if (
-            not node
-            or node["kind"] != "metric"
-            or not node.get("sql_eligible")
-            or not evidence
-            or not evidence.get("sql_eligible")
-            or ref in inputs["quarantine"]
-            or not dependencies_match(original, node["payload"])
-            or not promotion_verified(
-                session,
-                inputs["project_id"],
-                ref,
-                original,
-                node["payload"],
-                reviewed_revision(
-                    session, inputs["project_id"], inputs["reviews"].get(node["file_path"])
-                ),
-                inputs,
+def _check_documents(session: Session, previous: dict, candidate: dict) -> None:
+    """Reject disappearance of previously published documents without withdrawal events."""
+    for view in (previous, candidate):
+        active = [
+            (doc, data["version_id"], data["snapshot_sha256"])
+            for doc, data in sorted(view["documents"].items())
+        ]
+        version = view["a_version"]
+        cutoff = 0 if version == "a_snap_empty" else int(version.split("_")[2])
+        if version != _snapshot_ref(view["project_id"], cutoff, active):
+            raise ValueError("Incomplete document inputs")
+    missing = previous["documents"].keys() - candidate["documents"].keys()
+    if missing:
+        events = session.scalars(
+            select(ZoneASnapshotEvent)
+            .where(
+                ZoneASnapshotEvent.project_id == candidate["project_id"],
+                ZoneASnapshotEvent.doc_id.in_(missing),
+                ZoneASnapshotEvent.event_id <= cutoff,
             )
+            .order_by(ZoneASnapshotEvent.event_id)
+        )
+        latest = {e.doc_id: e for e in events}
+        if missing != latest.keys() or any(
+            e.kind != "withdrawn" or e.event_id <= previous["documents"][doc]["event_id"]
+            for doc, e in latest.items()
         ):
-            raise ValueError("待绑定指标转正缺少物理资格或业务依赖变化")
-
-
-def _deletions_blocked(counts, policy):
-    removed = counts["REMOVED"]
-    if limit := policy.get("max_deletions", 0):
-        return removed > limit
-    prior = removed + counts["MODIFIED"] + counts["UNCHANGED"]
-    current = counts["ADDED"] + counts["MODIFIED"] + counts["UNCHANGED"]
-    return prior > 0 and (
-        current == 0 or (prior - current) / prior > policy.get("max_table_drop_ratio", 0.10)
-    )
+            raise ValueError("Missing withdrawal evidence")
 
 
 def assess(
-    session: Session, project: Project, previous: dict | None, inputs: dict, mode: str, strict: bool
-) -> dict | None:
-    prior = {node["id"]: node for node in (previous or {}).get("graph", [])}
-    formal = set(inputs.get("metric_index", {}).get("by_ref", {})) | {
-        r for r in inputs["evidence"] if r.startswith("metric:")
-    }
-    promotions = {
-        ref: prior[ref]["payload"]
-        for ref in formal & prior.keys()
-        if prior[ref]["kind"] == "pending_metric"
-    }
-    # Quarantine removes the searchable node, but retains its formal execution record.
-    # Recovering such a record is a repair, not a new pending-to-formal transition.
-    existing = (previous or {}).get("evidence", {})
-    promotions.update(
-        pending_history(session, project.project_id, formal - prior.keys() - existing.keys())
-    )
-    compatible = previous is not None and comparable(session, previous, inputs)
+    session: Session, project: Project, previous: dict | None, inputs: dict, mode: str
+) -> None:
+    _ = project
     if mode == "incremental" and (
-        not compatible
-        or any(previous[k] != inputs[k] for k in ("parser_versions", "index_config"))
-        or previous["templates"] != inputs["templates"]
+        previous is None
+        or not comparable(session, previous, inputs)
+        or any(
+            previous.get(k) != inputs[k] for k in ("parser_versions", "index_config", "templates")
+        )
     ):
         raise AppError.conflict("FULL_BUILD_REQUIRED", "请先按当前范围和配置全量构建")
-    if not compatible:
-        carry_pending(session, previous, inputs)
-        _require_promotions(session, inputs, promotions)
-        if any(review.get("stale_targets") for review in inputs["reviews"].values()):
-            raise ValueError("Cannot verify stale review across scope change")
-        return None
-    from .diff import compare
-
-    delta = compare(session, project, previous, inputs)
-    publication_proofs(session, previous, inputs, delta)
-    restrict(inputs, delta["disabled"])
-    _require_promotions(session, inputs, promotions)
-    delta["gate"] = (
-        "blocked"
-        if (
-            inputs.get("ossie_revision")
-            and any(
-                set(review.get("stale_documents", [])) & inputs["documents"].keys()
-                for review in inputs["reviews"].values()
-            )
-        )
-        or _deletions_blocked(delta["counts"], inputs["policy"])
-        or (strict and inputs["quarantine"])
-        else "ready"
-    )
-    delta["base_snapshot_id"] = previous["b_version"]
-    delta["scope_hash"] = inputs["scope_hash"]
-    delta["policy_version"] = "strict-v1" if strict else "isolate-v1"
-    return delta
-
-
-def publication_blocked(inputs, delta, strict):
-    if delta is not None:
-        return delta["gate"] == "blocked"
-    return strict and bool(inputs["quarantine"])
-
-
-def record_disables(session: Session, build: Build, delta: dict):
-    if not delta["disabled"]:
-        return
-    prior = baseline(session, build.project_id, build.base_release)
-    findings = list(changes(prior, json.loads(build.manifest), delta))
-    if not findings:
-        return
-    items = entries(session, prior)
-    for item in findings:
-        items.setdefault(item["id"], item)
-    save(session, build, items)
-
-
-def report_for(row, version: str | None) -> BuildDiff | None:
-    if not row:
-        return None
-    build, job = row
-    if not build.report_json:
-        return None
-    data = json.loads(build.report_json)
-    # Older builds persisted per-table details and pagination in report_json.
-    data.pop("entries", None)
-    data.pop("next_cursor", None)
-    if data["gate"] != "blocked":
-        data["gate"] = (
-            "published" if build.release_id else "failed" if job.state == "failed" else "ready"
-        )
-    return BuildDiff(
-        **data,
-        job_id=job.job_id,
-        base_release_id=build.base_release,
-        target_snapshot_id=build.b_version,
-        c_commit=build.c_commit,
-        a_snapshot=build.a_version,
-        rules_version="s07-v1",
-        generated_at=_format_utc(job.created_at),
-        stale=version != (build.release_id or build.base_release),
-    )
+    if previous is not None:
+        _check_documents(session, previous, inputs)

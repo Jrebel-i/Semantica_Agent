@@ -208,11 +208,11 @@ def test_review_response_ends_at_its_own_write(sandbox_pg, stores, monkeypatch, 
 
 
 @store.pytestmark
-def test_failed_review_response_keeps_damage_but_no_approval_or_commit(sandbox_pg, monkeypatch):
+def test_failed_review_response_rolls_back_approval_and_commit(sandbox_pg, monkeypatch):
     from test_postgres_projects import _damaged_release
 
     from semantica_agent.core.errors import AppError
-    from semantica_agent.modules.builds.impacts import entries, impacts
+    from semantica_agent.modules.builds.views import live_source_restrictions
     from semantica_agent.modules.distillation import usecases
     from semantica_agent.modules.jobs.models import BackgroundJob
     from semantica_agent.modules.semantics.models import ZoneCCommitRun
@@ -225,7 +225,7 @@ def test_failed_review_response_keeps_damage_but_no_approval_or_commit(sandbox_p
     path = f"{root}/items/{draft['proposal_id']}"
 
     def failed_delivery(session, *args, **kwargs):
-        impacts(session, view, {ref: [("evidence_damaged", "s")]})
+        assert ref in live_source_restrictions(session, pid, view)[1]
         raise AppError.conflict("STALE_DELIVERY", "发布状态已变更")
 
     with monkeypatch.context() as patch:
@@ -238,8 +238,6 @@ def test_failed_review_response_keeps_damage_but_no_approval_or_commit(sandbox_p
     with Session(engine) as db:
         assert not db.scalar(select(BackgroundJob).filter_by(project_id=pid, kind="zone_c_commit"))
         assert not db.scalar(select(ZoneCCommitRun).filter_by(project_id=pid))
-        (damage,) = entries(db, view).values()
-        assert damage["cause_code"] == "evidence_damaged" and damage["ref"] == ref
 
 
 def test_queue_and_history_match_each_persisted_review_revision(manual_revision):
@@ -253,6 +251,8 @@ def test_queue_and_history_match_each_persisted_review_revision(manual_revision)
         current = detail(client, draft)
         assert current == written and current["decision_rationale"] == reason
         (card,) = ok(client.get(ITEMS, params={"keyword": pid}))["items"]
+        assert card.pop("delivery_summary") is None
+        assert not current["delivery_summary"]["effective"]
         assert card == {k: current[k] for k in card}
         saved.append(current)
     assert [r["revision"] for r in current["revisions"]] == [1, 2, 3]

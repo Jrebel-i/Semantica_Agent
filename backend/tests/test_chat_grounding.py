@@ -73,7 +73,7 @@ def test_inherited_binding_and_explicit_role(warehouse):
     nodes[derived]["payload"].update(unsupported_dimensions=[], expression_dependencies=[derived])
     assert not bound()
     view["evidence"][MAIN]["batch_id"] = "obsolete"
-    assert grounding.sql_context(view, decision.selected_refs, "主飞承运人") is None
+    assert grounding.sql_context(view, decision.selected_refs, "主飞承运人") == context
 
 
 def test_short_fragments_are_coalesced_before_completion(chat, monkeypatch):
@@ -113,12 +113,15 @@ def test_short_fragments_are_coalesced_before_completion(chat, monkeypatch):
     assert "delta" not in frames[-1]
 
 
-def test_only_verified_join_and_selected_tables(warehouse, monkeypatch):
-    from semantica_agent.modules.chat import grounding
+def test_declared_join_and_selected_tables_without_proofs(warehouse, monkeypatch):
+    from types import SimpleNamespace
+
+    from semantica_agent.modules.chat import choices, grounding
 
     prepare_warehouse(warehouse)
     approved(warehouse[0])
-    view = release(warehouse)().manifest
+    current = release(warehouse)()
+    view = current.manifest
     refs = [METRIC, "binding:air__terminal_android"]
 
     def build():
@@ -165,7 +168,42 @@ def test_only_verified_join_and_selected_tables(warehouse, monkeypatch):
             assert build() == context
             patch.setattr(grounding, limit, exact - 1)
             assert build() is None
-    view["join_proofs"].clear()
+    view.pop("join_proofs", None)
+    view.pop("grain_proofs", None)
+    nodes = evidence.visible_nodes(view)
+    for name, dataset in context["datasets"].items():
+        ref = "dataset:" + name
+        for row in (view["evidence"][ref], nodes[ref]):
+            row["payload"].pop("grain", None)
+        nodes["table:" + dataset["table_fqn"]]["payload"]["grain_candidates"] = []
+    question = f"统计安卓端 {METRIC}"
+    ctx = SimpleNamespace(
+        project_id=current.project_id,
+        release_id=None,
+        evidence={},
+        _choice_search=(current, "BC", question),
+    )
+    result = dict(
+        a_zone_chunks=[],
+        b_zone_tables=[],
+        c_zone_hits=[dict(entity_ref=METRIC)],
+        ambiguity_candidates=[],
+    )
+    decision = choices.assess(None, ctx, result, "warehouse", question)
+    assert decision.can_generate_sql and set(decision.selected_refs) == set(refs)
+    assert all(not hit["grain"] for hit in result["b_zone_tables"])
+    unproven = build()
+    assert unproven and unproven["join_proofs"] == [proof]
+    assert all(ds["grain"] == [] for ds in unproven["datasets"].values())
+    join = view["evidence"][proof["ref"]]
+    node = nodes[proof["ref"]]
+    for key, value in (("join_keys", []), ("partition_alignment", None)):
+        with monkeypatch.context() as patch:
+            for row in (join, node):
+                patch.setitem(row["payload"], key, value)
+            assert build() is None
+    view["evidence"]["join:duplicate"] = deepcopy(join)
+    view["graph"].append(dict(node, id="join:duplicate"))
     assert build() is None
 
 
@@ -324,13 +362,14 @@ def test_choice_history_isolated_and_sql_flush_order(warehouse):
     assert seen[-1]["conversation_summary"] == [summary]
 
 
-def test_history_revocation_removes_previously_visible_metric(warehouse):
-    from native_query_helpers import chat_path
-    from test_query_business_target import publish
+def test_history_revocation_removes_previously_visible_metric(warehouse, monkeypatch):
+    from native_query_helpers import GMV, ambiguous, chat_path
+
+    from semantica_agent.modules.builds import views
 
     client = warehouse[0]
     path = chat_path(client)
-    disable = publish(warehouse)
+    ambiguous(warehouse)
     seen = []
 
     def stream(req):
@@ -341,20 +380,20 @@ def test_history_revocation_removes_previously_visible_metric(warehouse):
 
     client.app.state.chat_sandbox.stream = stream
     releases = []
-    for index in range(3):
+    for index, metric in enumerate(("出票成交额", "出票成交额", "主飞成交额")):
         if index == 2:
-            disable("business_conflict")
+            monkeypatch.setattr(views, "revoked_clue_refs", lambda *args: {GMV})
         response = client.post(
             path + "/messages",
             json=dict(
-                BODY, content="解释 GMV 的定义", client_request_id=str(index), dialect="Doris"
+                BODY, content=f"解释{metric}的定义", client_request_id=str(index), dialect="Doris"
             ),
         )
         assert "run.completed" in response.text and len(seen) == index + 1
         releases.append(events(response)[0]["release_id"])
     assert len(set(releases)) == 1
     assert len(seen[1]["conversation_summary"]) == 1
-    assert "业务口径冲突" in seen[2]["notice"]
+    assert GMV not in seen[2]["notice"] and GMV not in str(seen[2]["c_zone_hits"])
     assert "conversation_summary" not in seen[2]
 
 
@@ -523,9 +562,11 @@ def test_business_dependencies_are_required_even_for_flattened_formulas(warehous
         if case == "missing":
             del view["evidence"][mid]
         elif case == "quarantine":
-            view["quarantine"][mid] = ["disabled"]
+            view["quarantine"][mid] = ["项目来源已撤回"]
         elif case == "batch":
             item["batch_id"] = "old"
+            assert sql_context(view, [TOTAL], TOTAL)
+            continue
         else:
             data = dict(item["payload"])
             if case == "cycle":

@@ -214,11 +214,7 @@ def compare_clients(warehouse):
     expired = []
     for headers in (cli, web):
         row = call(client, headers, "validate_sql", URL, **ARGS)["structuredContent"]
-        assert (
-            not row["valid"]
-            and "join:air__ticket_terminal" in str(row["errors"])
-            and "质量报告" in str(row["errors"])
-        )
+        assert row["valid"] and not row["errors"]
         expired.append(row)
     for key in ("valid", "checks", "errors", "normalized_sql"):
         assert expired[0][key] == expired[1][key]

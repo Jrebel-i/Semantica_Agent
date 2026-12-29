@@ -64,7 +64,7 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
     const readsBeforeFocus = projectReads;
     fireEvent(window, new Event('focus'));
     await waitFor(() => expect(projectReads).toBeGreaterThan(readsBeforeFocus));
-    expect(screen.getByTestId('project-archived-banner')).toBeVisible();
+    expect(await screen.findByTestId('project-archived-banner')).toBeVisible();
     expect(screen.getByRole('dialog')).toBeVisible();
     expect(screen.getByLabelText('项目名称')).toHaveValue('数仓甲改');
     expect(screen.getByTestId('edit-project-error')).toHaveTextContent(/已归档.*只读/);

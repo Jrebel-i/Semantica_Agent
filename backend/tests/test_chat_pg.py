@@ -141,6 +141,7 @@ def _check_ticket_scope(client, reader, pid, release_id, path, message_id):
     from sqlalchemy.exc import DBAPIError
     from test_project_mcp import account, call, initialize
 
+    from semantica_agent.core.errors import AppError
     from semantica_agent.modules.evaluation.models import Recall, bind_recall
 
     url = "/mcp/" + pid
@@ -170,7 +171,12 @@ def _check_ticket_scope(client, reader, pid, release_id, path, message_id):
         ):
             bind_recall(db, *other)
             assert not db.scalar(select(Recall))
+            db.rollback()
         bind_recall(db, pid, release_id, "postgresql")
+        assert db.scalar(select(Recall)).ticket_id == first
+        with pytest.raises(AppError) as denied:
+            bind_recall(db, "other", release_id, "postgresql")
+        assert denied.value.code == "PROJECT_PG_CHECK_FAILED"
         assert db.scalar(select(Recall)).ticket_id == first
         with pytest.raises(DBAPIError):
             db.execute(update(Recall).values(project_id="other"))
@@ -221,7 +227,7 @@ def _concurrent_selection(client, path, monkeypatch):
     state = client.app.state
     calls = []
 
-    def decide(state, ctx, result, kind, question):
+    def decide(state, ctx, result, kind, question, *, dialect=None):
         ref = result["c_zone_hits"][0]["entity_ref"]
         return choices.Decision(
             question="终端口径",

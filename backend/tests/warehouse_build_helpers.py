@@ -1,15 +1,11 @@
-"""Shared warehouse snapshot and build report fixtures."""
+"""Shared warehouse snapshot fixtures."""
 
 import json
-from copy import deepcopy
 
 from sqlalchemy import select
 from test_build_sources import compile_project
 from test_zone_b_publication import BASE, pull
 
-from semantica_agent.db.engine import create_session_factory
-from semantica_agent.modules.builds.diff import compare
-from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.warehouse.models import DtbPullBatch, ZoneBTableSnapshot
 from semantica_agent.modules.warehouse.snapshot_store import publish
 
@@ -32,13 +28,3 @@ def _next(warehouse, pid="proj_dw"):
         publish(root, json.loads(row.manifest_json), tables)
     assert client.post(base + "/batches/" + key + "/confirm-import").is_success
     return compile_project(client, pid)
-
-
-def _report(client, previous, candidate):
-    original = deepcopy(candidate)
-    with create_session_factory(client.app.state.engine)() as session:
-        project = session.get(Project, previous["project_id"])
-        report = compare(session, project, previous, candidate)
-        assert candidate == original
-        assert report == compare(session, project, previous, candidate)
-        return report

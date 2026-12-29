@@ -1,6 +1,7 @@
 """Read only verified S07 release members. Never resolve a model-supplied path."""
 
 import json
+from bisect import bisect_left
 from collections import defaultdict
 from hashlib import sha256
 
@@ -177,8 +178,10 @@ def load_sources(
     inputs = view.manifest
     # Retain the sealed positions even when the search filter removes a withdrawn doc.
     chunks = inputs["chunks"]
-    end = min(len(chunks), offset + 2048)
-    refs = {c["source"] for c in chunks[offset:end] if not zone or c["zone"] == zone}
+    positions = view.chunk_positions if view.chunk_positions is not None else range(len(chunks))
+    start = bisect_left(positions, offset)
+    end = min(len(chunks), start + 2048)
+    refs = {c["source"] for c in chunks[start:end] if not zone or c["zone"] == zone}
     nodes = {n["id"]: n for n in inputs["graph"] if n["id"] in refs}
     by_section = defaultdict(list)
     seen_lines = set()
@@ -194,8 +197,9 @@ def load_sources(
                 key = m["version_id"] + ":" + m["section_id"]
                 if key in refs:
                     by_section[key].append(m)
-        for i in range(offset, end):
-            chunk = chunks[i]
+        for index in range(start, end):
+            i = positions[index]
+            chunk = chunks[index]
             area = chunk["zone"]
             if zone and zone != area:
                 continue
@@ -219,7 +223,9 @@ def load_sources(
                 seen_lines.add(group)
             elif area == "C" or area == "B" and binding["b_snapshot_ref"]:
                 # B and C use whole published symbols, not partial JSON/YAML fragments.
-                if chunk["id"] != ref + ":0":
+                if chunk["id"] != ref + ":0" and not (
+                    area == "B" and chunk["id"] == ref + ":summary"
+                ):
                     continue
                 details = _symbol(node)
                 text = json.dumps(
@@ -245,4 +251,4 @@ def load_sources(
             if remaining < 0 or len(items) == limit:
                 return dict(items=items, next_offset=i)
             items.append(item)
-    return dict(items=items, next_offset=end if end < len(chunks) else None)
+    return dict(items=items, next_offset=positions[end] if end < len(chunks) else None)

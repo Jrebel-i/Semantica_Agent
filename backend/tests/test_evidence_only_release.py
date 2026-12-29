@@ -294,13 +294,13 @@ def test_revoke_after_validation(warehouse, sources, monkeypatch):
         with factory.begin() as db:
             db.get(IamRole, "editor").permissions_json = json.dumps(perms)
 
-    original = usecases.lock_revision_actor
+    original = usecases.approved_evidence.check_parents
 
     def revoke(*args):
         grant(["distill:manage"])
         return original(*args)
 
-    monkeypatch.setattr(usecases, "lock_revision_actor", revoke)
+    monkeypatch.setattr(usecases.approved_evidence, "check_parents", revoke)
     for method, path, body in [
         ("POST", "/proposals", workbench(catalog, b)),
         (
@@ -333,12 +333,13 @@ def test_revoke_after_validation(warehouse, sources, monkeypatch):
 
 
 @pytest.mark.parametrize("patch", [False, True])
-def test_parent_changes_between_validation_and_lock(warehouse, sources, monkeypatch, patch):
+def test_parent_changes_between_validation_and_recheck(warehouse, sources, monkeypatch, patch):
     from semantica_agent.modules.distillation import usecases
 
     client = warehouse[0]
     a, b, c = [sources(name) for name in ["初版", "新审批", "输入"]]
     commit(client, propose(client, [topic()], bind([a])))
+    catalog = read(client, build_release(client))
     changes = [topic(operation="update")]
     other = propose(client, changes, bind([b]))
     pending = propose(client, changes, bind([c]))
@@ -353,12 +354,14 @@ def test_parent_changes_between_validation_and_lock(warehouse, sources, monkeypa
     endpoint = REVIEW + "/items/" + pending["proposal_id"]
     if patch:
         response = client.patch(
-            endpoint + "/draft", json=dict(expected_revision=1, topic_bindings=[bind([a, c])])
+            endpoint + "/draft", json=dict(
+                expected_revision=1, topic_bindings=[bind([a, c])], evidence_items=[]
+            )
         )
     else:
         response = client.post(
             REVIEW + "/proposals",
-            json=dict(title="更换证据", files=changes, topic_bindings=[bind([c])]),
+            json=workbench(catalog, c),
         )
     assert response.status_code == 409 and response.json()["code"] == "EVIDENCE_BASE_CHANGED"
     assert data(client.get(endpoint))["current_revision"] == 1
@@ -703,7 +706,7 @@ def test_metric(warehouse, sources):
     new = run(client)
     before, after = read(client, old), read(client, new)
     assert before["items"] == after["items"] and before["commit_sha"] == after["commit_sha"]
-    assert before["build_contract_version"] == after["build_contract_version"] == "s17.5"
+    assert before["build_contract_version"] == after["build_contract_version"] == "s18.0"
     assert before["evidence_sha256"] != after["evidence_sha256"]
     from hashlib import sha256
 

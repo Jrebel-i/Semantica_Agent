@@ -384,8 +384,10 @@ def test_supplement_review_delivery_and_explicit_snapshot(earlier_release, draft
     assert not writes and row in db.dirty
     event.remove(db.connection(), "before_cursor_execute", watch)
     # A later A/B rebuild on the exact same c_commit must not overwrite original R1 adoption.
+    from semantica_agent.modules.builds.policy import digest
     from semantica_agent.modules.jobs.models import BackgroundJob
 
+    later_manifest = build.manifest + "\n"
     later_job = BackgroundJob(
         job_id="job_r2_same_commit",
         project_id=row.project_id,
@@ -393,12 +395,13 @@ def test_supplement_review_delivery_and_explicit_snapshot(earlier_release, draft
         dedupe_key="r2_same_commit",
         state="succeeded",
         user_id=owner,
-        input_version="r2",
+        input_version=digest(later_manifest),
         payload_json="{}",
         created_at=row.created_at + timedelta(seconds=10),
         updated_at=row.created_at + timedelta(seconds=10),
     )
     db.add(later_job)
+    db.flush()
     db.add(
         Build(
             job_id=later_job.job_id,
@@ -415,7 +418,8 @@ def test_supplement_review_delivery_and_explicit_snapshot(earlier_release, draft
             release_id="rel_r2_same_commit",
             storage_backend=build.storage_backend,
             c_commit=build.c_commit,
-            manifest=build.manifest,
+            manifest=later_manifest,
+            published_digest=digest(later_manifest),
         )
     )
     db.get(CurrentRelease, row.project_id).release_id = "rel_r2_same_commit"

@@ -1,6 +1,7 @@
 """Authenticated per-owner chat session controls."""
 
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from itertools import permutations
@@ -25,7 +26,6 @@ from semantica_agent.db.engine import (
     read_snapshot,
     scalar_page,
 )
-from semantica_agent.modules.builds.impacts import impact_snapshot
 from semantica_agent.modules.builds.pg_retention import pin_release
 from semantica_agent.modules.builds.views import read_release
 from semantica_agent.modules.iam.authz import require_permission
@@ -60,6 +60,16 @@ from .models import (
 )
 from .producer import cancel_runtime, launch
 from .sandbox import current_build
+
+
+@contextmanager
+def _source_snapshot(engine):
+    with read_snapshot(engine) as db:
+        db.info["source_snapshot"] = {}
+        try:
+            yield db
+        finally:
+            db.info.pop("source_snapshot", None)
 
 
 def _build(db, settings, agent_id):
@@ -102,7 +112,7 @@ def business_requests(
 ) -> ApiEnvelope[cli_business.BusinessRequests]:
     actor = cli_plans._owner(request, project_id)
     state = request.app.state
-    with impact_snapshot(state.engine) as db:
+    with _source_snapshot(state.engine) as db:
         project = _project(db, actor, project_id)
         _require_active_project(project)
         if project.project_type != "warehouse":
@@ -134,16 +144,17 @@ def cancel_business(
 
 
 def _snapshot_view(db, settings, project, release_id, *, actor_user_id):
-    """Build the runtime-filtered release view directly on the outer impact_snapshot session."""
+    """Apply the same source restrictions as read_release within the caller's snapshot."""
     from semantica_agent.modules.builds.models import Build
     from semantica_agent.modules.builds.policy import baseline, digest, published_row, restrict
     from semantica_agent.modules.builds.usecases import check_scope
     from semantica_agent.modules.builds.views import (
         ReleaseView,
         _exclude_withdrawn,
-        _runtime_blocks,
         effective_recall,
         hide_topics,
+        live_source_restrictions,
+        project_release,
         require_native_release,
     )
 
@@ -153,26 +164,24 @@ def _snapshot_view(db, settings, project, release_id, *, actor_user_id):
         raise AppError.conflict("INVALID_CLARIFICATION", "发布已失效")
     if digest(build.manifest) != build.published_digest:
         raise AppError.unavailable("RELEASE_INVALID", "发布清单无法核验")
-    inputs = baseline(db, pid, release_id)
+    inputs = project_release(baseline(db, pid, release_id))
     require_native_release(project, inputs)
     a_recall = effective_recall(db, inputs, release_id)
     if inputs["b_version"]:
         check_scope(db, settings, pid, inputs)
-    blocked = _runtime_blocks(
+    docs, blocked = live_source_restrictions(
         db,
-        settings,
-        project,
+        pid,
         inputs,
         online_recall=a_recall,
         actor_user_id=actor_user_id,
         permission="ask:chat",
     )
-    restrict(inputs, blocked)
+    withdrawn = _exclude_withdrawn(db, pid, inputs, blocked=docs)
     hidden = blocked.keys() & inputs.get("topics", {}).keys()
+    restrict(inputs, {ref: reasons for ref, reasons in blocked.items() if ref not in hidden})
     hide_topics(inputs, hidden)
-    for ref in hidden:
-        inputs["quarantine"].pop(ref, None)
-    withdrawn = frozenset(hidden) | _exclude_withdrawn(db, pid, inputs)
+    withdrawn |= hidden
     return ReleaseView(
         pid,
         release_id,
@@ -218,9 +227,15 @@ def _options_valid_in_view(ctx, release, options):
     ):
         raise AppError.conflict("INVALID_CLARIFICATION", "候选实体已失效")
     for item in options:
-        if item["can_generate_sql"] and any(
-            ref not in nodes or not nodes[ref].get("sql_eligible") or ref in view["quarantine"]
-            for ref in item["selected_refs"]
+        if item["can_generate_sql"] and (
+            not item["selected_refs"]
+            or any(
+                ref not in nodes
+                or ref in view["quarantine"]
+                or nodes[ref]["kind"] not in {"metric", "segment", "binding"}
+                or not view["evidence"].get(ref, {}).get("sql_eligible")
+                for ref in item["selected_refs"]
+            )
         ):
             raise AppError.conflict("INVALID_CLARIFICATION", "候选口径不可执行")
 
@@ -280,7 +295,7 @@ def cli_tasks_summary(request: Request, project_id: str) -> ApiEnvelope[dict]:
     state = request.app.state
     counts = dict(clarification=0, metric_purpose=0, physical_request=0, query_plan=0)
     deadlines = []
-    with impact_snapshot(state.engine) as db:
+    with _source_snapshot(state.engine) as db:
         now = _utc_now()
         project = _project(db, actor, project_id)
         _require_active_project(project)
@@ -442,7 +457,7 @@ def preview_chat_share(
 ) -> ApiEnvelope[SharePreview]:
     state = request.app.state
     actor, pid = _actor_scope(request, project_id)
-    with impact_snapshot(state.engine) as db:
+    with _source_snapshot(state.engine) as db:
         row, project = _owned(db, actor, session_id, pid, write=False)
         _require_active_project(project)
         return reply(request, shares.preview(db, row, payload.message_id, state.settings))

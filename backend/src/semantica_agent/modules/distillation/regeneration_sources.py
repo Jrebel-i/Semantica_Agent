@@ -4,9 +4,8 @@ import json
 
 from sqlalchemy import func, select
 
-from semantica_agent.modules.builds.impacts import active_blocks
 from semantica_agent.modules.builds.models import Build
-from semantica_agent.modules.builds.policy import baseline
+from semantica_agent.modules.builds.policy import verified_release
 from semantica_agent.modules.builds.usecases import current_id
 from semantica_agent.modules.semantics.models import ZoneCFile
 
@@ -255,14 +254,13 @@ def source(db, project, proposal, rev):
     ):
         raise stale()
     verify_documents(db, pid, rev)
-    disabled = sorted(active_blocks(db, baseline(db, pid, feedback.release_id)).items())
+    verified_release(db, pid, feedback.release_id)
     return feedback, digest(
         feedback.item_id,
         feedback.trigger_count,
         feedback.details,
         rev.manifest_sha256,
         rev.evidence_sha256,
-        disabled,
     )
 
 

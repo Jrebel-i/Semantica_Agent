@@ -94,7 +94,7 @@ def test_compact_topic_grant_for_three_hundred_paragraphs(warehouse, sources):
 
 
 @pytest.mark.parametrize("field", ["impact_summary_json", "manifest_sha256", "evidence_sha256"])
-def test_frozen_old_release_remembers_first_damage(warehouse, sources, field):
+def test_frozen_old_release_rechecks_damage_and_recovery(warehouse, sources, field):
     from native_adp_helpers import native_files
     from sqlalchemy import select
 
@@ -123,10 +123,12 @@ def test_frozen_old_release_remembers_first_damage(warehouse, sources, field):
         )
         setattr(row, field, stale)
     assert GMV in text(read(client, h, METRICS, anchor=GMV))
-    with warehouse[2].begin() as db:
-        setattr(db.scalar(query), field, original)
     assert read(client, h, DOC, anchor="p1")["isError"]
     assert not any(hit["entity_ref"] == REF for hit in search(client, h, REF, 8))
+    with warehouse[2].begin() as db:
+        setattr(db.scalar(query), field, original)
+    assert any(hit["entity_ref"] == REF for hit in search(client, h, REF, 8))
+    assert text(read(client, h, DOC)) == BODY
 
 
 def test_web_scenario_follows_metric_and_topic_then_rechecks_history(
@@ -216,7 +218,7 @@ def test_web_scenario_follows_metric_and_topic_then_rechecks_history(
                 ),
             )
         )
-    # A rendered label can omit the stable identifier. Revocation must use the stored edge.
+    # Schema drift must not redact a reviewed definition from the conversation.
     from sqlalchemy import select
 
     from semantica_agent.modules.chat.models import ChatEvent
@@ -243,8 +245,8 @@ def test_web_scenario_follows_metric_and_topic_then_rechecks_history(
         set_detail(label)
         for history in [data(client.get(path))["runs"][0]["events"], events(client.get(replay))]:
             rows = [c for f in history for c in f.get("data", f).get("citations", [])]
-            assert not any(c["ref"] == GMV and c.get("detail") for c in rows)
-            assert not next(c for c in rows if c["ref"] == ADP).get("detail")
+            assert any(c["ref"] == GMV and c.get("detail") for c in rows)
+            assert next(c for c in rows if c["ref"] == ADP)["detail"] == label
 
 
 def test_pinned_sections_and_revocation(warehouse, sources):
@@ -606,7 +608,6 @@ def test_public_concept_binding_segment_and_pending_explanation(warehouse):
 def test_two_hundred_metrics_isolated_read_and_stale_grants(warehouse, monkeypatch):
     from copy import deepcopy
 
-    from native_adp_helpers import REVIEW
     from test_native_scoped_metrics import documents, extension
 
     from semantica_agent.modules.mcp import evidence
@@ -623,28 +624,12 @@ def test_two_hundred_metrics_isolated_read_and_stale_grants(warehouse, monkeypat
         metrics.append(metric)
     proposal = propose(client, files(docs))
     commit(client, proposal)
-    rid = build_release(client)
+    build_release(client)
     auth, _ = account(client, project="proj_dw")
     h = initialize(client, auth, URL)
-    blocked = "metric:air__sibling_1"
-    search(client, h, blocked)
-    data(
-        client.post(
-            REVIEW + "/items/" + proposal["proposal_id"] + "/metric-impact",
-            json=dict(
-                release_id=rid,
-                ref=blocked,
-                revision=1,
-                evidence_sha256=proposal["evidence_sha256"],
-                cause_code="business_conflict",
-            ),
-        )
-    )
-    assert read(client, h, METRICS, anchor=blocked)["isError"]
-    (hit,) = search(client, h, blocked)
-    assert hit["entity_ref"] == blocked and all(
-        hit[k] is None for k in ("source_path", "anchor", "start_line", "end_line")
-    )
+    sibling = "metric:air__sibling_1"
+    search(client, h, sibling)
+    assert sibling in text(read(client, h, METRICS, anchor=sibling))
     search(client, h, GMV)
     assert read(client, h, METRICS, anchor="metric:air__sibling_50")["isError"]
     original = evidence.read_release

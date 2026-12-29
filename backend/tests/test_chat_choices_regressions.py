@@ -63,6 +63,34 @@ def decide(snapshot, question, *terms, with_ambiguities=False):
     return assess(None, ctx, result, "warehouse", question), result["b_zone_tables"]
 
 
+@pytest.mark.parametrize("reason", ["项目来源已撤回", "证据损坏或授权失效", "已废弃"])
+def test_restricted_metric_is_never_reconstructed_from_evidence(snapshot, reason):
+    current, _ = snapshot
+    view = current.manifest
+    view["quarantine"][SALES] = [reason]
+    view["graph"] = [n for n in view["graph"] if n["id"] != SALES]
+    assert SALES in view["evidence"]
+    question = "统计机票净销售额"
+    ctx = SimpleNamespace(
+        project_id=current.project_id,
+        release_id=None,
+        evidence={},
+        _choice_search=(current, "ABC", question),
+    )
+    hit = dict(entity_ref=SALES, display_name="机票净销售额")
+    result = dict(
+        a_zone_chunks=[],
+        b_zone_tables=[],
+        c_zone_hits=[hit],
+        ambiguity_candidates=[dict(term="销售额", candidates=[hit])],
+    )
+    decision = assess(None, ctx, result, "warehouse", question)
+    assert not decision.options and not decision.can_generate_sql
+    assert not decision.selected_refs and not decision.execution_notice
+    assert not result["c_zone_hits"] and not result["ambiguity_candidates"]
+    assert SALES not in ctx.evidence
+
+
 def test_dictionary_terms_only_cover_visible_fields_of_the_matched_metric(snapshot):
     current, nodes = snapshot
     for expected_refs, question, term in [
@@ -129,7 +157,7 @@ def test_grouping_requires_a_visible_supported_field_in_the_metric_dataset(snaps
     for row in (nodes[MAIN], current.manifest["evidence"][MAIN]):
         row["payload"].pop("role_alias", None)
 
-    # Unsupported dimension & expired binding must fail closed.
+    # Unsupported dimensions still fail closed.
     concept = nodes[MAIN]["payload"]["concept_ref"]
     for row in (nodes[SALES], current.manifest["evidence"][SALES]):
         row["payload"]["supported_dimensions"] = [
@@ -142,7 +170,7 @@ def test_grouping_requires_a_visible_supported_field_in_the_metric_dataset(snaps
             dimension
         )
 
-    # Even if supported_dimensions is restored, an expired binding still fails closed.
+    # A legacy batch marker does not invalidate a published binding or field.
     for row in (nodes[SALES], current.manifest["evidence"][SALES]):
         row["payload"]["supported_dimensions"] = [
             *row["payload"].get("supported_dimensions", []),
@@ -153,17 +181,13 @@ def test_grouping_requires_a_visible_supported_field_in_the_metric_dataset(snaps
     current.manifest["evidence"][MAIN]["batch_id"] = "obsolete"
     for dimension in ("main_carrier", "航线类型"):
         decision, _ = decide(snapshot, f"按{dimension}统计净票款")
-        assert decision.reason == "缺少可验证的分组维度。" and not decision.can_generate_sql, (
-            dimension
-        )
+        assert decision.can_generate_sql and set(decision.selected_refs) == {SALES, MAIN}
     current.manifest["evidence"][MAIN]["batch_id"] = orig_main_batch
-
-    # Independently test expired field evidence (with MAIN active) -> fails closed cleanly.
     main_field = "field:air.sales.main_carrier"
     orig_field_batch = current.manifest["evidence"][main_field]["batch_id"]
     current.manifest["evidence"][main_field]["batch_id"] = "obsolete"
     decision, _ = decide(snapshot, "按航线类型统计净票款")
-    assert decision.reason == "缺少可验证的分组维度。" and not decision.can_generate_sql
+    assert decision.can_generate_sql and set(decision.selected_refs) == {SALES, MAIN}
     current.manifest["evidence"][main_field]["batch_id"] = orig_field_batch
 
     # Independently test broken expression_dependencies on a derived metric -> fails closed cleanly.
@@ -278,3 +302,107 @@ def test_physical_grain_requires_a_current_verified_declaration(snapshot):
     for change in (dict(source="verified_b1"), dict(schema_core_hash="old"), dict(columns=[])):
         current.manifest["grain_proofs"][TABLE] = {**proof, **change}
         assert grain() == ""
+
+
+def test_revoked_specific_metric_cannot_substitute_shorter_visible_metric(snapshot):
+    current, nodes = snapshot
+    view = current.manifest
+    short = dict(
+        id="metric:air__short_sales",
+        zone="C",
+        kind="metric",
+        name="销售额",
+        file_path="metrics/short.yaml",
+        sources=["dataset:air.sales"],
+        reverse_refs=[],
+        sql_eligible=True,
+        payload=dict(
+            name="short_sales",
+            display_name="销售额",
+            description="总销售额",
+            model="air",
+            dataset="air.sales",
+            scope="dataset",
+            expression=dict(sql="SUM(net_sales_amt)"),
+        ),
+    )
+    revoked_ref = "metric:air__net_sales_amt"
+    view["graph"].append(short)
+    view["evidence"][short["id"]] = dict(
+        status="valid",
+        sql_eligible=True,
+        table_ref=TABLE,
+        sources=["dataset:air.sales"],
+        payload=short["payload"],
+    )
+    view["evidence"][revoked_ref]["payload"] = dict(
+        view["evidence"][revoked_ref]["payload"],
+        display_name="机票净销售额",
+        description="不可泄露的撤回指标",
+    )
+    view["quarantine"][revoked_ref] = ["项目来源已撤回"]
+    decision, _ = decide(snapshot, "统计机票净销售额")
+    assert not decision.can_generate_sql and decision.reason
+    assert not decision.selected_refs
+    assert "不可泄露" not in decision.reason and "机票净销售额" not in decision.reason
+
+
+def test_active_physical_drift_ignores_unused_optional_dimensions(snapshot):
+    from semantica_agent.modules.chat.grounding import (
+        active_physical_tables,
+        check_active_physical_drift,
+        format_drift_notice,
+    )
+    from semantica_agent.modules.query.live_schema import catalog_from_manifest
+
+    current, _ = snapshot
+    view = current.manifest
+    dim_table = "hive.air_dw.dim_terminal"
+    metric = next(n for n in view["graph"] if n["kind"] == "metric")
+    metric["sources"] = [*metric.get("sources", ()), "binding:dim_terminal", "join:sales_terminal"]
+    view["evidence"][metric["id"]]["sources"] = list(metric["sources"])
+    view["evidence"]["dataset:air.terminal"] = dict(
+        table_ref=dim_table, payload=dict(table_ref=dim_table)
+    )
+    view["evidence"]["binding:dim_terminal"] = dict(
+        table_ref=dim_table,
+        column="terminal_name",
+        sources=["dataset:air.terminal"],
+        payload=dict(dataset="air.terminal", field="terminal_name"),
+    )
+    view["evidence"]["field:air.terminal.terminal_name"] = dict(
+        table_ref=dim_table, column="terminal_name", payload=dict(column="terminal_name")
+    )
+    schema = catalog_from_manifest(view)
+    assert dim_table not in active_physical_tables(view, [metric["id"]])
+    assert check_active_physical_drift(view, [metric["id"]], schema) == []
+    assert dim_table in active_physical_tables(view, [metric["id"], "binding:dim_terminal"])
+    findings = check_active_physical_drift(view, [metric["id"], "binding:dim_terminal"], schema)
+    assert findings and findings[0]["kind"] == "table_missing"
+
+    wide_cols = [f"col_{i:04d}" for i in range(1500)]
+    notice, exposed = format_drift_notice(
+        [
+            dict(
+                kind="column_missing",
+                table_fqn=TABLE,
+                column="missing_col",
+                ref="field:air.sales.missing_col",
+                available_columns=wide_cols,
+                message=f"物理列已不存在于最新数仓快照 · {TABLE}.missing_col",
+            ),
+            dict(
+                kind="table_missing",
+                table_fqn=dim_table,
+                column=None,
+                ref="table:" + dim_table,
+                available_columns=[],
+                message=f"物理表已不在最新数仓快照或不可查询 · {dim_table}",
+            ),
+        ],
+        quarantine={"table:" + dim_table: ["lineage_only"]},
+    )
+    assert len(notice) <= 1300
+    assert "等共 1500 列" in notice
+    assert exposed == [TABLE] and dim_table not in notice
+

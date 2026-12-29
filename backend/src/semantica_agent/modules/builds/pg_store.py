@@ -119,11 +119,18 @@ def _project(inputs: dict) -> _Projection:
     )
     result = _Projection()
     joins = {node["id"]: node for node in inputs["graph"] if node["kind"] == "join"}
-    proofs = inputs.get("join_proofs", {})
-    if joins.keys() != proofs.keys() or any(
-        not joins[key]["sql_eligible"]
-        or proof["scope"]["project_id"] != inputs["project_id"]
-        or proof["scope"]["ref"] != key
+    proofs = inputs.get("join_proofs")
+    if proofs is None:
+        proofs = {}
+    if not isinstance(proofs, dict) or any(
+        key not in joins
+        or not joins[key]["sql_eligible"]
+        or not isinstance(proof, dict)
+        or not isinstance(proof.get("scope"), dict)
+        or proof["scope"].get("project_id") != inputs["project_id"]
+        or proof["scope"].get("ref") != key
+        or not isinstance(proof.get("report_sha256"), str)
+        or not proof["report_sha256"].strip()
         or proof["report_sha256"] != joins[key]["payload"].get("quality_report_sha256")
         for key, proof in proofs.items()
     ):

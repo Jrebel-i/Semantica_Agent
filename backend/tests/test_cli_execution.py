@@ -122,20 +122,14 @@ def test_owner_must_confirm_exact_session_and_plan_before_download(ready):
 
 def test_cli_disabled_metric_replay_and_raw_payment_sum_never_submit(ready):
     from test_native_scoped_metrics import GMV, SELECT, TOTAL
-
-    from semantica_agent.modules.builds.models import Build, RuntimeDisable
+    from test_query_execution import damage_evidence
 
     client, _, _, ask, calls, factory = ready
     selected = confirm(client)
     summary = selected["plan_summary"]
     assert summary["target_refs"] == [TOTAL] and GMV in summary["refs"]
     with factory.begin() as db:
-        job = db.scalar(select(Build.job_id).where(Build.release_id == summary["release_id"]))
-        db.add(
-            RuntimeDisable(
-                project_id="proj_dw", ref=GMV, reasons='["退款规则冲突"]', source_job_id=job
-            )
-        )
+        damage_evidence(db, summary["release_id"], GMV)
     assert ask()["isError"] and calls == []
     url = PLANS + "/" + summary["version"] + "/confirm" + PID
     assert (
@@ -151,7 +145,9 @@ def test_cli_disabled_metric_replay_and_raw_payment_sum_never_submit(ready):
     assert ask(sql=SELECT)["isError"] and ask()["isError"] and calls == []
 
 
-def test_revalidation_and_withdrawn_join_cannot_consume_confirmation(ready, monkeypatch):
+def test_revalidation_and_structural_join_drift_cannot_consume_confirmation(ready, monkeypatch):
+    from dataclasses import replace
+
     from test_join_proofs import JOIN
 
     from semantica_agent.modules.query import plans
@@ -169,13 +165,13 @@ def test_revalidation_and_withdrawn_join_cannot_consume_confirmation(ready, monk
 
             def drift(*args, change=change, checked=checked):
                 view = current(*args)
-                scope = view["join_proofs"][JOIN]["scope"]
+                join = view.manifest["evidence"][JOIN]["payload"]
                 if change == "direction":
-                    scope["tables"].reverse()
+                    join["from"], join["to"] = join["to"], join["from"]
                 elif change == "keys":
-                    scope["keys"].clear()
+                    join["join_keys"].clear()
                 else:
-                    scope["batch_id"] = "other"
+                    view = replace(view, live_schema=replace(view.live_schema, batch_id="other"))
                 checked.append(change)
                 return view
 
@@ -185,14 +181,12 @@ def test_revalidation_and_withdrawn_join_cannot_consume_confirmation(ready, monk
             with factory() as db:
                 assert db.scalar(select(Execution)) is None
     report(client, kind="sample")
-    assert not data(client.get(PLANS + PID))["items"]
-    assert ask()["isError"] and not calls
+    assert data(client.get(PLANS + PID))["items"]
+    assert not ask()["isError"] and len(calls) == 1
 
 
-def test_rollbacks_and_runtime_disable_fence_already_completed_execution(ready):
-    from test_join_proofs import JOIN
-
-    from semantica_agent.modules.builds.models import Build, Rollback, RuntimeDisable
+def test_rollback_fences_completed_execution(ready):
+    from semantica_agent.modules.builds.models import Rollback
     from semantica_agent.modules.iam.usecases import _utc_now
 
     client, h, _, ask, calls, factory = ready
@@ -204,13 +198,8 @@ def test_rollbacks_and_runtime_disable_fence_already_completed_execution(ready):
         row = db.get(Execution, key)
         release_id = row.validation["release_id"]
         uid = row.user_id
-        job = db.scalar(select(Build.job_id).where(Build.release_id == release_id))
-        db.add(
-            RuntimeDisable(project_id="proj_dw", ref=JOIN, reasons='["damaged"]', source_job_id=job)
-        )
-    assert ask()["isError"] and client.get(target, headers=h).status_code == 409
+    assert ask()["structuredContent"] == receipt and client.get(target, headers=h).is_success
     with factory.begin() as db:
-        db.delete(db.get(RuntimeDisable, ("proj_dw", JOIN)))
         db.add(
             Rollback(
                 rollback_id="rollback_test",
@@ -325,15 +314,12 @@ def test_damaged_result_is_not_replayed_or_reissued(ready):
         ("csv", "listing"),
     ],
 )
-def test_workspace_remembers_damaged_approval_even_when_read_is_denied(
+def test_workspace_rechecks_approval_damage_and_recovery(
     ready, monkeypatch, fmt, first
 ):
     """The first observer may be the plan list or either side of the file integrity check."""
-    import json
-
     from test_native_scoped_metrics import TOTAL
 
-    from semantica_agent.modules.builds.models import RuntimeDisable
     from semantica_agent.modules.builds.policy import baseline
     from semantica_agent.modules.distillation.models import DistillationRevision
     from semantica_agent.modules.query import result_store
@@ -349,7 +335,6 @@ def test_workspace_remembers_damaged_approval_even_when_read_is_denied(
     with factory() as db:
         view = baseline(db, pid, plan["plan_summary"]["release_id"])
         record = next(r for r in view["evidence_manifest"] if r["entity_ref"] == TOTAL)
-        assert db.get(RuntimeDisable, (pid, TOTAL)) is None
         revision_id = db.scalars(
             select(DistillationRevision.revision_id).filter_by(
                 project_id=pid, proposal_id=record["proposal_id"], revision=record["revision"]
@@ -385,13 +370,10 @@ def test_workspace_remembers_damaged_approval_even_when_read_is_denied(
         else:
             denied(fmt)
 
-    # Restoring the raw field cannot take the place of a new approval.
-    with factory.begin() as db:
-        db.get(DistillationRevision, revision_id).evidence_sha256 = record["evidence_sha256"]
-        disabled = db.get(RuntimeDisable, (pid, TOTAL))
     for extension in ("csv", "parquet"):
         denied(extension)
-    assert disabled is not None
-    (reason,) = json.loads(disabled.reasons)
-    assert reason["cause_code"] == "evidence_damaged"
-    assert reason["approvals"] == [[record["proposal_id"], record["revision"]]]
+    with factory.begin() as db:
+        db.get(DistillationRevision, revision_id).evidence_sha256 = record["evidence_sha256"]
+    for extension in ("csv", "parquet"):
+        assert client.get(url + extension, headers=headers).is_success
+    assert len(calls) == 1
