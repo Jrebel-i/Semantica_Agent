@@ -1,11 +1,14 @@
 """Server-owned validation slots. A validation is never a grant to execute a query."""
 
 import json
+from dataclasses import dataclass
 from datetime import timedelta
 from uuid import uuid4
 
 from sqlalchemy import JSON, ForeignKey, String, select
 from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlglot import exp, parse_one
+from sqlglot.errors import SqlglotError
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.base import Base
@@ -20,6 +23,13 @@ from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.workspace.models import McpServiceAccount
 
 from . import targets
+from .live_schema import (
+    LiveSchemaCatalog,
+    blocked_reason,
+    catalog_from_manifest,
+    referenced_tables_for_refs,
+    resolve_live_schema,
+)
 from .summary import public_summary
 from .validation import validate
 
@@ -179,6 +189,74 @@ def _mixes_alternatives(state, plan, manifest, used):
     return bool(excluded & origins(used, "field:"))
 
 
+def _modeled_tables(view):
+    by_folded = {}
+    exact = set()
+    sources = [
+        *[
+            (n["id"], n.get("table_ref") or n.get("payload", {}).get("table_ref"))
+            for n in view.get("graph", ())
+            if n.get("id", "").startswith("dataset:")
+        ],
+        *[
+            (ref, item.get("table_ref") or item.get("payload", {}).get("table_ref"))
+            for ref, item in view.get("evidence", {}).items()
+            if ref.startswith("dataset:")
+        ],
+    ]
+    for ref, table_ref in sources:
+        if (
+            not table_ref
+            or blocked_reason(view, ref)
+            or blocked_reason(view, "table:" + table_ref)
+        ):
+            continue
+        exact.add(table_ref)
+        by_folded.setdefault(table_ref.casefold(), set()).add(table_ref)
+    return exact, by_folded
+
+
+def referenced_tables(view, *, selected_refs=(), sql=None, dialect=None, physical_scope=None):
+    tables = referenced_tables_for_refs(view, selected_refs)
+    if physical_scope:
+        entries = physical_scope if isinstance(physical_scope, list) else [physical_scope]
+        tables.update(entry["table"] for entry in entries)
+    if (
+        isinstance(sql, str)
+        and 0 < len(sql) <= 65536
+        and dialect in ("Doris", "Presto", "doris", "presto", None)
+    ):
+        try:
+            tree = parse_one(sql, read=dialect.lower() if dialect else None)
+        except (SqlglotError, ValueError, RecursionError, OverflowError):
+            return tables  # validate owns syntax diagnostics.
+        exact_modeled, by_folded = _modeled_tables(view)
+        for node in tree.find_all(exp.Table):
+            if not (node.catalog and node.db and node.name):
+                continue
+            raw = ".".join((node.catalog, node.db, node.name))
+            if raw in exact_modeled:
+                tables.add(raw)
+            else:
+                matches = by_folded.get(raw.casefold(), ())
+                if len(matches) == 1:
+                    tables.add(next(iter(matches)))
+    return tables
+
+
+def live_schema_for(
+    db, settings, project_id, view, *, selected_refs=(), sql=None, dialect=None, physical_scope=None
+):
+    if not view.get("b_version"):
+        return catalog_from_manifest(view)
+    tables = referenced_tables(
+        view, selected_refs=selected_refs, sql=sql, dialect=dialect, physical_scope=physical_scope
+    )
+    return resolve_live_schema(
+        db, settings, project_id, tables, expected_scope_hash=view.get("scope_hash")
+    )
+
+
 def evaluate(state, plan, sql, dialect, context=None):
     release = read_release(
         state.engine,
@@ -193,12 +271,26 @@ def evaluate(state, plan, sql, dialect, context=None):
         bind(context, release)
     with Session(state.engine) as db:
         intent = targets.purpose(db, plan)
+        physical_scope = intent and intent["physical_scope"]
+        live_schema = live_schema_for(
+            db,
+            state.settings,
+            plan.project_id,
+            release.manifest,
+            selected_refs=plan.selected_refs,
+            sql=sql,
+            dialect=dialect,
+            physical_scope=physical_scope,
+        )
     result, refs = validate(
         release.manifest,
         sql,
         dialect,
         set(plan.selected_refs),
-        physical_scope=intent and intent["physical_scope"],
+        physical_scope=physical_scope,
+        live_schema=live_schema,
+        release_id=release.release_id,
+        published_digest=release.manifest_digest,
         collect_scope=bool(plan.mcp_session and not plan.selected_refs and not intent),
     )
     if result.get("verified_scope"):
@@ -219,7 +311,7 @@ def evaluate(state, plan, sql, dialect, context=None):
 
             with Session(state.engine) as db:
                 plan.cli_request = business_purpose_candidate(
-                    db, context, plan, release, result, sql, refs
+                    db, context, plan, release, result, sql, refs, live_schema=live_schema
                 )
         return result
     if result["valid"] and _mixes_alternatives(state, plan, release.manifest, refs):
@@ -242,7 +334,7 @@ def evaluate(state, plan, sql, dialect, context=None):
             release_id=release.release_id,
             manifest=release.manifest_digest,
             mapping_commit=release.manifest["c_commit"],
-            batch=release.manifest["b_version"],
+            batch=live_schema.batch_id,
             selected_refs=plan.selected_refs,
             refs=refs,
             preview_limit=20,
@@ -400,41 +492,104 @@ def recheck(state, plan):
 def verify_submission(db, settings, plan):
     """Repeat mutable eligibility checks after obtaining the project and plan locks."""
     intent = targets.purpose(db, plan)
-    if not intent or any(plan.validation.get(k) != value for k, value in intent.items()):
+    if (
+        not plan.validation
+        or not intent
+        or any(plan.validation.get(k) != value for k, value in intent.items())
+    ):
         raise stale()
     verify_scope(plan, submission_scope(db, settings, plan))
 
 
-def submission_scope(db, settings, plan):
-    from semantica_agent.modules.builds.policy import baseline, restrict
+@dataclass(frozen=True)
+class SubmissionScope:
+    manifest: dict
+    release_id: str
+    published_digest: str
+    live_schema: LiveSchemaCatalog
+
+    def validation_args(self):
+        return dict(
+            live_schema=self.live_schema,
+            release_id=self.release_id,
+            published_digest=self.published_digest,
+        )
+
+
+def frozen_tables(plan):
+    """Server-verified origins for listing cards without parsing their SQL again."""
+    meta = plan.cli_request or {}
+    proof = plan.validation or meta.get("physical", meta)
+    tables = set(proof.get("tables", ()))
+    tables.update(r[6:] for r in proof.get("refs", ()) if r.startswith("table:"))
+    tables.update(item["table"] for item in proof.get("scope", ()))
+    return tables
+
+
+def submission_scope(db, settings, plan, *, tables=None, extra_refs=()):
+    from semantica_agent.modules.builds.policy import published_row, restrict
+    from semantica_agent.modules.builds.release_projection import project_release
     from semantica_agent.modules.builds.usecases import check_scope
-    from semantica_agent.modules.builds.views import _runtime_blocks
+    from semantica_agent.modules.builds.views import live_source_restrictions
 
     pid = plan.project_id
-    project = db.get(Project, pid)
-    manifest = baseline(db, pid, plan.release_id)
-    check_scope(db, settings, pid, manifest)
-    restrict(
-        manifest,
-        _runtime_blocks(
-            db, settings, project, manifest, actor_user_id=plan.user_id, permission="ask:chat"
-        ),
-    )
-    return manifest
+    row = published_row(db, pid, plan.release_id)
+    if not row or digest(row.manifest) != row.published_digest:
+        raise stale()
+    manifest = project_release(json.loads(row.manifest))
+    if manifest.get("b_version"):
+        check_scope(db, settings, pid, manifest)
+    _, restricted = live_source_restrictions(db, pid, manifest, actor_user_id=plan.user_id)
+    restrict(manifest, restricted)
+    meta = plan.cli_request or {}
+    proof = plan.validation or meta.get("physical", meta)
+    if tables is None:
+        schema = live_schema_for(
+            db,
+            settings,
+            pid,
+            manifest,
+            selected_refs=plan.selected_refs,
+            sql=proof.get("sql"),
+            dialect=proof.get("dialect"),
+            physical_scope=proof.get("physical_scope", proof.get("scope")),
+        )
+    elif manifest.get("b_version"):
+        needed = set(tables) | frozen_tables(plan)
+        needed |= referenced_tables_for_refs(
+            manifest, set(plan.selected_refs) | set(proof.get("refs", ())) | set(extra_refs)
+        )
+        schema = resolve_live_schema(
+            db, settings, pid, needed, expected_scope_hash=manifest.get("scope_hash")
+        )
+    else:
+        schema = catalog_from_manifest(manifest)
+    return SubmissionScope(manifest, plan.release_id, row.published_digest, schema)
 
 
-def verify_scope(plan, manifest):
+def verify_scope(plan, scope):
     v = plan.validation
+    manifest = scope.manifest
+    if (
+        not v
+        or plan.release_id != scope.release_id
+        or v["release_id"] != scope.release_id
+        or v["manifest"] != scope.published_digest
+        or v["batch"] != scope.live_schema.batch_id
+        or v["mapping_commit"] != manifest["c_commit"]
+    ):
+        raise stale()
     if (plan.cli_request or {}).get("kind") == targets.KIND:
         from .cli_business import verify_proofs
 
-        verify_proofs(plan.cli_request, manifest)
+        verify_proofs(plan.cli_request, scope)
     result, refs = validate(
         manifest,
         v["sql"],
         v["dialect"],
         set(plan.selected_refs),
         physical_scope=v.get("physical_scope"),
+        **scope.validation_args(),
     )
     if (
         not result["valid"]
@@ -442,7 +597,5 @@ def verify_scope(plan, manifest):
         or refs != v["refs"]
         or v.get("dependency_digest") != result["dependency_digest"]
         or v["selected_refs"] != plan.selected_refs
-        or v["mapping_commit"] != manifest["c_commit"]
-        or v["batch"] != manifest["b_version"]
     ):
         raise stale()

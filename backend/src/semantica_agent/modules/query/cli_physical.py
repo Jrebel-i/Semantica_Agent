@@ -183,7 +183,22 @@ def pending(request: Request, project_id: str) -> ApiEnvelope[PhysicalRequests]:
     with database_session(request.app.state.engine) as db:
         for plan in db.scalars(_pending(actor.user.user_id, project_id)):
             try:
-                items.append(_card(db, plan))
+                card = _card(db, plan)
+                scope = plans.submission_scope(db, request.app.state.settings, plan)
+                result, _ = plans.validate(
+                    scope.manifest,
+                    card.sql,
+                    card.dialect,
+                    set(),
+                    physical_scope=plan.cli_request["physical"]["scope"],
+                    **scope.validation_args(),
+                )
+                if (
+                    result["valid"]
+                    and result["dependency_digest"]
+                    == plan.cli_request["physical"]["dependency_digest"]
+                ):
+                    items.append(card)
             except AppError:
                 continue
     return reply(request, PhysicalRequests(items=items))

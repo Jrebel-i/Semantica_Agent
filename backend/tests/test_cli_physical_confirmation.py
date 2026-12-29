@@ -168,7 +168,7 @@ def test_business_context_and_client_flags_never_offer_physical_fallback(warehou
         result = call(client, h, url=URL, query=query)
         assert not result["isError"]
         if i == 2:
-            assert "必要例外未落实" in str(result)
+            assert "证据损坏或授权失效" in str(result)
         for term in (query, SALES):
             assert not call(client, h, url=URL, query=term)["isError"]
             call(client, h, "validate_sql", URL, **ARGS)
@@ -220,22 +220,13 @@ def test_ambiguous_metric_cannot_switch_to_physical_by_table_search(warehouse, q
 
 
 def test_declaration_rechecks_current_field_mapping(warehouse, queries):
-    from semantica_agent.modules.builds.models import Build, RuntimeDisable
+    from test_query_business_target import drop_payment_column
 
-    client, _, factory, _ = warehouse
+    client = warehouse[0]
     publish(warehouse)
     _, h = start(client)
     card = request_card(client, h)
-    with factory.begin() as db:
-        job = db.scalar(select(Build.job_id).where(Build.release_id == card["release_id"]))
-        db.add(
-            RuntimeDisable(
-                project_id="proj_dw",
-                ref="table:" + SALES,
-                reasons='["withdrawn"]',
-                source_job_id=job,
-            )
-        )
+    drop_payment_column(warehouse)
     assert decide(client, card).status_code == 409
     assert not items(client, PLANS)
     denied(client, h, queries[1])
@@ -244,11 +235,12 @@ def test_declaration_rechecks_current_field_mapping(warehouse, queries):
 def test_new_session_after_disabled_metric_needs_fresh_scope_and_two_steps(warehouse, queries):
     client = warehouse[0]
     disable = publish(warehouse)
-    disable()
+    repair = disable()
     auth, h = start(client)
-    assert "必要例外未落实" in str(call(client, h, url=URL, query="GMV"))
+    assert "证据损坏或授权失效" in str(call(client, h, url=URL, query="GMV"))
     assert call(client, h, "validate_sql", URL, **ARGS)["isError"]
     assert not items(client)
+    repair()
     other = search_warehouse(client, auth, SALES)
     args = dict(
         sql=f"select sum(paid_cny) from {SALES} where order_no is not null", dialect="Presto"

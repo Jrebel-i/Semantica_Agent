@@ -222,20 +222,24 @@ def test_after_confirmation_changes_stop_before_gateway(card, monkeypatch, chang
         elif change == "expire":
             plan = db.get(plans.QueryPlan, row.slot)
             plan.validation = dict(plan.validation, expires_at=1)
-    if change in {"field", "mapping", "disabled"}:
+    if change == "field":
+        from semantica_agent.modules.warehouse.models import ZoneBTableSnapshot
+
+        with factory.begin() as db:
+            row = db.get(Execution, confirmed["query_exec_id"])
+            table = db.scalars(
+                select(ZoneBTableSnapshot).filter_by(
+                    batch_id=row.validation["batch"], table_fqn=row.validation["tables"][0]
+                )
+            ).one()
+            db.delete(table)
+    elif change in {"mapping", "disabled"}:
         original = plans.read_release
 
         def changed(*args, **kw):
             view = original(*args, **kw)
-            if change == "field":
-                for node in view.manifest["graph"]:
-                    if node["kind"] == "table":
-                        table = node["payload"]
-                        table["columns"] = [c for c in table["columns"] if c["name"] != "paid_cny"]
-            elif change == "disabled":
-                view.manifest["evidence"]["field:air_order.orders.pay_amount"]["sql_eligible"] = (
-                    False
-                )
+            if change == "disabled":
+                view.manifest["quarantine"]["field:air_order.orders.pay_amount"] = ["已废弃"]
             else:
                 view.manifest["c_commit"] = "new-mapping"
             return view
@@ -300,6 +304,7 @@ def test_confirmation_audit_is_atomic_and_expired_plan_cannot_be_claimed(card, m
 
     now = plans._utc_now().replace(microsecond=0)
     monkeypatch.setattr(plans, "_utc_now", lambda: now)
+    monkeypatch.setattr(execution, "_utc_now", lambda: now)
     cutoff = int(now.timestamp())
     for expiry in (1, cutoff - 1, cutoff, cutoff + 1):
         with factory.begin() as db:
@@ -385,9 +390,24 @@ def test_deleting_a_session_never_orphans_a_live_query(card):
     assert client.get(base + "/queries").status_code == 404
 
 
+def damage_evidence(db, release_id, ref):
+    from semantica_agent.modules.builds.policy import baseline
+    from semantica_agent.modules.distillation.models import DistillationRevision
+
+    view = baseline(db, "proj_dw", release_id)
+    review = view["asset_reviews"][ref]
+    revision = db.scalars(
+        select(DistillationRevision).filter_by(
+            project_id="proj_dw", proposal_id=review["proposal_id"], revision=review["revision"]
+        )
+    ).one()
+    original = revision.evidence_sha256
+    revision.evidence_sha256 = "0" * 64
+    return revision.revision_id, original
+
+
 def test_dispatch_and_lock_time_disable(card, monkeypatch):
     from semantica_agent.modules.builds import dispatch
-    from semantica_agent.modules.builds.models import Build, RuntimeDisable
     from semantica_agent.modules.query import plans, worker
     from semantica_agent.modules.query.execution import Execution
 
@@ -416,15 +436,7 @@ def test_dispatch_and_lock_time_disable(card, monkeypatch):
     def late(state, plan):
         result = original(state, plan)
         with factory.begin() as db:
-            src = db.scalar(select(Build).where(Build.release_id == plan.release_id))
-            db.add(
-                RuntimeDisable(
-                    project_id=plan.project_id,
-                    ref="field:air_order.orders.pay_amount",
-                    reasons='["已禁用"]',
-                    source_job_id=src.job_id,
-                )
-            )
+            damage_evidence(db, plan.release_id, plan.validation["target_refs"][0])
         return result
 
     monkeypatch.setattr(plans, "recheck", late)

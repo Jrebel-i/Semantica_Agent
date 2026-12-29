@@ -215,8 +215,7 @@ def task_deadlines(db, settings, actor, pid, now):
             ),
         ),
     )
-    manifest = None
-    dependencies = {}
+    eligible_items = []
     for plan in db.scalars(candidates):
         meta = plan.cli_request
         try:
@@ -229,20 +228,55 @@ def task_deadlines(db, settings, actor, pid, now):
             else:
                 cli_physical._card(db, plan, now=now)
                 kind, proof = "physical_request", meta["physical"]
-            if manifest is None:
-                manifest = plans.submission_scope(db, settings, plan)
+        except (AppError, KeyError, ValueError):
+            continue
+        eligible_items.append((plan, meta, kind, proof))
+    if not eligible_items:
+        return
+    shared_scope = None
+    shared_failed = False
+    tables = set().union(*(plans.frozen_tables(plan) for plan, _, _, _ in eligible_items))
+    extra_refs = set().union(
+        *(
+            set(plan.selected_refs) | set(proof.get("refs", ()))
+            for plan, _, _, proof in eligible_items
+        )
+    )
+    dependencies = {}
+    for plan, meta, kind, proof in eligible_items:
+        try:
+            if shared_scope is None and not shared_failed:
+                try:
+                    shared_scope = plans.submission_scope(
+                        db, settings, plan, tables=tables, extra_refs=extra_refs
+                    )
+                except AppError:
+                    shared_failed = True
+            scope = (
+                shared_scope
+                if shared_scope is not None
+                else plans.submission_scope(db, settings, plan)
+            )
             if meta.get("kind") == cli_business.KIND:
-                cli_business.verify_proofs(meta, manifest)
+                cli_business.verify_proofs(meta, scope)
             if "refs" in proof:
                 refs = frozenset(proof["refs"]) | frozenset(plan.selected_refs)
-                if refs not in dependencies:
-                    dependencies[refs] = plans.targets.dependencies(manifest, refs)
-                if dependencies[refs] != proof["dependency_digest"]:
+                cache_key = (scope.live_schema.schema_digest, refs)
+                if cache_key not in dependencies:
+                    dependencies[cache_key] = plans.targets.dependencies(
+                        scope.manifest, refs, **scope.validation_args()
+                    )
+                if dependencies[cache_key] != proof["dependency_digest"]:
                     continue
             else:
                 # Older physical cards predate the stored set of verified origins.
                 result, _ = plans.validate(
-                    manifest, proof["sql"], proof["dialect"], set(), physical_scope=proof["scope"]
+                    scope.manifest,
+                    proof["sql"],
+                    proof["dialect"],
+                    set(),
+                    physical_scope=proof["scope"],
+                    **scope.validation_args(),
                 )
                 if not result["valid"] or result["dependency_digest"] != proof["dependency_digest"]:
                     continue
@@ -278,7 +312,6 @@ def listing(request: Request, project_id: str) -> ApiEnvelope[CliPlans]:
     uid = actor.user.user_id
     items = []
     state = request.app.state
-    scopes = {}
     marker = None
     with database_session(state.engine) as db:
         for plan in db.scalars(_validated(uid, project_id)):
@@ -291,9 +324,7 @@ def listing(request: Request, project_id: str) -> ApiEnvelope[CliPlans]:
                         _, marker = execution.personal(state.engine, state.settings, uid)
                     if marker != plan.cli_request["credential"]:
                         continue
-                if plan.release_id not in scopes:
-                    scopes[plan.release_id] = plans.submission_scope(db, state.settings, plan)
-                plans.verify_scope(plan, scopes[plan.release_id])
+                plans.verify_scope(plan, plans.submission_scope(db, state.settings, plan))
                 items.append(_view(plan, sa))
             except AppError:
                 continue

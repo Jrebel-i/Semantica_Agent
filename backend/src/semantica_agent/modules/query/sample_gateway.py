@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import date
 from typing import Protocol
 
@@ -149,61 +151,82 @@ def run_query(
     limit: int,
     authorize: Callable[[str], str],
     deadline: float,
+    *,
+    submit_boundary=None,
 ) -> PollQueryResult:
     """Authorize each request separately. Never retry a submission with an unknown outcome."""
     source = DTB_DATA_SOURCES[dialect]
     query_key = None
     while True:
         _remaining(deadline)
-        key = authorize("submit" if query_key is None else "poll")
-        if not isinstance(key, str) or not AGENT_KEY_PATTERN.fullmatch(key):
-            raise DtbGatewayError(
-                category="auth_error",
-                code="DTB_GATEWAY_AUTH_FAILED",
-                message="Invalid personal credential",
-                status_code=412,
-            )
-        remaining = _remaining(deadline)
-        client = (
-            gateway.with_timeout(remaining)
-            if isinstance(gateway, HttpDtbGatewayClient)
-            else gateway
+        entering = (
+            submit_boundary()
+            if query_key is None and submit_boundary is not None
+            else nullcontext(None)
         )
-        try:
-            if query_key is None:
-                submitted = client.submit_personal_query(
-                    agent_key=key,
-                    sql=sql,
-                    env_id=settings.dtb_gateway_env,
-                    data_source=source,
-                    default_limit=limit,
-                )
-                query_key = submitted_key(submitted)
-                continue
-            result = client.poll_query_result(agent_key=key, query_key=query_key)
-            if not isinstance(result, PollQueryResult):
-                raise ValueError("Invalid polling result")
-            remaining = _remaining(deadline)
-            if result.completed:
-                _check_page(result)
-                return result
-        except DtbGatewayError as exc:
-            raise DtbGatewayError(
-                category=exc.category,
-                code=exc.code,
-                status_code=exc.status_code,
-                message="Personal query failed",
-            ) from None
-        except (OSError, ValueError, TypeError):
-            if query_key is None:
+        with entering as boundary:
+            on_dispatch = None
+            if boundary is not None:
+                key, on_dispatch = boundary
+            else:
+                key = authorize("submit" if query_key is None else "poll")
+            if not isinstance(key, str) or not AGENT_KEY_PATTERN.fullmatch(key):
                 raise DtbGatewayError(
-                    category="submit_unknown",
-                    code="DTB_SUBMIT_OUTCOME_UNKNOWN",
-                    message="Submission outcome unknown",
+                    category="auth_error",
+                    code="DTB_GATEWAY_AUTH_FAILED",
+                    message="Invalid personal credential",
+                    status_code=412,
+                )
+            remaining = _remaining(deadline)
+            client = (
+                gateway.with_timeout(remaining)
+                if isinstance(gateway, HttpDtbGatewayClient)
+                else gateway
+            )
+            try:
+                if query_key is None:
+                    extra = {}
+                    if on_dispatch is not None:
+                        sig = inspect.signature(client.submit_personal_query)
+                        if "on_dispatch" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        ):
+                            extra["on_dispatch"] = on_dispatch
+                    submitted = client.submit_personal_query(
+                        agent_key=key,
+                        sql=sql,
+                        env_id=settings.dtb_gateway_env,
+                        data_source=source,
+                        default_limit=limit,
+                        **extra,
+                    )
+                    query_key = submitted_key(submitted)
+                    continue
+                result = client.poll_query_result(agent_key=key, query_key=query_key)
+                if not isinstance(result, PollQueryResult):
+                    raise ValueError("Invalid polling result")
+                remaining = _remaining(deadline)
+                if result.completed:
+                    _check_page(result)
+                    return result
+            except DtbGatewayError as exc:
+                raise DtbGatewayError(
+                    category=exc.category,
+                    code=exc.code,
+                    status_code=exc.status_code,
+                    message="Personal query failed",
                 ) from None
-            raise DtbGatewayError(
-                category="business_error",
-                code="DTB_POLL_FAILED",
-                message="Personal query poll failed",
-            ) from None
+            except (OSError, ValueError, TypeError):
+                if query_key is None:
+                    raise DtbGatewayError(
+                        category="submit_unknown",
+                        code="DTB_SUBMIT_OUTCOME_UNKNOWN",
+                        message="Submission outcome unknown",
+                    ) from None
+                raise DtbGatewayError(
+                    category="business_error",
+                    code="DTB_POLL_FAILED",
+                    message="Personal query poll failed",
+                ) from None
         time.sleep(min(remaining, settings.dtb_pull_poll_interval_seconds))
