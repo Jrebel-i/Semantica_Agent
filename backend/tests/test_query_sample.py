@@ -177,7 +177,7 @@ def test_lineage_only_has_no_sample_and_gateway_cannot_add_fields(warehouse):
 
 
 def test_existing_lineage_only_table_is_rejected_before_submission(warehouse):
-    from test_build_diff import _next
+    from warehouse_build_helpers import _next
 
     client, gateway, _, _ = warehouse
     gateway.tables_rows = [

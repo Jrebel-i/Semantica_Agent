@@ -132,11 +132,11 @@ def test_frozen_old_release_remembers_first_damage(warehouse, sources, field):
 def test_web_scenario_follows_metric_and_topic_then_rechecks_history(
     warehouse, sources, monkeypatch
 ):
-    from test_build_diff import _next
     from test_chat_runs import BODY as MESSAGE
     from test_chat_runs import events
     from test_chat_sandbox import Cluster
     from test_chat_sessions import API, KB
+    from warehouse_build_helpers import _next
 
     from semantica_agent.modules.chat import sandbox
     from semantica_agent.modules.documents import snapshots
@@ -529,7 +529,7 @@ def test_evaluation_projects_visible_chapter_locations(warehouse, sources, monke
 
 
 def test_frozen_topic_and_old_session_never_open_a(warehouse, sources, monkeypatch):
-    from test_build_diff import _next
+    from warehouse_build_helpers import _next
 
     from semantica_agent.modules.documents import snapshots
     from semantica_agent.modules.mcp import evidence

@@ -103,9 +103,9 @@ def test_unavailable_not_gap_and_debug_not_public(kb, monkeypatch):
 
 def test_quarantine_explains_without_execution_and_rerank_degrades(warehouse, monkeypatch):
     from native_search_helpers import prepare_search
-    from test_build_diff import _next
     from test_native_scoped_metrics import GMV as NET
     from test_native_scoped_metrics import OTHER as REFUND
+    from warehouse_build_helpers import _next
 
     from semantica_agent.modules.retrieval import ranking
 

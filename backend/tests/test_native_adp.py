@@ -659,7 +659,7 @@ def test_shared_table_keeps_each_models_reviewed_snapshot(warehouse, second_name
 
 @pytest.mark.parametrize("replacement", ("new_paid", "net_paid_cny"))
 def test_alignment_uses_the_dataset_approval_for_a_shared_table(warehouse, replacement):
-    from test_build_diff import _next
+    from warehouse_build_helpers import _next
 
     from semantica_agent.modules.distillation.alignment_candidates import candidates
     from semantica_agent.modules.warehouse.models import ZoneBTableSnapshot

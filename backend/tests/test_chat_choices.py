@@ -66,7 +66,7 @@ def test_one_ranked_hit_cannot_choose_between_exclusive_carriers(published):
 
 
 def test_quarantined_net_count_cannot_fall_back_to_raw_or_ask_for_carrier(published, warehouse):
-    from test_build_diff import _next
+    from warehouse_build_helpers import _next
 
     gateway = warehouse[1]
     next(row for row in gateway.tables_rows if row["column_name"] == "refund_ticket_cnt")[

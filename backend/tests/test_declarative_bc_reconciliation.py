@@ -7,8 +7,8 @@ from identity_helpers import seed_user_headers
 from native_governance_helpers import prepare_warehouse
 from sqlalchemy import select
 from test_alignment import ROOT, SCAN, data
-from test_build_diff import _next
 from test_zone_b_publication import warehouse as warehouse
+from warehouse_build_helpers import _next
 
 from semantica_agent.modules.distillation.alignment import AlignmentIgnore, Scan, Target
 from semantica_agent.modules.distillation.models import DistillationProposal
@@ -207,7 +207,7 @@ def test_live_is_separate_and_staged_does_not_mask_delivery(warehouse):
 
 
 def test_preaggregation_is_a_current_risk_without_a_previous_batch(warehouse):
-    from test_build_diff import ISSUES, SALES
+    from warehouse_build_helpers import ISSUES, SALES
 
     client, gateway, _, _ = warehouse
     gateway.tasks_rows[0].update(
@@ -480,7 +480,7 @@ def test_join_revocation_and_new_approval_are_side_specific(warehouse):
 
 
 def test_rename_filter_changes_fingerprint(warehouse):
-    from test_build_diff import ISSUES, SALES
+    from warehouse_build_helpers import ISSUES, SALES
 
     client, gateway, _, _ = warehouse
     prepare_warehouse(warehouse)

@@ -5,12 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 from native_adp_helpers import MAPPING, MODEL, ONTOLOGY, build_release, commit_adp, data, prepare
-from test_build_diff import _next
 from test_grain_declarations import PID, URL, _confirm, _read, _revoke
 from test_native_scoped_metrics import GMV, documents, files
 from test_query_business_target import plan
 from test_query_business_target import queries as queries
 from test_zone_b_publication import warehouse as warehouse
+from warehouse_build_helpers import _next
 
 from semantica_agent.modules.chat.choices import assess
 from semantica_agent.modules.chat.grounding import sql_context

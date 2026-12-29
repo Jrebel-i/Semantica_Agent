@@ -214,10 +214,14 @@ def _check_inputs(session, settings, engine, project, job):
     )
     candidate = json.loads(manifest)
     check_approvals(session, job.project_id, candidate)
+    saved_report = json.loads(build.report_json) if build.report_json else None
+    if isinstance(saved_report, dict):
+        saved_report.pop("entries", None)
+        saved_report.pop("next_cursor", None)
     if (
         publication_blocked(candidate, delta, settings.build_strict_isolation)
         or digest(manifest) != job.input_version
-        or delta != (json.loads(build.report_json) if build.report_json else None)
+        or delta != saved_report
     ):
         raise AppError.conflict("BUILD_INPUT_CHANGED", "构建输入已变更")
 

@@ -12,7 +12,6 @@ from native_adp_helpers import REVIEW, build_release, data, prepare
 from native_query_helpers import chat_path
 from native_search_helpers import SALES
 from sqlalchemy import select
-from test_build_diff import _next
 from test_chat_runs import BODY, events
 from test_mcp_metadata import URL, search_warehouse
 from test_native_knowledge_topics import commit, propose
@@ -21,6 +20,7 @@ from test_native_scoped_metrics import SELECT, TOTAL, derived, prepare_tables
 from test_project_mcp import ACCOUNTS, call
 from test_query_sample import KEY
 from test_zone_b_publication import warehouse as warehouse
+from warehouse_build_helpers import _next
 
 from semantica_agent.modules.jobs.usecases import run_claimed_job
 from semantica_agent.modules.query import worker

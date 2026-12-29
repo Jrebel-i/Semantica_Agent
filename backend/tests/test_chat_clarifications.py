@@ -148,7 +148,7 @@ def test_cannot_resume_cancelled_or_wrong_scope(paused):
 
 def test_published_choices_limit_sql_and_quarantine_wins(warehouse):
     from native_query_helpers import GMV, OTHER, QUESTION, ambiguous, chat_path, sql
-    from test_build_diff import _next
+    from warehouse_build_helpers import _next
 
     from semantica_agent.modules.chat.models import ChatEvent
     from semantica_agent.modules.query.plans import QueryPlan

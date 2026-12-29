@@ -10,7 +10,7 @@ from semantica_agent.modules.documents.snapshots import _snapshot_ref
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.validator import StrictYamlError
 
-from .table_diff import classify, tables
+from .table_diff import tables
 
 B_HISTORICAL_CAUSES = {
     "b1_missing_column",
@@ -43,15 +43,12 @@ def _nodes(view):
     return result
 
 
-def _walk(edges, roots, paths=None):
-    """Keep every traversed edge as evidence while expanding cycles only once."""
+def _walk(edges, roots):
     seen = set(roots)
     queue = deque(sorted(seen))
     while queue:
         ref = queue.popleft()
         for child in sorted(edges.get(ref, ())):
-            if paths is not None:
-                paths.add(f"{ref} → {child}")
             if child not in seen:
                 seen.add(child)
                 queue.append(child)
@@ -170,13 +167,10 @@ def _compare(session, project, previous, candidate):
     _check_documents(session, previous, candidate)
     before, after = map(_nodes, (previous, candidate))
     edges = defaultdict(set)
-    fields = defaultdict(set)
     for nodes in (before, after):
         for ref, node in nodes.items():
             for source in node["sources"]:
                 edges[source].add(ref)
-            if ref.startswith("field:"):
-                fields[node["table_ref"], node["column"]].add(ref)
     sql_refs = previous["evidence"].keys() | candidate["evidence"].keys()
     disabled = defaultdict(set)
     changed = {
@@ -188,73 +182,30 @@ def _compare(session, project, previous, candidate):
     }
     affected = _walk(edges, changed)
     messages = _document_impact(previous, candidate, edges, sql_refs, affected, disabled)
-    old, new = ({}, {})
+    counts = dict(UNCHANGED=0, ADDED=0, MODIFIED=0, REMOVED=0)
+    unknown = set()
     if candidate["b_version"]:
         old, new = (tables(session, v) for v in (previous, candidate))
-    unknown = set()
-    downstream = defaultdict(set)
-    for snapshot in (old, new):
-        for name, table in snapshot.items():
-            if snapshot is new and (
-                not table.entry["lineage_collected"]
-                or any(
-                    task.get("parse_status") != "parsed" for task in table.lineage.get("tasks", [])
-                )
+        counts["REMOVED"] = len(old.keys() - new.keys())
+        for name, table in new.items():
+            prior = old.get(name)
+            if prior is None:
+                counts["ADDED"] += 1
+            elif prior.entry == table.entry:
+                counts["UNCHANGED"] += 1
+            else:
+                counts["MODIFIED"] += 1
+            if not table.entry["lineage_collected"] or any(
+                task.get("parse_status") != "parsed" for task in table.lineage.get("tasks", [])
             ):
                 unknown.add("table:" + name)
             for edge in table.lineage["edges"]:
-                src, dest = edge.get("source_table_fqn"), edge.get("target_table_fqn")
-                statuses = [edge.get(f"{side}_resolution_status") for side in ("source", "target")]
-                if any(
-                    status != "temporary_view" and (not fqn or status not in (None, "resolved"))
-                    for status, fqn in zip(statuses, (src, dest), strict=True)
-                ):
-                    if snapshot is new:
+                for side in ("source", "target"):
+                    status = edge.get(f"{side}_resolution_status")
+                    if status != "temporary_view" and (
+                        not edge.get(f"{side}_table_fqn") or status not in (None, "resolved")
+                    ):
                         unknown.add("table:" + name)
-                elif "temporary_view" not in statuses and src != dest:
-                    edges["table:" + src].add("table:" + dest)
-                    downstream[src].add("table:" + dest)
-    counts = dict(UNCHANGED=0, ADDED=0, MODIFIED=0, REMOVED=0)
-    entries = []
-    for name in sorted(old.keys() | new.keys()):
-        entry, changes = classify(
-            name,
-            old.get(name),
-            new.get(name),
-            prior_grain=previous.get("grain_proofs", {}).get(name),
-        )
-        counts[entry["diff_type"]] += 1
-        entries.append(entry)
-        if not changes:
-            continue
-        key = "table:" + name
-        affected.add(key)
-        paths = set()
-        for risk, reason, column, downstream_only in changes:
-            if risk == "L1":
-                continue
-            roots = {key}
-            if downstream_only:
-                roots = downstream[name]
-                paths.update(f"{key} → {ref}" for ref in roots)
-            elif column:
-                roots = fields[name, column] | downstream[name]
-                paths.update(f"{name}.{column} → {ref}" for ref in roots)
-            impact = _walk(edges, roots, paths)
-            affected.update(impact)
-            physical = impact & sql_refs
-            if risk == "L2":
-                if (
-                    candidate["policy"]["dialect"] in {"Doris", "Presto"}
-                    and not downstream[name]
-                    and all(ref in after and after[ref]["sql_eligible"] for ref in physical)
-                ):
-                    entry["evidence"].append(f"checks/{column}/compatible")
-                    continue
-                entry["risk"] = "L3"
-                reason += "，依赖证明不足"
-                entry["reasons"].append(reason)
-        entry["paths"] = sorted(paths)
     # Keep the proof owner separate from downstream diagnostic text.
     proof_failures = {}
     for root, report in candidate.get("join_failures", {}).items():
@@ -266,15 +217,12 @@ def _compare(session, project, previous, candidate):
         retired = {reason for reason in reasons if reason.startswith("已废弃")}
         if ref in previous["evidence"] and (retired or ref not in candidate["evidence"]):
             disabled[ref].update(retired or {"原语义引用已删除"})
-        elif reasons and (
-            ref in disabled or previous["evidence"].get(ref, {}).get("sql_eligible")
-        ):
+        elif reasons and (ref in disabled or previous["evidence"].get(ref, {}).get("sql_eligible")):
             # Fresh compiler failures are local diagnostics, never inherited from the base.
             disabled[ref].update(candidate["quarantine"][ref])
     affected.update(disabled)
     return dict(
         counts=counts,
-        entries=entries,
         documents=messages,
         impact_known=True,
         unknown_lineage_tables=sorted(unknown),

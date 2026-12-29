@@ -1,8 +1,8 @@
 """S11.4 exercise the public scan, proposal, and decision boundaries."""
 
 from native_governance_helpers import prepare_warehouse
-from test_build_diff import _next
 from test_zone_b_publication import warehouse as warehouse
+from warehouse_build_helpers import _next
 
 ROOT = "/api/v1/distillation/proj_dw"
 SCAN = ROOT + "/alignment/scan"
@@ -38,7 +38,7 @@ def test_renamed_physical_field_is_only_a_reviewable_patch(warehouse):
 
 
 def test_term_search_and_offline_lineage_are_separate_resumable_work(warehouse):
-    from test_build_diff import ISSUES, SALES
+    from warehouse_build_helpers import ISSUES, SALES
 
     client, gateway, _, _ = warehouse
     gateway.tasks_rows[0].update(
@@ -87,7 +87,7 @@ def test_term_search_and_offline_lineage_are_separate_resumable_work(warehouse):
 
 
 def test_rejection_is_sticky_until_related_evidence_changes(warehouse):
-    from test_build_diff import ISSUES, SALES
+    from warehouse_build_helpers import ISSUES, SALES
 
     client, gateway, _, _ = warehouse
     task = gateway.tasks_rows[0]

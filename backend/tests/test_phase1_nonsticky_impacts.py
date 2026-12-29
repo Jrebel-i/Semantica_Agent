@@ -5,10 +5,10 @@ import json
 import pytest
 from native_adp_helpers import JOBS, commit_adp, data, native_files, prepare
 from sqlalchemy import select
-from test_build_diff import NET, RATIO, REFUND, _next
 from test_build_incremental import execute, submit
 from test_build_sources import prepare_warehouse
 from test_zone_b_publication import warehouse as warehouse
+from warehouse_build_helpers import NET, RATIO, REFUND, _next
 
 from semantica_agent.modules.builds.models import RuntimeDisable
 
@@ -73,8 +73,8 @@ def test_unparsed_lineage_does_not_block_strict_publication(warehouse):
 
 
 def test_temporary_view_endpoints_do_not_mark_physical_lineage_unknown(warehouse, monkeypatch):
-    from test_build_diff import ISSUES, SALES, _report
     from test_build_sources import compile_project
+    from warehouse_build_helpers import ISSUES, SALES, _report
 
     from semantica_agent.modules.builds import diff as build_diff
     from semantica_agent.modules.builds.table_diff import Table
@@ -209,10 +209,10 @@ def test_migration_preserves_independent_causes_and_requires_explicit_apply(ware
 
 def test_deleted_metric_stays_blocked_after_isolated_release_and_rollback(warehouse):
     from native_adp_helpers import MODEL, build_release
-    from test_build_diff import _report
     from test_build_rollback import _rollback_url
     from test_native_scoped_metrics import documents
     from test_withdrawal_disable_propagation import GMV, search
+    from warehouse_build_helpers import _report
 
     client, gateway, *_ = warehouse
     prepare(warehouse)
@@ -256,7 +256,6 @@ def test_legacy_column_changes_stop_blocking_restored_table(warehouse):
         classify_legacy_disables,
     )
     from semantica_agent.modules.builds.models import Build
-    from semantica_agent.modules.builds.table_diff import classify, tables
 
     client, gateway, factory, _ = warehouse
     prepare(warehouse)
@@ -274,14 +273,12 @@ def test_legacy_column_changes_stop_blocking_restored_table(warehouse):
     pid = "proj_dw"
     with factory.begin() as db:
         view = json.loads(db.get(Build, job).manifest)
-        _, changes = classify(table, tables(db, view)[table], tables(db, restricted)[table])
-        reasons = [r for level, r, _, _ in changes if level == "L3"]
-        assert {
+        reasons = (
             "查询权限变化",
             "paid_cny 可空性变化",
             "paid_cny 分区状态变化",
             "paid_cny 位置变化",
-        } <= set(reasons)
+        )
         # Legacy compare emitted bare table reasons and prefixed dependent reasons.
         for ref, prefix in (("table:" + table, ""), (GMV, f"B 区待重验 · {table} · ")):
             items = [

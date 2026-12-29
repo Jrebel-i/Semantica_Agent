@@ -18,4 +18,4 @@
 
 B 物理问题沿实际依赖路径实时判定，不再跨批次持久化或逐批累计恢复依据。存量 `knowledge_disables` 按单条原因 ID 分类迁出 B 历史物理原因及 B 校验产生的未确认 `unknown`，完整保留非 B 知识治理限制（`evidence_damaged`、`source_withdrawn`、`business_conflict`、`missing_exception`、`deprecated`、人工确认的业务 `unknown`）及各自恢复条件；JOIN 证明撤销与有效期仍独立生效。临时视图与物理血缘分层，未知边只限制依赖该证据的推断和查询，物理恢复和回滚均不解除治理禁用或撤权。
 
-[S18](../specs/18-workbench-ui.md) 撤掉日常一级「快照差异」入口，在 B-C 持续对齐工作台按根因汇总资产影响。详见[对账与验收](../snapshot-alignment.md)和[调度与恢复](../../deploy/DTB-SCHEDULE.md)。
+[S18](../specs/18-workbench-ui.md) 已移除 `/builds/diff` 快照差异入口，改由 B-C 持续对齐工作台按根因汇总资产影响。S07 仅比较已核验的表清单条目以统计数量、执行删除门禁，血缘未知状态只看候选批次。已移除 `BuildDiffEntry` 和 `GET /builds/{project_id}/jobs` 的 `risk`、`cursor` 参数。详见[对账与验收](../snapshot-alignment.md)和[调度与恢复](../../deploy/DTB-SCHEDULE.md)。

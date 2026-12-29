@@ -6,7 +6,6 @@ from dataclasses import replace
 import pytest
 from native_query_helpers import GMV, OTHER, ambiguous, chat_path
 from sqlalchemy import select
-from test_build_diff import REFUND, _next
 from test_build_sources import prepare_warehouse
 from test_chat_choices import SALES, ask
 from test_chat_runs import BODY, events
@@ -16,6 +15,7 @@ from test_chat_sessions import data
 from test_join_proofs import release
 from test_mcp_metadata import task
 from test_zone_b_publication import warehouse as warehouse
+from warehouse_build_helpers import REFUND, _next
 
 
 def test_damaged_declaration_still_covers_the_table(warehouse):

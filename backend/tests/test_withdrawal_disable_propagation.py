@@ -499,8 +499,8 @@ def test_new_conflict_does_not_poison_older_formula(warehouse):
 
 def test_two_missing_columns_recover_in_separate_releases(warehouse):
     from native_adp_helpers import MODEL
-    from test_build_diff import _next
     from test_native_scoped_metrics import derived, files, prepare_tables
+    from warehouse_build_helpers import _next
 
     client, gateway, *_ = warehouse
     prepare_tables(warehouse, routes=True)
@@ -673,8 +673,8 @@ def test_join_expiry_revocation_and_reviewed_replacement(warehouse, monkeypatch)
 @pytest.mark.parametrize("business", ["missing_exception", "business_conflict"])
 def test_two_causes_and_derived_recovery(warehouse, business):
     from native_adp_helpers import MODEL, REVIEW
-    from test_build_diff import _next
     from test_native_scoped_metrics import TOTAL, derived, files, prepare_tables
+    from warehouse_build_helpers import _next
 
     client, gateway, *_ = warehouse
     prepare_tables(warehouse, routes=True)

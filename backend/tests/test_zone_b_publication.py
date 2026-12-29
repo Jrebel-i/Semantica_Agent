@@ -320,8 +320,8 @@ def test_published_scope_round_trip_requires_full_build(warehouse, monkeypatch, 
     from itertools import count
     from uuid import UUID
 
-    from test_build_diff import _next
     from test_join_proofs import release
+    from warehouse_build_helpers import _next
 
     from semantica_agent.modules.warehouse import usecases
 

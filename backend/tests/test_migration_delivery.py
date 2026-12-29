@@ -13,7 +13,6 @@ from test_agent_runners_and_probes import (
     FakeRunnerVerifier,
     runner_catalog,
 )
-from test_build_diff import ISSUES, _next
 from test_build_incremental import execute
 from test_chat_runs import BODY, Pi, events
 from test_chat_sessions import API, KB, data
@@ -29,6 +28,7 @@ from test_semantic_pipeline import Local
 from test_synthesis_tasks import ok
 from test_zone_b_publication import warehouse as warehouse
 from test_zone_c_git_commit import _git_count
+from warehouse_build_helpers import ISSUES, _next
 
 from semantica_agent.modules.builds.events import drain
 from semantica_agent.modules.distillation.feedback import Feedback
