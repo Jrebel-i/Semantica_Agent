@@ -85,6 +85,85 @@ def test_preview_accepts_native_business_refs_only(chat):
             }
 
 
+def test_document_provenance_distinguishes_semantic_anchors():
+    from semantica_agent.modules.chat.journal import document_option
+
+    for kind in ("concept", "metric", "segment", "binding", "knowledge"):
+        option = dict(evidence_ref=f"{kind}:orders#definition")
+        assert not document_option(option)
+        assert document_option(dict(option, zone="A"))
+    assert document_option(dict(evidence_ref="quick_base/orders.md"))
+    assert document_option(dict(evidence_ref="orders.md#L3-L6"))
+
+
+def test_freeze_retains_independent_business_and_table_citations(chat):
+    from test_zone_a_policy import API, change, execute
+
+    client, path, share = prepare(chat)
+    stored = publish(client, path, share)
+    with Session(client.app.state.engine) as db, db.begin():
+        run = db.scalar(select(ChatRun))
+        event = db.get(ChatEvent, (run.run_id, 3))
+        table = dict(zone="B", ref="hive.air_dw.orders", release_id=run.release_id)
+        event.payload = dict(event.payload, citations=[*event.payload["citations"], table])
+    api = API.replace("proj_kb", "kb_gamma")
+    job = data(client.post(api, json=change(data(client.get(api)))))
+    execute(client, job["job_id"])
+    run = data(client.get(path))["runs"][0]
+    citations = run["events"][2]["data"]["citations"]
+    replay = path + "/runs/" + run["run_id"] + "/events?after=3"
+    for rows in ([e["data"] for e in run["events"]], events(client.get(replay))):
+        assert {e["delta"] for e in rows if "delta" in e} == {""}
+    assert [c["zone"] for c in citations] == ["C", "B"]
+    assert client.get(stored).status_code == 404
+    assert data(client.get(path))["shares"] == []
+    assert ANSWER not in str(data(client.delete(stored)))
+    message = dict(message_id=share["message_id"])
+    preview_res = client.post(path + "/share-preview", json=message)
+    assert preview_res.status_code == 422
+    assert preview_res.json()["code"] == "CHAT_SHARE_UNSAFE"
+
+
+def test_missing_visibility_hides_free_text(chat, monkeypatch):
+    from semantica_agent.modules.builds import policy
+
+    client, path, _ = prepare(chat)
+    run = data(client.get(path))["runs"][0]
+    assert "已出票" in str(run)
+
+    def missing(*args):
+        raise ValueError("unverified release")
+
+    monkeypatch.setattr(policy, "baseline", missing)
+    assert "已出票" not in str(data(client.get(path))["runs"])
+    replay = path + "/runs/" + run["run_id"] + "/events?after=3"
+    assert "已出票" not in str(events(client.get(replay)))
+
+
+def test_pure_c_share_and_clone_survive_freeze(chat):
+    from test_zone_a_policy import API as policy_api
+    from test_zone_a_policy import change, execute
+
+    client, path, share = prepare(chat)
+    with Session(client.app.state.engine) as db, db.begin():
+        run = db.scalar(select(ChatRun))
+        event = db.get(ChatEvent, (run.run_id, 3))
+        event.payload = dict(event.payload, citations=event.payload["citations"][1:])
+    message = dict(message_id=share["message_id"])
+    preview = data(client.post(path + "/share-preview", json=message))
+    url = publish(client, path, dict(share, preview_digest=preview["preview_digest"]))
+    config = {key: BODY[key] for key in ("agent_runner", "model_id")}
+    clone = data(client.post(url + "/clone", json=config))
+    api = policy_api.replace("proj_kb", "kb_gamma")
+    job = data(client.post(api, json=change(data(client.get(api)))))
+    execute(client, job["job_id"])
+    assert data(client.get(url))["answer_summary"] == ANSWER
+    assert data(client.get(path))["shares"][0]["answer_summary"] == ANSWER
+    expected = clone["shared_summary"]
+    assert data(client.post(url + "/clone", json=config))["shared_summary"] == expected
+    assert data(client.get(API + "/" + clone["session_id"]))["shared_summary"] == expected
+
+
 def test_previous_share_policy_requires_a_new_preview(chat, monkeypatch):
     from semantica_agent.modules.chat import share_preview
 
@@ -222,6 +301,54 @@ def test_clone_is_private_and_independent(chat):
 
     client.app.state.chat_sandbox.stream = check_copy
     assert events(client.post(private + "/messages", json=BODY))[-2]["delta"] == "本人新回复"
+
+
+def test_validation_notice_follows_metric_and_table_access_on_replay(warehouse, monkeypatch):
+    from native_query_helpers import GMV, TABLES, ambiguous, chat_path, sql
+
+    from semantica_agent.modules.builds import views
+
+    client = warehouse[0]
+    path = chat_path(client)
+    ambiguous(warehouse)
+
+    def stream(req):
+        yield {"type": "ready"}
+        yield {"type": "search"}
+        yield {"type": "sql", "sql": sql(GMV).replace("paid_cny", "missing_amount")}
+        yield {"type": "completed"}
+
+    client.app.state.chat_sandbox.stream = stream
+    body = dict(BODY, content="统计一月出票成交额", dialect="Doris")
+    frames = events(client.post(path + "/messages", json=body))
+    assert "missing_amount" in frames[-2]["delta"] and GMV in frames[-2]["delta"]
+    assert "_notice" not in str(frames[-2])
+    replay = path + "/runs/" + frames[0]["run_id"] + "/events"
+    for ref in (GMV, "table:" + TABLES[GMV], "metric:other"):
+        monkeypatch.setattr(
+            views, "live_source_restrictions", lambda *a, key=ref, **kw: (set(), {key: ["已撤回"]})
+        )
+        notice = events(client.get(replay, params={"after": frames[-2]["seq"] - 1}))[0]
+        assert data(client.get(path))["runs"][0]["events"][-2]["data"] == notice
+        assert ("missing_amount" in notice["delta"]) == (ref == "metric:other")
+        assert (GMV in notice["delta"]) == (ref == "metric:other")
+        assert "_notice" not in str(notice)
+
+    # Old rejection frames had no structured notice metadata. The retrieval
+    # summary can also mention a revoked dependency absent from the citations.
+    with Session(client.app.state.engine) as db, db.begin():
+        rid = frames[0]["run_id"]
+        delta = db.get(ChatEvent, (rid, frames[-2]["seq"]))
+        delta.payload = {k: v for k, v in delta.payload.items() if not k.startswith("_notice")}
+        result = db.scalar(select(ChatEvent).filter_by(run_id=rid, event="tool.result"))
+        result.payload = dict(result.payload, summary="映射漂移 metric:other missing_amount")
+        cursor = result.seq - 1
+    history = data(client.get(path))["runs"][0]["events"]
+    for rows in ([e["data"] for e in history], events(client.get(replay + f"?after={cursor}"))):
+        assert "missing_amount" not in str(rows) and "metric:other" not in str(rows)
+        assert "禁止生成 SQL" in rows[-2]["delta"]
+    late = events(client.get(replay, params={"after": frames[-2]["seq"] - 1}))
+    assert "missing_amount" not in str(late)
 
 
 def test_reject_unsafe_or_unfinished_snapshot(chat):

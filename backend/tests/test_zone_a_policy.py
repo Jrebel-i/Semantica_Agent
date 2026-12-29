@@ -354,6 +354,10 @@ def test_web_chat_does_not_supplement_frozen_knowledge_from_tickets(chat, monkey
     assert any(frame.get("citations") for frame in first)
     job = data(client.post(api, json=change(data(client.get(api)))))
     execute(client, job["job_id"])
+    replay = path + "/runs/" + first[0]["run_id"] + "/events"
+    for after in (0, 3):
+        history = events(client.get(replay, params={"after": after}))
+        assert not any(frame.get("citations") or frame.get("delta") for frame in history)
     calls = []
     monkeypatch.setattr(evidence, "similar_tickets", lambda *_: calls.append(True))
     second = events(client.post(path + "/messages", json=dict(BODY, client_request_id="after")))

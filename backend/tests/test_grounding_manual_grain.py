@@ -137,6 +137,7 @@ def test_explicit_dimension_projection_respects_bindings_roles_and_measures(publ
         f"SELECT client_os, SUM(paid_cny) AS gmv FROM {TABLE} GROUP BY client_os",
         "Doris",
         {GMV},
+        allow_manifest_fallback=True,
     )
     assert checked["valid"], checked
 
@@ -196,6 +197,7 @@ def test_explicit_dimension_projection_respects_bindings_roles_and_measures(publ
         f"FROM {TABLE} GROUP BY client_os",
         "Doris",
         {GMV, COST_METRIC},
+        allow_manifest_fallback=True,
     )
     assert not ambig_checked["valid"]
     # Even when the binding carries a matching literal ('android'), per-metric ambiguity blocks it.
@@ -220,6 +222,7 @@ def test_explicit_dimension_projection_respects_bindings_roles_and_measures(publ
         f"FROM {TABLE} WHERE client_os = 'android' GROUP BY client_os",
         "Doris",
         {GMV, COST_METRIC},
+        allow_manifest_fallback=True,
     )
     assert not ambig_lit_checked["valid"]
 
@@ -415,6 +418,7 @@ def test_choices_grounding_and_s09_end_to_end_on_manual_grain_table(warehouse, p
             f"SELECT client_os, SUM(paid_cny) AS gmv FROM {TABLE} GROUP BY client_os",
             "Doris",
             set(decision.selected_refs),
+            allow_manifest_fallback=True,
         )
         assert checked["valid"], checked
 

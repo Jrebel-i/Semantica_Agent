@@ -65,7 +65,14 @@ def _visible(db, run, settings):
             )
         ):
             raise unsafe()
-    return journal.visible_events(db, run, events, settings=settings, for_share=True)
+    cache = {}
+    visible = journal.visible_events(db, run, events, cache, settings=settings, for_share=True)
+    release = cache.get((run.project_id, run.release_id))
+    if not release:
+        raise unsafe()
+    if release.a_frozen and journal.document_answer(db, run):
+        raise unsafe()
+    return visible
 
 
 def _limitations(fields):

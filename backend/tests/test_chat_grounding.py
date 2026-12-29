@@ -280,7 +280,7 @@ def test_explanation_and_history_do_not_grant_sql(warehouse, monkeypatch):
         path + "/messages",
         json=dict(BODY, content="按未知渠道统计净票款", client_request_id="gap", dialect="Doris"),
     )
-    assert "gap.reported" in response.text
+    assert response.text.count("event: gap.reported") == 1
     with warehouse[2]() as db:
         assert db.scalars(select(Feedback)).one().details["missing_concepts"] == ["未知渠道"]
     from semantica_agent.modules.chat import grounding
@@ -610,7 +610,8 @@ def test_four_level_business_dependency_matches_s09(warehouse, monkeypatch):
     )
 
     def check(expected):
-        assert validate(view, sql, "Doris", {root})[0]["valid"] is expected
+        checked, _ = validate(view, sql, "Doris", {root}, allow_manifest_fallback=True)
+        assert checked["valid"] is expected
         assert bool(grounding.sql_context(view, [root], root, "Doris")) is expected
 
     check(True)

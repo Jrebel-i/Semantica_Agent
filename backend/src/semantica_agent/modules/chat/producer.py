@@ -16,12 +16,17 @@ from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 from semantica_agent.modules.mcp import evidence
-from semantica_agent.modules.query.plans import evaluate, message_plan, require_active
+from semantica_agent.modules.query.plans import (
+    evaluate,
+    message_plan,
+    referenced_tables,
+    require_active,
+)
 from semantica_agent.modules.query.targets import UNKNOWN, physical_scope
 
-from . import choices, clarifications, grants, grounding, share_preview
+from . import choices, clarifications, grants, grounding, share_preview, shares
 from .attachments import turn_metadata
-from .journal import append, find
+from .journal import append, document_option, find
 from .models import ChatRun, ChatSession
 
 MAPPING_UNAVAILABLE = "EVAL_MAPPING_UNAVAILABLE"
@@ -341,7 +346,8 @@ def citations(state, ctx, data):
         for e in ctx.evidence.values()
         if e["zone"] == "A"
     }
-    for chunk in data["a_zone_chunks"]:
+    release = ctx._choice_search[0] if hasattr(ctx, "_choice_search") else None
+    for chunk in (() if release and release.a_frozen else data["a_zone_chunks"]):
         start, end = chunk["line_range"].replace("L", "").split("-")
         detail = evidence.read(
             state,
@@ -432,7 +438,8 @@ def _history(db, run, settings, ctx):
         .order_by(ChatRun.created_at.desc())
         .limit(3)
     )
-    view = ctx._choice_search[0].manifest
+    release = ctx._choice_search[0]
+    view = release.manifest
     nodes = {n["id"] for n in view["graph"] if n["zone"] == "C"} - view["quarantine"].keys()
     summaries = []
     for prior in previous:
@@ -443,9 +450,13 @@ def _history(db, run, settings, ctx):
         ):
             continue
         try:
+            if release.a_frozen and prior.clarification and document_option(
+                clarifications.selected(prior.clarification)
+            ):
+                continue
             events = share_preview._visible(db, prior, settings)
             question, answer, _ = share_preview._summarize(events, prior)
-        except (AppError, KeyError, TypeError, ValueError):
+        except (AppError, KeyError, TypeError, ValueError, StopIteration):
             continue
         if any(e.event == "gap.reported" or e.data.get("citations_hidden") for e in events):
             continue
@@ -463,8 +474,10 @@ def _history(db, run, settings, ctx):
 
 
 def _explain_only(
-    result, decision, notice, *, unavailable=False, notice_tables=(), keep_metadata=False
+    result, decision, notice, *, category: choices.DecisionCategory = "MAPPING_UNAVAILABLE",
+    unavailable=False, notice_tables=(), keep_metadata=False,
 ):
+    decision.category = category
     decision.can_generate_sql = False
     decision.answer_mode = result["answer_mode"] = "explanation_only"
     decision.mapping_unavailable |= unavailable
@@ -505,7 +518,9 @@ def _ground(ctx, result, decision, question, dialect, *, state=None):
                     result,
                     decision,
                     f"{exc.message}，无法核验最新数仓快照，仅提供解释，不生成 SQL。",
+                    category="TECHNICAL_FAILURE",
                     unavailable=True,
+                    notice_tables=tables,
                 )
             if refs and (
                 findings := grounding.check_active_physical_drift(
@@ -519,6 +534,7 @@ def _ground(ctx, result, decision, question, dialect, *, state=None):
                     result,
                     decision,
                     notice,
+                    category="PHYSICAL_DRIFT",
                     unavailable=True,
                     notice_tables=notice_tables,
                     keep_metadata=bool(not decision.can_generate_sql and decision.metadata_columns),
@@ -559,6 +575,8 @@ def _source_projection(decision, result):
         fields["mapping_unavailable"] = True
     if decision.execution_notice:
         fields["execution_notice"] = decision.execution_notice
+        fields["_notice_tables"] = sorted(set(decision.notice_tables))
+        fields["_notice_refs"] = sorted(set(decision.selected_refs or ()))
     if result.get("metadata_context") is not None:
         fields["metadata_context"] = result["metadata_context"]
     return fields
@@ -624,6 +642,7 @@ def produce(state, req, kind, trace=None):
                 decision = choices.assess(state, ctx, result, kind, req.question, dialect=dialect)
                 if card:
                     clarifications.scope_answer(result, decision, card)
+                    decision.category = "ANSWER"
                     choices.restore_metadata(ctx, result, decision)
                 notice += _read_for_answer(state, ctx, result, decision, trace, check_access)
                 if not is_evaluation:
@@ -645,17 +664,20 @@ def produce(state, req, kind, trace=None):
             )
             if (
                 kind == "warehouse"
+                and decision.category == "ANSWER"
                 and decision.can_generate_sql
                 and not decision.options
                 and not any(r.startswith("metric:") for r in decision.selected_refs or [])
                 and not physical_scope(req.question)
             ):
+                decision.category = "CLARIFY"
                 decision.reason = UNKNOWN
             if is_evaluation and kind == "warehouse" and decision.mapping_unavailable:
                 emit("run.failed", code=MAPPING_UNAVAILABLE)
                 return
             if (
-                (not refs and not (decision.mapping_unavailable and decision.execution_notice))
+                decision.category == "KNOWLEDGE_GAP"
+                or (not refs and not (decision.mapping_unavailable and decision.execution_notice))
                 or decision.reason
                 or (result["ambiguity_candidates"] and not decision.options)
             ):
@@ -663,6 +685,16 @@ def produce(state, req, kind, trace=None):
                     error = "EVIDENCE_INSUFFICIENT"
                     raise ValueError
                 stream.close()
+                if decision.category != "KNOWLEDGE_GAP":
+                    emit(
+                        "message.delta",
+                        delta=decision.reason or decision.execution_notice or "无法核验本轮依据。",
+                        _notice=True,
+                        _notice_tables=decision.notice_tables,
+                        _notice_refs=decision.selected_refs or [],
+                    )
+                    emit("run.completed", execution_restricted=True)
+                    return
                 from semantica_agent.modules.distillation.feedback import project_lock
 
                 with trace.tool("report_knowledge_gap") if trace else nullcontext():
@@ -713,10 +745,13 @@ def produce(state, req, kind, trace=None):
                     delta=decision.execution_notice + "\n",
                     _notice=True,
                     _notice_tables=sorted(set(decision.notice_tables)),
+                    _notice_refs=sorted(set(decision.selected_refs or ())),
                 )
             context = dict(result, notice=notice)
             with factory() as db:
                 history = _history(db, db.get(ChatRun, req.run_id), state.settings, ctx)
+                if shared_summary:
+                    shared_summary = shares.visible_summary(db, req.project_id, shared_summary)
                 authorized(db)
             if history:
                 context["conversation_summary"] = history
@@ -785,12 +820,22 @@ def produce(state, req, kind, trace=None):
                                         "validation_failed",
                                         replace_draft=True,
                                     )
+                                tables = referenced_tables(
+                                    ctx._choice_search[0].manifest,
+                                    selected_refs=plan.selected_refs,
+                                    sql=frame["sql"],
+                                    dialect=dialect,
+                                    physical_scope=physical_scope(req.question),
+                                )
                                 emit(
                                     "message.delta",
                                     delta="取数已阻断 · "
                                     + "、".join(plan.selected_refs)
                                     + " · "
                                     + "；".join(checked["errors"]),
+                                    _notice=True,
+                                    _notice_tables=sorted(tables),
+                                    _notice_refs=plan.selected_refs,
                                 )
                                 emit("run.completed", execution_restricted=True, **source)
                                 return

@@ -184,6 +184,105 @@ def _confirm(card):
     return data(client.post(base + "/execute-query", json=payload))
 
 
+def test_live_column_rename_and_recovery_without_republishing(warehouse, monkeypatch):
+    from types import SimpleNamespace
+
+    from native_query_helpers import GMV, OTHER, TABLES, sql
+    from test_chat_shares import publish
+    from warehouse_build_helpers import _next
+
+    from semantica_agent.modules.distillation.feedback import Feedback
+    from semantica_agent.modules.query import worker
+    from semantica_agent.modules.query.execution import Execution
+
+    card = make_card(warehouse)
+    client, base, event, factory = card
+    path, mid = base.split("/messages/")
+    state = client.app.state
+    gateway = SimpleNamespace()
+    monkeypatch.setattr(worker, "HttpDtbGatewayClient", lambda settings: gateway)
+    submitted = []
+
+    def submit(**kwargs):
+        submitted.append(kwargs["sql"])
+        kwargs["on_dispatch"]()
+        return SubmitQueryResult(query_key=str(1000 + len(submitted)))
+
+    gateway.submit_personal_query = submit
+    gateway.poll_query_result = lambda **kw: PollQueryResult(
+        completed=True, progress=1, total_count=1, columns=["amount"], rows=[{"amount": 1}]
+    )
+
+    def dispatch(receipt):
+        with factory() as db:
+            job = db.get(Execution, receipt["query_exec_id"]).job_id
+        return run_claimed_job(state.engine, job, settings=state.settings)
+
+    def confirm(url, summary):
+        payload = dict(version=summary["version"], sha256=summary["sha256"])
+        return data(client.post(url + "/execute-query", json=payload))
+
+    preview = data(client.post(path + "/share-preview", json=dict(message_id=mid)))
+    link = publish(client, path, dict(
+        message_id=mid, expires_days=7, preview_digest=preview["preview_digest"]
+    ))
+    original = event["plan_summary"]
+    confirmed = _confirm(card)
+    column = next(
+        row for row in warehouse[1].tables_rows
+        if row["table_name"] == "eligible_orders" and row["column_name"] == "paid_cny"
+    )
+    column["column_name"] = "renamed_amount"
+    _next(warehouse)
+    assert data(client.get(link))["answer_summary"] == preview["answer_summary"]
+    assert dispatch(confirmed) == "failed" and not submitted
+    with factory() as db:
+        failed = db.get(Execution, confirmed["query_exec_id"])
+        assert failed.error_code == "QUERY_TARGET_INVALID"
+    query = dict(sql=event["sql"], dialect="Doris")
+    rejected = client.post(base + "/revalidate-sql", json=query)
+    assert rejected.status_code == 422 and "paid_cny" in rejected.text
+
+    def stream(req):
+        yield {"type": "ready"}
+        context = yield {"type": "search"}
+        if context["can_generate_sql"]:
+            yield {"type": "sql", "sql": sql(OTHER)}
+        else:
+            assert any(h["entity_ref"] == GMV for h in context["c_zone_hits"])
+            yield {"type": "text", "text": "仍可解释出票成交额"}
+        yield {"type": "completed"}
+
+    state.chat_sandbox.stream = stream
+    for index, title in enumerate(("出票成交额", "主飞成交额")):
+        body = dict(
+            BODY, client_request_id=f"b2-{index}", content="统计一月" + title, dialect="Doris"
+        )
+        response = client.post(path + "/messages", json=body)
+        frames = events(response)
+        assert "gap.reported" not in response.text and "run.completed" in response.text
+        if title == "出票成交额":
+            assert "仍可解释出票成交额" in response.text and "paid_cny" in response.text
+            assert "sql.validated" not in response.text
+        else:
+            healthy = next(f["plan_summary"] for f in frames if f.get("ready_to_execute"))
+            assert healthy["target_refs"] == [OTHER]
+            healthy_url = path + "/messages/" + frames[0]["message_id"]
+            assert dispatch(confirm(healthy_url, healthy)) == "succeeded"
+            assert len(submitted) == 1 and TABLES[OTHER] in submitted[0]
+
+    column["column_name"] = "paid_cny"
+    _next(warehouse)
+    restored = data(client.post(base + "/revalidate-sql", json=query))["plan_summary"]
+    assert restored["release_id"] == original["release_id"]
+    assert restored["dependency_digest"] != original["dependency_digest"]
+    assert restored["version"] != original["version"]
+    assert dispatch(confirm(base, restored)) == "succeeded"
+    assert len(submitted) == 2 and TABLES[GMV] in submitted[1]
+    with factory() as db:
+        assert db.scalar(select(Feedback)) is None
+
+
 def test_exact_replays_survive_history_and_only_unresolved_attempts_block_new_versions(card):
     from semantica_agent.modules.query.execution import Execution
 

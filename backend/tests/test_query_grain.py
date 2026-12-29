@@ -109,7 +109,9 @@ def test_filtered_optional_join_input_does_not_filter_preserved_rows(published):
             f"{prefix}SELECT COUNT(t.ticket_no) FROM {LEFT} t {join} {source} "
             f"ON {ON} WHERE t.day_num=1"
         )
-        result, refs = validate(published, sql, dialect, {METRIC, binding})
+        result, refs = validate(
+            published, sql, dialect, {METRIC, binding}, allow_manifest_fallback=True
+        )
         if join.startswith("LEFT"):
             assert not result["valid"] and "左关联右侧" in str(result["errors"]), result
         else:

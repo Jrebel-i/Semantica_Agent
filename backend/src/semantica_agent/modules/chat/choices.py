@@ -157,8 +157,15 @@ def explanation_only(question):
     return has_question
 
 
+DecisionCategory = Literal[
+    "ANSWER", "CLARIFY", "KNOWLEDGE_GAP", "PHYSICAL_DRIFT", "ACCESS_RESTRICTED",
+    "MAPPING_UNAVAILABLE", "TECHNICAL_FAILURE",
+]
+
+
 @dataclass
 class Decision:
+    category: DecisionCategory = "ANSWER"
     reason: str | None = None
     execution_notice: str | None = None
     notice_tables: list[str] = field(default_factory=list)
@@ -173,10 +180,16 @@ class Decision:
     ) = None
 
     def __post_init__(self):
+        if self.options and self.category == "ANSWER":
+            self.category = "CLARIFY"
         if self.answer_mode is None:
             self.answer_mode = "semantic_query" if self.can_generate_sql else "explanation_only"
         elif self.answer_mode in {"metadata_discovery", "explanation_only"}:
             self.can_generate_sql = False
+
+
+def _stop(category: DecisionCategory, reason: str):
+    return Decision(category=category, reason=reason, can_generate_sql=False)
 
 
 def _cite(ctx, result, ref, node):
@@ -222,13 +235,13 @@ def _document_choices(ctx, result, view, query):
     if not conflicts:
         return Decision(can_generate_sql=False)
     if len(conflicts) > 1:
-        return Decision(reason="同名定义过多，请先限定业务范围。", can_generate_sql=False)
+        return _stop("CLARIFY", "同名定义过多，请先限定业务范围。")
     term, rows = conflicts[0]
     for i in (0, 1):
         explicit = {scope: m for scope, m in rows.items() if scope[i].casefold() in folded}
         rows = explicit or rows
     if len(rows) > 5:
-        return Decision(reason="同名定义过多，请先限定业务范围。", can_generate_sql=False)
+        return _stop("CLARIFY", "同名定义过多，请先限定业务范围。")
     if len(rows) == 1:
         result["a_zone_chunks"] = []
     options = []
@@ -245,7 +258,7 @@ def _document_choices(ctx, result, view, query):
             None,
         )
         if not chunk:
-            return Decision(reason="无法核对完整定义的行号。", can_generate_sql=False)
+            return _stop("TECHNICAL_FAILURE", "无法核对完整定义的行号。")
         doc = chunk["doc_id"]
         path = view["documents"][doc]["file_path"]
         lines = f"L{chunk['start_line']}-L{chunk['end_line']}"
@@ -278,7 +291,7 @@ def _unbound(ctx, result, release, query):
     # Only the gap message depends on intent. An unrecognized request cannot enable SQL.
     folded = query.casefold()
     if _DATA_REQUESTS.search(folded):
-        return Decision(reason=UNKNOWN, can_generate_sql=False)
+        return _stop("KNOWLEDGE_GAP", UNKNOWN)
     if release.a_recall_enabled and result["a_zone_chunks"]:
         return _document_choices(ctx, result, release.manifest, query)
     return Decision(can_generate_sql=False)
@@ -339,17 +352,17 @@ def _explanation(ctx, result, view, query, *, metadata=False, restricted=None):
     if _vetoed_by_restricted(query, matches, restricted):
         result["b_zone_tables"] = []
         result["c_zone_hits"] = []
-        return Decision(reason="当前发布缺少可核验证据，请澄清指标或表列。", can_generate_sql=False)
+        return _stop("ACCESS_RESTRICTED", "当前发布缺少可核验证据，请澄清指标或表列。")
     refs = {r for r, match in matches.items() if match.strong}
     groups = result["ambiguity_candidates"]
     if groups:
         result["b_zone_tables"] = []
         if len(groups) != 1 or not 2 <= len(groups[0]["candidates"]) <= 5:
-            return Decision(reason="请先限定要解释的业务范围。", can_generate_sql=False)
+            return _stop("CLARIFY", "请先限定要解释的业务范围。")
         group = groups[0]
         disputed = {c["entity_ref"] for c in group["candidates"]}
         if not disputed <= matches.keys():
-            return Decision(reason="缺少可核验的定义。", can_generate_sql=False)
+            return _stop("TECHNICAL_FAILURE", "缺少可核验的定义。")
         if not _same_roles(disputed, nodes):
             options = _readonly_options(ctx, result, nodes, group)
             return Decision(
@@ -381,9 +394,9 @@ def _explanation(ctx, result, view, query, *, metadata=False, restricted=None):
             and ctx._choice_search[0].a_recall_enabled
         ):
             return _document_choices(ctx, result, view, query)
-        return Decision(reason="当前发布缺少可核验的业务定义。", can_generate_sql=False)
+        return _stop("KNOWLEDGE_GAP", "当前发布缺少可核验的业务定义。")
     if len(refs) > 8:
-        return Decision(reason="请限定要解释的业务范围。", can_generate_sql=False)
+        return _stop("CLARIFY", "请限定要解释的业务范围。")
     for ref in sorted(refs):
         _cite(ctx, result, ref, nodes[ref])
     return Decision(
@@ -496,6 +509,18 @@ def _resolve_group_bindings(mapping, nodes, matched, metrics, group_parts):
     return grouped
 
 
+def _group_failure(mapping, matched, metrics, dimensions):
+    # A named field can be known but unusable (unsupported role, missing binding).
+    known = {term for row in _metric_fields(mapping, metrics) for term in row if term}
+    known.update(term.casefold() for term in matched.values())
+    unknown = any(
+        dimension not in known and re.sub(r"\s*(?:字段|列)$", "", dimension).strip() not in known
+        for dimension in dimensions
+    )
+    category = "KNOWLEDGE_GAP" if unknown else "MAPPING_UNAVAILABLE"
+    return _stop(category, "缺少可验证的分组维度。")
+
+
 def _related_metadata(view, result, decision):
     """Project only source fields of the selected definition, never broad B recall."""
     result["b_zone_tables"] = []
@@ -588,7 +613,7 @@ def _discovery(result, view, query, *, cli):
     hits = [h for h in result["b_zone_tables"] if h["table_fqn"] in tables]
     named = [h for h in hits if h["table_fqn"].casefold() in terms]
     if any(t.count(".") == 2 for t in terms) and not named:
-        return Decision(reason="无法核验所请求的物理表。", can_generate_sql=False)
+        return _stop("MAPPING_UNAVAILABLE", "无法核验所请求的物理表。")
     short = [h for h in hits if h["table_fqn"].rsplit(".", 1)[-1].casefold() in terms]
     fields = [
         h
@@ -643,15 +668,17 @@ def _vetoed_by_restricted(query, visible_matches, restricted_nodes):
 
 def assess(state, ctx, result, kind, question, *, dialect=None):
     if not hasattr(ctx, "_choice_search"):
-        if not _has_hits(result):
-            return Decision(reason="当前发布缺少可核验证据，不能生成 SQL。", can_generate_sql=False)
-        return Decision(reason="没有可核验的发布依据，已停止生成 SQL。", can_generate_sql=False)
+        return _stop("TECHNICAL_FAILURE", "没有可核验的发布依据，已停止生成 SQL。")
     release, zones, query = ctx._choice_search
     folded = query.casefold()
     evidence.bind(ctx, release)
     view = release.manifest
     if query != question.strip() or view["policy"]["project_type"] != kind:
         raise evidence.unavailable()
+    if release.a_frozen:
+        result["a_zone_chunks"] = []
+        result["similar_tickets"] = []
+        zones = tuple(z for z in zones if z != "A")
     quarantine = view.get("quarantine") or {}
     restricted_nodes = {
         ref: dict(id=ref, zone="C", kind=ref.partition(":")[0], payload=row["payload"])
@@ -692,6 +719,7 @@ def assess(state, ctx, result, kind, question, *, dialect=None):
                 schema = schema_for_turn(state, release, [table])
             except AppError as exc:
                 return Decision(
+                    category="TECHNICAL_FAILURE",
                     can_generate_sql=False,
                     mapping_unavailable=True,
                     selected_refs=[],
@@ -751,6 +779,7 @@ def assess(state, ctx, result, kind, question, *, dialect=None):
                         if hit["table_fqn"] in notice_tables
                     ]
                     return Decision(
+                        category="PHYSICAL_DRIFT",
                         can_generate_sql=False,
                         answer_mode="explanation_only",
                         mapping_unavailable=True,
@@ -759,12 +788,20 @@ def assess(state, ctx, result, kind, question, *, dialect=None):
                         notice_tables=notice_tables,
                     )
         return Decision(
+            category="MAPPING_UNAVAILABLE",
             reason="无法核验所请求的物理表列。",
             can_generate_sql=False,
             answer_mode="physical_check",
         )
     allow_metadata = kind == "warehouse" and "B" in zones and view["b_version"]
     metadata = bool(METADATA_INTENT.search(query))
+    if kind == "warehouse" and metadata:
+        requested = {term for term in identifiers(query) if term.count(".") == 2}
+        if requested:
+            tables = queryable_tables(view, result["b_zone_tables"]) if allow_metadata else {}
+            if not requested <= {t.casefold() for t in tables}:
+                result["b_zone_tables"] = []
+                return _stop("MAPPING_UNAVAILABLE", "无法核验所请求的物理表。")
     metric_request = metadata and "C" in zones and _metric_data_request(view, query)
     if "C" in zones:
         pending = [
@@ -780,6 +817,7 @@ def assess(state, ctx, result, kind, question, *, dialect=None):
             node = max(pending, key=lambda n: (n["id"] in query, len(n["payload"]["display_name"])))
             _cite(ctx, result, node["id"], node)
             return Decision(
+                category="MAPPING_UNAVAILABLE",
                 selected_refs=[node["id"]],
                 execution_notice=f"“{node['payload']['display_name']}”待绑定，不能取数。",
                 can_generate_sql=False,
@@ -805,12 +843,19 @@ def assess(state, ctx, result, kind, question, *, dialect=None):
         and (meaning := _explanation(ctx, result, view, query, restricted=restricted_nodes))
     ):
         return meaning
+    matches = evidence.entity_matches(query, visible)
+    if _vetoed_by_restricted(query, matches, restricted_nodes):
+        result["b_zone_tables"] = []
+        result["c_zone_hits"] = []
+        return _stop("ACCESS_RESTRICTED", "当前发布缺少可核验证据，请澄清指标或表列。")
     if not _has_hits(result):
-        return Decision(reason="当前发布缺少可核验证据，请澄清指标或表列。", can_generate_sql=False)
+        if kind == "warehouse" and metadata and not metric_request:
+            return _stop("MAPPING_UNAVAILABLE", "无法核验所请求的物理表。")
+        return _stop("KNOWLEDGE_GAP", "当前发布缺少可核验证据，请澄清指标或表列。")
     groups = result["ambiguity_candidates"]
     if len(groups) > 1 or any(not 2 <= len(g["candidates"]) <= 5 for g in groups):
         result["b_zone_tables"] = []
-        return Decision(reason="存在多组或过多同名口径，请先限定业务范围。", can_generate_sql=False)
+        return _stop("CLARIFY", "存在多组或过多同名口径，请先限定业务范围。")
     if kind != "warehouse" or not view["b_version"] or "C" not in zones:
         if groups:
             result["b_zone_tables"] = []
@@ -826,11 +871,6 @@ def assess(state, ctx, result, kind, question, *, dialect=None):
         return Decision(can_generate_sql=False)
     mapping = Mapping(view)
     nodes = visible
-    matches = evidence.entity_matches(query, nodes)
-    if _vetoed_by_restricted(query, matches, restricted_nodes):
-        result["b_zone_tables"] = []
-        result["c_zone_hits"] = []
-        return Decision(reason="当前发布缺少可核验证据，请澄清指标或表列。", can_generate_sql=False)
     matched = {ref: match.term for ref, match in matches.items()}
     if not matched:
         if groups:
@@ -854,11 +894,11 @@ def assess(state, ctx, result, kind, question, *, dialect=None):
         resolved = _resolve_group_bindings(mapping, nodes, matched, metrics, group_parts)
         if resolved is None:
             result["b_zone_tables"] = []
-            return Decision(reason="缺少可验证的分组维度。", can_generate_sql=False)
+            return _group_failure(mapping, matched, metrics, group_parts)
         grouped_bindings = resolved
     elif group_by and metric_disputed and not group_parts:
         result["b_zone_tables"] = []
-        return Decision(reason="缺少可验证的分组维度。", can_generate_sql=False)
+        return _stop("CLARIFY", "缺少可验证的分组维度。")
     # A valid dimension does not establish the requested business definition.
     fields = _metric_fields(mapping, metrics) if definitions else []
     for term, mention in definitions:
@@ -874,12 +914,10 @@ def assess(state, ctx, result, kind, question, *, dialect=None):
             return _unbound(ctx, result, release, query)
     if any(nodes[ref]["payload"].get("metric_variants") for ref in matched if ref not in disputed):
         result["b_zone_tables"] = []
-        return Decision(
-            reason="该指标包含未明确的版本，尚无唯一可核验公式。", can_generate_sql=False
-        )
+        return _stop("CLARIFY", "该指标包含未明确的版本，尚无唯一可核验公式。")
     bindings = {} if groups else _bindings(mapping, view, query, matched)
     if any(not m.strong and ref not in disputed for ref, m in matches.items()):
-        return Decision(reason="请先澄清业务范围。", can_generate_sql=False)
+        return _stop("CLARIFY", "请先澄清业务范围。")
     # Incomplete ambiguity evidence must never turn same-name metrics into a
     # multi-metric selection, even if one candidate was omitted upstream.
     meanings = defaultdict(set)
@@ -887,7 +925,7 @@ def assess(state, ctx, result, kind, question, *, dialect=None):
         if ref.startswith("metric:"):
             meanings[term.casefold()].add(ref)
     if any(len(refs) > 1 and not refs <= disputed for refs in meanings.values()):
-        return Decision(reason="同名指标候选不完整，请先澄清适用范围。", can_generate_sql=False)
+        return _stop("CLARIFY", "同名指标候选不完整，请先澄清适用范围。")
     selected = set(grouped_bindings)
     for ref in matched:
         _cite(ctx, result, ref, nodes[ref])
@@ -898,6 +936,7 @@ def assess(state, ctx, result, kind, question, *, dialect=None):
                 continue
             if len(bindings.get(ref, [])) != 1:
                 return Decision(
+                    category="MAPPING_UNAVAILABLE",
                     reason="当前数据集缺少唯一有效的口径绑定，不能生成 SQL。",
                     mapping_unavailable=True,
                     can_generate_sql=False,
@@ -907,12 +946,14 @@ def assess(state, ctx, result, kind, question, *, dialect=None):
             selected.add(ref)
     if not disputed and any(ref not in mapping.items for ref in selected):
         return Decision(
+            category="MAPPING_UNAVAILABLE",
             selected_refs=sorted(selected),
             execution_notice="当前发布缺少有效的执行映射，仅解释业务定义。",
             can_generate_sql=False,
         )
     if disputed and any(ref not in mapping.items for ref in selected):
         return Decision(
+            category="MAPPING_UNAVAILABLE",
             reason="缺少可验证的口径绑定。", mapping_unavailable=True, can_generate_sql=False
         )
     if not groups:
@@ -978,16 +1019,15 @@ def assess(state, ctx, result, kind, question, *, dialect=None):
         options.append(_option(row, nodes[ref], option_selected))
     if not any(o["can_generate_sql"] for o in options):
         if variant_blocked:
-            return Decision(
-                reason="该指标包含未明确的版本，尚无唯一可核验公式。", can_generate_sql=False
-            )
+            return _stop("CLARIFY", "该指标包含未明确的版本，尚无唯一可核验公式。")
         if group_by:
-            return Decision(reason="缺少可验证的分组维度。", can_generate_sql=False)
+            return _group_failure(mapping, matched, metrics, group_parts)
         return Decision(
+            category="MAPPING_UNAVAILABLE",
             reason="缺少可验证的口径绑定。", mapping_unavailable=True, can_generate_sql=False
         )
     if len({o["key"] for o in options}) != len(options):
-        return Decision(reason="口径标识不唯一，请限定数据集。", can_generate_sql=False)
+        return _stop("CLARIFY", "口径标识不唯一，请限定数据集。")
     _include_physical(ctx, result, view, mapping, executable_refs, zones)
     return Decision(
         question=f"请选择本次的{group['term']}口径", options=options, can_generate_sql=False

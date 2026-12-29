@@ -107,12 +107,16 @@ def test_normalized_sql_rechecks_rewrites_and_keeps_the_same_three_proofs(releas
     template = f"select ROUND(SUM(net_sales_amt),2) as total from {SALES} where {PERIOD}"
     for dialect, suffix in product(("Doris", "Presto"), (";", " /* test */", " limit 1")):
         statement = template + suffix
-        result, refs = validation.validate(release, statement, dialect, {NET})
+        result, refs = validation.validate(
+            release, statement, dialect, {NET}, allow_manifest_fallback=True
+        )
         assert result["valid"] and all(check["passed"] for check in result["checks"].values())
         normalized = result["normalized_sql"]
         assert normalized != statement and parsed == [statement, normalized]
         parsed.clear()
-        assert validation.validate(release, normalized, dialect, {NET}) == (result, refs)
+        assert validation.validate(
+            release, normalized, dialect, {NET}, allow_manifest_fallback=True
+        ) == (result, refs)
         assert parsed == [normalized]
         parsed.clear()
 
@@ -124,10 +128,10 @@ def test_required_window_uses_exactly_one_closed_interval_on_the_scan(release):
     query = f"SELECT {formula} FROM {SALES} s WHERE "
     pair = "s.day_num>=20260601 AND day_num<=20260630"
     cast_sql = f"select cast(day_num as string) from {SALES} s where {pair}"
-    result, _ = validate(release, cast_sql, "Doris", set())
+    result, _ = validate(release, cast_sql, "Doris", set(), allow_manifest_fallback=True)
     assert result["valid"] and "AS STRING" in result["normalized_sql"], result
     for dialect in ("Doris", "Presto"):
-        result, _ = validate(release, query + pair, dialect, {NET})
+        result, _ = validate(release, query + pair, dialect, {NET}, allow_manifest_fallback=True)
         assert result["valid"], result
         for term in [
             pair,
@@ -240,7 +244,9 @@ def test_only_pure_partition_terms_are_exempt_from_dimensions(release):
         for dialect in ("Doris", "Presto"):
             with pytest.raises(ValueError):
                 parse_readonly(query + dropped_modifier_term, dialect)
-            res, _ = validate(release, query + dropped_modifier_term, dialect, {NET})
+            res, _ = validate(
+                release, query + dropped_modifier_term, dialect, {NET}, allow_manifest_fallback=True
+            )
             assert not res["valid"]
     with pytest.raises(ValueError, match="输出表达式"):
         check(release, f"SELECT day_num FROM {SALES} WHERE {either}", NET, partitions=partitions)
