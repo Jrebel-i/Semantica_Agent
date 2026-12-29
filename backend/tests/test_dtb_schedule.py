@@ -116,7 +116,13 @@ def schedule(migrated_settings_factory):
                     request_id="manual",
                     now=now,
                 )
-            return run_due_pulls(app.state.engine, settings, gateway, now=now)
+            from semantica_agent.modules.warehouse.snapshot_store import deliver_pending
+            from semantica_agent.modules.warehouse.usecases import reconcile_delivered_batches
+
+            result = run_due_pulls(app.state.engine, settings, gateway, now=now)
+            deliver_pending(app.state.engine, settings)
+            reconcile_delivered_batches(app.state.engine, settings)
+            return result
 
         yield tick, sessions, gateway, uid
 
@@ -135,7 +141,26 @@ def test_late_tick_claims_one_local_slot_and_survives_replay(schedule):
         assert batch.triggered_by_user_id == uid
         assert (batch.trigger_mode, batch.status) == ("scheduled", "succeeded")
         cfg = session.get(DtbPullConfig, "proj_dw")
+        assert cfg.current_batch_id == batch.batch_id and batch.snapshot_status == "imported"
+        assert batch.build_job_id
         assert cfg.last_scheduled_at.replace(tzinfo=UTC) == SLOT
+
+
+def test_scheduled_breaker_keeps_previous_delivery(schedule, caplog, monkeypatch):
+    from semantica_agent.modules.warehouse.scheduler import logger
+
+    # Alembic fileConfig disables loggers created before the SQLite test template.
+    monkeypatch.setattr(logger, "disabled", False)
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    tick, sessions, gateway, _ = schedule
+    assert tick(SLOT) == 0
+    gateway.tables_rows.pop()
+    assert tick(SLOT + timedelta(days=1)) == 1
+    with sessions() as db:
+        first, held = db.scalars(select(DtbPullBatch).order_by(DtbPullBatch.created_at)).all()
+        assert db.get(DtbPullConfig, "proj_dw").current_batch_id == first.batch_id
+        assert held.snapshot_status == "staged_readonly" and not held.build_job_id
+        assert held.batch_id in caplog.text and "CIRCUIT_BREAKER_TRIGGERED" in caplog.text
 
 
 def test_known_poll_resumes_without_resubmitting(schedule):

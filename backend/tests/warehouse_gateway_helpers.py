@@ -115,7 +115,21 @@ def bind_metadata_source(client, admin, maintainer, pull_key):
 def pull_metadata(client, headers, **options):
     result = client.post("/api/v1/builds/proj_dw/dtb-pull/trigger", headers=headers, **options)
     assert result.status_code == 201, result.text
-    return result.json()["data"]
+    return sync_delivery(client, result.json()["data"], "/api/v1/builds/proj_dw/dtb-pull", headers)
+
+
+def sync_delivery(client, batch, base, headers=None):
+    from semantica_agent.modules.warehouse.snapshot_store import deliver_pending
+    from semantica_agent.modules.warehouse.usecases import reconcile_delivered_batches
+
+    if batch["snapshot_status"] != "staged_readonly" or batch["error_code"]:
+        return batch
+    state = client.app.state
+    if not deliver_pending(state.engine, state.settings):
+        return batch
+    assert reconcile_delivered_batches(state.engine, state.settings) == 1
+    page = client.get(base, headers=headers).json()["data"]
+    return next(item for item in page["items"] if item["batch_id"] == batch["batch_id"])
 
 
 @contextmanager

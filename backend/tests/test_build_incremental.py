@@ -233,14 +233,17 @@ def test_tightened_deletion_limit_after_import(warehouse):
 
     client, gateway, _, _ = warehouse
     url = URL.replace("proj_kb", "proj_dw")
-    assert client.put(BASE + "/config", json={**CONFIG, "max_deletions": 1}).is_success
+    # Allow the 3 -> 2 snapshot through S05 before tightening the S07 policy.
+    relaxed = dict(CONFIG, max_deletions=1, max_table_drop_ratio=0.5, max_column_drop_ratio=0.5)
+    assert client.put(BASE + "/config", json=relaxed).is_success
     gateway.tables_rows.append(dict(gateway.tables_rows[0], table_id=123, table_name="tmp_new"))
     _next(warehouse)
     original = submit(client, "full", url)
     execute(client, original)
     gateway.tables_rows.pop()
     _next(warehouse)
-    assert client.put(BASE + "/config", json={**CONFIG, "max_deletions": 0}).is_success
+    tightened = dict(CONFIG, max_deletions=0, max_table_drop_ratio=0.10, max_column_drop_ratio=0.15)
+    assert client.put(BASE + "/config", json=tightened).is_success
     for mode in ("incremental", "full"):
         job = submit(client, mode, url)
         page = client.get(url, params=dict(job_id=job)).json()["data"]

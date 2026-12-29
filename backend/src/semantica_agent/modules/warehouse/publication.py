@@ -1,20 +1,23 @@
-"""Immutable B input and its hand-off to S07. No application writes to the mount."""
+"""Immutable B input, verified delivery and hand-off to S07."""
 
 import hashlib
 import json
+import logging
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import select, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import JSON, cast, func, select, update
 from sqlalchemy.orm import Session, defer
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.projects.models import Project
 
+from .delivery import delivered_query
 from .models import DtbPullBatch, DtbPullConfig, ZoneBTableSnapshot
+
+logger = logging.getLogger(__name__)
 
 VERSION = "zone-b-v1"
 WITHOUT_EXPORTS = (defer(DtbPullBatch.raw_tables_json), defer(DtbPullBatch.raw_tasks_json))
@@ -36,25 +39,25 @@ def lock_project(session: Session, project_id: str) -> None:
 
 
 def latest_delivered_batch(db, project_id):
-    """Honor the delivery pointer, falling back to completion order for legacy projects."""
-    b, c = DtbPullBatch, DtbPullConfig
+    """Keep the two-value interface used by grain and admission checks."""
     return db.execute(
-        select(b.batch_id, b.scope_hash)
-        .outerjoin(c, c.project_id == b.project_id)
-        .where(
-            b.project_id == project_id,
-            b.status == "succeeded",
-            b.snapshot_status == "imported",
-            c.current_batch_id.is_(None) | (c.current_batch_id == b.batch_id),
-        )
-        .order_by(b.finished_at.desc().nullslast(), b.created_at.desc(), b.batch_id.desc())
-        .limit(1)
-    ).first()
+        delivered_query(project_id, DtbPullBatch.batch_id, DtbPullBatch.scope_hash)
+    ).one_or_none()
 
 
-def latest_success(
+def delivered_snapshot(
     session: Session, project_id: str, *, summary: bool = False
 ) -> DtbPullBatch | None:
+    """Downstream consumers can only see a completed delivery."""
+    options = BATCH_SUMMARY if summary else WITHOUT_EXPORTS
+    return session.scalar(delivered_query(project_id, DtbPullBatch).options(*options))
+
+
+# Existing downstream imports expect the latest usable snapshot.
+latest_success = delivered_snapshot
+
+
+def latest_pull(session: Session, project_id: str, *, summary: bool = False) -> DtbPullBatch | None:
     return session.scalar(
         select(DtbPullBatch)
         .options(*(BATCH_SUMMARY if summary else WITHOUT_EXPORTS))
@@ -153,18 +156,155 @@ def _published_baseline(session: Session, batch: DtbPullBatch) -> DtbPullBatch |
     return baseline
 
 
+def pending_batches():
+    # Pick the latest success before filtering so a held batch never revives an older one.
+    batch, cfg = DtbPullBatch, DtbPullConfig
+    latest = (
+        select(batch.batch_id)
+        .where(batch.project_id == cfg.project_id, batch.status == "succeeded")
+        .order_by(batch.created_at.desc(), batch.batch_id.desc())
+        .correlate(cfg)
+        .limit(1)
+        .scalar_subquery()
+    )
+    return (
+        select(batch.project_id, batch.batch_id, batch.triggered_by_user_id, batch.manifest_sha256)
+        .join(cfg, cfg.project_id == batch.project_id)
+        .join(Project, Project.project_id == batch.project_id)
+        .where(
+            Project.status == "active",
+            Project.project_type == "warehouse",
+            cfg.auto_deliver_and_publish.is_(True),
+            cfg.baseline_pending.is_(False),
+            cfg.approved_scope_hash == cfg.scope_hash,
+            cfg.scope_hash == batch.scope_hash,
+            batch.batch_id == latest,
+            batch.snapshot_status == "staged_readonly",
+            batch.error_code.is_(None),
+            batch.failure_category.is_(None),
+        )
+    )
+
+
+def require_clean(batch):
+    if (
+        batch.error_code == "CIRCUIT_BREAKER_TRIGGERED"
+        or batch.failure_category == "circuit_breaker"
+    ):
+        raise AppError.conflict(
+            "CIRCUIT_BREAKER_TRIGGERED", "批次已触发熔断，请核实来源和范围后重新拉取"
+        )
+    if (
+        batch.error_code
+        or batch.failure_category
+        or batch.status != "succeeded"
+        or not json.loads(batch.table_fqns_json)
+    ):
+        raise AppError.conflict("SNAPSHOT_BLOCKED", "批次未通过完整性检查，禁止交付")
+
+
+def drop_policy(config):
+    return dict(
+        max_deletions=config.max_deletions,
+        max_table_drop_ratio=config.max_table_drop_ratio,
+        max_column_drop_ratio=config.max_column_drop_ratio,
+        max_single_table_column_drop_ratio=config.max_single_table_column_drop_ratio,
+    )
+
+
+def _counts(session, batch):
+    """Only project per-table counts, never historical column definitions."""
+    table = ZoneBTableSnapshot
+    columns = table.columns_json
+    if session.get_bind().dialect.name == "postgresql":
+        columns = cast(columns, JSON)
+    prior = dict(
+        session.execute(
+            select(table.table_fqn, func.json_array_length(columns)).filter_by(
+                project_id=batch.project_id, batch_id=batch.batch_id
+            )
+        ).all()
+    )
+    if sorted(prior) != json.loads(batch.table_fqns_json):
+        raise ValueError("Incomplete delivery baseline")
+    return prior
+
+
+def _drop_reason(session, previous, counts, config):
+    prior = _counts(session, previous)
+
+    def check(metric, before, after, limit):
+        if before and ((before - after) / before > limit or (metric == "tables" and not after)):
+            return f"baseline={previous.batch_id} {metric}={before}->{after} max_drop={limit}"
+        return None
+
+    reason = check("tables", len(prior), len(counts), config.max_table_drop_ratio) or check(
+        "columns", sum(prior.values()), sum(counts.values()), config.max_column_drop_ratio
+    )
+    if reason:
+        return reason
+    for name in sorted(counts.keys() & prior.keys()):
+        if reason := check(
+            name, prior[name], counts[name], config.max_single_table_column_drop_ratio
+        ):
+            return reason
+    return None
+
+
+def _policy_snapshot(config, previous, published=None):
+    return dict(
+        baseline_batch_id=previous.batch_id if previous else None,
+        published_baseline_id=published.batch_id if published else None,
+        config_updated_at=config.updated_at.isoformat(),
+        **drop_policy(config),
+    )
+
+
 def stage(
     batch: DtbPullBatch,
     tables: list[ZoneBTableSnapshot],
     previous: DtbPullBatch | None,
-    limit: int,
+    config: DtbPullConfig,
+    counts: dict[str, int],
     *,
     session: Session,
-) -> None:
+) -> str | None:
     from .snapshot_store import digest
 
     manifest = manifest_for(batch, tables)
-    published = None if batch.scope_changed else _published_baseline(session, batch)
+    reason = _drop_reason(session, previous, counts, config) if previous else None
+    if not counts and not reason:
+        reason = "tables=0"
+    # Only the opt-in legacy cap accumulates removals against the last release.
+    # A policy relaxation during polling must not silently authorize an earlier pull.
+    original = json.loads(batch.scope_snapshot_json)
+    limits = [cap for cap in (config.max_deletions, original.get("max_deletions")) if cap]
+    limit = min(limits, default=0)
+    published = _published_baseline(session, batch) if limit and previous else None
+    batch.scope_snapshot_json = json.dumps(
+        {**original, **_policy_snapshot(config, previous, published)}
+    )
+    changed, removed, comparable = _changes(session, batch, previous, manifest, limit)
+    batch.changed_table_count = len(changed)
+    if limit and len(removed) > limit and not reason:
+        raise AppError.conflict(
+            "DELETION_LIMIT_EXCEEDED",
+            f"删除候选 {len(removed)} 张，超过上限 {limit}，请复核来源后重拉",
+        )
+    batch.deletion_inference_allowed = comparable and not reason
+    batch.changes_json = json.dumps({"changed": changed, "removed": removed})
+    manifest["deletion_candidates"] = removed
+    batch.manifest_json = json.dumps(
+        manifest, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+    batch.manifest_sha256 = digest(manifest)
+    return reason
+
+
+def _changes(session, batch, previous, manifest, limit):
+    from .snapshot_store import digest
+
+    published = _published_baseline(session, batch) if limit and previous else None
     previous = published or previous
     prior = {}
     comparable = False
@@ -188,38 +328,38 @@ def stage(
     current = {entry["table_fqn"]: entry for entry in manifest["tables"]}
     # Carry unresolved removals only before the first release of this approved scope.
     missing = prior.keys() - current.keys()
-    outstanding = set(old["deletion_candidates"]) if comparable and not published else set()
+    outstanding = (
+        set(old["deletion_candidates"]) if limit and comparable and not published else set()
+    )
     removed = sorted(missing | (outstanding - current.keys()))
     changed = sorted(
         [name for name, entry in current.items() if entry != prior.get(name)] + list(missing)
     )
-    batch.changed_table_count = len(changed)
-    if len(removed) > limit:
-        raise AppError.conflict(
-            "DELETION_LIMIT_EXCEEDED",
-            f"删除候选 {len(removed)} 张，超过上限 {limit}，请复核来源后重拉",
+    return changed, removed, comparable
+
+
+def _is_current(session, config, batch):
+    if config.project_id != batch.project_id or config.scope_epoch != json.loads(
+        batch.scope_snapshot_json
+    ).get("scope_epoch", 1):
+        return False
+    if batch.snapshot_status == "imported":
+        return latest_delivered_batch(session, batch.project_id) == (
+            batch.batch_id,
+            batch.scope_hash,
         )
-    batch.deletion_inference_allowed = comparable
-    batch.changes_json = json.dumps({"changed": changed, "removed": removed})
-    manifest["deletion_candidates"] = removed
-    batch.manifest_json = json.dumps(
-        manifest, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    latest = latest_pull(session, batch.project_id, summary=True)
+    return (
+        batch.snapshot_status == "staged_readonly" and latest and latest.batch_id == batch.batch_id
     )
-    batch.manifest_sha256 = digest(manifest)
 
 
-def check_delivery(
-    session: Session,
-    root: Path,
-    config: DtbPullConfig,
-    batch: DtbPullBatch,
-) -> str:
-    from .snapshot_store import digest, verify
+def checked_manifest(session, config, batch):
+    from .snapshot_store import digest
 
-    latest = latest_success(session, batch.project_id, summary=True)
+    require_clean(batch)
     if (
-        not latest
-        or latest.batch_id != batch.batch_id
+        not _is_current(session, config, batch)
         or not batch.manifest_json
         or config.baseline_pending
         or config.scope_hash != batch.scope_hash
@@ -238,6 +378,16 @@ def check_delivery(
         manifest = manifest_for(batch, tables)
         if manifest != json.loads(batch.manifest_json) or digest(manifest) != batch.manifest_sha256:
             raise ValueError("Manifest mismatch")
+        return manifest, tables
+    except (ValueError, KeyError, TypeError) as exc:
+        raise AppError.conflict("SNAPSHOT_INVALID", "只读快照与清单不符") from exc
+
+
+def check_delivery(session: Session, root: Path, config: DtbPullConfig, batch: DtbPullBatch) -> str:
+    from .snapshot_store import verify
+
+    manifest, tables = checked_manifest(session, config, batch)
+    try:
         verify(root, manifest, tables)
     except FileNotFoundError as exc:
         raise AppError.conflict("SNAPSHOT_NOT_DELIVERED", "只读快照尚未交付") from exc
@@ -256,10 +406,9 @@ def enqueue_verified(
 ) -> None:
     from .snapshot_store import digest
 
-    latest = latest_success(session, batch.project_id, summary=True)
+    require_clean(batch)
     if (
-        not latest
-        or latest.batch_id != batch.batch_id
+        not _is_current(session, config, batch)
         or config.baseline_pending
         or batch.manifest_sha256 != verified
         or batch.scope_hash != config.scope_hash
@@ -270,14 +419,41 @@ def enqueue_verified(
         raise AppError.conflict("SNAPSHOT_STALE", "核验期间批次或授权范围已变化")
     if batch.build_job_id:
         return
+    previous = delivered_snapshot(session, batch.project_id)
+    if config.current_batch_id and (not previous or not previous.manifest_json):
+        raise AppError.conflict("SNAPSHOT_STALE", "已交付基线不可用")
+    scope = json.loads(batch.scope_snapshot_json)
+    published = _published_baseline(session, batch) if config.max_deletions and previous else None
+    if any(scope.get(k) != v for k, v in _policy_snapshot(config, previous, published).items()):
+        reason = (
+            _drop_reason(session, previous, _counts(session, batch), config) if previous else None
+        )
+        limit = config.max_deletions
+        if limit and not reason:
+            _, removed, _ = _changes(
+                session, batch, previous, json.loads(batch.manifest_json), limit
+            )
+            if len(removed) > limit:
+                reason = f"删除候选 {len(removed)} 张，超过上限 {limit}"
+        if reason:
+            batch.failure_stage = "verify_integrity"
+            batch.failure_category = "circuit_breaker"
+            batch.error_code = "CIRCUIT_BREAKER_TRIGGERED"
+            batch.error_message = reason
+            batch.updated_at = ts
+            batch.deletion_inference_allowed = False
+            batch.integrity_checks_json = json.dumps(
+                {**json.loads(batch.integrity_checks_json), "circuit_breaker_reason": reason}
+            )
+            require_clean(batch)
     batch.build_job_id = f"job_{uuid4().hex[:12]}"
+    config.current_batch_id = batch.batch_id
+    session.get(Project, batch.project_id).b_table_count = len(json.loads(batch.table_fqns_json))
     batch.snapshot_status = "imported"
     batch.build_status = "queued"
     batch.updated_at = ts
-    from ..builds.impacts import imported_batch
     from ..jobs.dispatch import register
 
-    imported_batch(session, batch)
     register(session, batch.build_job_id, batch.project_id, "s07_build")
     session.add(
         BackgroundJob(
@@ -301,12 +477,16 @@ def enqueue_verified(
         )
     )
     # The import already holds Project (#20). Do not enter the manual IAM (#10) path.
-    from ..distillation.evolution.verification import enqueue_import_alignment
-
     session.flush()
     try:
         with session.begin_nested():
+            from ..distillation.evolution.verification import enqueue_import_alignment
+
             enqueue_import_alignment(session, batch)
-    except (AppError, SQLAlchemyError, ValueError, KeyError):
+    except Exception as exc:
         # Optional admission must never roll back the imported batch or S07 event.
-        return
+        logger.info(
+            "DTB alignment skipped batch=%s code=%s",
+            batch.batch_id,
+            exc.code if isinstance(exc, AppError) else type(exc).__name__,
+        )

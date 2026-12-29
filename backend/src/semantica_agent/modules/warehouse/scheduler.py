@@ -134,7 +134,21 @@ def run_due_pulls(
                     expected_config_at=cfg.updated_at,
                     close_expired_only=expired,
                 )
-            if batch.status in {"failed", "needs_reconcile"}:
+            if (
+                batch.snapshot_status == "staged_readonly"
+                and batch.error_code == "CIRCUIT_BREAKER_TRIGGERED"
+            ):
+                logger.error(
+                    "DTB project=%s batch=%s scope=%s status=%s code=%s %s",
+                    project_id,
+                    batch.batch_id,
+                    batch.scope_hash,
+                    batch.snapshot_status,
+                    batch.error_code,
+                    batch.error_message,
+                )
+                failures += 1
+            elif batch.status in {"failed", "needs_reconcile"}:
                 logger.error(
                     "DTB project=%s batch=%s status=%s", project_id, batch.batch_id, batch.status
                 )

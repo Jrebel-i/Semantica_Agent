@@ -7,6 +7,7 @@ from itertools import permutations, product
 from pathlib import Path
 
 import yaml
+from test_zone_b_publication import warehouse as warehouse
 from warehouse_gateway_helpers import (
     MetadataGateway,
     bind_metadata_source,
@@ -25,6 +26,39 @@ from semantica_agent.modules.warehouse.parser import (
 )
 
 PROJECT_PULL_SECRET = "dtb-pull-proj-dw-key-2026"
+
+
+def test_catalog_and_detail_share_live_coverage_after_physical_drift(warehouse, monkeypatch):
+    from test_build_diff import SALES, _next
+    from test_build_sources import prepare_warehouse
+    from test_join_proofs import release
+    from test_zone_b_publication import CATALOG
+
+    client, gateway, _, _ = warehouse
+    prepare_warehouse(warehouse)
+    release(warehouse)
+    path = CATALOG.replace("catalog-tree", f"tables/{SALES}")
+    assert client.get(path).json()["data"]["declared_coverage"] is True
+    row = next(r for r in gateway.tables_rows if r["column_name"] == "refund_ticket_cnt")
+    row["column_name"] = "new_refund"
+    _next(warehouse)
+    detail = client.get(path).json()["data"]
+    tree = client.get(CATALOG, params={"q": SALES}).json()["data"]
+    entry = tree["catalogs"][0]["databases"][0]["tables"][0]
+    assert entry["declared_coverage"] is detail["declared_coverage"] is True
+    assert entry["live_risk_codes"] == detail["live_risk_codes"]
+    assert "b1_missing_column" in detail["live_risk_codes"]
+
+    from semantica_agent.modules.builds import views
+
+    risks = {
+        f"table:{SALES}": [
+            dict(cause_code="b1_missing_column", recovery_basis="reviewed"),
+            dict(cause_code="unresolved", recovery_basis="   "),
+        ]
+    }
+    monkeypatch.setattr(views, "runtime_impacts", lambda *args, **kwargs: risks)
+    assert client.get(path).json()["data"]["live_risk_codes"] == ["unresolved"]
 
 
 def test_header_mapping_normalization_policy_and_b1_determinism() -> None:
@@ -239,6 +273,8 @@ def test_zone_b_catalog_detail_and_guards_end_to_end(
             return result.json()["data"]
 
         d_hive = detail(orders)
+        assert "field_diffs" not in d_hive
+        assert d_hive["declared_coverage"] is None and d_hive["live_risk_codes"] is None
         assert d_hive["query_policy"] == "queryable"
         assert d_hive["partition_columns"] == ["dt"]
         assert d_hive["unknown_seq_columns"] == ["unmapped_seq_col"]

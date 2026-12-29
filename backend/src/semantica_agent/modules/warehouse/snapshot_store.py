@@ -11,10 +11,18 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import select
-
+from semantica_agent.config import Settings
+from semantica_agent.core.errors import AppError
+from semantica_agent.db.engine import create_db_engine, create_session_factory
+from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig, ZoneBTableSnapshot
-from semantica_agent.modules.warehouse.publication import VERSION, manifest_for, text_sha256
+from semantica_agent.modules.warehouse.publication import (
+    VERSION,
+    WITHOUT_EXPORTS,
+    checked_manifest,
+    pending_batches,
+    text_sha256,
+)
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -168,50 +176,71 @@ def publish(root: Path, manifest: dict, tables: list[ZoneBTableSnapshot]) -> str
     return name
 
 
-def main() -> None:
-    from semantica_agent.config import Settings
-    from semantica_agent.db.engine import create_db_engine, create_session_factory
-    from semantica_agent.modules.projects.models import Project
-
-    parser = argparse.ArgumentParser(description="Deliver a verified Zone B snapshot")
-    parser.add_argument("project_id")
-    parser.add_argument("batch_id")
-    parser.add_argument("manifest_sha256")
-    args = parser.parse_args()
-    settings = Settings()
-    engine = create_db_engine(settings.database_url)
+def _deliver(engine, settings, project_id, batch_id, expected, *, automatic=False):
     with create_session_factory(engine)() as session:
-        project = session.get(Project, args.project_id)
-        config = session.get(DtbPullConfig, args.project_id)
-        batch = session.get(DtbPullBatch, args.batch_id)
+        project = session.get(Project, project_id)
+        config = session.get(DtbPullConfig, project_id)
+        batch = session.get(DtbPullBatch, batch_id, options=WITHOUT_EXPORTS)
         if (
-            project is None
+            not project
             or project.status != "active"
             or project.project_type != "warehouse"
-            or config is None
-            or batch is None
-            or batch.project_id != args.project_id
-            or batch.scope_hash != config.scope_hash
-            or config.approved_scope_hash != config.scope_hash
-            or batch.status != "succeeded"
-            or batch.snapshot_status not in {"staged_readonly", "imported"}
-            or not batch.manifest_json
-            or batch.manifest_sha256 != args.manifest_sha256
-        ):
-            parser.error("No matching successful Zone B batch")
-        manifest = json.loads(batch.manifest_json)
-        tables = list(
-            session.scalars(
-                select(ZoneBTableSnapshot).where(
-                    ZoneBTableSnapshot.batch_id == args.batch_id,
-                    ZoneBTableSnapshot.project_id == args.project_id,
+            or not config
+            or not batch
+            or batch.project_id != project_id
+            or batch.manifest_sha256 != expected
+            or (
+                automatic
+                and (
+                    not config.auto_deliver_and_publish
+                    or batch.snapshot_status != "staged_readonly"
                 )
             )
-        )
-        if manifest != manifest_for(batch, tables) or digest(manifest) != args.manifest_sha256:
-            parser.error("Invalid Zone B manifest")
+        ):
+            raise ValueError("No matching successful Zone B batch")
+        manifest, tables = checked_manifest(session, config, batch)
     checksum = publish(settings.resolved_zone_a_snapshot_root / "zone_b", manifest, tables)
-    print(json.dumps({"batch_id": args.batch_id, "manifest_sha256": checksum}))
+    return {"batch_id": batch_id, "manifest_sha256": checksum}
+
+
+def deliver_pending(engine, settings) -> list[dict]:
+    with create_session_factory(engine)() as session:
+        candidates = session.execute(pending_batches()).all()
+    delivered = []
+    failed = []
+    for pid, bid, _, checksum in candidates:
+        try:
+            delivered.append(_deliver(engine, settings, pid, bid, checksum, automatic=True))
+        except (AppError, ValueError, OSError):
+            failed.append(bid)
+    if failed:
+        raise ValueError(f"Zone B import failed for {len(failed)} batches")
+    return delivered
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Deliver a verified Zone B snapshot")
+    parser.add_argument("--sync-pending", action="store_true")
+    parser.add_argument("project_id", nargs="?")
+    parser.add_argument("batch_id", nargs="?")
+    parser.add_argument("manifest_sha256", nargs="?")
+    args = parser.parse_args()
+    single = (args.project_id, args.batch_id, args.manifest_sha256)
+    if (args.sync_pending and any(single)) or (not args.sync_pending and not all(single)):
+        parser.error("Expected --sync-pending or PROJECT_ID BATCH_ID MANIFEST_SHA256")
+    settings = Settings()
+    engine = create_db_engine(settings.database_url)
+    try:
+        result = (
+            deliver_pending(engine, settings)
+            if args.sync_pending
+            else _deliver(engine, settings, *single)
+        )
+        print(json.dumps(result))
+    except (AppError, ValueError):
+        parser.error("No matching verified Zone B batch")
+    finally:
+        engine.dispose()
 
 
 if __name__ == "__main__":

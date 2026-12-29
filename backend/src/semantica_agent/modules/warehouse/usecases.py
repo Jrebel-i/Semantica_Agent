@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
@@ -28,12 +29,16 @@ from semantica_agent.modules.credentials.usecases import (
     resolve_credential_secret,
 )
 from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.models import AuthSession
 from semantica_agent.modules.iam.usecases import (
     SessionData,
     _as_utc,
     _format_utc,
     _utc_now,
+    lock_grant_actor,
+    lock_membership_writes,
     record_actor_audit,
+    resolve_job_actor,
 )
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.warehouse import publication
@@ -308,17 +313,28 @@ class DtbIntegrityChecks(BaseModel):
     pagination_contiguous: bool = False
     total_count_matched: bool = False
     scope_authorized: bool = False
+    circuit_breaker_reason: str | None = None
+    total_columns: int | None = None
     snapshot_immutable_staged: bool = False
 
 
-class DtbPullConfigItem(BaseModel):
+class DeliveryPolicy(BaseModel):
+    max_deletions: int = Field(default=0, ge=0)
+    max_table_drop_ratio: float = Field(default=0.10, ge=0, le=1, strict=True)
+    max_column_drop_ratio: float = Field(default=0.15, ge=0, le=1, strict=True)
+    max_single_table_column_drop_ratio: float = Field(default=0.50, ge=0, le=1, strict=True)
+    auto_deliver_and_publish: bool = Field(default=True, strict=True)
+
+
+class DtbPullConfigItem(DeliveryPolicy):
     """Serialized project-level DTB pull configuration & schedule state."""
 
     project_id: str
     enabled: bool
     cron_expr: str
     timezone: str
-    max_deletions: int = 0
+    current_batch_id: str | None
+    scope_epoch: int
     scope_approval_required: bool = False
     next_trigger_at_utc: str | None = None
     catalog_whitelist: list[str] = Field(default_factory=list)
@@ -333,10 +349,9 @@ class DtbPullConfigItem(BaseModel):
     updated_at_utc: str
 
 
-class UpdateDtbPullConfigInput(BaseModel):
+class UpdateDtbPullConfigInput(DeliveryPolicy):
     """Payload for PUT /api/v1/builds/{project_id}/dtb-pull/config."""
 
-    max_deletions: int = Field(default=0, ge=0)
     confirm_scope_change: bool = False
     enabled: bool = False
     cron_expr: str = Field(default="0 2 * * *", min_length=9, max_length=64)
@@ -374,6 +389,7 @@ class DtbPullBatchItem(BaseModel):
     current_stage: str
     failure_stage: str | None = None
     failure_category: str | None = None
+    manual_recovery_allowed: bool = False
     error_code: str | None = None
     error_message: str | None = None
     catalog_whitelist: list[str] = Field(default_factory=list)
@@ -546,7 +562,9 @@ def _serialize_config(
     )
 
 
-def _serialize_batch(row: DtbPullBatch) -> DtbPullBatchItem:
+def _serialize_batch(
+    row: DtbPullBatch, *, cfg=None, latest=None, settings=None
+) -> DtbPullBatchItem:
     scope_obj = _safe_json_loads(row.scope_snapshot_json, {})
     checks_obj = _safe_json_loads(row.integrity_checks_json, {})
     fqns = _safe_json_loads(row.table_fqns_json, [])
@@ -566,6 +584,25 @@ def _serialize_batch(row: DtbPullBatch) -> DtbPullBatchItem:
     return project_row(
         DtbPullBatchItem,
         row,
+        manual_recovery_allowed=bool(
+            cfg
+            and row.batch_id == latest
+            and row.status == "succeeded"
+            and row.snapshot_status == "staged_readonly"
+            and not row.error_code
+            and not row.failure_category
+            and row.manifest_sha256
+            and fqns
+            and not cfg.baseline_pending
+            and cfg.approved_scope_hash == cfg.scope_hash == row.scope_hash
+            and scope_obj.get("scope_epoch", 1) == cfg.scope_epoch
+            and (
+                not cfg.auto_deliver_and_publish
+                or (
+                    settings.resolved_zone_a_snapshot_root / "zone_b" / row.manifest_sha256
+                ).is_dir()
+            )
+        ),
         catalog_whitelist=[str(x) for x in scope_obj.get("catalog_whitelist", [])],
         include_lineage=bool(scope_obj.get("include_lineage", True)),
         changed_tables=changes.get("changed", []),
@@ -657,7 +694,11 @@ def get_dtb_pull_overview(
             ts=ts,
             archived=proj.status != "active",
         ),
-        items=[_serialize_batch(batch) for *_, batch in rows if batch is not None],
+        items=[
+            _serialize_batch(batch, cfg=cfg, latest=latest_ok, settings=settings)
+            for *_, batch in rows
+            if batch is not None
+        ],
         total=total,
         page=page,
         page_size=page_size,
@@ -727,7 +768,7 @@ def update_dtb_pull_config(
         )
         cfg = _ensure_default_config(session, project_id, settings=settings, ts=ts)
         old_scope_hash = cfg.scope_hash
-        previous = publication.latest_success(session, project_id, summary=True)
+        previous = publication.latest_pull(session, project_id, summary=True)
         if new_scope_hash != old_scope_hash and session.scalar(
             select(DtbPullBatch.batch_id).where(
                 DtbPullBatch.project_id == project_id, DtbPullBatch.status == "needs_reconcile"
@@ -769,7 +810,9 @@ def update_dtb_pull_config(
             )
 
         cfg.approved_scope_hash = new_scope_hash
-        cfg.max_deletions = payload.max_deletions
+        # Older clients omit these settings. Keep the project's saved delivery policy.
+        for name in payload.model_fields_set & DeliveryPolicy.model_fields.keys():
+            setattr(cfg, name, getattr(payload, name))
         cfg.enabled = payload.enabled
         cfg.cron_expr = payload.cron_expr
         cfg.timezone = payload.timezone
@@ -857,7 +900,7 @@ _snapshot_json = json.JSONEncoder(ensure_ascii=False).encode
 @lru_cache(maxsize=8)
 def _snapshot_columns(model, record):
     """Only the schema is shared across rows, never parsed data or encoded values."""
-    names = (f.name for f in fields(record))
+    names = (f.name for f in fields(record) if f.name != "field_diffs")
     return tuple(
         (name, name + "_json" if hasattr(model, name + "_json") else name) for name in names
     )
@@ -1013,7 +1056,6 @@ def _execute_pull(
             return _reject_changed_scope(session, batch, ts, "拉取范围无法核实")
         include_lineage = bool(scope_obj.get("include_lineage", True))
 
-        prev_succeeded = publication.latest_success(session, batch.project_id, summary=True)
         checks = DtbIntegrityChecks(**_safe_json_loads(batch.integrity_checks_json, {}))
 
         if batch.current_stage in {"submit_tables", "submit_tasks"}:
@@ -1311,6 +1353,7 @@ def _execute_pull(
                 session, batch, _utc_now(now), "项目状态或授权范围已变化，请重新拉取"
             )
         if batch.scope_changed:
+            prev_succeeded = publication.latest_pull(session, batch.project_id, summary=True)
             if prev_succeeded and (batch.created_at, batch.batch_id) <= (
                 prev_succeeded.created_at,
                 prev_succeeded.batch_id,
@@ -1318,8 +1361,16 @@ def _execute_pull(
                 return _reject_changed_scope(
                     session, batch, _utc_now(now), "新范围批次未排在旧基线之后，请核对时钟后重拉"
                 )
-            prev_succeeded = None
 
+        previous = (
+            None
+            if batch.scope_changed
+            else publication.delivered_snapshot(session, batch.project_id)
+        )
+        if cfg.current_batch_id and (not previous or not previous.manifest_json):
+            return failed(
+                "verify_integrity", "manifest_mismatch", "DTB_MANIFEST_INVALID", "已交付基线不可用"
+            )
         final_checks = DtbIntegrityChecks(
             business_status_ok=True,
             attachment_complete=True,
@@ -1330,26 +1381,13 @@ def _execute_pull(
         )
         end_ts = _utc_now(now)
         raw_table_rows = _safe_json_loads(batch.raw_tables_json, [])
-        prev_tables_by_fqn: dict[str, dict[str, Any]] = {}
-        prev_batch_id: str | None = None
-        if prev_succeeded is not None:
-            prev_batch_id = prev_succeeded.batch_id
-            table = ZoneBTableSnapshot
-            prev_rows = session.execute(
-                select(table.table_fqn, table.columns_json).filter_by(
-                    project_id=batch.project_id, batch_id=prev_batch_id
-                )
-            )
-            prev_tables_by_fqn = {
-                name: {"columns": _safe_json_loads(columns, [])} for name, columns in prev_rows
-            }
-
         parsed_tables = parse_zone_b_tables(
             approved_dim_source=cfg.dim_index_source if cfg.sync_dim_index else None,
             raw_rows=raw_table_rows if isinstance(raw_table_rows, list) else [],
             whitelist=whitelist,
-            previous_tables_by_fqn=prev_tables_by_fqn,
         )
+        counts = {table.table_fqn: len(table.columns) for table in parsed_tables}
+        final_checks.total_columns = sum(counts.values())
         raw_task_rows = _safe_json_loads(batch.raw_tasks_json, [])
         lineage_result = parse_zone_b_lineage(
             project_id=batch.project_id,
@@ -1367,7 +1405,7 @@ def _execute_pull(
                     **snapshot,
                     **_snapshot_fields(ZoneBTableSnapshot, tbl_item),
                     snapshot_table_id=f"zbt_{uuid4().hex[:12]}",
-                    previous_batch_id=prev_batch_id,
+                    previous_batch_id=previous.batch_id if previous else None,
                     lineage_collected=bundle.lineage_collected if bundle else include_lineage,
                     lineage_hash=bundle.lineage_hash if bundle else None,
                     etl_ast_hash=bundle.etl_ast_hash if bundle else None,
@@ -1382,13 +1420,7 @@ def _execute_pull(
                 )
             )
         try:
-            publication.stage(
-                batch,
-                tables,
-                prev_succeeded,
-                min(cfg.max_deletions, scope_obj.get("max_deletions", 0)),
-                session=session,
-            )
+            reason = publication.stage(batch, tables, previous, cfg, counts, session=session)
         except (ValueError, KeyError, TypeError, AppError) as exc:
             deletion = isinstance(exc, AppError)
             return failed(
@@ -1401,21 +1433,23 @@ def _execute_pull(
         if remaining() <= 0:
             return expired("stage_snapshot")
 
+        final_checks.circuit_breaker_reason = reason
         session.add_all(tables)
-        cfg.baseline_pending = False
-        cfg.approved_scope_hash = cfg.scope_hash
+        if not reason and cfg.approved_scope_hash is None and _scope(cfg, settings)[1]:
+            cfg.approved_scope_hash = cfg.scope_hash
+        if batch.scope_changed and cfg.approved_scope_hash == cfg.scope_hash:
+            cfg.baseline_pending = False
 
         session.flush()
         _save_lineage(session, snapshot, lineage_result)
-        proj_row.b_table_count = len(parsed_tables)
 
         batch.integrity_checks_json = json.dumps(final_checks.model_dump())
         batch.status = "succeeded"
         batch.current_stage = "completed"
-        batch.failure_stage = None
-        batch.failure_category = None
-        batch.error_code = None
-        batch.error_message = None
+        batch.failure_stage = "verify_integrity" if reason else None
+        batch.failure_category = "circuit_breaker" if reason else None
+        batch.error_code = "CIRCUIT_BREAKER_TRIGGERED" if reason else None
+        batch.error_message = reason
         batch.snapshot_status = "staged_readonly"
         batch.finished_at = end_ts
         batch.updated_at = end_ts
@@ -1431,6 +1465,27 @@ def _execute_pull(
             ),
         )
         session.commit()
+        if (
+            reason
+            or cfg.baseline_pending
+            or cfg.scope_hash != cfg.approved_scope_hash
+            or not cfg.auto_deliver_and_publish
+        ):
+            return _serialize_batch(batch, cfg=cfg, latest=batch_id, settings=settings)
+
+    try:
+        return confirm_import(
+            engine,
+            settings,
+            batch.project_id,
+            batch_id,
+            actor=actor,
+            request_id=request_id,
+            automatic=True,
+        )
+    except AppError as exc:
+        if exc.code != "SNAPSHOT_NOT_DELIVERED":
+            raise
         return _serialize_batch(batch)
 
 
@@ -1515,7 +1570,7 @@ def trigger_dtb_pull(
             return _serialize_batch(active)
         resolved_key = _project_pull_key(engine, settings, project_id)
 
-        prev_succeeded = publication.latest_success(session, project_id, summary=True)
+        prev_succeeded = publication.latest_pull(session, project_id, summary=True)
         scope_changed = cfg.baseline_pending or (
             prev_succeeded is not None and prev_succeeded.scope_hash != cfg.scope_hash
         )
@@ -1524,7 +1579,8 @@ def trigger_dtb_pull(
             "include_lineage": cfg.include_lineage,
             "sync_dim_index": cfg.sync_dim_index,
             "reason": payload.reason,
-            "max_deletions": cfg.max_deletions,
+            "scope_epoch": cfg.scope_epoch,
+            **{key: getattr(cfg, key) for key in DeliveryPolicy.model_fields},
             "dim_index_source": cfg.dim_index_source if cfg.sync_dim_index else None,
         }
         batch = DtbPullBatch(
@@ -1651,7 +1707,12 @@ def resume_dtb_pull_batch(
     )
 
 
-class ZoneBCatalogTableEntry(BaseModel):
+class ZoneBCoverage(BaseModel):
+    declared_coverage: bool | None = None
+    live_risk_codes: list[str] | None = None
+
+
+class ZoneBCatalogTableEntry(ZoneBCoverage):
     """Summary table node inside the Catalog -> Database -> Table browser tree."""
 
     table_fqn: str
@@ -1664,7 +1725,6 @@ class ZoneBCatalogTableEntry(BaseModel):
     column_count: int
     partition_count: int
     unknown_seq_count: int
-    diff_count: int
     diagnostic_count: int
     b1_sha256: str
 
@@ -1714,7 +1774,7 @@ class ZoneBColumnDetail(BaseModel):
     column_business_comment: str = ""
 
 
-class ZoneBTableDetailData(BaseModel):
+class ZoneBTableDetailData(ZoneBCoverage):
     """Single-table B1 schema, policy evidence, partitions, diffs, and diagnostics."""
 
     project_id: str
@@ -1734,7 +1794,6 @@ class ZoneBTableDetailData(BaseModel):
     partition_columns: list[str] = Field(default_factory=list)
     unknown_seq_columns: list[str] = Field(default_factory=list)
     grain_candidates: list[str] = Field(default_factory=list)
-    field_diffs: list[dict[str, Any]] = Field(default_factory=list)
     diagnostics: list[dict[str, Any]] = Field(default_factory=list)
     cross_table_candidates: list[dict[str, Any]] = Field(default_factory=list)
     b1_file_path: str
@@ -1887,7 +1946,7 @@ def _resolve_target_succeeded_batch(
     query = (
         select(model)
         .options(load_only(model.batch_id, model.created_at, model.finished_at))
-        .filter_by(project_id=project_id, status="succeeded")
+        .filter_by(project_id=project_id, status="succeeded", snapshot_status="imported")
     )
     if cfg:
         query = query.where(model.scope_hash == cfg.scope_hash, not cfg.baseline_pending)
@@ -1896,13 +1955,60 @@ def _resolve_target_succeeded_batch(
         if not batch:
             raise _batch_not_found("当前授权范围内无该批次")
         return batch
-    return session.scalar(query.order_by(model.created_at.desc(), model.batch_id.desc()).limit(1))
+    return publication.delivered_snapshot(session, project_id, summary=True)
+
+
+def _live_coverage(session, settings, pid, actor, batch_id):
+    """Project verified C_live declarations and current risks onto B_latest only."""
+    from ..builds.policy import baseline, comparable
+    from ..builds.usecases import check_scope, current_id
+    from ..builds.views import runtime_impacts
+
+    version = current_id(session, pid)
+    current = publication.latest_delivered_batch(session, pid) if version else None
+    if not settings or not current or current.batch_id != batch_id:
+        return {}
+    try:
+        view = baseline(session, pid, version)
+        if view.get("scope_hash") != current.scope_hash or not comparable(session, view, view):
+            return {}
+        check_scope(session, settings, pid, view)
+        blocked = runtime_impacts(
+            session,
+            settings,
+            session.get(Project, pid),
+            view,
+            actor_user_id=actor.user.user_id,
+            permission="knowledge:assets",
+        )
+        result = {}
+        for name, entry in view.get("coverage_index", {}).items():
+            refs = {
+                f"table:{name}",
+                *entry["dataset_refs"],
+                *entry["binding_refs"],
+                *entry["metric_refs"],
+            }
+            codes = {
+                risk["cause_code"]
+                for ref in refs
+                for risk in blocked.get(ref, ())
+                if not (risk.get("recovery_basis") or "").strip()
+            }
+            result[name] = ZoneBCoverage(
+                declared_coverage=entry["declared_coverage"], live_risk_codes=sorted(codes)
+            )
+        return result
+    except (AppError, KeyError, ValueError, TypeError):
+        # No verified release means unknown coverage, never a clean bill of health.
+        return {}
 
 
 def get_zone_b_catalog_tree(
     engine: Engine,
     project_id: str,
     *,
+    settings: Settings | None = None,
     actor: SessionData,
     q: str | None = None,
     batch_id: str | None = None,
@@ -1957,7 +2063,6 @@ def get_zone_b_catalog_tree(
                 table.columns_json,
                 table.partition_columns_json,
                 table.unknown_seq_columns_json,
-                table.field_diffs_json,
                 table.diagnostics_json,
             ).filter_by(project_id=project_id, batch_id=target_batch.batch_id)
             if norm_policy is not None:
@@ -2002,6 +2107,7 @@ def get_zone_b_catalog_tree(
             rows = session.execute(
                 stmt.order_by(table.catalog_name, table.database_name, table.table_name)
             ).all()
+        coverage = _live_coverage(session, settings, project_id, actor, target_batch.batch_id)
 
     cat_map: dict[str, dict[str, list[ZoneBCatalogTableEntry]]] = {}
     for row in rows:
@@ -2022,10 +2128,10 @@ def get_zone_b_catalog_tree(
         entry = project_row(
             ZoneBCatalogTableEntry,
             row,
+            **coverage.get(row.table_fqn, ZoneBCoverage()).model_dump(),
             column_count=len(cols),
             partition_count=_json_len(row.partition_columns_json),
             unknown_seq_count=_json_len(row.unknown_seq_columns_json),
-            diff_count=_json_len(row.field_diffs_json),
             diagnostic_count=_json_len(row.diagnostics_json),
         )
         cat_map.setdefault(row.catalog_name, {}).setdefault(row.database_name, []).append(entry)
@@ -2116,7 +2222,7 @@ def get_zone_b_table_detail(
     actor: SessionData,
     batch_id: str | None = None,
 ) -> ZoneBTableDetailData:
-    """Inspect single-table B1 schema, partition classification, policy, diffs, and diagnostics."""
+    """Inspect single-table B1 schema, partition classification, policy and diagnostics."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
     cleaned_fqn = _validated_fqn(table_fqn)
     with database_session(engine) as session:
@@ -2126,6 +2232,7 @@ def get_zone_b_table_detail(
         if not cfg or not _scope(cfg, settings)[1]:
             raise AppError.forbidden("ZONE_B_SCOPE_DENIED", "当前来源授权不可用")
         row = _require_snapshot_table(session, project_id, batch_id, cleaned_fqn)
+        coverage = _live_coverage(session, settings, project_id, actor, row.batch_id)
 
     path = f"b_zone/{row.catalog_name}/{row.database_name}/{row.table_name}"
     b2_doc = _safe_json_loads(row.b2_lineage_json, {})
@@ -2147,7 +2254,7 @@ def get_zone_b_table_detail(
         partition_columns=_json_strings(row.partition_columns_json),
         unknown_seq_columns=_json_strings(row.unknown_seq_columns_json),
         grain_candidates=_json_strings(row.grain_candidates_json),
-        field_diffs=_json_objects(row.field_diffs_json),
+        **coverage.get(row.table_fqn, ZoneBCoverage()).model_dump(),
         diagnostics=_json_objects(row.diagnostics_json),
         cross_table_candidates=_json_objects(row.cross_table_candidates_json),
         b1_file_path=f"{path}.ossie.yaml",
@@ -2376,6 +2483,29 @@ def get_zone_b_lineage_graph(
     )
 
 
+def reconcile_delivered_batches(engine: Engine, settings: Settings) -> int:
+    factory = create_session_factory(engine)
+    with factory() as session:
+        candidates = session.execute(publication.pending_batches()).all()
+    imported = 0
+    for pid, bid, uid, _ in candidates:
+        request_id = f"dtb_reconcile_{uuid4().hex}"
+        try:
+            with factory() as session:
+                actor = resolve_job_actor(session, user_id=uid, job_id=request_id, project_id=pid)
+                require_permission(actor, "builds:manage", project_id=pid)
+            result = confirm_import(
+                engine, settings, pid, bid, actor=actor, request_id=request_id, automatic=True
+            )
+            imported += int(result.snapshot_status == "imported")
+        except AppError as exc:
+            if exc.code != "SNAPSHOT_NOT_DELIVERED":
+                logging.getLogger(__name__).warning(
+                    "DTB reconciliation skipped batch=%s code=%s", bid, exc.code
+                )
+    return imported
+
+
 def confirm_import(
     engine: Engine,
     settings: Settings,
@@ -2384,21 +2514,33 @@ def confirm_import(
     *,
     actor: SessionData,
     request_id: str,
+    automatic: bool = False,
 ) -> DtbPullBatchItem:
     require_permission(actor, "builds:manage", project_id=project_id)
-    # Read and hash the mounted files before acquiring the write lock.
+    # Hash the read-only mounted files before acquiring the write lock.
     with database_session(engine) as session:
-        _require_warehouse_project(session, project_id)
+        _require_warehouse_project(session, project_id, archived_message="归档项目暂停导入")
         cfg = session.get(DtbPullConfig, project_id)
         batch = session.get(DtbPullBatch, batch_id, options=publication.WITHOUT_EXPORTS)
         if not cfg or not batch or batch.project_id != project_id:
             raise _batch_not_found()
         _check_source(cfg, settings)
+        publication.require_clean(batch)
+        if automatic and not cfg.auto_deliver_and_publish:
+            return _serialize_batch(batch)
         verified = publication.check_delivery(
             session, settings.resolved_zone_a_snapshot_root / "zone_b", cfg, batch
         )
     ts = _utc_now(None)
     with create_session_factory(engine).begin() as session:
+        if not automatic and actor.session_id and session.get(AuthSession, actor.session_id):
+            actor = lock_grant_actor(session, actor, "builds:manage", project_id=project_id, now=ts)
+        else:
+            lock_membership_writes(session)
+            actor = resolve_job_actor(
+                session, user_id=actor.user.user_id, job_id=request_id, project_id=project_id
+            )
+            require_permission(actor, "builds:manage", project_id=project_id)
         publication.lock_project(session, project_id)
         _require_warehouse_project(session, project_id, archived_message="归档项目暂停导入")
         cfg = _ensure_default_config(session, project_id, settings=settings, ts=ts)
@@ -2406,15 +2548,17 @@ def confirm_import(
         batch = session.get(DtbPullBatch, batch_id, options=publication.WITHOUT_EXPORTS)
         if not batch or batch.project_id != project_id:
             raise _batch_not_found()
+        publication.require_clean(batch)
+        if automatic and not cfg.auto_deliver_and_publish:
+            return _serialize_batch(batch)
         replay = bool(batch.build_job_id)
-        publication.enqueue_verified(
-            session,
-            cfg,
-            batch,
-            verified,
-            actor.user.user_id,
-            ts,
-        )
+        try:
+            publication.enqueue_verified(session, cfg, batch, verified, actor.user.user_id, ts)
+        except AppError as exc:
+            if exc.code == "CIRCUIT_BREAKER_TRIGGERED" and batch.error_code == exc.code:
+                # Persist the locked recheck before propagating the conflict to the caller.
+                session.commit()
+            raise
         if not replay:
             record_actor_audit(
                 session,
@@ -2423,7 +2567,7 @@ def confirm_import(
                 outcome="success",
                 request_id=request_id,
                 now=ts,
-                reason_code=f"project={project_id};batch={batch_id}",
+                reason_code=f"project={project_id};batch={batch_id};automatic={automatic}",
             )
         return _serialize_batch(batch)
 
