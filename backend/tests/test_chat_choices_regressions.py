@@ -434,5 +434,3 @@ def test_restricted_physical_metadata_never_registers_knowledge_gap(snapshot, qu
     decision = assess(None, ctx, result, "warehouse", question)
     assert decision.category == "MAPPING_UNAVAILABLE"
     assert not decision.can_generate_sql
-
-
