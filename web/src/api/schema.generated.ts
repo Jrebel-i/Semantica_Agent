@@ -3695,8 +3695,6 @@ export interface components {
             };
             /** Documents */
             documents: string[];
-            /** Entries */
-            entries: components["schemas"]["BuildDiffEntry"][];
             /** Gate */
             gate: string;
             /** Generated At */
@@ -3705,8 +3703,6 @@ export interface components {
             impact_known: boolean;
             /** Job Id */
             job_id: string;
-            /** Next Cursor */
-            next_cursor: number | null;
             /** Policy Version */
             policy_version: string;
             /** Rules Version */
@@ -3719,23 +3715,6 @@ export interface components {
             target_snapshot_id: string | null;
             /** Unknown Lineage Tables */
             unknown_lineage_tables?: string[];
-        };
-        /** BuildDiffEntry */
-        BuildDiffEntry: {
-            /** Diff Type */
-            diff_type: string;
-            /** Evidence */
-            evidence: string[];
-            /** Fields */
-            fields: string[];
-            /** Paths */
-            paths: string[];
-            /** Reasons */
-            reasons: string[];
-            /** Risk */
-            risk: string;
-            /** Table Ref */
-            table_ref: string;
         };
         /** BuildInput */
         BuildInput: {
@@ -12580,8 +12559,6 @@ export interface operations {
                 page?: number;
                 page_size?: number;
                 job_id?: string | null;
-                risk?: string | null;
-                cursor?: number;
                 cause_version?: number;
                 include_details?: boolean;
             };

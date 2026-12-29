@@ -13,12 +13,8 @@ export interface RootCauseGroup {
   affected_refs: string[];
 }
 
-export type BuildDiff = Omit<components['schemas']['BuildDiff'], 'entries' | 'next_cursor'>;
-export type BuildPage = Omit<components['schemas']['BuildPage'], 'report'> & {
-  report: BuildDiff | null;
-  root_cause_count?: number;
-  root_cause_groups?: RootCauseGroup[];
-};
+export type BuildDiff = components['schemas']['BuildDiff'];
+export type BuildPage = components['schemas']['BuildPage'];
 
 function jobs(projectId: string) {
   return `/api/v1/builds/${encodeURIComponent(projectId)}/jobs`;

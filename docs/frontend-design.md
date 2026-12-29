@@ -103,7 +103,7 @@
 | --- | --- | --- |
 | [数仓与血缘](../init/Semantica-S18-Prototype.html#warehouse) | Catalog → Database → Table 目录，字段与类型 | 复制三段名、查上下游任务、追溯字段。表关联证明与加工血缘独立。个人取样最多 20 行，明确分区与实际行数 |
 | [DTB 定时拉取](../init/Semantica-S18-Prototype.html#pull) | 调度、最近批次和完整性 | 编辑 Cron 与采集范围，范围变化先确认。手动拉取后核对截断、交付及候选差异 |
-| [快照差异](../init/Semantica-S18-Prototype.html#diff)与[B-C 语义对齐](../init/Semantica-S18-Prototype.html#alignment) | 生效与候选 B 批次、变更风险和受损字段 | 沿影响链找到业务定义与加工证据，批准后提交、重验并核对取数资格。[实施细则](snapshot-alignment.md) |
+| [B-C 语义对齐](../init/Semantica-S18-Prototype.html#alignment) | `B_latest` 与 `C_head`/`C_live` 声明式对账、按根因汇总和受损字段 | 沿影响链找到业务定义与加工证据，按指纹忽略或批准提交，重验后核对取数资格。[实施细则](snapshot-alignment.md) |
 | [双轨构建](../init/Semantica-S18-Prototype.html#builds) | 版本、来源、候选校验和索引阶段 | 区分全量与增量、向量复用及回退、失败重试、版本记录和完整发布回滚。刷新仅查询状态 |
 | [检索调试](../init/Semantica-S18-Prototype.html#retrieval) | 固定发布、来源、通道、关键词和结果 | 查看精确词、全文、向量、维值与语义关系路径。区分归档、无结果、服务不可用和重排降级 |
 | [自主演化](../init/Semantica-S18-Prototype.html#evolution)与[冷启动发现](../init/Semantica-S18-Prototype.html#coldstart) | 扫描范围、时间窗、授权及候选 | 展开线索、证据和差异，进入同一审校流程。冷启动只静态分析获准的历史 SQL |

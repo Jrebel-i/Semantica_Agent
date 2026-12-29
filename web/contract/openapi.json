@@ -8619,13 +8619,6 @@
             "title": "Documents",
             "type": "array"
           },
-          "entries": {
-            "items": {
-              "$ref": "#/components/schemas/BuildDiffEntry"
-            },
-            "title": "Entries",
-            "type": "array"
-          },
           "gate": {
             "title": "Gate",
             "type": "string"
@@ -8641,17 +8634,6 @@
           "job_id": {
             "title": "Job Id",
             "type": "string"
-          },
-          "next_cursor": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Next Cursor"
           },
           "policy_version": {
             "title": "Policy Version",
@@ -8708,70 +8690,13 @@
           "generated_at",
           "gate",
           "counts",
-          "entries",
           "disabled",
           "affected",
           "impact_known",
           "documents",
-          "next_cursor",
           "stale"
         ],
         "title": "BuildDiff",
-        "type": "object"
-      },
-      "BuildDiffEntry": {
-        "properties": {
-          "diff_type": {
-            "title": "Diff Type",
-            "type": "string"
-          },
-          "evidence": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Evidence",
-            "type": "array"
-          },
-          "fields": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Fields",
-            "type": "array"
-          },
-          "paths": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Paths",
-            "type": "array"
-          },
-          "reasons": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Reasons",
-            "type": "array"
-          },
-          "risk": {
-            "title": "Risk",
-            "type": "string"
-          },
-          "table_ref": {
-            "title": "Table Ref",
-            "type": "string"
-          }
-        },
-        "required": [
-          "table_ref",
-          "diff_type",
-          "risk",
-          "reasons",
-          "evidence",
-          "paths",
-          "fields"
-        ],
-        "title": "BuildDiffEntry",
         "type": "object"
       },
       "BuildInput": {
@@ -34012,34 +33937,6 @@
                 }
               ],
               "title": "Job Id"
-            }
-          },
-          {
-            "in": "query",
-            "name": "risk",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "pattern": "^L[123]$",
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Risk"
-            }
-          },
-          {
-            "in": "query",
-            "name": "cursor",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "minimum": 0,
-              "title": "Cursor",
-              "type": "integer"
             }
           },
           {
