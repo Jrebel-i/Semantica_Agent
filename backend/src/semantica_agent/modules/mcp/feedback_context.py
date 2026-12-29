@@ -7,6 +7,7 @@ import re
 from sqlalchemy import select
 
 from semantica_agent.core.errors import AppError
+from semantica_agent.modules.builds.release_projection import is_deprecated_quarantine
 from semantica_agent.modules.builds.views import read_for_search
 from semantica_agent.modules.distillation import feedback
 from semantica_agent.modules.distillation.evolution_models import (
@@ -225,7 +226,7 @@ def preflight_target(state, db, ctx, target):
         release.release_id != release_id
         or release.project_id != project_id
         or manifest_digest != release.manifest_digest
-        or target in view["quarantine"]
+        or is_deprecated_quarantine(view["quarantine"].get(target, ()))
         or not any(n["zone"] == "C" and n["id"] == target for n in view["graph"])
     ):
         raise AppError.invalid("FEEDBACK_TARGET_NOT_VERIFIED", "请重新检索纠错目标")
@@ -242,20 +243,11 @@ def preflight_target(state, db, ctx, target):
 
 def _reverify_target_locked(db, settings, project, ctx, target, verified_target):
     """Recheck runtime visibility under lock (no Git reads, writes, or extra DB sessions)."""
-    from semantica_agent.modules.builds.diff import _walk
-    from semantica_agent.modules.builds.impacts import active_blocks, dependencies
+    from semantica_agent.modules.builds.graph_utils import manifest_dependencies, walk_graph
     from semantica_agent.modules.builds.models import Build
     from semantica_agent.modules.builds.usecases import check_scope
-    from semantica_agent.modules.builds.views import revoked_clue_refs
-    from semantica_agent.modules.builds.visibility import effective_recall, withdrawals
-    from semantica_agent.modules.distillation.models import (
-        DistillationDecision,
-        DistillationProposal,
-        DistillationRevision,
-    )
-    from semantica_agent.modules.distillation.usecases import verify_review_evidence
-    from semantica_agent.modules.warehouse.grain import active_grain_blocks
-    from semantica_agent.modules.warehouse.publication import latest_success
+    from semantica_agent.modules.builds.views import live_source_restrictions
+    from semantica_agent.modules.builds.visibility import effective_recall
 
     invalid = AppError.invalid("FEEDBACK_TARGET_NOT_VERIFIED", "请重新检索纠错目标")
     pid = ctx.project_id
@@ -279,148 +271,16 @@ def _reverify_target_locked(db, settings, project, ctx, target, verified_target)
             raise invalid from exc
         if _latest_b_version(db, pid) != verified_target["latest_b_version"]:
             raise invalid
-    edges, _ = dependencies(inputs)
-    # The preflight checked the pinned dependencies against this exact B batch.
-    # Supply empty failures to keep the locked ledger check free of file I/O and writes.
-    if target in inputs.get("quarantine", {}) or target in active_blocks(db, inputs, failures={}):
+    # Preflight verified snapshot bytes. Under lock recheck DB approvals, withdrawals
+    # and CLI consent without reopening the document files.
+    withdrawn, restricted = live_source_restrictions(
+        db, pid, inputs, online_recall=False, actor_user_id=ctx.user_id, permission="ask:chat"
+    )
+    if target in restricted:
         raise invalid
-    # 2. Pure-DB approval status & Zone A document withdrawal check (zero disk reads).
-    records = inputs.get("evidence_manifest", [])
-    if records:
-        revoked_docs = withdrawals(db, pid, inputs.get("documents", {}))
-        proposal_ids = {r["proposal_id"] for r in records}
-        approved = {}
-        for rev in db.scalars(
-            select(DistillationRevision)
-            .join(
-                DistillationDecision,
-                (DistillationDecision.project_id == DistillationRevision.project_id)
-                & (DistillationDecision.proposal_id == DistillationRevision.proposal_id)
-                & (DistillationDecision.revision == DistillationRevision.revision),
-            )
-            .join(
-                DistillationProposal,
-                (DistillationProposal.project_id == DistillationRevision.project_id)
-                & (DistillationProposal.proposal_id == DistillationRevision.proposal_id),
-            )
-            .where(
-                DistillationProposal.status == "approved",
-                DistillationProposal.approved_revision == DistillationRevision.revision,
-                DistillationProposal.approved_by_user_id == DistillationDecision.reviewer_user_id,
-                DistillationRevision.project_id == pid,
-                DistillationRevision.proposal_id.in_(proposal_ids),
-                DistillationDecision.action == "approve",
-                DistillationDecision.evidence_sha256 == DistillationRevision.evidence_sha256,
-                DistillationDecision.manifest_sha256 == DistillationRevision.manifest_sha256,
-            )
-        ):
-            try:
-                verify_review_evidence(rev)
-            except AppError:
-                continue
-            approved[rev.proposal_id] = (rev.revision, rev.evidence_sha256)
-        blocked_sources = set()
-        for row in records:
-            ref = row["entity_ref"]
-            if type(row.get("revision")) is not int or approved.get(row["proposal_id"]) != (
-                row["revision"],
-                row["evidence_sha256"],
-            ):
-                blocked_sources.add(ref)
-                continue
-            if any(doc in revoked_docs for doc, _ in row.get("anchors", [])):
-                blocked_sources.add(ref)
-        if blocked_sources and target in _walk(edges, blocked_sources):
-            raise invalid
-    # 3. Pure-DB CLI consent revocation check (uses rollback-only PG savepoint).
-    revoked_clues = revoked_clue_refs(db, inputs, ctx.user_id, "ask:chat")
-    if revoked_clues and target in _walk(edges, revoked_clues):
-        raise invalid
-    # 4. Pure-DB grain declaration check (isolated in rollback-only PG savepoint).
-    if inputs.get("grain_proofs"):
-        savepoint = (
-            db.connection().begin_nested() if db.get_bind().dialect.name == "postgresql" else None
-        )
-        try:
-            try:
-                pg_scope.authorize_grain_scope(
-                    db, project_id=pid, actor_user_id=ctx.user_id, permission="ask:chat"
-                )
-                grain_blocks = active_grain_blocks(db, pid, inputs)
-            except AppError as exc:
-                if exc.status_code not in (401, 403):
-                    raise
-                grain_blocks = active_grain_blocks(db, pid, inputs, authorized=False)
-        finally:
-            if savepoint is not None:
-                savepoint.rollback()
-        if target in grain_blocks:
-            raise invalid
-    # 5. Join proof DB revocation, validity window, and active pointer check.
-    join_proofs = inputs.get("join_proofs", {})
-    if join_proofs:
-        from datetime import datetime
-
-        from semantica_agent.modules.semantics.join_proofs import _read as read_join_pointer
-
-        latest_batch = latest_success(db, pid, summary=True)
-        root = db.get_bind().get_execution_options().get("zone_a_root")
-        folder = root / "join_quality" / pid if root else None
-        now = _utc_now()
-        revoked_digests = set(
-            db.scalars(
-                select(DistillationDecision.evidence_sha256).where(
-                    DistillationDecision.project_id == pid,
-                    DistillationDecision.action == "revoke_join",
-                    DistillationDecision.evidence_sha256.in_(
-                        {p["report_sha256"] for p in join_proofs.values()}
-                    ),
-                )
-            )
-        )
-        blocked_joins = set()
-        for ref, proof in join_proofs.items():
-            scope = proof["scope"]
-            digest_hex = proof["report_sha256"]
-            name = ref.removeprefix("join:")
-            valid_window = False
-            try:
-                start = datetime.fromisoformat(proof["verified_at"])
-                end = datetime.fromisoformat(proof["expires_at"])
-                valid_window = bool(start.tzinfo and end.tzinfo and start <= now < end)
-            except (KeyError, TypeError, ValueError, OverflowError):
-                valid_window = False
-            pointer_ok = False
-            if (
-                folder
-                and re.fullmatch(r"[a-zA-Z0-9_-]+", pid)
-                and re.fullmatch(r"[a-z][a-z0-9_]*__[a-z][a-z0-9_]*", name)
-                and re.fullmatch(r"[0-9a-f]{64}", digest_hex)
-                and not folder.parent.is_symlink()
-                and not folder.is_symlink()
-            ):
-                try:
-                    pointer_ok = (
-                        read_join_pointer(folder / (name + ".active"), 128).strip()
-                        == digest_hex.encode()
-                    )
-                except (OSError, ValueError):
-                    pointer_ok = False
-            if (
-                not latest_batch
-                or latest_batch.snapshot_status != "imported"
-                or latest_batch.batch_id != scope["batch_id"]
-                or latest_batch.manifest_sha256 != scope["source_sha256"]
-                or scope["project_id"] != pid
-                or scope["batch_id"] != inputs["b_version"]
-                or scope["ref"] != ref
-                or scope["source_sha256"] != inputs["manifest_sha256"]
-                or digest_hex in revoked_digests
-                or not valid_window
-                or not pointer_ok
-            ):
-                blocked_joins.add(ref)
-        if blocked_joins and target in _walk(edges, blocked_joins):
+    if withdrawn:
+        edges, _ = manifest_dependencies(inputs)
+        if target in walk_graph(edges, withdrawn):
             raise invalid
 
 

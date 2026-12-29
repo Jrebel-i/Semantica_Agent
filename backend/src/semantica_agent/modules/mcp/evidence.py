@@ -67,6 +67,12 @@ def bind(context, release):
     context.backend = release.storage_backend
 
 
+def visible_nodes(view):
+    """Use the authorized graph, including restored legacy definitions without chunks."""
+    blocked = view.get("quarantine", {})
+    return {node["id"]: node for node in view["graph"] if node["id"] not in blocked}
+
+
 def effective_grain(view, node):
     """A declaration can only fill an empty B1 grain for the same schema."""
     table = node["payload"]
@@ -77,7 +83,7 @@ def effective_grain(view, node):
     }
     if not physical_cols:
         return []
-    raw = table.get("grain_candidates")
+    raw = table.get("grain_candidates", [])
     if not isinstance(raw, list):
         return []
     if raw:
@@ -152,9 +158,8 @@ def search(state, actor, context, args):
         ambiguity_candidates=[],
     )
     chunks = {c["id"]: c for c in view["chunks"] if c["zone"] == "A"} if "A" in zones else {}
-    nodes = {n["id"]: n for n in view["graph"]} if "B" in zones or "C" in zones else {}
+    nodes = visible_nodes(view) if "B" in zones or "C" in zones else {}
     evidence = dict(context.evidence)
-    restricted = False
     for hit in hits:
         if hit.zone not in zones:
             continue
@@ -184,8 +189,8 @@ def search(state, actor, context, args):
             )
         else:
             ref = hit.ref.partition("#")[0]
-            node = nodes.get(ref)
-            payload = node["payload"] if node else {}
+            node = nodes[ref]
+            payload = node["payload"]
             locator = dict(
                 source_path=hit.source_path,
                 anchor=hit.anchor,
@@ -193,8 +198,8 @@ def search(state, actor, context, args):
                 end_line=hit.end_line,
             )
             extra = {}
-            if hit.kind == "metric" and hit.sql_eligible and actor.project_type == "warehouse":
-                extra = metric_fields(nodes[hit.ref], nodes, view["policy"]["dialect"])
+            if hit.kind == "metric" and actor.project_type == "warehouse":
+                extra = metric_fields(node, nodes, view["policy"]["dialect"])
             data["c_zone_hits"].append(
                 dict(
                     **extra,
@@ -208,10 +213,7 @@ def search(state, actor, context, args):
                     rerank_score=score,
                 )
             )
-            if hit.reasons:
-                restricted = True
-            else:
-                register(evidence, release, node, locator)
+            register(evidence, release, node, locator)
     if getattr(context, "is_evaluation", False):
         # Keep actual retrieval order, before grouping and any clarification supplements.
         context.ranked_refs = [
@@ -225,12 +227,10 @@ def search(state, actor, context, args):
         ]
     if "C" in zones:
         data["ambiguity_candidates"] = ambiguities(
-            query, nodes, view["evidence"], actor.project_type == "warehouse", view=view
+            query, nodes, view["evidence"], actor.project_type == "warehouse"
         )
     context.evidence = evidence
     notices = ["仅展示有限候选。未命中或来源关闭不能证明知识不存在。"]
-    if restricted:
-        notices.append("隔离资产仅供解释，禁止读取原始映射或用于取数。")
     if "A" in zones and not release.a_recall_enabled:
         notices.append("A 区在线召回已关闭，仅能核对已获准的历史锚点。")
     if "TICKETS" in args.get("zones", ["TICKETS"]):
@@ -409,7 +409,7 @@ def metric_bindings(ref, nodes, eligible=None):
         result = set()
         for source in sources:
             binding = nodes.get(source)
-            if not binding or binding["kind"] != "binding" or not binding.get("sql_eligible"):
+            if not binding or binding["kind"] != "binding" or binding.get("sql_eligible") is False:
                 continue
             if eligible is not None and source not in eligible:
                 continue
@@ -449,7 +449,7 @@ def matching_bindings(query, nodes, evidence, matched, *, eligible=None):
     text = query.casefold()
     specified = set()
     for node in nodes.values():
-        if node["kind"] != "binding" or not node.get("sql_eligible"):
+        if node["kind"] != "binding" or node.get("sql_eligible") is False:
             continue
         payload = node["payload"]
         ref = payload["concept_ref"]
@@ -526,22 +526,12 @@ def _choice_groups(nodes, matched, *, entity_terms=None):
 
 def ambiguities(query, nodes, evidence, warehouse, *, view=None):
     """Check visible meanings before top_k can suppress a competing role."""
+    if view and (blocked := view.get("quarantine")):
+        nodes = {ref: node for ref, node in nodes.items() if ref not in blocked}
     entities = entity_matches(query, nodes)
     matched = {ref: match.term for ref, match in entities.items()}
     entity_terms = {ref: match.terms or (match.term,) for ref, match in entities.items()}
-    eligible = None
-    if (
-        warehouse
-        and view
-        and view["b_version"]
-        and any(nodes[r]["kind"] == "concept" for r in matched)
-    ):
-        from semantica_agent.modules.query.mapping import Mapping
-
-        eligible = Mapping(view).items
-    bindings = (
-        matching_bindings(query, nodes, evidence, matched, eligible=eligible) if warehouse else {}
-    )
+    bindings = matching_bindings(query, nodes, evidence, matched) if warehouse else {}
     choices = []
     for refs in _choice_groups(nodes, matched, entity_terms=entity_terms):
         group = []
@@ -647,7 +637,7 @@ def read(state, context, args, *, structured=False, prior_usage=0):
 
 
 def metric_fields(node, nodes, dialect):
-    """Only publish physical references reachable from a currently eligible metric."""
+    """Follow visible structural dependencies to queryable table cards."""
     pending = [node["id"]]
     seen = set()
     tables = set()
@@ -658,10 +648,12 @@ def metric_fields(node, nodes, dialect):
         seen.add(ref)
         dependency = nodes[ref]
         if dependency["kind"] == "table":
-            tables.add(dependency["payload"]["table_fqn"])
+            table = dependency["payload"]
+            if table.get("query_policy") == "queryable":
+                tables.add(table["table_fqn"])
         elif (
-            dependency["kind"] in {"metric", "dataset", "binding", "join"}
-            and dependency["sql_eligible"]
+            dependency["kind"] in {"metric", "dataset", "field", "binding", "join"}
+            and dependency.get("sql_eligible") is not False
         ):
             pending.extend(dependency["sources"])
     if not tables:
@@ -681,9 +673,7 @@ def metric_fields(node, nodes, dialect):
 
 def read_c(release, context, refs, args, *, prior_usage=0):
     view = release.manifest
-    nodes = {
-        n["id"]: n for n in view["graph"] if n["zone"] == "C" and n["id"] not in view["quarantine"]
-    }
+    nodes = {ref: n for ref, n in visible_nodes(view).items() if n["zone"] == "C"}
     valid = []
     for grant in refs.values():
         node = nodes.get(grant.get("ref"))

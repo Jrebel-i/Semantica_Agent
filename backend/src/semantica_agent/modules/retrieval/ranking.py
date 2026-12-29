@@ -275,6 +275,18 @@ def _reranked(batch, values):
     return result
 
 
+def _restored_units(view, units, zones):
+    """Only legacy graph definitions can lack sealed chunks until the next build."""
+    if "C" not in zones or view.get("build_contract_version") != "s17.5":
+        return {}
+    indexed = {c["source"] for c in view["chunks"] if c["zone"] == "C"}
+    return {
+        ref: unit
+        for ref, unit in units.items()
+        if unit.zone == "C" and ref in view["evidence"] and ref not in indexed
+    }
+
+
 def rank(engine, settings, release, request, *, user_id=None, permission="retrieval:debug"):
     zones = set(request.zones)
     a_recall_enabled = release.a_recall_enabled and release.manifest.get("a_policy", {}).get(
@@ -294,35 +306,32 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
         )
     units = catalog(release.manifest, zones, candidates=channels)
     by_channel = {}
+    local = _restored_units(release.manifest, units, zones) if is_pg else units
     local_terms = set()
-    if not is_pg and ("exact" in selected or "dim_values" in selected):
+    if local and ("exact" in selected or "dim_values" in selected):
         local_terms = exact_terms(q, release.manifest.get("dictionary", ()))
     for kind in selected:
         if kind == "c_graph":
-            results = graph(q, units, release)
-        elif is_pg:
+            by_channel[kind] = graph(q, units, release)
+            continue
+        results = {}
+        if is_pg:
             results = {ref: score for ref, score in channels[kind].items() if ref in units}
-            if kind in {"exact", "lexical"}:
-                # Quarantined paths have no index rows. Only their explanation is visible.
-                blocked = {ref: u for ref, u in units.items() if u.reasons}
-                if kind == "exact" and blocked:
-                    results.update(
-                        exact(exact_terms(q, release.manifest.get("dictionary", ())), blocked)
-                    )
-                elif kind == "lexical" and (explanations := bm25(q, blocked)):
-                    by_channel["explanation_bm25"] = explanations
-        elif kind == "exact":
-            results = exact(local_terms, units)
+            if not local or kind == "vector":
+                by_channel[kind] = results
+                continue
+        if kind == "exact":
+            results.update(exact(local_terms, local))
         elif kind == "lexical":
-            results = bm25(q, units)
+            results.update(bm25(q, local))
         elif kind == "dim_values":
             dimensions = dimension_terms(q, local_terms)
-            results = {
-                ref: 1.0
-                for ref, u in units.items()
+            results.update(
+                (ref, 1.0)
+                for ref, u in local.items()
                 if (u.kind == "concept" or (u.eligible and u.kind == "binding"))
                 and any(a.casefold() in dimensions for a in u.aliases)
-            }
+            )
         else:
             try:
                 results = vector_scores(engine, settings, release, units, request.query)
@@ -381,8 +390,8 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
                 kind=u.kind,
                 title=u.title,
                 source=u.source,
-                source_path="c_zone/" + u.source if u.zone == "C" and not u.reasons else None,
-                anchor=(u.anchor or ref) if u.zone == "C" and not u.reasons else None,
+                source_path="c_zone/" + u.source if u.zone == "C" else None,
+                anchor=(u.anchor or ref) if u.zone == "C" else None,
                 start_line=u.start_line,
                 end_line=u.end_line,
                 snippet=_snippet(u, q, terms),
@@ -393,7 +402,7 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
                 rerank_score=None,
                 supplemental=ref in more,
                 sql_eligible=u.eligible,
-                reasons=list(u.reasons),
+                reasons=[],
                 evidence=u.text if request.evidence_ref else None,
             )
         )
