@@ -1157,6 +1157,7 @@ def validate_semantic_binding(
         intervals=claim_intervals(linked_claims) if "-" in src else None,
         allow_subset=not literal,
         facts=facts,
+        claims=linked_claims,
     )
     if errors:
         return errors

@@ -202,7 +202,20 @@ def _normalize_comparisons(text: str) -> str:
     return unicodedata.normalize("NFKC", text).replace("≥", ">=").replace("≤", "<=")
 
 
-_PROSE_PARENTHETICAL = re.compile(r"(?<![\w.])((?:[^\W\d_]|_)[\w.]*)\s*\(([^(),+*/÷×]+)\)")
+_PROSE_PARENTHETICAL = re.compile(
+    r"(?<![\w.])((?:[^\W\d_]|_)[\w.]*)\s*\(([^(),+*/÷×]+)\)"
+)
+_PROSE_REGION = re.compile(
+    r"(?<![\w.])((?:[^\W\d_]|_)[\w.]*)\s*[（(]([^()（）]*)[）)]"
+)
+_PROSE_CLAUSE_SEP = re.compile(r"[;；。\n]")
+_PROSE_OPERATORS = frozenset("+-*/÷×=<>")
+_CLAUSE_NEGATION = re.compile(
+    r"(?:并非|不是|禁止|排除|剔除|除外|以外|[不非未无]|!=|<>|≠|"
+    r"(?<![a-z0-9_])(?:no|not|never|exclude\w*|except\w*|unless|without|omit\w*|forbidden|prohibited)(?![a-z0-9_]))"
+)
+_NAME_RIGHT_BOUNDARY = r"(?=$|[\s,，.。:：;；!！?？—–\-(（\[【\"”'’|]|(?:条件|规则)?(?:为|是))"
+_TERM_RIGHT_BOUNDARY = r"(?=$|[\s,，.。:：;；!！?？)）\]】\"”'’|])"
 
 
 def _prose_candidate(candidate: str) -> str:
@@ -210,13 +223,163 @@ def _prose_candidate(candidate: str) -> str:
     return re.sub(r"\s*(>=|<=|!=|<>|=|<|>)\s*", r"\1", folded)
 
 
-def _prose_matches(name: str, arg: str, candidate: str) -> bool:
-    return bool(
-        re.search(
-            rf"(?<![不非未无A-Za-z0-9_]){re.escape(name)}(?:\s*[,，:：;；—–\-]\s*|\s+)"
-            rf"{re.escape(arg)}(?=$|[\s,，.。:：;；!！?？)）\]】\"”'’|])",
-            candidate,
+def _prose_regions(text: str):
+    normalized = _normalize_comparisons(text)
+    candidates: dict[tuple[str, tuple[str, ...]], bool] = {}
+    for match in _PROSE_REGION.finditer(normalized):
+        name, argument = match.groups()
+        if name.isascii() or "." in name or re.search(r"[()+*/÷×]", argument):
+            continue
+        parts = tuple(
+            _canonical_arg(_normalize_comparisons(part)) for part in re.split(r"[,，]", argument)
         )
+        if not argument.strip() or any(not part for part in parts):
+            continue
+        if len(name) <= 2 and all(re.fullmatch(r"[\u4e00-\u9fff]{1,2}", part) for part in parts):
+            continue
+        key = (name.casefold(), parts)
+        before = normalized[: match.start()].rstrip()[-1:]
+        after = normalized[match.end() :].lstrip()[:1]
+        in_expr = before in _PROSE_OPERATORS or after in _PROSE_OPERATORS
+        if in_expr:
+            candidates[key] = False
+        else:
+            candidates.setdefault(key, True)
+    for (name, parts), allowed in candidates.items():
+        if allowed:
+            yield name, parts
+
+
+def _bounded_prose_matches(term: str, folded_text: str, *, name_boundary: bool = False):
+    normalized_term = _prose_candidate(term)
+    if not normalized_term:
+        return ()
+    left = (
+        r"(?<![=<>!a-z0-9_\u4e00-\u9fff])"
+        if normalized_term[0] in "=<>!"
+        else r"(?<![a-z0-9_\u4e00-\u9fff])"
+    )
+    right = _NAME_RIGHT_BOUNDARY if name_boundary else _TERM_RIGHT_BOUNDARY
+    pattern = rf"{left}{re.escape(normalized_term)}{right}"
+    return tuple(re.finditer(pattern, folded_text))
+
+
+def _ordered_prose_parts(name: str, parts: tuple[str, ...], folded_clause: str) -> bool:
+    name_matches = _bounded_prose_matches(name, folded_clause, name_boundary=False)
+    for name_match in name_matches:
+        if _CLAUSE_NEGATION.search(folded_clause[: name_match.start()]):
+            continue
+        position = name_match.end()
+        for part in parts:
+            tail = folded_clause[position:]
+            matches = _bounded_prose_matches(part, tail)
+            matched = next(
+                (m for m in matches if not _CLAUSE_NEGATION.search(tail[: m.start()])),
+                None,
+            )
+            if matched is None:
+                break
+            position += matched.end()
+        else:
+            return True
+    return False
+
+
+def _clean_qualification(clause: str) -> str:
+    return clause.strip(" \t,，.。:：;；!！?？\"”'’|")
+
+
+def claim_local_prose_annotations(source: str, claims) -> frozenset:
+    """Return source call identities preserved within their linked claim."""
+    if not claims:
+        return frozenset()
+    source_calls = _facts(source)[1]
+    preserved = set()
+    for name, parts in _prose_regions(source):
+        matching = []
+        negated_in_source = False
+        for call in source_calls:
+            if call[1] != name or len(call[2]) != len(parts):
+                continue
+            if all(
+                isinstance(argument, tuple)
+                and len(argument) > 1
+                and argument[0] in ("raw", "value")
+                and _canonical_arg(_normalize_comparisons(argument[1])) == _canonical_arg(part)
+                for argument, part in zip(call[2], parts, strict=True)
+            ):
+                if call[0]:
+                    negated_in_source = True
+                    break
+                matching.append(call)
+        if not matching or negated_in_source:
+            continue
+        for claim in claims:
+            assertion = getattr(claim, "assertion", None) or getattr(claim, "summary_claim", "")
+            conditions = tuple(getattr(claim, "conditions", ()))
+            assertion_clauses = tuple(
+                _prose_candidate(clause)
+                for clause in _PROSE_CLAUSE_SEP.split(_normalize_comparisons(assertion))
+            )
+            normalized_conditions = tuple(
+                _clean_qualification(_prose_candidate(condition)) for condition in conditions
+            )
+            name_clauses = [
+                index
+                for index, clause in enumerate(assertion_clauses)
+                if any(
+                    not _CLAUSE_NEGATION.search(clause[: m.start()])
+                    for m in _bounded_prose_matches(name, clause, name_boundary=True)
+                )
+            ]
+            if not name_clauses:
+                continue
+            if len(parts) == 1:
+                part = _prose_candidate(parts[0])
+                if any(
+                    _prose_matches(name, part, assertion_clauses[index])
+                    for index in name_clauses
+                ):
+                    preserved.update(matching)
+                    break
+                strict_name_clauses = [
+                    index
+                    for index in name_clauses
+                    if not _CLAUSE_NEGATION.search(assertion_clauses[index])
+                    and _bounded_prose_matches(name, assertion_clauses[index], name_boundary=False)
+                ]
+                if strict_name_clauses and (
+                    any(
+                        index + 1 < len(assertion_clauses)
+                        and _clean_qualification(assertion_clauses[index + 1]) == part
+                        for index in strict_name_clauses
+                    )
+                    or any(condition == part for condition in normalized_conditions)
+                ):
+                    preserved.update(matching)
+                    break
+            elif any(_ordered_prose_parts(name, parts, clause) for clause in assertion_clauses):
+                preserved.update(matching)
+                break
+    return frozenset(preserved)
+
+
+def claim_local_prose_fragment_preserved(source_fragment: str, claims) -> bool:
+    normalized = _normalize_comparisons(source_fragment).strip()
+    if not _PROSE_REGION.fullmatch(normalized):
+        return False
+    return bool(claim_local_prose_annotations(normalized, claims))
+
+
+def _prose_matches(name: str, arg: str, candidate: str) -> bool:
+    pattern = (
+        rf"(?<![不非未无a-z0-9_]){re.escape(name)}"
+        rf"(?:\s*[,，:：;；—–\-]\s*|\s+){re.escape(arg)}"
+        rf"(?=$|[\s,，.。:：;；!！?？)）\]】\"”'’|])"
+    )
+    return any(
+        not _CLAUSE_NEGATION.search(re.split(r"[,，;；。\n]", candidate[: match.start()])[-1])
+        for match in re.finditer(pattern, candidate)
     )
 
 
@@ -224,20 +387,24 @@ def prose_parenthetical_preserved(source_fragment: str, candidate: str) -> bool:
     match = _PROSE_PARENTHETICAL.fullmatch(_normalize_comparisons(source_fragment).strip())
     if not match or match[1].isascii():
         return False
-    arg = _canonical_arg(match[2])
+    arg = _canonical_arg(_normalize_comparisons(match[2]))
     tree = parse_formula_ast(arg)
     if not arg or (tree and tree[0] != "value"):
         return False
     return _prose_matches(match[1].casefold(), arg, _prose_candidate(candidate))
 
 
-def _missing_calls_preserved(text, candidate, calls, missing):
+def _missing_calls_preserved(
+    text, candidate, calls, missing, preserved_annotations=None, claims=None
+):
     required = set()
     for name, args in missing:
+        if name.isascii() or (True, name, args) in calls:
+            return False
+        if preserved_annotations and (False, name, args) in preserved_annotations:
+            continue
         if (
-            name.isascii()
-            or (True, name, args) in calls
-            or len(args) != 1
+            len(args) != 1
             or not isinstance(args[0], tuple)
             or args[0][0] not in ("raw", "value")
         ):
@@ -247,19 +414,34 @@ def _missing_calls_preserved(text, candidate, calls, missing):
             return False
         required.add((name, arg))
 
-    source = _canonical_arg(_normalize_comparisons(text))
-    operators = set("+-*/÷×=<>")
+    if not required:
+        return True
+    normalized = _normalize_comparisons(text)
+    source = _canonical_arg(normalized)
     found = set()
     for match in _PROSE_PARENTHETICAL.finditer(source):
         key = match[1], match[2]
         if key not in required:
             continue
-        start, end = match.span()
-        if source[start - 1 : start] in operators or source[end : end + 1] in operators:
+        before = source[: match.start()].rstrip()[-1:]
+        after = source[match.end() :].lstrip()[:1]
+        if before in _PROSE_OPERATORS or after in _PROSE_OPERATORS:
             return False
         found.add(key)
+    if found != required:
+        return False
+    if claims:
+        claim_texts = [
+            _prose_candidate(
+                getattr(claim, "text", None) or getattr(claim, "summary_claim", "")
+            )
+            for claim in claims
+        ]
+        return all(
+            any(_prose_matches(name, arg, ct) for ct in claim_texts) for name, arg in required
+        )
     folded = _prose_candidate(candidate)
-    return found == required and all(_prose_matches(name, arg, folded) for name, arg in required)
+    return all(_prose_matches(name, arg, folded) for name, arg in required)
 
 
 def _facts(text):
@@ -277,15 +459,27 @@ def _facts(text):
 
 
 def structured_defects(
-    text, candidate, *, intervals=None, allow_subset=False, allow_prose_parenthetical=True
+    text,
+    candidate,
+    *,
+    intervals=None,
+    allow_subset=False,
+    allow_prose_parenthetical=True,
+    claims=None,
 ):
     return _structured_defects(
-        text, candidate, intervals, allow_subset, _facts, allow_prose_parenthetical
+        text, candidate, intervals, allow_subset, _facts, allow_prose_parenthetical, claims
     )
 
 
 def _structured_defects(
-    text, candidate, intervals, allow_subset, facts, allow_prose_parenthetical=True
+    text,
+    candidate,
+    intervals,
+    allow_subset,
+    facts,
+    allow_prose_parenthetical=True,
+    claims=None,
 ):
     codes = []
     before, calls = facts(text)
@@ -301,7 +495,14 @@ def _structured_defects(
         if missing and (
             allow_subset
             or not allow_prose_parenthetical
-            or not _missing_calls_preserved(text, candidate, calls, missing)
+            or not _missing_calls_preserved(
+                text,
+                candidate,
+                calls,
+                missing,
+                claim_local_prose_annotations(text, claims) if claims else None,
+                claims=claims,
+            )
         ):
             codes.append("FORMULA_OR_UNIT_DRIFT")
     bounds = set(_INTERVAL.findall(text)) if "-" in text else set()

@@ -11,6 +11,7 @@ from semantica_agent.semantic_audit.contracts import AuditDefect, Key, Record, T
 from semantica_agent.semantic_audit.coverage import index_sources
 from semantica_agent.semantic_audit.grounding import (
     _extract_calls,
+    claim_local_prose_fragment_preserved,
     extract_calendar_date_list,
     extract_numeric_facts,
     parse_formula_ast,
@@ -1049,7 +1050,18 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
             if (
                 literal
                 and not _matches(lit_norm, _fold(local_text), legacy=legacy)
-                and (legacy or not prose_parenthetical_preserved(lit_norm, local_text))
+                and (
+                    legacy
+                    or not (
+                        any(
+                            prose_parenthetical_preserved(
+                                lit_norm, _normalize_bounds(m.summary_claim)
+                            )
+                            for m in linked
+                        )
+                        or claim_local_prose_fragment_preserved(lit_norm, linked)
+                    )
+                )
             ):
                 yield defect("CONDITION_OMISSION", quote=o.source_span)
             elif not literal and _condition_omitted(original, local_text, related_text, linked):
@@ -1099,22 +1111,41 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
         norm_intervals = frozenset(intervals) if intervals else None
         if lit_norm and _extract_calls(lit_norm):
             calls = (
-                (lit_norm, local_text, None),
-                (original, related_text, norm_intervals),
+                (lit_norm, local_text, None, linked),
+                (original, related_text, norm_intervals, related_claims),
             )
         else:
             calls = (
-                (src, text, None),
-                (original, related_text, norm_intervals),
+                (src, text, None, related_claims if text is related_text else linked),
+                (original, related_text, norm_intervals, related_claims),
             )
         ev_key = evidence_key(anchor(o.id))
         rel_key = tuple(sorted(related_ids or d.claim_ids))
         emitted = set()
-        for expected, actual, call_intervals in calls:
-            key = (role, vote_source_id, ev_key, rel_key, expected, actual, call_intervals)
+        for expected, actual, call_intervals, claim_scope in calls:
+            scope_key = tuple(
+                getattr(c, "mention_id", None) or id(c) for c in claim_scope
+            )
+            key = (
+                role,
+                vote_source_id,
+                ev_key,
+                rel_key,
+                expected,
+                actual,
+                call_intervals,
+                scope_key,
+            )
             results = structured_cache.get(key)
             if results is None:
-                results = tuple(structured_defects(expected, actual, intervals=call_intervals))
+                results = tuple(
+                    structured_defects(
+                        expected,
+                        actual,
+                        intervals=call_intervals,
+                        claims=claim_scope,
+                    )
+                )
                 structured_cache[key] = results
             for item in results:
                 sig = (item.code, item.quote, item.detail, item.claim_id)

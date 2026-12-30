@@ -13,6 +13,8 @@ from semantica_agent.semantic_audit.diagnostics import (
     extract_usage_metrics,
 )
 from semantica_agent.semantic_audit.grounding import (
+    claim_local_prose_annotations,
+    claim_local_prose_fragment_preserved,
     parse_formula_ast,
     structured_defects,
     validate_public_content,
@@ -81,6 +83,179 @@ def test_balanced_calls_and_scoped_negation():
         "NEGATION_INVERSION"
     }
     assert not structured_defects("F(x) + G(y)", "g(y) + f(X)")
+
+
+def test_claim_local_prose_annotations_normalizes_split_conditions_and_compounds():
+    claims = [
+        SemanticClaimView(
+            "filter",
+            "时间筛选",
+            conditions=["值仅示例"],
+        ),
+        SemanticClaimView("filter", "业务默认筛选，>= 90%固定"),
+        SemanticClaimView("filter", "业务筛选，不固定"),
+        SemanticClaimView("formula", "来源，查询次数累计，消歧3频率排序数据源"),
+        SemanticClaimView("formula", "筛选值分布，多值组合=口径不固定，编排器需验证"),
+    ]
+    for source, claim in [
+        ("时间筛选(值仅示例)", claims[0]),
+        ("业务默认筛选(≥90%固定)", claims[1]),
+        ("业务筛选(不固定)", claims[2]),
+        ("来源（查询次数累计，消歧③频率排序数据源）", claims[3]),
+        ("筛选值分布（多值组合 = 口径不固定，编排器需验证）", claims[4]),
+    ]:
+        assert claim_local_prose_annotations(source, [claim])
+
+    assert claim_local_prose_fragment_preserved("时间筛选(值仅示例)", [claims[0]])
+    assert not claim_local_prose_fragment_preserved("前缀，时间筛选(值仅示例)", [claims[0]])
+
+
+@pytest.mark.parametrize(
+    "source,claim",
+    [
+        ("时间筛选(值仅示例)", SemanticClaimView("filter", "时间筛选；值仅示例")),
+        ("时间筛选(值仅示例)", SemanticClaimView("filter", "时间筛选。值仅示例")),
+        ("时间筛选(值仅示例)", SemanticClaimView("filter", "时间筛选\n值仅示例")),
+    ],
+)
+def test_claim_local_prose_split_requires_later_clause_or_condition(source, claim):
+    assert claim_local_prose_annotations(source, [claim])
+    assert not claim_local_prose_annotations(
+        source, [SemanticClaimView("filter", "业务汇总其他，测试金额")]
+    )
+
+
+@pytest.mark.parametrize(
+    "source,claim",
+    [
+        ("业务筛选(不固定)", "业务筛选，固定"),
+        ("业务默认筛选(≥90%固定)", "业务默认筛选，≥80%固定"),
+        ("业务默认筛选(≥90%固定)", "业务默认筛选，≤90%固定"),
+        ("时间筛选(值仅示例)", "时间筛选，值仅示例外"),
+        ("时间筛选(值仅示例)", "时间筛选，并非值仅示例"),
+        ("时间筛选(值仅示例)", "非时间筛选，值仅示例"),
+        ("汇总(金额)", "汇总其他，金额"),
+        ("时间筛选(值仅示例)", "时间筛选其他；值仅示例"),
+        ("时间筛选(值仅示例)", "时间筛选；地区筛选，值仅示例"),
+        ("时间筛选(值仅示例)", "时间筛选；地区筛选；值仅示例"),
+        ("时间筛选(值仅示例)", "时间筛选（其他）；值仅示例"),
+        ("时间筛选(值仅示例)", "时间筛选；并非：值仅示例"),
+        ("时间筛选(值仅示例)", "时间筛选：已排除；值仅示例"),
+        ("时间筛选(值仅示例)", "时间筛选；排除 值仅示例"),
+        ("时间筛选(值仅示例)", "时间筛选；no 值仅示例"),
+        (
+            "筛选值分布（多值组合 = 口径不固定，编排器需验证）",
+            "筛选值分布其他，多值组合=口径不固定，编排器需验证",
+        ),
+    ],
+)
+def test_claim_local_prose_annotations_rejects_boundary_negation_and_drift(source, claim):
+    assert not claim_local_prose_annotations(source, [SemanticClaimView("filter", claim)])
+
+
+def test_prose_parenthetical_strict_guards_and_binding_end_to_end():
+    from semantica_agent.semantic_audit.binding import validate_semantic_binding
+    from semantica_agent.semantic_audit.contracts import ObligationItem
+    from semantica_agent.semantic_audit.grounding import prose_parenthetical_preserved
+    from semantica_agent.semantic_audit.wire import ResolvedEvidence
+
+    # B1: whitespace-hidden operators and mixed prose+formula same identity stay guarded.
+    assert [
+        d.code
+        for d in structured_defects(
+            "汇总金额(交易收入) + F(x)",
+            "汇总金额，交易收入 + F(x)",
+            claims=[SemanticClaimView("formula", "汇总金额，交易收入 + F(x)")],
+        )
+    ] == ["FORMULA_OR_UNIT_DRIFT"]
+    assert [
+        d.code
+        for d in structured_defects(
+            "汇总金额(交易收入)；汇总金额(交易收入) + F(x)",
+            "汇总金额，交易收入；汇总金额，交易收入 + F(x)",
+            claims=[SemanticClaimView("formula", "汇总金额，交易收入；汇总金额，交易收入 + F(x)")],
+        )
+    ] == ["FORMULA_OR_UNIT_DRIFT"]
+    assert not claim_local_prose_annotations(
+        "时间筛选(值仅示例)",
+        [SemanticClaimView("filter", "时间筛选（正式值）", conditions=("值仅示例",))],
+    )
+
+    # B5: Unicode dotless i must not match ASCII ID via re.I.
+    assert not prose_parenthetical_preserved("代码限定(ID)", "代码限定，ıd")
+    assert [
+        d.code
+        for d in structured_defects(
+            "代码限定(ID)；SUM(x)",
+            "代码限定，ıd；SUM(x)",
+            claims=[SemanticClaimView("filter", "代码限定，ıd；SUM(x)")],
+        )
+    ] == ["FORMULA_OR_UNIT_DRIFT"]
+
+    # Cross-claim split must not satisfy one parenthetical annotation across two claims.
+    assert [
+        d.code
+        for d in structured_defects(
+            "时间筛选(值仅示例)；SUM(x)",
+            "时间筛选\n值仅示例；SUM(x)",
+            claims=[
+                SemanticClaimView("filter", "时间筛选"),
+                SemanticClaimView("filter", "值仅示例；SUM(x)"),
+            ],
+        )
+    ] == ["FORMULA_OR_UNIT_DRIFT"]
+
+    # End-to-end Stage 2 binding accepts split/compound prose and rejects B1/B2/B3 mutations.
+    for source_text, claim in (
+        ("时间筛选(值仅示例)", SemanticClaimView("filter", "时间筛选", conditions=("值仅示例",))),
+        (
+            "筛选值分布（多值组合 = 口径不固定，编排器需验证）",
+            SemanticClaimView("filter", "筛选值分布，多值组合=口径不固定，编排器需验证"),
+        ),
+    ):
+        ev = ResolvedEvidence("s1", "sec", 1, 1, 0, len(source_text), source_text)
+        obl = ObligationItem(
+            id="o1",
+            kind="CONDITION",
+            polarity="REQUIRED",
+            source_span=source_text,
+            value_or_operator=source_text,
+        )
+        assert not validate_semantic_binding(obl, [claim], ev)
+
+    for bad_source, bad_claim, kind in (
+        ("汇总金额(交易收入) + F(x)", "汇总金额，交易收入 + F(x)", "FORMULA"),
+        (
+            "country IN ('A','B')；时间筛选(值仅示例)",
+            "country IN ('A','B')；时间筛选其他；值仅示例",
+            "CONDITION",
+        ),
+        (
+            "country IN ('A','B')；时间筛选(值仅示例)",
+            "country IN ('A','B')；时间筛选；地区筛选，值仅示例",
+            "CONDITION",
+        ),
+        (
+            "country IN ('A','B')；时间筛选(值仅示例)",
+            "country IN ('A','B')；时间筛选；并非：值仅示例",
+            "CONDITION",
+        ),
+        (
+            "country IN ('A','B')；代码限定(ID)",
+            "country IN ('A','B')；代码限定，ıd",
+            "CONDITION",
+        ),
+    ):
+        ev = ResolvedEvidence("s1", "sec", 1, 1, 0, len(bad_source), bad_source)
+        obl = ObligationItem(
+            id="o1",
+            kind=kind,
+            polarity="REQUIRED",
+            source_span=bad_source,
+            value_or_operator=bad_source,
+        )
+        defects = validate_semantic_binding(obl, [SemanticClaimView("filter", bad_claim)], ev)
+        assert defects, f"Expected binding defect for {bad_source!r} -> {bad_claim!r}"
 
 
 def test_parenthetical_prose_keeps_real_calls_and_comparisons_grounded():

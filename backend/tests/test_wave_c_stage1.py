@@ -457,6 +457,159 @@ def test_identical_literal_and_complete_check_runs_once(monkeypatch):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize(
+    "source,candidate",
+    [
+        ("时间筛选(值仅示例)", "时间筛选；值仅示例"),
+        ("业务默认筛选(≥90%固定)", "业务默认筛选，>= 90%固定"),
+        ("来源（查询次数累计，消歧③频率排序数据源）", "来源，查询次数累计，消歧3频率排序数据源"),
+    ],
+)
+def test_trace_defects_preserves_inventory_prose_fragment_through_claim_binding(source, candidate):
+    sid, decision = _quorum_decision(
+        source,
+        candidate,
+        literal=source,
+        kind="CONDITION",
+    )
+    assert sid in decision.accepted_source_ids
+    assert not decision.defects_by_source[sid]
+
+
+@pytest.mark.parametrize(
+    "source,candidate,kind",
+    [
+        ("汇总金额(交易收入) + F(x)", "汇总金额，交易收入 + F(x)", "FORMULA"),
+        ("时间筛选(值仅示例)", "时间筛选其他；值仅示例", "CONDITION"),
+        ("时间筛选(值仅示例)", "时间筛选；地区筛选，值仅示例", "CONDITION"),
+        ("时间筛选(值仅示例)", "时间筛选；地区筛选；值仅示例", "CONDITION"),
+        ("时间筛选(值仅示例)", "时间筛选；并非：值仅示例", "CONDITION"),
+        ("时间筛选(值仅示例)", "时间筛选：已排除；值仅示例", "CONDITION"),
+        ("时间筛选(值仅示例)", "时间筛选；排除 值仅示例", "CONDITION"),
+        ("时间筛选(值仅示例)", "时间筛选；no 值仅示例", "CONDITION"),
+        ("代码限定(ID)", "代码限定，ıd", "CONDITION"),
+    ],
+)
+def test_trace_defects_rejects_prose_formula_boundary_negation_and_unicode_drift(
+    source, candidate, kind
+):
+    sid, decision = _quorum_decision(source, candidate, literal=source, kind=kind)
+    assert sid not in decision.accepted_source_ids
+    assert decision.defects_by_source[sid]
+
+
+@pytest.mark.parametrize("order", [("o1", "o2"), ("o2", "o1")])
+def test_shared_anchor_complete_evidence_uses_related_claim_scope(order):
+    source = "country IN ('A','B')；分组说明(仅为示例，必须复核)"
+    spans = group_spans(Piece([dict(line_no=1, section_id="s", text=source)], []), 1)
+    span = spans[0]
+    index = EvidenceIndex(spans)
+    result = materialize_extract_v3(
+        Stage1ExtractWireV3(
+            sources=[
+                dict(
+                    source_id=span.source_id,
+                    claims=[
+                        dict(
+                            term="MetricA",
+                            claim="country IN ('A','B')",
+                            type="filter",
+                            lines=[1, 1],
+                        ),
+                        dict(
+                            term="MetricB",
+                            claim="分组说明，仅为示例，必须复核",
+                            type="definition",
+                            lines=[1, 1],
+                        ),
+                    ],
+                )
+            ]
+        ),
+        version_id="v",
+        spans=spans,
+        evidence=index,
+    )
+    m_a, m_b = result.mentions[0].mention_id, result.mentions[1].mention_id
+    ev = ResolvedEvidence(span.source_id, "s", 1, 1, span.start_offset, span.end_offset, source)
+    ob_map = {
+        "o1": _obligation("o1", ev, kind="FACT"),
+        "o2": _obligation(
+            "o2", ev, value_or_operator="分组说明(仅为示例，必须复核)", kind="CONDITION"
+        ),
+    }
+    disp_map = {
+        "o1": _disposition("o1", (m_a,)),
+        "o2": _disposition("o2", (m_b,)),
+    }
+    inventories = {}
+    votes = {}
+    for role in ("verifier_1", "verifier_2"):
+        index.obligation_evidence[role, span.source_id, "o1"] = ev
+        index.obligation_evidence[role, span.source_id, "o2"] = ev
+        inventories[role] = {
+            span.source_id: SourceObligationInventory(
+                source_id=span.source_id,
+                obligations=[ob_map[k] for k in order],
+            )
+        }
+        votes[role] = {
+            span.source_id: SourceAuditVerdict(
+                source_id=span.source_id,
+                verdict="PASS",
+                dispositions=[disp_map[k] for k in order],
+            )
+        }
+    decision = _decide(spans, result, inventories, votes, evidence=index)
+    assert span.source_id in decision.accepted_source_ids
+    assert not decision.defects_by_source[span.source_id]
+
+
+def test_trace_defects_rejects_cross_claim_split_parenthetical():
+    source = "时间筛选(值仅示例)"
+    spans = group_spans(Piece([dict(line_no=1, section_id="s", text=source)], []), 1)
+    span = spans[0]
+    index = EvidenceIndex(spans)
+    result = materialize_extract_v3(
+        Stage1ExtractWireV3(
+            sources=[
+                dict(
+                    source_id=span.source_id,
+                    claims=[
+                        dict(term="MetricA", claim="时间筛选", type="filter", lines=[1, 1]),
+                        dict(term="MetricB", claim="值仅示例", type="filter", lines=[1, 1]),
+                    ],
+                )
+            ]
+        ),
+        version_id="v",
+        spans=spans,
+        evidence=index,
+    )
+    mids = tuple(m.mention_id for m in result.mentions)
+    ev = ResolvedEvidence(span.source_id, "s", 1, 1, span.start_offset, span.end_offset, source)
+    inventories = {}
+    votes = {}
+    for role in ("verifier_1", "verifier_2"):
+        index.obligation_evidence[role, span.source_id, "o1"] = ev
+        inventories[role] = {
+            span.source_id: SourceObligationInventory(
+                source_id=span.source_id,
+                obligations=[_obligation("o1", ev, value_or_operator=source, kind="CONDITION")],
+            )
+        }
+        votes[role] = {
+            span.source_id: SourceAuditVerdict(
+                source_id=span.source_id,
+                verdict="PASS",
+                dispositions=[_disposition("o1", mids)],
+            )
+        }
+    decision = _decide(spans, result, inventories, votes, evidence=index)
+    assert span.source_id not in decision.accepted_source_ids
+    assert decision.defects_by_source[span.source_id]
+
+
 def test_trace_defects_supports_string_fallback_and_vote_without_source_id():
     inventory = SimpleNamespace(
         obligations=[_obligation("o1", "SUM(x)", kind="FACT")],
