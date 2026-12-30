@@ -22,6 +22,7 @@ from .evidence_identity import (
     semantic_fingerprint,
 )
 from .evidence_sources import iter_sources
+from .semantic_wire import UNRESOLVED_CONTEXT_REASON
 from .synthesis_review import clear_run_blocker, set_run_blocker
 
 _FAILURES = (
@@ -290,6 +291,7 @@ def _save(
         has_sent = records.has_sent_batches(db, live.run_id)
         if (
             live.config.get("partial_quarantine_enabled") is True
+            and not any(reason.startswith(UNRESOLVED_CONTEXT_REASON) for reason in issues.values())
             and not (fatal_blocker or hit_batch_limit or has_sent or pausing or incomplete_batch)
             and not records.unconfirmed_request_ids(db, live.run_id)
         ):
