@@ -154,6 +154,8 @@ def test_receipt_cannot_borrow_another_sources_excerpt(values):
 @pytest.mark.parametrize("decl", [
     "字段 item_num", "物理粒度为 item_num + order_status", "grain item_num/",
     "主键 item_num x", "PRIMARY KEY item_num +", "粒度为 item_num,",
+    "物理粒度为 item_num，或 order_status", "物理粒度为 item_num，待确认",
+    "物理粒度为 item_num，及子订单号",
 ])
 def test_grain_needs_complete_positive_clause(decl):
     peer = verified("definition", GRAIN, 2, raw=decl, grain="item_num")
@@ -162,6 +164,16 @@ def test_grain_needs_complete_positive_clause(decl):
     assert not variant.evidence.grain_columns
     if not decl.startswith("字段"):
         assert variant.explicit_grain_invalid
+
+
+def test_inline_grain_clause_before_chinese_prose_clause_is_grounded():
+    line = f"按明细汇总来源表 {TABLE}，粒度 item_num，美元价差={FORMULA}"
+    item = receipt(source_tables=[TABLE], grain_columns=["item_num"])
+    parent = verified("formula", FORMULA, 1, raw=line, items=[item])
+    (variant,), _ = document_variants([parent], line, {}, {})
+    assert variant.evidence.source_tables == [TABLE]
+    assert variant.evidence.grain_columns == ["item_num"]
+    assert not variant.explicit_grain_invalid
 
 
 @pytest.mark.parametrize("text", [

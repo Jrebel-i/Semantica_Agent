@@ -129,11 +129,16 @@ def _tables(text, statements, linked, blocked, *, section=False, has_blocked=Fal
             yield table
 
 
+_GRAIN_CLAUSE_SPLIT = re.compile(
+    r"[。;；]|，\s*(?![`A-Za-z0-9_+\-*/%,，、\s]|(?:和|与|及|以及|加|并|另|或|待)|$)"
+)
+
+
 def _grain_clause(text, cell=False):
     if _NEGATIVE.search(text):
         return None
     if match := _GRAIN.search(text):
-        value = match[1].strip().rstrip("。;；")
+        value = _GRAIN_CLAUSE_SPLIT.split(match[1], 1)[0].strip()
         if value.startswith("(") and value.endswith(")"):
             value = value[1:-1]
     elif cell:
@@ -396,7 +401,7 @@ def _formula_grounded(expression, excerpt):
     return False
 
 
-def _receipt_part(source, item, excerpt, sections, rule):
+def _receipt_part(source, item, excerpt, raw_lines, sections, rule):
     if (
         item.formula_span not in excerpt
         or not _grounded_formula_expression(item.formula, item.formula_span)
@@ -404,6 +409,10 @@ def _receipt_part(source, item, excerpt, sections, rule):
     ):
         return None
     linked, blocked, has_blocked = _linked_tables(source, rule)
+    sliced = (
+        source.anchor.get("start_offset") is not None
+        or source.anchor.get("end_offset") is not None
+    )
     part = _Contribution()
     for number, text in enumerate(excerpt.splitlines(), source.anchor["start_line"]):
         span = _line_span(source, number)
@@ -416,7 +425,12 @@ def _receipt_part(source, item, excerpt, sections, rule):
             has_blocked=has_blocked,
         )
         part.tables.extend((t, span) for t in tables if t in item.source_tables)
-        names = _grain_clause(text, sections.get(number) in ("物理粒度", "粒度"))
+        cell = sections.get(number) in ("物理粒度", "粒度")
+        names = _grain_clause(text, cell)
+        if sliced and names and 1 <= number <= len(raw_lines):
+            full_names = _grain_clause(raw_lines[number - 1], cell)
+            if full_names is not None and full_names != names:
+                names = []
         if names and names == item.grain_columns:
             part.grains.append((names, span))
         row = _dimension(number, text, text)
@@ -445,7 +459,7 @@ def _candidate(group, evidence, filters, raw_lines, sections, cited, rejected):
             rejected.extend(group)
             return None
         for item in values:
-            part = _receipt_part(source, item, excerpt, sections, issuer)
+            part = _receipt_part(source, item, excerpt, raw_lines, sections, issuer)
             if part is None or (
                 is_sql_metric_expression(rhs)
                 and not _grounded_formula_expression(rhs, item.formula)
