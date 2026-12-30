@@ -211,6 +211,11 @@ def _shorthand_identity(row, link):
     )
 
 
+def _variant_source_identity(row, link):
+    return digest(row.anchor, row.fingerprint, link["fingerprint"], link.get("physical_evidence"),
+                  link.get("mention_ids"), row.mentions)
+
+
 def check_routes(db, proposal, runs, *, actor_user_id=None):
     """An edited draft must still implement its verified statements at approval time."""
     revision = db.scalar(
@@ -292,6 +297,11 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                 rule = parse_statement(link["rule"])
             except (KeyError, ValueError):
                 raise invalid() from None
+            if "variant_source_identity" in link and (
+                semantic_fingerprint(rule) != link.get("fingerprint")
+                or _variant_source_identity(row, link) != link["variant_source_identity"]
+            ):
+                raise invalid()
             shorthand = aggregate_shorthand(rule)
             if shorthand or "shorthand_identity" in link:
                 if (
@@ -913,6 +923,10 @@ def _block_target(run, plan):
 
 def _record_routes(db, runs, claims, user_id, plan):
     has_conflict = any(c.destination == "conflict" for c in plan.claims)
+    structured_refs = {
+        c.ref for c in plan.claims
+        if c.statement.statement_type == "formula" and structured_evidence(c) is not None
+    }
     assets = build_assets(plan.docs, include_yaml=False)
     bound = {(binding.knowledge_ref, binding.section_anchor): binding for binding in plan.bindings}
     topics = [binding.model_dump() for binding in bound.values()]
@@ -961,6 +975,8 @@ def _record_routes(db, runs, claims, user_id, plan):
                 route.pop("delivered_facts", None)
                 route.pop("note_identities", None)
                 if c.ref in plan.sql_variant_refs or c.ref in plan.unbound_variant_refs:
+                    if c.ref in structured_refs:
+                        route["variant_source_identity"] = _variant_source_identity(row, link)
                     route["delivered_facts"] = [
                         fact.model_dump(mode="json") for fact in c.delivered_facts
                     ]
@@ -1085,12 +1101,9 @@ def materialize(db, run, *, settings, user_id):
             for r in runs
         ):
             raise invalid()
-    dropped_filter_lines: dict[tuple[str, str], set[int]] = defaultdict(set)
     while runs:
         offending = []
-        result = _materialize(
-            db, live, runs, warehouse, offending, settings, user_id, dropped_filter_lines
-        )
+        result = _materialize(db, live, runs, warehouse, offending, settings, user_id)
         if not offending or not warehouse or live.proposal_id:
             return result
         runs = [r for r in runs if r not in offending]
@@ -1101,26 +1114,71 @@ def materialize(db, run, *, settings, user_id):
     return None
 
 
-def _record_dropped_filter_lines(dropped_filter_lines, claims, target):
-    if dropped_filter_lines is None:
+def _record_dropped_filter_lines(dropped, source, target, text):
+    from .verified_variant_evidence import verified_filter_lines
+
+    if source.status != "MERGED":
         return
-    for claim in claims.values():
-        if claim.statement.target == target and claim.statement.statement_type in (
-            "filter",
-            "exception",
-            "boundary",
-        ):
-            for row in claim.sources:
-                pair = (row.anchor.get("doc_id"), row.anchor.get("version_id"))
-                start_line = row.anchor.get("start_line")
-                end_line = row.anchor.get("end_line") or start_line
-                if all(pair) and isinstance(start_line, int) and isinstance(end_line, int):
-                    dropped_filter_lines[pair].update(range(start_line, end_line + 1))
+    for link in source.rules:
+        if link.get("status") != "MERGED":
+            continue
+        try:
+            rule = parse_statement(link.get("rule"))
+        except ValueError:
+            continue
+        if (rule.target == target and rule.statement_type in ("filter", "exception", "boundary")
+                and semantic_fingerprint(rule) == link.get("fingerprint")):
+            dropped.update(verified_filter_lines(Claim(rule, [source]), text))
 
 
-def _materialize(
-    db, live, runs, warehouse, offending, settings, user_id, dropped_filter_lines=None
-):
+def _dropped_owners(db, live, planning_runs, texts):
+    # Reanalysis creates a new task. Walk the previous revisions back to the
+    # original migration so a failed run with no proposal still reserves its name.
+    task_ids, visited = set(), set()
+    for peer in planning_runs:
+        while peer and peer.project_id == live.project_id and peer.run_id not in visited:
+            visited.add(peer.run_id)
+            task_ids.add(peer.task_id)
+            peer = db.get(Run, peer.previous_id) if peer.previous_id else None
+    active = {r.target.casefold() for r in planning_runs}
+    targets = {pair: set() for pair in texts}
+    dropped = defaultdict(set)
+    siblings = db.execute(
+        select(Run, Evidence).outerjoin(Evidence, Evidence.run_id == Run.run_id).where(
+            Run.project_id == live.project_id, Run.task_id.in_(task_ids), Run.source == "migration",
+            Run.run_id.not_in(visited), Run.phase.in_(_TERMINAL_PHASES),
+        )
+    )
+    rows_list = list(siblings)
+    names_by_run = defaultdict(set)
+    for run, source in rows_list:
+        name = run.target.casefold()
+        if name in active:
+            continue
+        names_by_run[run.run_id].add(name)
+        if source is not None:
+            for link in source.rules or ():
+                raw_rule = link.get("rule")
+                if isinstance(raw_rule, dict):
+                    label = (raw_rule.get("display_label") or "").strip()
+                    if label:
+                        names_by_run[run.run_id].add(label.casefold())
+    for run, source in rows_list:
+        names_for_run = names_by_run.get(run.run_id)
+        if not names_for_run:
+            continue
+        if source is None:
+            for names in targets.values():
+                names.update(names_for_run)
+            continue
+        pair = (source.anchor.get("doc_id"), source.anchor.get("version_id"))
+        if pair in texts:
+            targets[pair].update(names_for_run)
+            _record_dropped_filter_lines(dropped[pair], source, run.target, texts[pair])
+    return targets, dropped
+
+
+def _materialize(db, live, runs, warehouse, offending, settings, user_id):
     planning_runs = runs
     if warehouse and live.proposal_id and live.previous_id:
         proposal = db.scalar(
@@ -1169,8 +1227,10 @@ def _materialize(
             )
         except ValueError:
             raise invalid() from None
+    dropped_doc_targets, dropped_filter_lines = {}, {}
     if warehouse:
         texts, lines = _document_texts(db, live.project_id, claims)
+        dropped_doc_targets, dropped_filter_lines = _dropped_owners(db, live, planning_runs, texts)
         claims = _separate_variants(claims, texts)
     planning_run_ids = [r.run_id for r in planning_runs]
     from .synthesis_router import _run_restricted
@@ -1215,7 +1275,6 @@ def _materialize(
                 )
                 peer_run.version += 1
                 peer_run.updated_at = _utc_now()
-                _record_dropped_filter_lines(dropped_filter_lines, claims, peer_run.target)
                 offending.append(peer_run)
             continue
         safe_labels = {
@@ -1244,7 +1303,6 @@ def _materialize(
             )
             peer_run.version += 1
             peer_run.updated_at = _utc_now()
-            _record_dropped_filter_lines(dropped_filter_lines, claims, peer_run.target)
             offending.append(peer_run)
         else:
             public_labels[peer_run.target] = canonical_label
@@ -1292,6 +1350,7 @@ def _materialize(
             excluded_spans=excluded,
             restricted_identifiers=restricted,
             dropped_filter_lines=dropped_filter_lines,
+            dropped_doc_targets=dropped_doc_targets,
         )
         for ont_path, ont_doc in draft_ontology:
             candidate_plan.include_draft(ont_path, ont_doc)
@@ -1333,7 +1392,6 @@ def _materialize(
                     )
                 peer.version += 1
                 peer.updated_at = _utc_now()
-                _record_dropped_filter_lines(dropped_filter_lines, claims, peer.target)
                 offending.append(peer)
             return None
 
@@ -1370,7 +1428,6 @@ def _materialize(
     if plan.review_blockers or reused_anchors is None:
         blocked_runs = [peer for peer in runs if peer.target in plan.blocked_targets]
         for peer in blocked_runs or runs:
-            _record_dropped_filter_lines(dropped_filter_lines, claims, peer.target)
             _block_target(peer, plan)
             peer.version += 1
             peer.updated_at = _utc_now()
@@ -1404,7 +1461,6 @@ def _materialize(
                 routes.rollback()
         if 0 < len(conflicts) < len(runs):
             for peer in conflicts:
-                _record_dropped_filter_lines(dropped_filter_lines, claims, peer.target)
                 _block_target(peer, plan)
                 peer.version += 1
                 peer.updated_at = _utc_now()

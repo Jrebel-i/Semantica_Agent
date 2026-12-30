@@ -477,7 +477,11 @@ class NativePlan:
         excluded_spans=None,
         restricted_identifiers=None,
         dropped_filter_lines=None,
+        frozen_formula_targets=(),
+        dropped_doc_targets=None,
     ):
+        self.dropped_doc_targets = dropped_doc_targets or {}
+        self.frozen_formula_targets = frozenset(frozen_formula_targets)
         self.zone_b_catalog = zone_b_catalog
         self.document_texts = document_texts or {}
         texts = self.document_texts
@@ -1773,7 +1777,8 @@ class NativePlan:
                 entry["unit"] = rule.unit
         paragraphs = {}
         spans = defaultdict(list)
-        roles = {id(c): "formula" for c in formula_claims}
+        roles = {id(c): "binding" for c in candidate.peers}
+        roles.update({id(c): "formula" for c in formula_claims})
         if not any(s for c in formula_claims for s in c.spans()):
             raise VariantConflict("EVIDENCE_MISSING", "缺少已核实的原文依据", "formula")
 
@@ -1798,6 +1803,11 @@ class NativePlan:
             supplement(label, claim.statement.assertion, list(claim.spans()))
         for claim in group:
             statement = claim.statement
+            if not isinstance(statement, Rule):
+                continue
+            if statement.assertion in candidate.unresolved_exclusions:
+                roles[id(claim)] = "exception"
+                supplement("业务例外", statement.assertion, list(claim.spans()))
             for condition in statement.conditions:
                 if any(
                     owner is claim and condition.strip().strip("`") in (row.predicate, *row.notes)
@@ -2096,7 +2106,8 @@ class NativePlan:
     def _admission(self, candidate, proof):
         evidence = candidate.evidence
         conditions = []
-        exceptions = []
+        structured = structured_evidence(candidate.claim) is not None
+        exceptions = candidate.unresolved_exclusions.copy()
         for restriction in candidate.restrictions:
             rule = restriction.statement
             bucket = exceptions if rule.statement_type == "exception" else conditions
@@ -2115,6 +2126,9 @@ class NativePlan:
         ) or any(unsafe_public_text(note) for row, _, _ in candidate.rows for note in row.notes)
         for claim in candidate.claims:
             rule = claim.statement
+            if not isinstance(rule, Rule):
+                unsafe |= bool(validate_public_content([_public_name(rule), rule.assertion]))
+                continue
             unsafe |= bool(
                 validate_public_content(
                     [
@@ -2131,8 +2145,19 @@ class NativePlan:
                 )
             )
             exceptions.extend(rule.exceptions)
-            start = start or rule.effective_from
-            end = end or rule.effective_to
+            if rule.statement_type == "exception" and rule.assertion not in exceptions and not any(
+                owner is claim and row.predicate in evidence.required_filters
+                for row, _, owner in candidate.rows
+            ):
+                exceptions.append(rule.assertion)
+            if structured:
+                if rule.effective_from:
+                    start = max(start or rule.effective_from, rule.effective_from)
+                if rule.effective_to:
+                    end = min(end or rule.effective_to, rule.effective_to)
+            else:
+                start = start or rule.effective_from
+                end = end or rule.effective_to
             if rule.precision and rule.precision != "不适用":
                 precision.add(rule.precision)
             # Filter claims include explanatory cells and examples as evidence;
@@ -2182,6 +2207,9 @@ class NativePlan:
             effective_to=end,
             precision=next(iter(precision), None) if len(precision) <= 1 else "多项精度约束",
             unrecoverable_filter=candidate.unrecoverable_filter,
+            business_conflict=candidate.period_conflict or bool(
+                structured and start and end and start > end
+            ),
             sibling_ambiguous=candidate.ambiguous,
             explicit_grain_invalid=candidate.explicit_grain_invalid,
             public_text_unsafe=unsafe,
@@ -2189,10 +2217,12 @@ class NativePlan:
 
     def _plan_variants(self):
         all_targets = set()
+        owner_aliases = {}
         for c in self.claims:
             if c.statement.statement_type == "formula":
-                for _, alias in self._expand_synonyms(_target_keys(c.statement)):
-                    all_targets.add(alias)
+                aliases = {name for _, name in self._expand_synonyms(_target_keys(c.statement))}
+                owner_aliases[id(c)] = aliases
+                all_targets.update(aliases)
         for name, assets in self.names.items():
             if any(a.kind in ("metric", "pending_metric") for a in assets):
                 all_targets.add(name)
@@ -2209,16 +2239,28 @@ class NativePlan:
         candidates = []
         routed = set()
         for pair, claims in documents.items():
+            rejected = []
             variants, ambiguous = document_variants(
                 claims,
                 self.document_texts.get(pair, ""),
                 self.document_lines.get(pair, {}),
                 self.sql_variant_evidence,
                 all_targets=all_targets,
+                frozen_formula_targets=self.dropped_doc_targets.get(
+                    pair, self.frozen_formula_targets
+                ),
+                owner_aliases=owner_aliases,
+                rejected=rejected,
                 excluded_spans=self.excluded_spans,
                 dropped_lines=self.dropped_filter_lines.get(pair),
             )
             candidates.extend(variants)
+            for formula in rejected:
+                self._block_claims([formula], "", [AdmissionBlocker(
+                    code="EVIDENCE_MISSING", location="formula",
+                    message="公式或物理回执与冻结原文不符",
+                )])
+                routed.add(id(formula))
             for peer in ambiguous:
                 peer.route(
                     "review_blocker",
@@ -2256,7 +2298,8 @@ class NativePlan:
                 if (
                     rule_scope == _norm_scope(c.claim.statement.applicable_scope)
                     or rule_scope in ("全部", "不适用")
-                    or _norm_scope(c.claim.statement.applicable_scope) in ("全部", "不适用")
+                    or (structured_evidence(c.claim) is None and
+                        _norm_scope(c.claim.statement.applicable_scope) in ("全部", "不适用"))
                 )
                 and overlaps(
                     rule.effective_from,
@@ -2265,6 +2308,19 @@ class NativePlan:
                     c.claim.statement.effective_to,
                 )
             }
+            # A dropped owner's sibling cannot re-enter via the prose fallback.
+            for key, candidate in list(matching.items()):
+                if structured_evidence(candidate.claim) is None:
+                    continue
+                aliases = owner_aliases[id(candidate.claim)]
+                reserved = set(self.frozen_formula_targets)
+                for pair in source_pairs(candidate.claim) | source_pairs(claim):
+                    reserved.update(self.dropped_doc_targets.get(pair, ()))
+                    for sibling in documents[pair]:
+                        reserved.update(owner_aliases.get(id(sibling), ()))
+                named = {rule.target.casefold(), rule.object.casefold()} & reserved
+                if named - aliases:
+                    del matching[key]
             for candidate in matching.values():
                 candidate.restrictions.append(claim)
                 if len(matching) > 1:
@@ -2308,6 +2364,13 @@ class NativePlan:
                 continue
             proof = prove_sql_variant(evidence, catalog)
             decision = self._admission(candidate, proof)
+            # Wave G permits an unsupported formula to remain pending. Independently
+            # verified, competing source declarations require ownership review.
+            if candidate.composed_sources:
+                conflicts = [b for b in proof.blockers if b.code == "MULTI_SOURCE_UNSUPPORTED"]
+                if conflicts:
+                    self._review_variant(group, evidence, conflicts)
+                    continue
             if (
                 not evidence.source_tables
                 and structured_evidence(candidate.claim) is None
@@ -2321,12 +2384,18 @@ class NativePlan:
                 continue
             if decision.outcome in (AdmissionOutcome.CONFLICT, AdmissionOutcome.REVIEW_REQUIRED):
                 blockers = [b for b in proof.blockers if b.code in decision.blocking_codes]
+                if "BUSINESS_CONFLICT" in decision.blocking_codes:
+                    blockers.append(AdmissionBlocker(
+                        code="BUSINESS_CONFLICT", location="period", message="证据生效期无交集"
+                    ))
                 if candidate.ambiguous:
                     blockers.append(_AMBIGUOUS_OWNER)
                 if candidate.explicit_grain_invalid:
                     blockers.append(
                         AdmissionBlocker(
-                            code="GRAIN_UNPROVEN", message="invalid grain", location="grain"
+                            code="GRAIN_MISMATCH" if candidate.grain_conflict else "GRAIN_UNPROVEN",
+                            message="invalid grain",
+                            location="grain",
                         )
                     )
                 if "PUBLIC_TEXT_UNSAFE" in decision.blocking_codes:

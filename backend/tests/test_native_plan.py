@@ -2,7 +2,7 @@ import json
 from itertools import product
 
 import pytest
-from test_sql_variant_integration import TABLE, claim
+from test_sql_variant_integration import TABLE, claim, freeze_claim
 
 from semantica_agent.modules.distillation.evidence_identity import (
     Narrative,
@@ -19,12 +19,18 @@ from semantica_agent.modules.distillation.sql_variant_plan import extract_sql_va
 from semantica_agent.modules.semantics.native import validate_tree
 
 
+def physical_document(grain="EventID"):
+    return (f"SUM(Amount)\n来源表 {TABLE}\n物理粒度为 {grain}\nGROUP BY Category\n"
+            "Category = 'A'\nCategory = 'B'\nCategory = 'C'\n按业务范围汇总\n")
+
+
 def test_two_identical_unbound_variants_keep_both_sources():
     sales = [claim(text="SUM(Amount)", doc=doc) for doc in ("first", "second")]
     for c in sales:
         c.sources[0].rules = [
             dict(fingerprint=semantic_fingerprint(c.statement), physical_evidence=[physical_item()])
         ]
+        freeze_claim(c, physical_document())
     catalog = PinnedZoneBCatalog.from_tables(
         [dict(table_fqn=TABLE, columns=["Amount", "Category", "EventID"], grain_candidates=[])],
         b_snapshot_ref="snapshot",
@@ -35,7 +41,9 @@ def test_two_identical_unbound_variants_keep_both_sources():
         sales,
         True,
         zone_b_catalog=catalog,
-        document_texts={("first", "v1"): field_doc, ("second", "v1"): field_doc},
+        document_texts={
+            (doc, "v1"): physical_document() + field_doc for doc in ("first", "second")
+        },
     )
     assert plan.build() and not plan.review_blockers
     assert len(plan.unbound_variant_refs) == 1 and all(
@@ -88,13 +96,15 @@ def test_structured_grain_controls_native_eligibility(grain, code):
         [dict(table_fqn=TABLE, columns=["Amount", "Category", "EventID"], grain_candidates=grain)],
         b_snapshot_ref="snapshot",
     )
-    evidence, _ = extract_sql_variant_evidence(sales, [], "任意排版")
+    text = physical_document(item["grain_columns"][0])
+    freeze_claim(sales, text)
+    evidence, _ = extract_sql_variant_evidence(sales, [], text)
     assert evidence.required_filters == ["Category = 'A'"]
     assert evidence.explanatory_notes == ["按业务范围汇总"]
     proof = prove_sql_variant(evidence, catalog)
     field_doc = "## 涉及字段\n| 字段 | 业务名称 |\n|---|---|\n| Category | 业务分类 |\n"
     plan = NativePlan(
-        {}, [sales], True, zone_b_catalog=catalog, document_texts={("a", "v1"): field_doc}
+        {}, [sales], True, zone_b_catalog=catalog, document_texts={("a", "v1"): text + field_doc}
     )
     changes = plan.build()
     if code:
