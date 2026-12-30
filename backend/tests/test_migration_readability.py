@@ -731,3 +731,39 @@ def test_source_index_uses_frozen_release_identity(monkeypatch):
     assert first and second and first == candidates("first") and set(first).isdisjoint(second)
     manifest["graph"][0]["project_id"] = "denied"
     assert not candidates("next")
+
+
+def test_receipt_accepts_hash_routed_model_identifiers(warehouse, sources):
+    from semantica_agent.modules.distillation.migration_readability import _identifier
+
+    assert _identifier("model-a#route1", allow_hash=True) == "model-a#route1"
+    assert _identifier("model-a#route1") is None
+    assert _identifier("//example.invalid/model#route", allow_hash=True) is None
+    assert _identifier("https://example.invalid/model#route", allow_hash=True) is None
+    assert _identifier("model#sk-aaaaaaaaaaaaaaaa", allow_hash=True) is None
+
+    _, _, factory, _ = warehouse
+    physical_proposal(warehouse)
+    routed = ["model-a#route1", "model-b#route2", "model-c#route3"]
+    with factory.begin() as db:
+        run = db.scalars(select(Run)).one()
+        old_to_new = {
+            entry["model"]: new for entry, new in zip(run.config["models"], routed, strict=True)
+        }
+        updated_models = [
+            {**entry, "model": old_to_new[entry["model"]]} for entry in run.config["models"]
+        ]
+        run.config = {**run.config, "models": updated_models, "pinned_models": updated_models}
+        for row in db.scalars(select(BatchRecord).filter_by(run_id=run.run_id)):
+            row.attempts = [
+                {**a, "model": old_to_new.get(a.get("model"), a.get("model"))}
+                if isinstance(a, dict) and "model" in a
+                else a
+                for a in (row.attempts or [])
+            ]
+        db.flush()
+        summary = run_verification_summary(db, run)
+        assert [summary.primary_model, summary.verifier_1_model, summary.verifier_2_model] == routed
+        assert summary.stage2_status == "verified_dual"
+        assert summary.verifier_1_passed == summary.verifier_1_total == 1
+        assert summary.verifier_2_passed == summary.verifier_2_total == 1

@@ -544,12 +544,14 @@ def _snapshot_statuses(db, project_id, versions, *, references=None, checksums=N
     return statuses
 
 
-def _identifier(value):
+def _identifier(value, *, allow_hash: bool = False):
+    pattern = r"[\w./:@#+-]{1,128}" if allow_hash else r"[\w./:@+-]{1,128}"
     if (
         isinstance(value, str)
-        and re.fullmatch(r"[\w./:@+-]{1,128}", value)
+        and re.fullmatch(pattern, value)
         and not has_sensitive_content(value)
         and "://" not in value
+        and not value.startswith("//")
     ):
         return value
     return None
@@ -559,7 +561,10 @@ def _frozen_plan(run):
     config = run.config if isinstance(run.config, dict) else {}
     models = config.get("models") or config.get("pinned_models")
     names = (
-        [_identifier(m.get("model")) if isinstance(m, dict) else None for m in models]
+        [
+            _identifier(m.get("model"), allow_hash=True) if isinstance(m, dict) else None
+            for m in models
+        ]
         if isinstance(models, list)
         else []
     )
@@ -694,7 +699,7 @@ def _batch_history(db, runs, project_id):
                 # Escalated sends persist the token, not a separate attempt request_id.
                 key = request_id(rid, attempt["request"], stage)
                 if (key, f"{key}/model/1") in dispatched[rid]:
-                    escalations[rid] = _identifier(attempt.get("model"))
+                    escalations[rid] = _identifier(attempt.get("model"), allow_hash=True)
     return dispatched, started, escalations
 
 
