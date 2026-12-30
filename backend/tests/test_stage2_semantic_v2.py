@@ -2416,6 +2416,112 @@ def test_stage2_formula_structure_survives_unanimous_votes(source, literals, for
     if not accepted:
         assert {d.code for d in decision.defects_by_source[key]} == {"FORMULA_OR_UNIT_DRIFT"}
 
+@pytest.mark.parametrize("term, blocking", [("o_price_gap_cny", False), ("有效订单", True)])
+def test_audit_and_quarantine_agree_on_unresolved_formula_terms(term, blocking):
+    from test_evidence_ledger import rule
+    from test_phase5_holdout_and_mutations import POLICY, SPECS
+    from test_semantic_wire_v3 import frozen_source
+
+    from semantica_agent.modules.distillation import semantic_verify as verify
+    from semantica_agent.modules.distillation import synthesis_quarantine, synthesis_records
+    from semantica_agent.modules.distillation.semantic_wire import Stage2ExtractWireV3
+
+    source = frozen_source("SUM(o_price_gap_cny * c2u_bank_rate)")
+    key = source["id"]
+    formula = "SUM(o_price_gap_cny * c2u_bank_rate)"
+    batch = verify.materialize_stage2_extract_v3(
+        "有效订单",
+        [source],
+        Stage2ExtractWireV3(
+            claims=[
+                dict(
+                    source_id=key,
+                    lines=[7, 7],
+                    rule=rule(statement_type="formula", formula=formula, effective_from=None),
+                )
+            ],
+            physical_evidence=[
+                dict(claim_index=0, formula=formula, evidence=dict(lines=[7, 7]))
+            ],
+            unresolved_subterms=[dict(source_id=key, term=term)],
+        ),
+    )
+    receipts = {}
+
+    def parallel(specs):
+        results = []
+        for spec in specs:
+            if spec["stage"].startswith("inv_"):
+                answer = dict(
+                    inventories=[
+                        dict(
+                            source_id=key,
+                            obligations=[
+                                dict(
+                                    kind="FORMULA",
+                                    polarity="REQUIRED",
+                                    value_or_operator=formula,
+                                    evidence=dict(lines=[7, 7]),
+                                )
+                            ],
+                        )
+                    ]
+                )
+            else:
+                answer = dict(
+                    verdicts=[
+                        dict(
+                            source_id=key,
+                            verdict="PASS",
+                            dispositions=[
+                                dict(
+                                    obligation_id="o1",
+                                    claim_ids=["r1"],
+                                    disposition="COVERED",
+                                )
+                            ],
+                        )
+                    ]
+                )
+            result = spec["validate"](answer)
+            receipts[spec["stage"], spec["role"], 0] = SimpleNamespace(
+                stage=spec["stage"], inputs=spec["inputs"], result=result,
+                candidate_digest=spec["candidate_digest"], run_id="run",
+                digest="digest", checksum="check", request_ids=[],
+            )
+            results.append((result, False))
+        return results
+
+    journal = SimpleNamespace(
+        calls=SimpleNamespace(models=SPECS, policy=POLICY, run=SimpleNamespace(target="有效订单")),
+        run_calls_parallel=parallel,
+    )
+    index = verify.Stage2EvidenceIndex([source])
+    inventories = verify._parallel(journal, [source], index=index)
+    decision = verify._audit(journal, [source], batch, inventories, 0, index)
+
+    assert (key in decision.accepted_source_ids) == (not blocking)
+    stored = batch.subset([key])
+    assert stored["unresolved_subterms"] == [dict(source_id=key, term=term)]
+    roles = [(i, f"verifier_{i}") for i in range(1, len(SPECS))]
+    # Replay unchanged extraction and PASS votes after a repair attempt.
+    for turn, stage in enumerate(("extract", "repair")):
+        receipts[stage, "primary", turn] = SimpleNamespace(
+            stage=stage, state="verified", inputs=[key], result=stored,
+            candidate_digest=synthesis_records.digest(stored), run_id="run",
+            digest="digest", checksum="check", request_ids=[],
+        )
+        for number, role in roles:
+            audit = f"audit_{number}"
+            receipts[audit, role, turn] = receipts[audit, role, 0]
+    item = SimpleNamespace(fingerprint=key, reason="核验未通过 · UNRESOLVED_REFERENCE")
+    if blocking:
+        assert {d.code for d in decision.defects_by_source[key]} == {"UNRESOLVED_REFERENCE"}
+        assert synthesis_quarantine._proof(item, receipts, roles)
+    else:
+        with pytest.raises(ValueError):
+            synthesis_quarantine._proof(item, receipts, roles)
+
 
 def test_binding_handles_paraphrased_ops_and_public_rewrites():
     from semantica_agent.modules.distillation.evidence_identity import Rule
@@ -5527,3 +5633,36 @@ def test_unresolved_context_preserves_explicit_incomplete_verifier_verdict(kb):
         row = db.scalar(select(Evidence).filter_by(run_id=run.run_id))
         assert row.status == "PENDING"
         assert row.reason == "核验未通过 · INCOMPLETE"
+
+
+def test_formula_operand_unresolved_subterm_persists_in_batch_record_and_merges(
+    warehouse, sources
+):
+    engine, settings, factory, _, run = _amount_release(
+        warehouse, "formula-operand-persists", "每笔有效订单按业务范围汇总"
+    )
+
+    class OperandUnresolvedGateway(_AmountGateway):
+        def respond(self, **kwargs):
+            result = super().respond(**kwargs)
+            if "formulas_and_grains" in result and result["formulas_and_grains"]:
+                result["unresolved_subterms"].append(
+                    dict(source_id=result["formulas_and_grains"][0]["source_id"], term="Amount")
+                )
+            return result
+
+    done = semantic_pipeline.analyze(
+        engine,
+        settings,
+        run.run_id,
+        client=OperandUnresolvedGateway(("FILTER", "REQUIRED", "Category = 'A'")),
+    )
+    assert done.phase == "merged", (done.blocker_kind, done.blocker_code, done.blocker)
+    with factory() as db:
+        batches = list(db.scalars(select(records.BatchRecord).filter_by(run_id=run.run_id)))
+        extract_rec = next(b for b in batches if b.stage == "extract")
+        assert extract_rec.state == "verified"
+        assert [u["term"] for u in extract_rec.result.get("unresolved_subterms", ())] == ["Amount"]
+        assert not any(b.stage == "repair" for b in batches)
+        ev = db.scalar(select(Evidence).filter_by(run_id=run.run_id))
+        assert ev.status == "MERGED"
