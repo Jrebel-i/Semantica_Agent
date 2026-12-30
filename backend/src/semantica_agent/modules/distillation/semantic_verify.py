@@ -77,10 +77,11 @@ from .formula_syntax import (
 )
 from .semantic_batches import Batch
 from .semantic_wire import (
+    UNRESOLVED_CONTEXT_REASON,
     Stage2EvidenceIndex,
     Stage2ExtractWireV3,
     candidate_payload,
-    normalize_extract,
+    normalize_extract_with_validation,
     repair_payload,
 )
 from .synthesis_records import CallOutcome, NodeCallSpec, _execution_config, digest
@@ -1280,7 +1281,17 @@ def materialize_stage2_extract_v3(
     if discovered is not None:
         discovered.update(harvested)
     wire = Stage2ExtractWireV3.model_validate(raw_answer)
-    normalized = normalize_extract(wire, index)
+    normalized, validation_candidate = normalize_extract_with_validation(wire, index)
+    if validation_candidate is not None:
+        validate_primary_v2(
+            target,
+            sources,
+            validation_candidate,
+            extra_restricted=set(extra_restricted) | harvested,
+            discovered=discovered,
+            validate_public=validate_public,
+            _harvest_raw=False,
+        )
     return validate_primary_v2(
         target,
         sources,
@@ -1869,8 +1880,10 @@ def _audit(
     claims = batch.grouped()
     if issues is not None:
         for verifier in journal.calls.policy.verifiers:
-            missing = claims.keys() - {row.source_id for row in votes.get(verifier.role, ())}
-            issues.update(dict.fromkeys(missing, "核验未通过 · INCOMPLETE"))
+            rows = votes.get(verifier.role, ())
+            missing = claims.keys() - {row.source_id for row in rows}
+            incomplete = {row.source_id for row in rows if row.verdict == "INCOMPLETE"}
+            issues.update(dict.fromkeys(missing | incomplete, "核验未通过 · INCOMPLETE"))
     physical = {item.candidate_id: item for item in batch.physical_evidence}
     defects = defaultdict(list)
     det_refs = defaultdict(list)
@@ -2427,6 +2440,25 @@ def extract(
             issues[key] = "核验未通过 · " + (
                 ", ".join(codes) or ("FAIL_REPAIRABLE" if key in repair else "FAIL_BLOCKING")
             )
+        terminal = decision.blocking_source_ids | (repair if turn else set())
+        pending_only = {
+            row.source_id
+            for row in batch.source_coverage
+            if row.pending_reason == UNRESOLVED_CONTEXT_REASON
+        }
+        for key in pending_only & terminal:
+            if issues.get(key, "").endswith((" · INCOMPLETE", " · PHYSICAL_LEAK")):
+                continue
+            codes = {
+                d.code for d in decision.defects_by_source[key] if d.severity == "SUBSTANTIVE"
+            }
+            extra = sorted(codes - {"MISSING_OBLIGATION"})
+            issues[key] = (
+                f"{UNRESOLVED_CONTEXT_REASON} · {', '.join(extra)}"
+                if extra
+                else UNRESOLVED_CONTEXT_REASON
+            )
+
         if turn or not repair:
             break
         repair_sources = [s for s in sources if s["id"] in repair]

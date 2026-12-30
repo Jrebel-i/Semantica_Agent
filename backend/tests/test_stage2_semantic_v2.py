@@ -5280,3 +5280,203 @@ def test_conflict_quote_http_endpoint_keeps_source_supported_identifier_after_re
         f"按 {term} 汇总口径一",
         f"按 {term} 汇总口径二",
     }
+
+
+@pytest.mark.parametrize("with_unresolved_subterm", [False, True])
+def test_unresolved_context_routes_to_reviewable_evidence_missing_without_quarantine(
+    kb, with_unresolved_subterm
+):
+    from test_synthesis_review import ROOT
+
+    from semantica_agent.modules.distillation.semantic_wire import UNRESOLVED_CONTEXT_REASON
+    from semantica_agent.modules.documents.models import ZoneADocument
+
+    kb[1].stage2_partial_quarantine_enabled = True
+    engine, settings, run = setup(
+        kb,
+        2,
+        True,
+        tails=["出票且非测试单有效", "SUM(seat_profit_cny)"],
+    )
+    with Session(engine) as db, db.begin():
+        rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
+        doc1 = db.scalar(select(ZoneADocument).filter_by(filename="rules1.md"))
+        unresolved_row = next(r for r in rows if r.anchor["doc_id"] == doc1.doc_id)
+        unresolved_fp = unresolved_row.fingerprint
+        unresolved_row.mentions = [
+            dict(m, business_domain="", applicable_scope="") for m in unresolved_row.mentions
+        ]
+
+    class UnresolvedContextGateway(Gateway):
+        def respond(self, **kwargs):
+            system, payload = _stage_messages(kwargs["request"])
+            if "AuditWireV3" in system["content"]:
+                verdicts = []
+                for src in payload["sources"]:
+                    if src["id"] == unresolved_fp:
+                        oid = src["own_inventory"][0]["id"]
+                        verdicts.append(
+                            dict(
+                                source_id=src["id"],
+                                verdict="FAIL_BLOCKING",
+                                dispositions=[
+                                    dict(obligation_id=oid, disposition="MISSING", claim_ids=[])
+                                ],
+                                defects=[
+                                    dict(
+                                        code="MISSING_OBLIGATION",
+                                        obligation_id=oid,
+                                        detail="缺少业务域与适用范围",
+                                    )
+                                ],
+                            )
+                        )
+                    else:
+                        verdicts.append(
+                            dict(
+                                source_id=src["id"],
+                                verdict="PASS",
+                                dispositions=[
+                                    dict(
+                                        obligation_id=o["id"],
+                                        disposition="COVERED",
+                                        claim_ids=[c["id"] for c in src.get("claims", ())],
+                                    )
+                                    for o in src["own_inventory"]
+                                ],
+                            )
+                        )
+                return dict(verdicts=verdicts)
+            result = super().respond(**kwargs)
+            if "inventories" in result:
+                for inv in result["inventories"]:
+                    if inv["source_id"] == unresolved_fp:
+                        src = next(s for s in payload["sources"] if s["id"] == unresolved_fp)
+                        inv["obligations"] = [
+                            dict(
+                                kind="FORMULA",
+                                polarity="REQUIRED",
+                                evidence=pointer(src, "SUM(seat_profit_cny)"),
+                            )
+                        ]
+                return result
+            if "core_definitions" in result:
+                for idx, claim in enumerate(list(result["core_definitions"])):
+                    if claim["source_id"] == unresolved_fp:
+                        result["core_definitions"].pop(idx)
+                        claim["rule"].update(
+                            statement_type="formula",
+                            assertion="按座位利润汇总",
+                            formula="SUM(seat_profit_cny)",
+                            business_domain="未说明",
+                            applicable_scope="未说明",
+                            exceptions=[],
+                            conditions=[],
+                        )
+                        result["formulas_and_grains"].append(claim)
+                        if with_unresolved_subterm:
+                            result["unresolved_subterms"].append(
+                                dict(source_id=unresolved_fp, term="seat_profit_cny")
+                            )
+                        break
+                return result
+            return result
+
+    job = dispatch(kb[0], run, f"unresolved-context-{with_unresolved_subterm}")
+    blocked = semantic_pipeline.analyze(
+        engine, settings, run.run_id, client=UnresolvedContextGateway(), job=job
+    )
+    assert blocked.phase == "blocked"
+    assert blocked.blocker_kind == "evidence"
+    assert blocked.blocker_code == "EVIDENCE_MISSING"
+    with Session(engine) as db:
+        audit_rows = [
+            b
+            for b in db.scalars(select(records.BatchRecord).filter_by(run_id=run.run_id))
+            if b.stage in ("audit_1", "audit_2")
+        ]
+        assert len(audit_rows) == 2 and all(b.state == "verified" for b in audit_rows)
+        rows = {r.fingerprint: r for r in db.scalars(select(Evidence).filter_by(run_id=run.run_id))}
+        sibling = next(r for fp, r in rows.items() if fp != unresolved_fp)
+        unresolved = rows[unresolved_fp]
+        assert sibling.status == "MERGED"
+        assert unresolved.status == "PENDING"
+        if with_unresolved_subterm:
+            assert unresolved.reason == f"{UNRESOLVED_CONTEXT_REASON} · UNRESOLVED_REFERENCE"
+        else:
+            assert unresolved.reason == UNRESOLVED_CONTEXT_REASON
+    detail = kb[0].get(f"{ROOT}{run.run_id}").json()["data"]
+    assert detail["blocker_code"] == "EVIDENCE_MISSING"
+    assert "supplement" in detail["available_actions"]
+
+
+def test_unresolved_context_preserves_explicit_incomplete_verifier_verdict(kb):
+    engine, settings, run = setup(kb, 1, False, tails=["SUM(seat_profit_cny)"])
+    with Session(engine) as db, db.begin():
+        row = db.scalar(select(Evidence).filter_by(run_id=run.run_id))
+        row.mentions = [dict(m, business_domain="", applicable_scope="") for m in row.mentions]
+
+    class ExplicitIncompleteGateway(Gateway):
+        def respond(self, **kwargs):
+            system, payload = _stage_messages(kwargs["request"])
+            if "AuditWireV3" in system["content"]:
+                return dict(
+                    verdicts=[
+                        dict(
+                            source_id=src["id"],
+                            verdict="INCOMPLETE",
+                            dispositions=[
+                                dict(
+                                    obligation_id=src["own_inventory"][0]["id"],
+                                    disposition="MISSING",
+                                    claim_ids=[],
+                                )
+                            ],
+                            defects=[
+                                dict(
+                                    code="MISSING_OBLIGATION",
+                                    obligation_id=src["own_inventory"][0]["id"],
+                                    detail="核验中断",
+                                )
+                            ],
+                        )
+                        for src in payload["sources"]
+                    ]
+                )
+            result = super().respond(**kwargs)
+            if "inventories" in result:
+                return _set_obligation(
+                    result, kwargs["request"], "FORMULA", "REQUIRED", "SUM(seat_profit_cny)"
+                )
+            if "core_definitions" in result:
+                c = result["core_definitions"].pop(0)
+                c["rule"].update(
+                    statement_type="formula",
+                    assertion="按座位利润汇总",
+                    formula="SUM(seat_profit_cny)",
+                    business_domain="未说明",
+                    applicable_scope="未说明",
+                    exceptions=[],
+                    conditions=[],
+                )
+                result["formulas_and_grains"].append(c)
+                return result
+            return result
+
+    job = dispatch(kb[0], run, "unresolved-explicit-incomplete")
+    blocked = semantic_pipeline.analyze(
+        engine, settings, run.run_id, client=ExplicitIncompleteGateway(), job=job
+    )
+    assert blocked.phase == "blocked"
+    assert blocked.blocker_kind == "technical"
+    assert blocked.blocker_code == "EXTRACTION_INCOMPLETE"
+    with Session(engine) as db:
+        audit_rows = [
+            b
+            for b in db.scalars(select(records.BatchRecord).filter_by(run_id=run.run_id))
+            if b.stage in ("audit_1", "audit_2")
+        ]
+        assert len(audit_rows) == 2 and all(b.state == "verified" for b in audit_rows)
+        row = db.scalar(select(Evidence).filter_by(run_id=run.run_id))
+        assert row.status == "PENDING"
+        assert row.reason == "核验未通过 · INCOMPLETE"

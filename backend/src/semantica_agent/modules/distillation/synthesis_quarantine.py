@@ -15,6 +15,7 @@ from semantica_agent.semantic_audit.quarantine import (
 from . import evidence_ledger as ledger
 from . import synthesis_records as records
 from .semantic_verify import PROTOCOL_V3, BatchSemanticExtractV2
+from .semantic_wire import UNRESOLVED_CONTEXT_REASON
 
 
 def _attempt(db, run, row, ancestors):
@@ -122,6 +123,8 @@ def _proof(item, receipts, roles):
         if not turn and "FAIL_BLOCKING" not in verdicts:
             continue
         if not turn and any(stage == "repair" or round_no for stage, _, round_no in receipts):
+            raise ValueError
+        if coverage.pending_reason == UNRESOLVED_CONTEXT_REASON:
             raise ValueError
         reported = {code.strip() for code in item.reason.split(" · ")[1].split(",")}
         if item.reason.startswith("修复") or not codes or codes != reported:

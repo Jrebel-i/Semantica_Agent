@@ -1,5 +1,7 @@
 """Request-local Stage 2 identities and pointers over frozen evidence."""
 
+import re
+import unicodedata
 from collections import Counter
 from types import SimpleNamespace
 from typing import Annotated, Literal
@@ -24,6 +26,7 @@ from .evidence_identity import (
     _Clause,
     _Date,
     _Label,
+    _specific,
     evidence_fingerprint,
     statement_data,
 )
@@ -133,6 +136,13 @@ class Stage2EvidenceIndex(EvidenceIndex):
             s["id"]: {f"u{i}": m["mention_id"] for i, m in enumerate(s["mentions"], 1)}
             for s in sources
         }
+        self.mention_context = {
+            (s["id"], m["mention_id"]): {
+                field: m.get(field) for field in ("business_domain", "applicable_scope")
+            }
+            for s in sources
+            for m in s["mentions"]
+        }
 
     def source_payload(self, source, *, blind=False):
         key = source["id"]
@@ -152,35 +162,90 @@ class Stage2EvidenceIndex(EvidenceIndex):
         return ev
 
 
-def normalize_extract(wire: Stage2ExtractWireV3, index: Stage2EvidenceIndex):
+UNRESOLVED_CONTEXT_REASON = "业务域或适用范围缺少可核实依据"
+_CONTEXT_CLAUSE_SEP = re.compile(r"[\n。；;，,！?？]|!(?!=)")
+_CONTEXT_PREFIX_NEGATION_RE = re.compile(
+    r"(?:并非|不是|不适用|不用于|不包括|不包含|不含|不计入|不涉及|不参与|"
+    r"禁止|排除|剔除|去除|去掉|过滤掉|除了|除|[不非未无]|!=|<>|≠|"
+    r"(?<![a-z0-9_])(?:not|no|never|without|except\w*|exclude\w*|omit\w*|non)(?![a-z0-9_]))"
+)
+_CONTEXT_PAREN_EXCLUSION_RE = re.compile(
+    r"[(（][^()（）]{0,6}(?:排除|除外|不适用|不计入|不可用|不参与|不纳入|非适用|"
+    r"(?<![a-z0-9_])(?:excluded|not\s+applicable)(?![a-z0-9_]))"
+)
+_CONTEXT_SUFFIX_NEGATION_RE = re.compile(
+    r"(?:不适用|不用于|不计入|不参与|除外|以外|之外|排除|剔除|"
+    r"(?<![a-z0-9_])(?:excluded|not\s+applicable|unsupported)(?![a-z0-9_]))"
+)
+_CONTEXT_BALANCED_PAREN_RE = re.compile(r"[(（][^()（）]*[)）]")
+
+
+def _is_ascii_ident(ch: str) -> bool:
+    return bool(ch) and ch.isascii() and (ch.isalnum() or ch == "_")
+
+
+def _grounded_context_value(value, source_text):
+    folded_value = unicodedata.normalize("NFKC", value).casefold().strip()
+    folded_text = unicodedata.normalize("NFKC", source_text).casefold()
+    if not folded_value:
+        return False
+    token_start = _is_ascii_ident(folded_value[0])
+    token_end = _is_ascii_ident(folded_value[-1])
+    saw_affirmative = False
+    for match in re.finditer(re.escape(folded_value), folded_text):
+        before = folded_text[match.start() - 1] if match.start() else ""
+        after = folded_text[match.end()] if match.end() < len(folded_text) else ""
+        if token_start and _is_ascii_ident(before):
+            continue
+        if token_end and _is_ascii_ident(after):
+            continue
+        clause_start = 0
+        for sep in _CONTEXT_CLAUSE_SEP.finditer(folded_text, 0, match.start()):
+            clause_start = sep.end()
+        next_sep = _CONTEXT_CLAUSE_SEP.search(folded_text, match.end())
+        clause_end = next_sep.start() if next_sep else len(folded_text)
+        prefix = folded_text[clause_start : match.start()]
+        suffix = folded_text[match.end() : clause_end]
+        outer_suffix = _CONTEXT_BALANCED_PAREN_RE.sub("", suffix)
+        if (
+            _CONTEXT_PREFIX_NEGATION_RE.search(prefix)
+            or _CONTEXT_PAREN_EXCLUSION_RE.search(suffix)
+            or _CONTEXT_SUFFIX_NEGATION_RE.search(outer_suffix)
+        ):
+            return False
+        saw_affirmative = True
+    return saw_affirmative
+
+
+def _resolve_rule_context(data, source_id, mention_ids, index):
+    resolved = dict(data)
+    span = next(s for s in index.spans if s.source_id == source_id)
+    for field in ("business_domain", "applicable_scope"):
+        if _specific(resolved.get(field)):
+            continue
+        values = []
+        for mention_id in mention_ids or ():
+            value = index.mention_context.get((source_id, mention_id), {}).get(field)
+            if _specific(value) and _grounded_context_value(value, span.text):
+                values.append(value.strip())
+        unique = {
+            unicodedata.normalize("NFKC", value).casefold(): value for value in values
+        }
+        if len(unique) == 1:
+            resolved[field] = next(iter(unique.values()))
+    return resolved
+
+
+def _materialize_payload(
+    wire, index, entries, pending_context, sources_with_claims, *, drop_unresolved
+):
     groups = {group: [] for group in legacy._GROUPS}
     routes = {kind: group for group, types in legacy._GROUPS.items() for kind in types}
     coverage = {key: dict(source_id=key, rule_ids=[]) for key in index.mentions}
-    ordered = []
-    counts = Counter()
-    for item in wire.claims:
-        key = item.source_id
-        ev = index.resolve(key, EvidencePointer(lines=item.lines))
-        aliases = index.mentions[key]
-        if item.mention_ids is not None and not set(item.mention_ids) <= aliases.keys():
-            raise ValueError("UNKNOWN_ALIAS")
-        mentions = None if item.mention_ids is None else [aliases[a] for a in item.mention_ids]
-        if mentions is None and len(aliases) == 1:
-            mentions = list(aliases.values())
-        if isinstance(item.rule, WireRule):
-            data = item.rule.model_dump()
-            for name in ("unit", "precision", "grain"):
-                value = data.get(name)
-                if value is None or not value.strip():
-                    data[name] = "不适用"
-            rule = statement_data(Rule.model_validate(data))
-        else:
-            rule = statement_data(item.rule)
-        base = stable_id("claim", key, item.lines, rule, mentions)
-        cid = stable_id(f"r_{ev.start_line}_{ev.end_line}", base, counts[base])
-        counts[base] += 1
+    kept = [entry for entry in entries if not drop_unresolved or entry[1] not in pending_context]
+    cid_by_index = {claim_index: cid for claim_index, _, cid, *_ in kept}
+    for _claim_index, key, cid, item, ev, rule, mentions, ref_spans in kept:
         coverage[key]["rule_ids"].append(cid)
-        ordered.append((key, cid))
         groups[routes[item.rule.statement_type]].append(
             dict(
                 id=cid,
@@ -188,25 +253,31 @@ def normalize_extract(wire: Stage2ExtractWireV3, index: Stage2EvidenceIndex):
                 quote=ev.text,
                 rule=rule,
                 mention_ids=mentions,
-                source_evidence_spans=[
-                    index.resolve(key, ref).text for ref in item.source_evidence_refs
-                ],
+                source_evidence_spans=ref_spans,
                 source_evidence_refs=[ref.model_dump() for ref in item.source_evidence_refs],
             )
         )
+    if drop_unresolved:
+        for key in pending_context:
+            coverage[key]["pending_reason"] = UNRESOLVED_CONTEXT_REASON
     for row in wire.pending:
         entry = coverage.get(row.source_id)
-        if not entry or entry["rule_ids"] or "pending_reason" in entry:
+        if (
+            not entry
+            or row.source_id in sources_with_claims
+            or entry["rule_ids"]
+            or "pending_reason" in entry
+        ):
             raise ValueError("INVALID_PENDING")
         entry["pending_reason"] = row.reason
+
     physical = []
     for item in wire.physical_evidence:
-        if item.claim_index >= len(ordered):
-            raise ValueError("INVALID_CLAIM_INDEX")
-        key, cid = ordered[item.claim_index]
-        rule = wire.claims[item.claim_index].rule
-        if rule.statement_type != "formula" or not rule.formula:
-            raise ValueError("物理证据归属无效")
+        claim_index = item.claim_index
+        if claim_index not in cid_by_index:
+            continue
+        key = wire.claims[claim_index].source_id
+        rule = wire.claims[claim_index].rule
         formula = (
             item.formula
             if item.formula is not None
@@ -215,12 +286,17 @@ def normalize_extract(wire: Stage2ExtractWireV3, index: Stage2EvidenceIndex):
         filters = []
         for f in item.filters:
             span = index.resolve(key, f.evidence).text
-            expression = f.expression if f.expression is not None else span.strip()
-            filters.append(dict(kind=f.kind, expression=expression, source_span=span))
+            filters.append(
+                dict(
+                    kind=f.kind,
+                    expression=f.expression if f.expression is not None else span.strip(),
+                    source_span=span,
+                )
+            )
         physical.append(
             dict(
                 item.model_dump(exclude={"claim_index", "evidence", "filters", "formula"}),
-                candidate_id=cid,
+                candidate_id=cid_by_index[claim_index],
                 formula=formula,
                 formula_span=index.resolve(key, item.evidence).text,
                 filters=filters,
@@ -233,6 +309,79 @@ def normalize_extract(wire: Stage2ExtractWireV3, index: Stage2EvidenceIndex):
         unresolved_subterms=[i.model_dump() for i in wire.unresolved_subterms],
         physical_evidence=physical,
     )
+
+
+def normalize_extract_with_validation(wire: Stage2ExtractWireV3, index: Stage2EvidenceIndex):
+    prepared = []
+    counts = Counter()
+    pending_context = set()
+    sources_with_claims = set()
+    for claim_index, item in enumerate(wire.claims):
+        key = item.source_id
+        ev = index.resolve(key, EvidencePointer(lines=item.lines))
+        aliases = index.mentions[key]
+        if item.mention_ids is not None and not set(item.mention_ids) <= aliases.keys():
+            raise ValueError("UNKNOWN_ALIAS")
+        mentions = None if item.mention_ids is None else [aliases[a] for a in item.mention_ids]
+        if mentions is None and len(aliases) == 1:
+            mentions = list(aliases.values())
+        ref_spans = [index.resolve(key, ref).text for ref in item.source_evidence_refs]
+        sources_with_claims.add(key)
+        if isinstance(item.rule, WireRule):
+            data = item.rule.model_dump()
+            for name in ("unit", "precision", "grain"):
+                value = data.get(name)
+                if value is None or not value.strip():
+                    data[name] = "不适用"
+            data = _resolve_rule_context(data, key, mentions, index)
+            missing_domain = not _specific(data.get("business_domain"))
+            missing_scope = not _specific(data.get("applicable_scope"))
+            if missing_domain or missing_scope:
+                sentinel = dict(data)
+                if missing_domain:
+                    sentinel["business_domain"] = "__unresolved_context__"
+                if missing_scope:
+                    sentinel["applicable_scope"] = "__unresolved_context__"
+                rule = statement_data(Rule.model_validate(sentinel))
+                pending_context.add(key)
+            else:
+                rule = statement_data(Rule.model_validate(data))
+        else:
+            rule = statement_data(item.rule)
+        base = stable_id("claim", key, item.lines, rule, mentions)
+        cid = stable_id(f"r_{ev.start_line}_{ev.end_line}", base, counts[base])
+        counts[base] += 1
+        prepared.append((claim_index, key, cid, item, ev, rule, mentions, ref_spans))
+
+    for item in wire.physical_evidence:
+        if item.claim_index >= len(wire.claims):
+            raise ValueError("INVALID_CLAIM_INDEX")
+        claim = wire.claims[item.claim_index]
+        key = claim.source_id
+        index.resolve(key, item.evidence)
+        if claim.rule.statement_type != "formula" or not claim.rule.formula:
+            raise ValueError("物理证据归属无效")
+        if item.formula is None:
+            split_top_level_assignment(claim.rule.formula)[1]
+        for f in item.filters:
+            index.resolve(key, f.evidence)
+
+    normalized = _materialize_payload(
+        wire, index, prepared, pending_context, sources_with_claims, drop_unresolved=True
+    )
+    validation_candidate = (
+        _materialize_payload(
+            wire, index, prepared, pending_context, sources_with_claims, drop_unresolved=False
+        )
+        if pending_context
+        else None
+    )
+    return normalized, validation_candidate
+
+
+def normalize_extract(wire: Stage2ExtractWireV3, index: Stage2EvidenceIndex):
+    normalized, _ = normalize_extract_with_validation(wire, index)
+    return normalized
 
 
 _EXPECTED_FIELDS = {

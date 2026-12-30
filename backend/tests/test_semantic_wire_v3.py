@@ -904,3 +904,376 @@ def test_inventory_and_audit_accept_verbatim_long_source_span():
         claim_aliases={"p1_s1": {}},
     )
     assert len(audit.verdicts[0].defects[0].quote) == len(long_line)
+
+
+def test_stage2_recovers_grounded_same_source_context_only():
+    from test_evidence_ledger import rule
+
+    from semantica_agent.modules.distillation.semantic_verify import materialize_stage2_extract_v3
+    from semantica_agent.modules.distillation.semantic_wire import (
+        UNRESOLVED_CONTEXT_REASON,
+        Stage2ExtractWireV3,
+    )
+
+    grounded = frozen_source("机票订单范围：SUM(seat_profit_cny)")
+    grounded["mentions"] = [
+        dict(mention_id="m1", business_domain="机票", applicable_scope="订单")
+    ]
+    wire = Stage2ExtractWireV3(
+        claims=[
+            dict(
+                source_id=grounded["id"],
+                lines=[7, 7],
+                mention_ids=["u1"],
+                rule=rule(
+                    statement_type="formula",
+                    formula="SUM(seat_profit_cny)",
+                    assertion="汇总",
+                    business_domain="未说明",
+                    applicable_scope="不适用",
+                ),
+            )
+        ]
+    )
+    batch = materialize_stage2_extract_v3("有效订单", [grounded], wire)
+    recovered = batch.formulas_and_grains[0].rule
+    assert recovered.business_domain == "机票"
+    assert recovered.applicable_scope == "订单"
+
+    # Explicit value is never overwritten by Stage 1 mention metadata.
+    explicit = wire.model_copy(
+        update={
+            "claims": [
+                wire.claims[0].model_copy(
+                    update={
+                        "rule": wire.claims[0].rule.model_copy(
+                            update={"business_domain": "财务"}
+                        )
+                    }
+                )
+            ]
+        }
+    )
+    kept = materialize_stage2_extract_v3("有效订单", [grounded], explicit)
+    assert kept.formulas_and_grains[0].rule.business_domain == "财务"
+    assert kept.formulas_and_grains[0].rule.applicable_scope == "订单"
+
+    # Ungrounded, negated, trailing-excluded, or ambiguous mention context stays unresolved.
+    for text, domain, scope in (
+        ("SUM(seat_profit_cny)", "机票", "订单"),
+        ("airport scope: SUM(seat_profit_cny)", "air", "scope"),
+        ("非机票订单：SUM(seat_profit_cny)", "机票", "订单"),
+        ("该规则不适用于机票订单。SUM(seat_profit_cny)", "机票", "订单"),
+        ("排除机票订单，SUM(seat_profit_cny)", "机票", "订单"),
+        ("仅适用酒店订单，不包括机票订单。SUM(seat_profit_cny)", "机票", "订单"),
+        ("机票订单不适用。SUM(seat_profit_cny)", "机票", "订单"),
+        ("机票订单除外，SUM(seat_profit_cny)", "机票", "订单"),
+        ("机票（排除），订单：SUM(seat_profit_cny)", "机票", "订单"),
+        ("机票订单（暂不适用）：SUM(seat_profit_cny)", "机票", "订单"),
+        ("机票订单（不计入统计）：SUM(seat_profit_cny)", "机票", "订单"),
+        ("业务域 != 机票，范围为订单：SUM(seat_profit_cny)", "机票", "订单"),
+    ):
+        src = frozen_source(text)
+        src["mentions"] = [dict(mention_id="m1", business_domain=domain, applicable_scope=scope)]
+        pending_wire = Stage2ExtractWireV3(
+            claims=[
+                dict(
+                    source_id=src["id"],
+                    lines=[7, 7],
+                    mention_ids=["u1"],
+                    rule=rule(
+                        statement_type="formula",
+                        formula="SUM(seat_profit_cny)",
+                        assertion="汇总",
+                        business_domain="未说明",
+                        applicable_scope="未说明",
+                    ),
+                )
+            ]
+        )
+        pending_batch = materialize_stage2_extract_v3("有效订单", [src], pending_wire)
+        assert not pending_batch.formulas_and_grains
+        assert pending_batch.source_coverage[0].rule_ids == []
+        assert pending_batch.source_coverage[0].pending_reason == UNRESOLVED_CONTEXT_REASON
+
+    # Parenthetical exclusion of another item does not block affirmative context recovery.
+    parenthetical_ok = frozen_source("机票订单（不含测试单）：SUM(seat_profit_cny)")
+    parenthetical_ok["mentions"] = [
+        dict(mention_id="m1", business_domain="机票", applicable_scope="订单")
+    ]
+    ok_batch = materialize_stage2_extract_v3(
+        "有效订单",
+        [parenthetical_ok],
+        Stage2ExtractWireV3(
+            claims=[
+                dict(
+                    source_id=parenthetical_ok["id"],
+                    lines=[7, 7],
+                    mention_ids=["u1"],
+                    rule=rule(
+                        statement_type="formula",
+                        formula="SUM(seat_profit_cny)",
+                        assertion="汇总",
+                        business_domain="未说明",
+                        applicable_scope="未说明",
+                    ),
+                )
+            ]
+        ),
+    )
+    assert ok_batch.formulas_and_grains[0].rule.business_domain == "机票"
+    assert ok_batch.formulas_and_grains[0].rule.applicable_scope == "订单"
+
+    from semantica_agent.modules.distillation.semantic_wire import _grounded_context_value
+
+    assert not _grounded_context_value("机票", "机票订单（暂不适用）：SUM(seat_profit_cny)")
+    assert not _grounded_context_value("机票", "机票订单（不计入统计）：SUM(seat_profit_cny)")
+    assert not _grounded_context_value("机票", "业务域 != 机票，范围为订单：SUM(seat_profit_cny)")
+    assert _grounded_context_value("机票", "机票订单（不含测试单）：SUM(seat_profit_cny)")
+
+    # Conflicting grounded linked mentions stay unresolved instead of guessing.
+    conflicting = frozen_source("机票酒店订单：SUM(seat_profit_cny)")
+    conflicting["mentions"] = [
+        dict(mention_id="m1", business_domain="机票", applicable_scope="订单"),
+        dict(mention_id="m2", business_domain="酒店", applicable_scope="订单"),
+    ]
+    conflicting_batch = materialize_stage2_extract_v3(
+        "有效订单",
+        [conflicting],
+        Stage2ExtractWireV3(
+            claims=[
+                dict(
+                    source_id=conflicting["id"],
+                    lines=[7, 7],
+                    mention_ids=["u1", "u2"],
+                    rule=rule(
+                        statement_type="formula",
+                        formula="SUM(seat_profit_cny)",
+                        assertion="汇总",
+                        business_domain="未说明",
+                        applicable_scope="未说明",
+                    ),
+                )
+            ]
+        ),
+    )
+    assert not conflicting_batch.formulas_and_grains
+    assert conflicting_batch.source_coverage[0].pending_reason == UNRESOLVED_CONTEXT_REASON
+
+
+def test_stage2_unresolved_context_atomic_pending_preserves_sibling_claim_indices():
+    from test_evidence_ledger import rule
+
+    from semantica_agent.modules.distillation.semantic_verify import materialize_stage2_extract_v3
+    from semantica_agent.modules.distillation.semantic_wire import (
+        UNRESOLVED_CONTEXT_REASON,
+        Stage2ExtractWireV3,
+    )
+
+    unresolved = frozen_source("说明一行\nSUM(seat_profit_cny)", first=10)
+    sibling = frozen_source("SUM(amount_cny)", first=20)
+    wire = Stage2ExtractWireV3(
+        claims=[
+            dict(
+                source_id=unresolved["id"],
+                lines=[10, 10],
+                mention_ids=["u1"],
+                rule=rule(statement_type="definition", assertion="说明一行"),
+            ),
+            dict(
+                source_id=unresolved["id"],
+                lines=[11, 11],
+                mention_ids=["u1"],
+                rule=rule(
+                    statement_type="formula",
+                    formula="SUM(seat_profit_cny)",
+                    assertion="汇总",
+                    business_domain="未说明",
+                    applicable_scope="未说明",
+                ),
+            ),
+            dict(
+                source_id=sibling["id"],
+                lines=[20, 20],
+                mention_ids=["u1"],
+                rule=rule(
+                    statement_type="formula",
+                    formula="SUM(amount_cny)",
+                    assertion="按金额汇总",
+                ),
+            ),
+        ],
+        physical_evidence=[
+            dict(claim_index=1, formula="SUM(seat_profit_cny)", evidence=dict(lines=[11, 11])),
+            dict(claim_index=2, formula="SUM(amount_cny)", evidence=dict(lines=[20, 20])),
+        ],
+    )
+    discovered = set()
+    batch = materialize_stage2_extract_v3(
+        "有效订单", [unresolved, sibling], wire, discovered=discovered
+    )
+    assert "seat_profit_cny" in discovered and "amount_cny" in discovered
+    assert not batch.core_definitions
+    assert len(batch.formulas_and_grains) == 1
+    kept_formula = batch.formulas_and_grains[0]
+    assert kept_formula.source_id == sibling["id"]
+    assert len(batch.physical_evidence) == 1
+    assert batch.physical_evidence[0].candidate_id == kept_formula.id
+    assert batch.physical_evidence[0].formula == "SUM(amount_cny)"
+    cov = {row.source_id: row for row in batch.source_coverage}
+    assert cov[unresolved["id"]].rule_ids == []
+    assert cov[unresolved["id"]].pending_reason == UNRESOLVED_CONTEXT_REASON
+    assert cov[sibling["id"]].rule_ids == [kept_formula.id]
+
+    # Non-context validation errors on unresolved sources stay technical errors (never masked).
+    unresolved_formula = rule(
+        statement_type="formula",
+        formula="SUM(seat_profit_cny)",
+        assertion="汇总",
+        business_domain="未说明",
+        applicable_scope="未说明",
+    )
+    for bad_payload in (
+        dict(
+            claims=[
+                dict(
+                    source_id=unresolved["id"],
+                    lines=[11, 11],
+                    mention_ids=["u1"],
+                    rule=rule(object="未知", business_domain="未说明", applicable_scope="未说明"),
+                )
+            ]
+        ),
+        dict(
+            claims=[
+                dict(
+                    source_id=unresolved["id"],
+                    lines=[11, 11],
+                    mention_ids=["u1"],
+                    rule=rule(
+                        statement_type="formula",
+                        formula="不适用",
+                        assertion="汇总",
+                        business_domain="未说明",
+                        applicable_scope="未说明",
+                    ),
+                )
+            ]
+        ),
+        dict(
+            claims=[
+                dict(
+                    source_id=unresolved["id"],
+                    lines=[11, 11],
+                    mention_ids=["u1"],
+                    rule=rule(
+                        target="错误目标",
+                        statement_type="formula",
+                        formula="SUM(seat_profit_cny)",
+                        assertion="汇总",
+                        business_domain="未说明",
+                        applicable_scope="未说明",
+                    ),
+                )
+            ]
+        ),
+        dict(
+            claims=[
+                dict(
+                    source_id=unresolved["id"],
+                    lines=[11, 11],
+                    mention_ids=["u1", "u1"],
+                    rule=unresolved_formula,
+                )
+            ]
+        ),
+        dict(
+            claims=[
+                dict(
+                    source_id=unresolved["id"],
+                    lines=[11, 11],
+                    mention_ids=[],
+                    rule=unresolved_formula,
+                )
+            ]
+        ),
+        dict(
+            claims=[
+                dict(
+                    source_id=unresolved["id"],
+                    lines=[11, 11],
+                    mention_ids=["u1"],
+                    rule=rule(
+                        statement_type="formula",
+                        formula="SUM(seat_profit_cny)",
+                        assertion="汇总",
+                        business_domain="未说明",
+                        applicable_scope="未说明",
+                        effective_from="2026-06-01",
+                        effective_to="2026-01-01",
+                    ),
+                )
+            ]
+        ),
+        dict(
+            claims=[
+                dict(
+                    source_id=unresolved["id"],
+                    lines=[11, 11],
+                    mention_ids=["u1"],
+                    rule=unresolved_formula,
+                )
+            ],
+            physical_evidence=[
+                dict(claim_index=0, formula="SUM(seat_profit_cny)", evidence=dict(lines=[11, 11])),
+                dict(claim_index=0, formula="SUM(seat_profit_cny)", evidence=dict(lines=[11, 11])),
+            ],
+        ),
+        dict(
+            claims=[
+                dict(
+                    source_id=unresolved["id"],
+                    lines=[11, 11],
+                    mention_ids=["u1"],
+                    rule=unresolved_formula,
+                )
+            ],
+            physical_evidence=[
+                dict(claim_index=0, formula="SUM(other_col)", evidence=dict(lines=[11, 11])),
+            ],
+        ),
+        dict(
+            claims=[
+                dict(
+                    source_id=unresolved["id"],
+                    lines=[11, 11],
+                    mention_ids=["u1"],
+                    rule=unresolved_formula,
+                )
+            ],
+            physical_evidence=[
+                dict(claim_index=0, formula="", evidence=dict(lines=[11, 11])),
+            ],
+        ),
+        dict(
+            claims=[
+                dict(
+                    source_id=unresolved["id"],
+                    lines=[99, 99],
+                    mention_ids=["u1"],
+                    rule=unresolved_formula,
+                )
+            ]
+        ),
+    ):
+        with pytest.raises(ValueError):
+            materialize_stage2_extract_v3("有效订单", [unresolved], bad_payload)
+    with pytest.raises(ValueError, match="INVALID_PENDING"):
+        materialize_stage2_extract_v3(
+            "有效订单",
+            [unresolved],
+            Stage2ExtractWireV3(
+                claims=[wire.claims[1]],
+                pending=[dict(source_id=unresolved["id"], reason=UNRESOLVED_CONTEXT_REASON)],
+            ),
+        )
