@@ -1,8 +1,9 @@
 """Preflight the exact serialized model request with operator-provided limits."""
 
 from hashlib import sha256
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, PositiveInt, model_validator
+from pydantic import BaseModel, ConfigDict, PositiveInt, model_serializer, model_validator
 
 
 class BudgetError(ValueError):
@@ -34,6 +35,16 @@ class ModelBudget(BaseModel):
     audit_response_bytes: PositiveInt | None = None
     audit_target_input: PositiveInt | None = None
     omit_temperature: bool = False
+    structured_output_mode: Literal[
+        "json_schema", "forced_tool", "json_object", "prompt"
+    ] | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_budget(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and data.get("structured_output_mode") is None:
+            data.pop("structured_output_mode", None)
+        return data
 
     @model_validator(mode="after")
     def validate_synthesis_limits(self):
@@ -113,6 +124,8 @@ class ModelBudget(BaseModel):
         fields = {"window", "output", "margin", "target_input"}
         if self.omit_temperature:
             fields.add("omit_temperature")
+        if self.structured_output_mode is not None:
+            fields.add("structured_output_mode")
         if self.configured_audit:
             policy = (
                 f"s16-v3:utf8_bytes:{self.input_limit}:{self.output_reserve}:"
@@ -120,7 +133,14 @@ class ModelBudget(BaseModel):
                 f"{self.audit_input_limit}:{self.audit_output_reserve}:{self.audit_response_byte_limit}:"
             )
             dump = self.model_dump_json(
-                exclude=None if self.omit_temperature else {"omit_temperature"}
+                exclude={
+                    field
+                    for field, value in (
+                        ("omit_temperature", self.omit_temperature),
+                        ("structured_output_mode", self.structured_output_mode),
+                    )
+                    if not value
+                }
             )
             return sha256((policy + dump).encode()).hexdigest()
         if self.configured_synthesis:

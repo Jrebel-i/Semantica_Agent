@@ -236,17 +236,26 @@ def slot_error(primary: str, first: str, second: str) -> str | None:
     return None
 
 
-def _effective_budget(settings: Settings, model: str, *, stage2: bool) -> ModelBudget | None:
+def _effective_budget(
+    settings: Settings,
+    model: str,
+    *,
+    stage2: bool,
+    protocol: Protocol = "semantic_v2",
+) -> ModelBudget | None:
     budget = settings.platform_model_budgets.get(model)
-    if budget is None or stage2:
-        return budget
-    return budget.model_copy(
-        update=dict(
+    if budget is None:
+        return None
+    updates = {}
+    if not stage2:
+        updates.update(
             synthesis_output=None,
             synthesis_response_bytes=None,
             synthesis_reduce_bytes=None,
         )
-    )
+    if protocol != "semantic_v2" and budget.structured_output_mode is not None:
+        updates["structured_output_mode"] = None
+    return budget.model_copy(update=updates) if updates else budget
 
 
 def _escalation(settings, url, slots, *, stage2):
@@ -354,8 +363,12 @@ def build_verification_policy(
     for role_label, name in slot_roles:
         if not name:
             continue
-        stage1_budget = _effective_budget(settings, name, stage2=False)
-        stage2_budget = _effective_budget(settings, name, stage2=True)
+        stage1_budget = _effective_budget(
+            settings, name, stage2=False, protocol=settings.stage1_verification_protocol
+        )
+        stage2_budget = _effective_budget(
+            settings, name, stage2=True, protocol=settings.stage2_verification_protocol
+        )
         versions[name] = [
             stage1_budget.version if stage1_budget else None,
             stage2_budget.version if stage2_budget else None,
@@ -436,7 +449,7 @@ def resolve_model_policy(
         settings = settings.model_copy(update={selector: protocol})
 
     def spec(role: Role, model: str) -> ModelSpec:
-        budget = _effective_budget(settings, model, stage2=stage2)
+        budget = _effective_budget(settings, model, stage2=stage2, protocol=protocol)
         if not budget or (
             protocol == "semantic_v2"
             and (not budget.input_limit or (role != "primary" and not budget.audit_input_limit))
@@ -450,12 +463,29 @@ def resolve_model_policy(
         wire_limit = (
             max(65_536, 2 * response_limit) if stage2 or protocol == "semantic_v2" else 65_536
         )
+        structured_output_profile = None
+        if protocol == "semantic_v2" and budget.structured_output_mode is not None:
+            mode = budget.structured_output_mode
+            structured_output_profile = StructuredOutputProfile(
+                preferred_mode=mode,
+                fallback_mode=(
+                    "json_object"
+                    if mode in ("json_schema", "forced_tool")
+                    else "prompt"
+                    if mode == "json_object"
+                    else None
+                ),
+                schema_name="semantic",
+                schema_version="v3",
+                tool_name="emit_semantic" if mode == "forced_tool" else None,
+            )
         return ModelSpec(
             role,
             model,
             budget,
             model in settings.zone_a_disable_thinking_models,
             wire_limit,
+            structured_output_profile=structured_output_profile,
         )
 
     with create_session_factory(engine).begin() as db:

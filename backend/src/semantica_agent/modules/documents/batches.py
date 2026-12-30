@@ -178,6 +178,7 @@ def plan_digest(
             "synthesis_output",
             "synthesis_response_bytes",
             "synthesis_reduce_bytes",
+            "structured_output_mode",
         }
         if not record_flag:
             excluded.add("omit_temperature")

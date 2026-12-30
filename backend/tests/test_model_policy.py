@@ -181,3 +181,195 @@ def test_stage_two_reads_one_platform_snapshot(policy_config):
     assert len(reads) == 1
     assert primary.version == verifier.version == data["version"]
     assert (primary.model, verifier.model) == ("primary", "first")
+
+
+def test_budget_structured_output_mode_wires_profile_and_preserves_default_hashes(policy_config):
+    import json
+
+    from semantica_agent.modules.distillation import semantic_verify
+    from semantica_agent.modules.distillation.semantic_wire import Stage2ExtractWireV3
+    from semantica_agent.modules.documents import batches, semantic_migration
+
+    # Pre-PR SHA-256 baselines for omitted and explicit None across base/synthesis/audit/omit_temp.
+    baselines = [
+        (
+            dict(window=128000, output=8000, margin=2000),
+            "dab53148d1195335eef7f84eb3a347c6001176d9db8c2b5a3680464dd3fe5d97",
+        ),
+        (
+            dict(window=128000, output=8000, margin=2000, omit_temperature=True),
+            "3b582da5f8ba08bb2c8ecb14044d460002f45420c844d4eda13386eb382043a2",
+        ),
+        (
+            dict(window=128000, output=8000, margin=2000, synthesis_output=4000),
+            "68e30a5c7eb614aede049f015d462b68c6614134a0ef65dff6980cf9cad75c55",
+        ),
+        (
+            dict(
+                window=128000,
+                output=8000,
+                margin=2000,
+                synthesis_output=4000,
+                audit_output=4000,
+            ),
+            "a0ab23c9d45b89d3281ee2986aa07789ba2ca6d11a448c5c76bc2c39a4cfe4d4",
+        ),
+        (
+            dict(
+                window=128000,
+                output=8000,
+                margin=2000,
+                synthesis_output=4000,
+                audit_output=4000,
+                omit_temperature=True,
+            ),
+            "7df979657bd04fe3c25b73080df6b40400270fa5a6463638ecf9cde91919b875",
+        ),
+    ]
+    for kwargs, expected_hash in baselines:
+        omitted = ModelBudget(**kwargs)
+        explicit_none = ModelBudget(**kwargs, structured_output_mode=None)
+        assert omitted.version == expected_hash
+        assert explicit_none.version == expected_hash
+        assert "structured_output_mode" not in omitted.model_dump()
+        assert "structured_output_mode" not in explicit_none.model_dump()
+        assert ModelBudget(**kwargs, structured_output_mode="json_schema").version != expected_hash
+
+    engine, settings, save, _ = policy_config
+    settings = settings.model_copy(
+        update={
+            "stage1_verification_protocol": "semantic_v2",
+            "stage2_verification_protocol": "semantic_v2",
+        }
+    )
+    save(default_verify_model="first", secondary_verify_model="second")
+    base_policy = resolve_model_policy(engine, settings, stage2=True)
+    base_legacy_stage2 = resolve_model_policy(
+        engine, settings, stage2=True, protocol_version="legacy"
+    )
+    assert base_policy.primary.structured_output_profile is None
+    assert all(v.structured_output_profile is None for v in base_policy.verifiers)
+
+    configured = settings.model_copy(
+        update={
+            "platform_model_budgets": {
+                **settings.platform_model_budgets,
+                "primary": settings.platform_model_budgets["primary"].model_copy(
+                    update={"structured_output_mode": "json_schema"}
+                ),
+                "first": settings.platform_model_budgets["first"].model_copy(
+                    update={"structured_output_mode": "forced_tool"}
+                ),
+                "second": settings.platform_model_budgets["second"].model_copy(
+                    update={"structured_output_mode": "json_object"}
+                ),
+            }
+        }
+    )
+    policy = resolve_model_policy(engine, configured, stage2=True)
+    assert policy.policy_digest != base_policy.policy_digest
+    assert policy.primary.structured_output_profile is not None
+    assert policy.primary.structured_output_profile.preferred_mode == "json_schema"
+    assert policy.primary.structured_output_profile.fallback_mode == "json_object"
+    assert policy.verifiers[0].structured_output_profile is not None
+    assert policy.verifiers[0].structured_output_profile.preferred_mode == "forced_tool"
+    assert policy.verifiers[0].structured_output_profile.fallback_mode == "json_object"
+    assert policy.verifiers[0].structured_output_profile.tool_name == "emit_semantic"
+    assert policy.verifiers[1].structured_output_profile is not None
+    assert policy.verifiers[1].structured_output_profile.preferred_mode == "json_object"
+    assert policy.verifiers[1].structured_output_profile.fallback_mode == "prompt"
+
+    prompt_only = settings.model_copy(
+        update={
+            "platform_model_budgets": {
+                **settings.platform_model_budgets,
+                "primary": settings.platform_model_budgets["primary"].model_copy(
+                    update={"structured_output_mode": "prompt", "omit_temperature": True}
+                ),
+            }
+        }
+    )
+    prompt_policy = resolve_model_policy(engine, prompt_only, stage2=True)
+    assert prompt_policy.primary.structured_output_profile is not None
+    assert prompt_policy.primary.structured_output_profile.preferred_mode == "prompt"
+    assert prompt_policy.primary.structured_output_profile.fallback_mode is None
+
+    # Legacy protocol must not attach structured_output_profile or change legacy digests.
+    legacy_policy = resolve_model_policy(
+        engine, configured, stage2=True, protocol_version="legacy"
+    )
+    assert legacy_policy.primary.structured_output_profile is None
+    assert all(v.structured_output_profile is None for v in legacy_policy.verifiers)
+    assert legacy_policy.primary.window.version == base_legacy_stage2.primary.window.version
+    assert (
+        legacy_policy.verifiers[0].window.version == base_legacy_stage2.verifiers[0].window.version
+    )
+    assert legacy_policy.primary.window.structured_output_mode is None
+    legacy_both_base = resolve_model_policy(
+        engine,
+        settings.model_copy(
+            update={
+                "stage1_verification_protocol": "legacy",
+                "stage2_verification_protocol": "legacy",
+            }
+        ),
+        stage2=True,
+    )
+    legacy_both_configured = resolve_model_policy(
+        engine,
+        configured.model_copy(
+            update={
+                "stage1_verification_protocol": "legacy",
+                "stage2_verification_protocol": "legacy",
+            }
+        ),
+        stage2=True,
+    )
+    assert legacy_both_configured.policy_digest == legacy_both_base.policy_digest
+
+    # Legacy Stage 1 plan digest must remain unchanged when structured_output_mode is enabled.
+    legacy_source = {"doc_path": "a.md", "anchor_rule": batches.SOURCE_RULE}
+    base_models = [
+        batches.Model("primary", settings.platform_model_budgets["primary"]),
+        batches.Model("first", settings.platform_model_budgets["first"]),
+    ]
+    configured_models = [
+        batches.Model("primary", configured.platform_model_budgets["primary"]),
+        batches.Model("first", configured.platform_model_budgets["first"]),
+    ]
+    base_plan_digest = batches.plan_digest(
+        legacy_source, "md", "h1", "https://gateway.example", base_models, []
+    )
+    assert (
+        batches.plan_digest(
+            legacy_source,
+            "md",
+            "h1",
+            "https://gateway.example",
+            configured_models,
+            [],
+            frozen_digest=base_plan_digest,
+        )
+        == base_plan_digest
+    )
+
+    # Stage 1 and Stage 2 requests serialize strict json_schema when configured.
+    stage1_policy = resolve_model_policy(engine, configured, stage2=False)
+    params, _, check = semantic_migration._request(
+        stage1_policy.primary, "extract", {"sources": []}
+    )
+    check()
+    stage1_body = json.loads(params["prepared"].body_bytes)
+    assert stage1_body["response_format"]["type"] == "json_schema"
+    assert stage1_body["response_format"]["json_schema"]["strict"] is True
+
+    stage2_body = json.loads(
+        semantic_verify.request(
+            policy.primary,
+            semantic_verify._EXTRACT,
+            {"target": "测试", "sources": []},
+            Stage2ExtractWireV3,
+        )
+    )
+    assert stage2_body["response_format"]["type"] == "json_schema"
+    assert stage2_body["response_format"]["json_schema"]["strict"] is True
