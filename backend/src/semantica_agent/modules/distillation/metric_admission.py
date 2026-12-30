@@ -86,10 +86,6 @@ class MetricAdmissionDecision:
     def sql_eligible(self) -> bool:
         return self.outcome is AdmissionOutcome.EXECUTABLE
 
-    @property
-    def requires_knowledge_refs(self) -> bool:
-        return self.outcome is AdmissionOutcome.PENDING
-
 
 def _expression_constraints(admitted: AdmittedSqlVariant) -> tuple[str | None, str | None]:
     """Only whole-measure CASE and exact outer ROUND can discharge obligations."""

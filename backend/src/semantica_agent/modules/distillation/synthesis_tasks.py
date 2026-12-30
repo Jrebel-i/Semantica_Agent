@@ -401,11 +401,11 @@ def start(engine, settings, pid, user, body):
             had_candidates,
         ):
             raise conflict()
-        if (
-            read_policy_snapshot(db, settings, lock_read=True, stage2=True).policy_digest
-            != policy_digest
-        ):
+        policy = read_policy_snapshot(db, settings, lock_read=True, stage2=True)
+        if policy.policy_digest != policy_digest:
             raise conflict()
+        if policy.stage2_protocol == "semantic_v2" and policy.independent_verifier_count != 2:
+            raise AppError.precondition_failed("MODEL_POLICY_INVALID", "需要两个独立核验模型")
         ledger.require_new_verification_policy(settings)
         task = Task(
             task_id=uuid4().hex,

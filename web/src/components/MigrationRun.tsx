@@ -1,3 +1,4 @@
+import {operationText} from './operationLabels';
 import {apiRequest} from '../lib/apiClient';
 import { PageHeader } from './ui/PageHeader';
 import { Panel } from './ui/Panel';
@@ -30,21 +31,25 @@ const blockers = {
 } as const;
 
 export function MigrationSummary({run,recover}:{run:Run;recover?:()=>void}){
+  const details=run.blocker_details;
+  const scope=typeof details?.scope==='string' ? operationText(details.scope) : '';
+  const codes=Array.isArray(details?.codes)
+    ? details.codes.filter((code):code is string=>typeof code==='string' && /^[A-Z][A-Z0-9_]+$/.test(code) && code!==run.blocker_code)
+    : [];
   const info=run.blocker_kind && blockers[run.blocker_kind];
   const outcome=run.outcome && phase({...run,review_kind:null,phase:run.outcome});
   return <div className="space-y-3 text-sm [overflow-wrap:anywhere]">
-    {(info || run.blocker || run.blocker_code || run.blocker_details) && <section className="space-y-2 border-l-2 border-[var(--warning)] pl-3">
+    {(info || run.blocker || run.blocker_code || scope || codes.length>0) && <section className="space-y-2 border-l-2 border-[var(--warning)] pl-3">
       <div className="flex flex-wrap items-center gap-2">
         {info && <StatusBadge tone={info[2]}>{info[0]}</StatusBadge>}
-        {run.blocker && <strong>{run.blocker}</strong>}
+        {run.blocker && <strong>{operationText(run.blocker)}</strong>}
       </div>
       {info && <p>{info[1]}</p>}
-      {run.blocker_details && <dl>{Object.entries(run.blocker_details).map(([key,value])=>
-        <div key={key} className="flex flex-wrap gap-x-2"><dt className="text-[var(--sub)]">{key}</dt>
-          <dd className="min-w-0 whitespace-pre-wrap">{(Array.isArray(value)?value:[value]).map((item,i)=>
-            <div key={i}>{item==null?'未知':typeof item==='object'?JSON.stringify(item):String(item)}</div>)}</dd>
-        </div>)}</dl>}
-      {run.blocker_code && <code className="text-xs text-[var(--sub)]">{run.blocker_code}</code>}
+      {scope && <p>适用范围 · <span>{scope}</span></p>}
+      <div className="flex flex-wrap gap-2 text-xs text-[var(--sub)]">
+        {run.blocker_code && <code>{operationText(run.blocker_code)}</code>}
+        {codes.map(code=><code key={code}>{code}</code>)}
+      </div>
     </section>}
     {run.baseline_stale && <Notice tone="warning" title="基准快照已更新，原执行证据已过期，无法直接留存或补证"
       action={recover && run.available_actions.includes('reanalyze') && <Button variant="primary" onClick={recover}>{actions.reanalyze}</Button>}/>}

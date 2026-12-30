@@ -26793,6 +26793,17 @@
             ],
             "title": "Destination"
           },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
           "effective_from": {
             "anyOf": [
               {
@@ -26818,6 +26829,13 @@
           "fingerprint": {
             "title": "Fingerprint",
             "type": "string"
+          },
+          "mapping_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Mapping Refs",
+            "type": "array"
           },
           "paragraph": {
             "anyOf": [
@@ -26880,6 +26898,13 @@
               }
             ],
             "title": "Target Ref"
+          },
+          "topic_owners": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Topic Owners",
+            "type": "array"
           }
         },
         "required": [

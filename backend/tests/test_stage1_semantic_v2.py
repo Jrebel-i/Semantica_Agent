@@ -296,6 +296,7 @@ def semantic_environment(client):
         json=dict(
             default_distill_model=MODELS[0],
             default_verify_model=MODELS[1],
+            secondary_verify_model=MODELS[2],
             api_key=token_hex(24),
         ),
     )
@@ -615,7 +616,14 @@ def test_unknown_reconcile_and_reuse(env, protocol):
     assert retry["batches"][0]["stage"] == "pending"
     g.mode = ""
     assert client.post(url + "/run").json()["data"]["stage"] == "staged_candidate"
-    assert [s for s, _, _ in g.calls] == ["extract", "inventory_w1", "audit_w1", "audit_w1"]
+    assert [s for s, _, _ in g.calls] == [
+        "extract",
+        "inventory_w1",
+        "inventory_w1",
+        "audit_w1",
+        "audit_w1",
+        "audit_w1",
+    ]
 
 
 def test_invalid_json_retry(env):
@@ -625,7 +633,7 @@ def test_invalid_json_retry(env):
     assert task["stage"] == "staged_candidate"
     with Session(client.app.state.engine) as db:
         rows = list(db.scalars(select(ZoneAMigrationCall).filter_by(stage="audit_w1")))
-        assert {r.state for r in rows} == {"failed", "succeeded"} and len(rows) == 2
+        assert Counter(r.state for r in rows) == {"failed": 1, "succeeded": 2}
 
 
 def test_business_contradiction_only(env):
@@ -778,7 +786,7 @@ def test_knowledge_only_cross_piece_replay_redacts_rejected_values(
     calls_before_resume = len(g.calls)
     resumed = client.post(url + "/run").json()["data"]
     assert resumed["stage"] == "verify_warning" and not resumed["requires_human_review"]
-    assert len(g.calls) == calls_before_resume + 1
+    assert len(g.calls) == calls_before_resume + 2
     with Session(client.app.state.engine) as db:
         row = db.get(ZoneAMigrationTask, tid)
         audit = json.loads(row.verification_payload_json)
@@ -803,7 +811,13 @@ def test_frozen_semantic_plan_before_first_call(env, monkeypatch):
         assert not db.scalar(select(ZoneAMigrationCall).filter_by(task_id=task["task_id"]))
     settings.stage1_verification_protocol = "legacy"
     assert client.post(url).json()["data"]["stage"] == "staged_candidate"
-    assert [s for s, _, _ in g.calls] == ["extract", "inventory_w1", "audit_w1"]
+    assert [s for s, _, _ in g.calls] == [
+        "extract",
+        "inventory_w1",
+        "inventory_w1",
+        "audit_w1",
+        "audit_w1",
+    ]
 
 
 def test_changed_semantic_policy_is_fenced(env):
@@ -820,7 +834,24 @@ def test_changed_semantic_policy_is_fenced(env):
     settings.zone_a_disable_thinking_models = {MODELS[1]}
     failed = client.post(url + "/run").json()["data"]
     assert failed["error_code"] == "BATCH_PLAN_CHANGED"
-    assert len(g.calls) == 3
+    assert len(g.calls) == 4
+
+
+def test_missing_second_verifier_fails_before_call_and_can_resume(env):
+    client, _, gateway = env
+    assert (
+        client.put("/api/v1/admin/platform-sk", json={"secondary_verify_model": ""}).status_code
+        == 200
+    )
+    url = upload(client, "A definition.") + "/run"
+    blocked = client.post(url)
+    assert blocked.status_code == 412 and blocked.json()["code"] == "MODEL_POLICY_INVALID"
+    assert not gateway.calls
+    second(client)
+    retry = client.post(url.removesuffix("/run") + "/retry")
+    assert retry.status_code == 200, retry.text
+    assert client.post(url).json()["data"]["stage"] == "staged_candidate"
+    assert [m for s, m, _ in gateway.calls if s == "audit_w1"] == list(MODELS[1:])
 
 
 def test_missing_budget_fails_before_network(env):
@@ -839,7 +870,7 @@ def test_dense_wave_utf8_limit(env):
     run(env, "\n\n".join("字" * 500 for _ in range(4)))
     for prefix, sizes in (("inventory_", [4]), ("audit_", [3, 1])):
         groups = [p["sources"] for stage, _, p in env[2].calls if stage.startswith(prefix)]
-        assert [len(group) for group in groups] == sizes
+        assert [len(group) for group in groups] == sizes * 2
 
 
 @pytest.mark.parametrize("input_limit", [5800, 6800])
@@ -859,7 +890,11 @@ def test_paraphrase_and_smaller_waves(env, input_limit):
         return
     assert task["stage"] == "staged_candidate", task
     assert len(audit["verified_mentions"]) == 7
-    sizes = [len(p["sources"]) for stage, _, p in g.calls if stage.startswith("audit")]
+    sizes = [
+        len(p["sources"])
+        for stage, model, p in g.calls
+        if stage.startswith("audit") and model == MODELS[1]
+    ]
     assert max(sizes) < 3
 
 
@@ -1371,7 +1406,11 @@ def test_cross_piece_budget_and_shared_evidence(env, input_limit):
         assert not any(stage.startswith("cross_piece_audit") for stage, _, _ in g.calls)
         return
     assert task["stage"] == "staged_candidate", task
-    waves = [(stage, p) for stage, _, p in g.calls if stage.startswith("cross_piece_audit")]
+    waves = [
+        (stage, p)
+        for stage, model, p in g.calls
+        if stage.startswith("cross_piece_audit") and model == MODELS[1]
+    ]
     assert [stage for stage, _ in waves] == [f"cross_piece_audit_w{i}" for i in range(16, 26)]
     assert {
         t
@@ -1396,6 +1435,7 @@ def test_bounded_cross_piece_nonadjacent_contradiction(env):
     settings.platform_model_budgets[MODELS[1]] = BUDGET.model_copy(
         update=dict(audit_target_input=8500)
     )
+    settings.platform_model_budgets[MODELS[2]] = settings.platform_model_budgets[MODELS[1]]
     gateway = g.call_semantic_stage
     pairs = set()
 
@@ -1884,7 +1924,8 @@ def test_failed_semantic_retry_uses_compatible_plan_once(env, monkeypatch, chang
             config.base_url = settings.approved_litellm_base_urls
             config.version += 1
     elif change == "escalation":
-        settings.llm_escalation_model = MODELS[2]
+        settings.llm_escalation_model = "escalation"
+        settings.platform_model_budgets["escalation"] = BUDGET
         settings.llm_escalation_protocol = "openai_chat"
         settings.llm_escalation_stage1_task_cap = 1
     elif change == "legacy_resume":

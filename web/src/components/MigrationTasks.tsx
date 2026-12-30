@@ -1,3 +1,4 @@
+import {operationText} from './operationLabels';
 import { EmptyState } from './ui/EmptyState';
 import { PageHeader } from './ui/PageHeader';
 import { StatusBadge } from './ui/StatusBadge';
@@ -9,7 +10,7 @@ import {useMigration,useMigrationPage,type Access,type Run,type Schema} from './
 import {confirmDiscardEvidenceDrafts} from './MigrationEvidence';
 import {MigrationRun,MigrationReviewLink} from './MigrationRun';
 
-import {Pager,phase,outcomeSummary} from './MigrationProgress';
+import {Pager,phase,outcomeSummary,routeSummary} from './MigrationProgress';
 
 type Props={access:Access;initial:string;back:()=>void;selectBaseline?:(id:string)=>void};
 export function MigrationTasks({access,initial,back,selectBaseline}:Props){
@@ -79,8 +80,9 @@ function Concepts({access,task,page,restore,change,open}:ListProps & {task:strin
       <Button autoFocus={r.synthesis_run_id===restore}
       className={row} onClick={()=>open(r.synthesis_run_id)}>
       <strong>{r.target} · {phase(r)}</strong>
-      <span>已归并 {r.coverage.merged}/{r.coverage.denominator} · 未读 {r.coverage.by_status.PENDING ?? 0} · 冲突 {r.coverage.by_status.CONFLICTED ?? 0}</span>
-      {r.blocker && <span className="rounded-md bg-[var(--warm)] px-2 py-1 text-[var(--warning)]">{r.blocker}</span>}
+      <span>出处已归并 {r.coverage.merged}/{r.coverage.denominator} · 未读 {r.coverage.by_status.PENDING ?? 0} · 冲突 {r.coverage.by_status.CONFLICTED ?? 0}</span>
+      {r.coverage.routed_statements>0 && <span className="text-xs text-[var(--sub)]">陈述去向 · {routeSummary(r.coverage)}</span>}
+      {r.blocker && <span className="rounded-md bg-[var(--warm)] px-2 py-1 text-[var(--warning)]">{operationText(r.blocker)}</span>}
       </Button>
       {r.review_kind && <MigrationReviewLink run={r}/>}
     </div>)}

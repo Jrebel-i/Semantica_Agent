@@ -33,6 +33,7 @@ def _verified_rules(links, status):
 def verified_migration(db, rev, changed_refs):
     """Every merged source needs its own clean history, including reused runs."""
     from .evidence_ledger import Decision, Evidence, Run
+    from .migration_verification import has_dual_verification
     from .synthesis_review import requires_migration_review
 
     runs = list(
@@ -108,7 +109,7 @@ def verified_migration(db, rev, changed_refs):
         ):
             return False
         ids.discard(run_id)
-    if ids:
+    if ids or not has_dual_verification(db, runs, verified):
         return False
     # A supplement can precede its draft and has no target ref until the asset exists.
     targets = {run.target.strip().casefold() for run in runs}

@@ -47,16 +47,30 @@ def assert_pending(plan, item):
     asset = plan.assets[item.ref]
     assert asset.kind == "pending_metric" and not asset.sql_eligible
     assert not plan.physical and not any(p.startswith("semantic_models/") for p in plan.docs)
-    (knowledge,) = [doc for path, doc in plan.docs.items() if path.startswith("knowledge/")]
-    assert asset.payload["knowledge_refs"] == [dict(ref=knowledge["ref"], purpose="explanation")]
-    assert len(knowledge["sections"]) == len(plan.bindings) >= 2
-    assert all(binding.source_evidence_refs for binding in plan.bindings)
+    assert "关联专题" not in asset.payload["business_formula"]
+    topics = [doc for path, doc in plan.docs.items() if path.startswith("knowledge/")]
+    if topics:
+        (knowledge,) = topics
+        assert asset.payload["knowledge_refs"] == [
+            dict(ref=knowledge["ref"], purpose="explanation")
+        ]
+        assert len(knowledge["sections"]) == len(plan.bindings) > 0
+        assert all(binding.source_evidence_refs for binding in plan.bindings)
+        for text in ("固定快照", "绑定", "核验", "取数", "关联专题", "SUM(", "Amount", "EventID"):
+            assert text not in knowledge["markdown"]
+    else:
+        assert not asset.payload.get("knowledge_refs") and not plan.bindings
+        assert not item.paragraph and not item.paragraph_sha256
     assert not list(validate_tree(plan.docs, "warehouse"))
 
 
 @pytest.mark.parametrize("source", ["", "demo.absent", "逻辑来源", "Logical Events"])
 def test_missing_sources(source):
-    assert_pending(*planned(document=SINGLE_TABLE.replace(TABLE, source) if source else ""))
+    plan, item = planned(document=SINGLE_TABLE.replace(TABLE, source) if source else "")
+    assert_pending(plan, item)
+    assert not plan.bindings
+    assert "求和" in plan.assets[item.ref].payload["business_formula"]
+    assert item.unbound_evidence["definition"]["formula"] == "SUM(Amount)"
 
 
 @pytest.mark.parametrize(
@@ -72,7 +86,12 @@ def test_missing_sources(source):
     ],
 )
 def test_uncompiled_obligations(fields):
-    assert_pending(*planned(**fields))
+    plan, item = planned(**fields)
+    assert_pending(plan, item)
+    assert len(plan.bindings) == int(bool({"conditions", "exceptions"} & fields.keys()))
+    for key in ("effective_from", "effective_to", "precision"):
+        if key in fields:
+            assert fields[key] in plan.assets[item.ref].payload["scope"]
 
 
 @pytest.mark.parametrize(
@@ -115,6 +134,17 @@ def test_opaque_sql_reaches_planner(expression):
     assert _unresolved(
         item.statement.model_copy(update={"formula": expression + " + ${missing}"}), {}
     )
+
+
+def test_pending_business_assertion_and_private_operands_stay_separate():
+    assertion = "合计为有效订单的含税金额之和"
+    plan, item = planned(
+        document="", assertion=assertion, conditions=["仅统计 Amount 大于零的订单"]
+    )
+    assert_pending(plan, item)
+    assert plan.assets[item.ref].payload["business_formula"] == assertion
+    assert not plan.bindings and "Amount" not in str(plan.docs)
+    assert item.unbound_evidence["definition"]["formula"] == "SUM(Amount)"
 
 
 def test_structured_empty_sources_cannot_inherit_markdown_binding():
@@ -603,7 +633,7 @@ def test_materialization_retry_keeps_conflict_dependents_blocked(warehouse, sour
 
 
 def test_pending_topic_cannot_submit(warehouse, queries, sources):
-    plan, item = planned(snapshot=False)
+    plan, item = planned(snapshot=False, exceptions=["测试单除外"])
     assert_pending(plan, item)
     client = warehouse[0]
     prepare(warehouse)
@@ -1846,6 +1876,8 @@ def test_round11_dash_notes_bullet_contradiction_paren_filter_and_sql_literal_is
     assert not exp_plan.sql_variant_refs
 
     # 2. Contradictory WHERE bullets (- 金额须大于零 vs - 金额须小于零) conflict & keep topic text
+    from semantica_agent.modules.distillation.topic_evidence import SourceSpan
+
     b_pos = claim(text="SUM(Amount)", target="合计", doc="bp1")
     p_pos = NativePlan(
         {},
@@ -1853,6 +1885,9 @@ def test_round11_dash_notes_bullet_contradiction_paren_filter_and_sql_literal_is
         True,
         zone_b_catalog=catalog,
         document_texts={("bp1", "v1"): SINGLE_TABLE + "## WHERE 过滤条件\n- 金额须大于零\n"},
+        document_lines={
+            ("bp1", "v1"): {6: SourceSpan(doc_id="bp1", version_id="v1", start_line=6, end_line=6)}
+        },
     )
     p_pos.build()
     assert b_pos.destination == "pending_metrics"
@@ -1865,6 +1900,9 @@ def test_round11_dash_notes_bullet_contradiction_paren_filter_and_sql_literal_is
         True,
         zone_b_catalog=catalog,
         document_texts={("bp2", "v1"): SINGLE_TABLE + "## WHERE 过滤条件\n- 金额须小于零\n"},
+        document_lines={
+            ("bp2", "v1"): {6: SourceSpan(doc_id="bp2", version_id="v1", start_line=6, end_line=6)}
+        },
     )
     p_neg.build()
     assert b_neg.destination == "review_blocker"

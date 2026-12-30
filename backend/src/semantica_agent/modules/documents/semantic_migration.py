@@ -138,8 +138,9 @@ _SINGLE_LINE_GUIDANCE = (
 )
 _WAREHOUSE_EXTRACT_GUIDANCE = (
     "Preserve supported terminology, identifiers, and expressions faithfully from the source.\n"
-    "Emit proposed_table_ref, proposed_column or proposed_predicate only when the\n"
-    "candidate's frozen evidence directly owns that proposed mapping.\n"
+    "For an explicit definition-to-column mapping, emit proposed_table_ref and proposed_column\n"
+    "with the same term and span as the definition. Preserve any proposed_predicate.\n"
+    "Only emit mappings directly supported by that frozen evidence.\n"
     "Put structured conditions and exceptions in their typed fields.\n"
     + _SINGLE_LINE_GUIDANCE
     + "\n"

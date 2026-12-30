@@ -333,8 +333,8 @@ def build_verification_policy(
         blockers.append("未配置生成模型")
     if problem := slot_error(primary, first, second):
         blockers.append(problem)
-    if not independent:
-        blockers.append("至少需要一个独立核验模型")
+    if independent != 2:
+        blockers.append("需要两个独立核验模型")
     versions = {}
     disable_thinking = {}
     slot_roles = (("生成模型", primary), ("核验模型 1", first), ("核验模型 2", second))
@@ -401,7 +401,7 @@ def build_verification_policy(
         primary_model=primary,
         verifier_models=verifiers,
         independent_verifier_count=independent,
-        quorum_required=independent,
+        quorum_required=2,
         semantic_v2_ready=not blockers,
         blockers=blockers,
         policy_digest=sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest(),
@@ -460,9 +460,9 @@ def resolve_model_policy(
         )
         if protocol == "semantic_v2":
             problem = slot_error(primary, first, second)
-            if problem or not first:
+            if problem or not first or not second:
                 raise AppError.precondition_failed(
-                    "MODEL_POLICY_INVALID", problem or "至少需要一个独立核验模型"
+                    "MODEL_POLICY_INVALID", problem or "需要两个独立核验模型"
                 )
         url = _validate_approved_gateway(cfg.base_url, settings)
         generator = spec("primary", primary)

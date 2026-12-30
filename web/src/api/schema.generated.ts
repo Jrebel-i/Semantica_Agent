@@ -10039,12 +10039,16 @@ export interface components {
             conflict_quote?: string | null;
             /** Destination */
             destination?: string | null;
+            /** Display Name */
+            display_name?: string | null;
             /** Effective From */
             effective_from?: string | null;
             /** Effective To */
             effective_to?: string | null;
             /** Fingerprint */
             fingerprint: string;
+            /** Mapping Refs */
+            mapping_refs?: string[];
             /** Paragraph */
             paragraph?: string | null;
             /** Proposal Id */
@@ -10060,6 +10064,8 @@ export interface components {
             status: "PENDING" | "EXTRACTED" | "VERIFIED" | "MERGED" | "QUARANTINED" | "CONFLICTED" | "EXCLUDED" | "FAILED";
             /** Target Ref */
             target_ref?: string | null;
+            /** Topic Owners */
+            topic_owners?: string[];
         };
         /** SynthesisRunDetail */
         SynthesisRunDetail: {

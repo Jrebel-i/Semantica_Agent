@@ -430,9 +430,8 @@ def test_shorthand_and_equivalent_wrappers_keep_independent_routes(
     assert not list(validate_tree(docs, "warehouse"))
     assert "SUM(..." not in str(docs) and "SUM(…" not in str(docs)
     if missing:
-        assert any(
-            len(t["source_evidence_refs"]) == 3 for t in item["impact_summary"]["topic_evidence"]
-        )
+        assert not item["impact_summary"].get("topic_evidence")
+        assert all(not r["paragraph"] for r in routes)
     else:
         assert not any(path.startswith("ontology/") for path in docs)
         model = next(doc for path, doc in docs.items() if path.startswith("semantic_models/"))
@@ -470,9 +469,8 @@ def test_reused_pending_metric_reviews_new_shorthand_evidence(warehouse, sources
                     check_routes(db, proposal, [run])
                 metadata.anchor = original
         item = data(client.get(f"{REVIEW}/items/{pid}"))
-        (topic,) = item["impact_summary"]["topic_evidence"]
+        assert not item["impact_summary"].get("topic_evidence")
         assert len(expected) == (1 if initial else 2)
-        assert {s["start_line"] for s in topic["source_evidence_refs"]} == expected
         assert {s["start_line"] for s in item["evidence_items"]} == expected
         if initial:
             commit(client, item)
@@ -480,6 +478,47 @@ def test_reused_pending_metric_reviews_new_shorthand_evidence(warehouse, sources
         else:
             assert item["impact_summary"]["evidence_only"]
             assert data(decide(client, item))["commit_status"] == "evidence_only"
+
+
+def test_unbound_supplement_has_its_own_source_and_requires_disclosure(warehouse, sources):
+    client, _, factory, _ = warehouse
+    row = "| Category = 'A' | 仅统计会员订单 |"
+    document = SINGLE_TABLE + f"## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n{row}\n"
+    context = setup_release(warehouse, document, "SUM(Amount)")
+    item = propose(warehouse, context, formula="SUM(Amount)")
+    (binding,) = item["impact_summary"]["topic_evidence"]
+    (span,) = binding["source_evidence_refs"]
+    (topic,) = [f["structured_doc"] for f in item["files"] if f["file_path"].endswith(".md")]
+    assert topic["markdown"].strip() == "# 合计\n\n适用条件为仅统计会员订单。"
+    with factory() as db:
+        lines = db.get(ZoneADocumentVersion, context[2]).normalized_text.splitlines()
+        assert span["start_line"] == span["end_line"] == lines.index(row) + 1
+        assert {s["start_line"] for s in item["evidence_items"]} == {
+            lines.index(row) + 1,
+            lines.index("SUM(Amount)") + 1,
+        }
+        (formula,) = db.scalars(select(Evidence))
+        assert not formula.rules[0]["paragraph"] and formula.rules[0]["unbound_identity"]
+    assert decide(client, item, None).json()["code"] == "TOPIC_DISCLOSURE_REQUIRED"
+    assert data(decide(client, item))["status"] == "approved"
+
+
+def test_pending_reuse_checks_private_formula_without_a_topic(warehouse, sources):
+    client, _, factory, _ = warehouse
+    document = "## 涉及表\n- hive.demo.absent\n## 粒度\n- EventID\n"
+    context = setup_release(warehouse, document, "SUM(Amount)")
+    item = propose(warehouse, context, formula="SUM(Amount)")
+    assert not item["impact_summary"].get("topic_evidence")
+    commit(client, item)
+    task = stage(
+        client, f"\n统计范围。\nSUM(OtherAmount)\n{document}\n## 补充\n", "proj_dw", "other.md"
+    )
+    version = confirm(client, client.app.state.settings, task)["version_id"]
+    frozen = freeze_sources(**publish(client, "proj_dw"))
+    with factory.begin() as db:
+        run = merged_run(db, (frozen, context[1], version), "changed", "SUM(OtherAmount)")
+        materialize(db, run, settings=client.app.state.settings, user_id=run.user_id)
+        assert not run.proposal_id and run.blocker_code == "METRIC_CONFLICT"
 
 
 def test_materialize_native_candidate_and_manual_approval(warehouse, sources):
@@ -581,7 +620,7 @@ def test_metadata_missing_physical_binding_creates_pending_metric(warehouse, sou
     assert item["files"]
     assert not item["impact_summary"].get("review_only_blocker")
     assert any(file["file_path"].startswith("ontology/") for file in item["files"])
-    assert any(file["file_path"].startswith("knowledge/") for file in item["files"])
+    assert not any(file["file_path"].startswith("knowledge/") for file in item["files"])
 
 
 def test_metadata_missing_formula_column_creates_pending_metric(warehouse, sources):
@@ -754,7 +793,9 @@ def test_uncompiled_restrictions_require_pending_metric(restriction):
     plan = _pinned_document_plan({}, [parent], DOCUMENT)
     assert plan.build() and parent.destination == "pending_metrics"
     assert not plan.review_blockers and not plan.physical
-    assert plan.assets[parent.ref].payload["knowledge_refs"]
+    assert bool(plan.assets[parent.ref].payload.get("knowledge_refs")) == bool(
+        {"conditions", "exceptions"} & restriction.keys()
+    )
 
 
 SINGLE_TABLE = f"## 涉及表\n- {TABLE}\n## 粒度\n- EventID\n"
@@ -952,8 +993,20 @@ def test_business_topics_preserve_physical_predicates_but_block_source_paths(
     plan = NativePlan(docs, [item, flow], True)
     if not source_path:
         assert plan.build() and not plan.review_blockers
-        assert item.paragraph and plan.bindings
-        assert any(predicate in doc.get("markdown", "").splitlines() for doc in plan.docs.values())
+        assert flow.paragraph and plan.bindings
+        (markdown,) = [d["markdown"] for path, d in plan.docs.items() if path.endswith(".md")]
+        if kind == "process":
+            assert item.paragraph and predicate in markdown.splitlines()
+        else:
+            assert not item.paragraph and predicate not in markdown.splitlines()
+            if kind == "definition":
+                assert item.destination == "conflict" and item.other
+                assert (
+                    plan.docs["ontology/demo.ontology.yaml"] == docs["ontology/demo.ontology.yaml"]
+                )
+            else:
+                assert item.destination == "rule"
+                assert predicate in str(plan.docs["ontology/demo.ontology.yaml"])
         return
     assert plan.build() == [] and plan.review_blockers
     assert item.destination == "review_blocker" and not item.paragraph
@@ -1391,7 +1444,8 @@ def test_equivalent_wrappers_keep_uncompiled_precision_pending():
     plan.build()
     assert wrapper.destination == assignment.destination == "pending_metrics"
     assert wrapper.ref == assignment.ref and wrapper.ref
-    assert not plan.physical and plan.assets[wrapper.ref].payload["knowledge_refs"]
+    assert not plan.physical and not plan.bindings
+    assert "整数" in plan.assets[wrapper.ref].payload["scope"]
     assert (
         plan.docs["semantic_models/demo.semantic_model.yaml"]
         == docs["semantic_models/demo.semantic_model.yaml"]
@@ -1408,8 +1462,9 @@ def test_cross_document_assignments_share_pending_precision_obligation():
     plan.build()
     assert first.destination == second.destination == "pending_metrics"
     assert first.ref == second.ref and first.ref
-    assert not plan.physical and plan.assets[first.ref].payload["knowledge_refs"]
-    assert all({s.doc_id for s in b.source_evidence_refs} == {"a", "b"} for b in plan.bindings)
+    assert not plan.physical and not plan.bindings
+    assert "整数" in plan.assets[first.ref].payload["scope"]
+    assert first.unbound_evidence["definition"] == second.unbound_evidence["definition"]
     assert not list(validate_tree(plan.docs, "warehouse"))
 
 
@@ -2126,8 +2181,7 @@ def test_reused_variant_reconciles_superseded_doc_and_retains_valid_peer(warehou
         assert {a["version_id"] for a in anchors} == {v2, v_b}
         assert all(a["target_ref"] for a in anchors)
         if not bound:
-            (binding,) = plan.bindings
-            assert {s.version_id for s in binding.source_evidence_refs} == {v2, v_b}
+            assert not plan.bindings
         result = validate_zone_c_batch_overlay(
             pending_history=lambda refs: pending_history(db, "proj_dw", refs),
             baseline_files=baseline,
@@ -2630,11 +2684,9 @@ def test_worker_scoped_preload_ignores_unrelated_broken_doc_and_freezes_reused_e
         assert skip_end == skip_start + 1
         created_ns = materialize(db, run_ns, settings=client.app.state.settings, user_id=user)
         assert created_ns is not None
-        topic_ev = created_ns.impact_summary.get("topic_evidence", [])
-        assert topic_ev
-        frozen_lines = {
-            s["start_line"] for row in topic_ev for s in row.get("source_evidence_refs", [])
-        }
+        assert not created_ns.impact_summary.get("topic_evidence")
+        frozen_lines = {s["start_line"] for s in created_ns.evidence_items}
+        assert all(s["target_ref"].startswith("metric:") for s in created_ns.evidence_items)
         assert req_line in frozen_lines
         assert skip_start not in frozen_lines and skip_end not in frozen_lines
         for file_entry in created_ns.files:

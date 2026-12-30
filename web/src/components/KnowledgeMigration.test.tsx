@@ -64,10 +64,35 @@ it('shows tasks and model policy inline only with migration permission',async()=
   expect(screen.queryByText('暂无迁移任务。')).toBeNull();
 });
 
-it('只有平台管理员可以保留凭据修改双模型，改后保留文档并重新预览，历史保持未知',async()=>{
+const readyModels = {
+  default_distill_model:'old', default_verify_model:'first', secondary_verify_model:'second',
+  verification_policy:{stage1_protocol:'semantic_v2',stage2_protocol:'semantic_v2',independent_verifier_count:2,
+    quorum_required:2,semantic_v2_ready:true,blockers:[]},
+  model_budgets:['old','new','first','next','second'].map(model=>({model,input_limit:5000,audit_input_limit:4000})),
+};
+
+it.each([
+  ['未返回策略',{verification_policy:null}],
+  ['旧提取协议',{verification_policy:{...readyModels.verification_policy,stage1_protocol:'legacy'}}],
+  ['旧核验协议',{verification_policy:{...readyModels.verification_policy,stage2_protocol:'legacy'}}],
+  ['仅一票',{verification_policy:{...readyModels.verification_policy,quorum_required:1}}],
+  ['缺第二核验模型',{secondary_verify_model:''}],
+  ['推理和核验模型重复',{secondary_verify_model:'old'}],
+  ['服务端阻断',{verification_policy:{...readyModels.verification_policy,blockers:['private#blocked']}}],
+] as const)('%s 时阻止预览并提供平台治理入口',async(_, overrides)=>{
   const user=userEvent.setup();
-  const config={default_distill_model:'old',default_verify_model:'',version:4,bound:true,base_url:'https://private.invalid',
-    model_budgets:['old','new'].map(model=>({model,input_limit:5000}))};
+  vi.stubGlobal('fetch',async(url:string)=>reply(url.endsWith('/platform-sk')
+    ? {...readyModels,version:1,bound:true,base_url:'https://gateway.invalid',...overrides} : page));
+  render(<ZoneADocumentsPanel project={project} platformAdmin canMigrate/>);
+  await openScope(user);
+  expect(await screen.findByRole('link',{name:/平台配置/})).toHaveAttribute('href','/governance?tab=platform#platform-models');
+  expect(button('预览范围')).toBeDisabled();
+  expect(document.body).not.toHaveTextContent('private#blocked');
+});
+
+it('只有平台管理员可以保留凭据修改迁移模型，改后保留文档并重新预览，历史保持未知',async()=>{
+  const user=userEvent.setup();
+  const config={...readyModels,version:4,bound:true,base_url:'https://private.invalid'};
   const writes:unknown[]=[];
   const requests:string[]=[];
   vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
@@ -99,7 +124,7 @@ it('只有平台管理员可以保留凭据修改双模型，改后保留文档�
   await user.clear(screen.getByLabelText('推理模型'));
   await user.type(screen.getByLabelText('推理模型'),'new');
   await user.click(button('保存平台模型'));
-  expect(writes).toEqual([{expected_version:4,base_url:config.base_url,secret_action:'keep',default_distill_model:'new',default_verify_model:'',secondary_verify_model:''}]);
+  expect(writes).toEqual([{expected_version:4,base_url:config.base_url,secret_action:'keep',default_distill_model:'new',default_verify_model:'first',secondary_verify_model:'second'}]);
   expect(screen.queryByText('开始迁移')).toBeNull();
   expect(screen.getByRole('tabpanel',{name:'迁移任务'})).toHaveTextContent('目录/定义.md');
   await user.click(button('预览范围'));
@@ -130,8 +155,7 @@ it('普通操作员遇到模型预算阻塞时只收到处理指引，不读取�
 
 it('模型编辑中止旧预览，保存期间不能预览，迟到结果不能用于新配置',async()=>{
   const user=userEvent.setup();
-  const config={version:3,bound:true,base_url:'https://private.invalid',default_distill_model:'old',default_verify_model:'',
-    model_budgets:['old','next'].map(model=>({model,input_limit:5000}))};
+  const config={version:3,bound:true,base_url:'https://private.invalid',...readyModels};
   let finishLoad!:(value:Response)=>void;
   let finishSave!:(value:Response)=>void;
   let finishPreview!:(value:Response)=>void;
@@ -153,6 +177,7 @@ it('模型编辑中止旧预览，保存期间不能预览，迟到结果不能�
   expect(button('预览范围')).toBeDisabled();
   await act(async()=>finishLoad(reply(config)));
   await user.click(button('预览范围'));
+  await user.clear(screen.getByLabelText('核对模型'));
   await user.type(screen.getByLabelText('核对模型'),'next');
   expect(signal?.aborted).toBe(true);
   expect(button('预览范围')).toBeDisabled();
@@ -186,8 +211,8 @@ it('核对模型 2 校验独立性和预算，支持保存及清空，并对敏�
   });
   render(<ZoneADocumentsPanel project={project} platformAdmin canMigrate/>);
   await openScope(user);
-  const second=await screen.findByLabelText('核对模型 2（可选）');
-  expect(screen.getByText(/至少需要一个独立核验模型/)).toBeVisible();
+  const second=await screen.findByLabelText('核对模型 2');
+  expect(screen.getByText(/未配置核对模型 2/)).toBeVisible();
   await user.type(second,'first');
   expect(screen.getByText(/请先配置第一个核验模型/)).toBeVisible();
   expect(button('保存平台模型')).toBeDisabled();
@@ -232,11 +257,14 @@ it.each(['legacy', 'semantic_v2'].flatMap(protocol =>
   });
   render(<ZoneADocumentsPanel project={project} platformAdmin canMigrate/>);
   await openScope(user);
+  if(protocol==='semantic_v2'){
+    expect(await screen.findByText(/独立核验模型 2 个.*需 2 个全部通过/)).toBeVisible();
+    expect(document.body).not.toHaveTextContent('留空时沿用推理模型');
+  }
   expect(await screen.findByText(/版本 2.*核对 2 protected/)).toBeVisible();
   expect(document.body).not.toHaveTextContent(suffix);
-  expect(screen.getByLabelText('核对模型 2（可选）')).toHaveValue('');
-  if (protocol === 'legacy') expect(button('预览范围')).toBeEnabled();
-  else expect(button('预览范围')).toBeDisabled();
+  expect(screen.getByLabelText('核对模型 2')).toHaveValue('');
+  expect(button('预览范围')).toBeDisabled();
   await user.clear(screen.getByLabelText('推理模型'));
   await user.type(screen.getByLabelText('推理模型'),'primary-2');
   await user.click(button('保存平台模型'));
@@ -262,12 +290,12 @@ it('平台配置版本冲突保留输入，撤权移除模型与预览且不再�
   expect(button('预览范围')).toBeDisabled();
   await user.type(screen.getByLabelText('推理模型'),'model-1');
   await user.type(screen.getByLabelText('核对模型'),'first');
-  await user.type(screen.getByLabelText('核对模型 2（可选）'),'second');
+  await user.type(screen.getByLabelText('核对模型 2'),'second');
   await user.click(button('保存平台模型'));
   expect(await screen.findByText(/平台配置版本已变化/)).toBeVisible();
   await user.click(button('重新读取平台配置'));
   expect(await screen.findByText(/版本 3.*server-model/)).toBeVisible();
-  expect(screen.getByLabelText('核对模型 2（可选）')).toHaveValue('second');
+  expect(screen.getByLabelText('核对模型 2')).toHaveValue('second');
   expect(screen.getByLabelText('推理模型')).toHaveValue('model-1');
   await user.click(button('迁移任务'));
   await user.click(button('返回范围选择'));
@@ -520,7 +548,7 @@ it('归档或无权时隐藏入口，撤权后不再展示已选范围',async()=
   vi.stubGlobal('fetch',async(url:string)=>{
     if(url.endsWith('/platform-sk')){
       reads++;
-      return reply({version:2,base_url:'https://private.invalid',bound:true,default_distill_model:'old',default_verify_model:'',model_budgets:[{model:'old',input_limit:100}]});
+      return reply({version:2,base_url:'https://private.invalid',bound:true,...readyModels});
     }
     if(url.includes('synthesis-tasks?')) return reply(page);
     return url.endsWith('/preview')?reply(null,403):reply({...page,project_id:'kb',folders:[],status_counts:{all:1},items:[{doc_id:'private',filename:'范围.md'}]});

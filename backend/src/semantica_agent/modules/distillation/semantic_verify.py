@@ -86,8 +86,8 @@ from .semantic_wire import (
 from .synthesis_records import CallOutcome, NodeCallSpec, digest
 
 PROTOCOL_V3 = "verify-v3"
-RULES_V3 = "semantic-v14"
-STAGE2_BEHAVIOR_REVISION = "stage2-wave-e-v1"
+RULES_V3 = "semantic-v15"
+STAGE2_BEHAVIOR_REVISION = "stage2-ossie-v1"
 STAGE2_BEHAVIORAL_REVISION = STAGE2_BEHAVIOR_REVISION
 RULES_V2 = "semantic-v10"
 PROTOCOL_V2 = "verify-v2"
@@ -150,6 +150,11 @@ substring of the cited lines or ref.
 Omit optional fields when absent."""
 _DERIVE = """Derive structured semantic statements for the supplied target from
 each source.
+Prefer typed definitions, formulas, filters and scenarios. Use process only
+for procedural knowledge that cannot be represented in those structures.
+For definitions, preserve the mention carrying the explicit mapping.
+Physical candidates are evidence only. A verified B column proves existence,
+never business meaning. Keep physical names out of public descriptions.
 Preserve all supported meaning, qualifications and relationships.
 Associate every statement with its supporting source, evidence and
 relevant mention identifiers.
@@ -192,6 +197,8 @@ Return each source exactly once."""
 )
 _ASSESS = """Independently assess the completeness and semantic equivalence of the
 candidate statements against the supplied sources and your own inventory.
+Check each definition's mapping, role and restrictions against the original
+source. Reject unsupported bindings or structured rules reduced to prose.
 Verify each display_label faithfully names the frozen target from the
 evidence. Reject unsupported or misleading labels with UNSUPPORTED_CLAIM.
 Use only that source's allowed_claim_aliases and allowed_obligation_aliases.

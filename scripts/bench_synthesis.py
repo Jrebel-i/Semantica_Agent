@@ -263,7 +263,7 @@ def test_review(n):
                         "project_type": "warehouse",
                         "manifest_digest": "a" * 64,
                     },
-                    config={"rules": "semantic-v14", "policy_digest": "b" * 64},
+                    config={"rules": "semantic-v15", "policy_digest": "b" * 64},
                     phase="merged",
                     proposal_id="review",
                     revision=1,

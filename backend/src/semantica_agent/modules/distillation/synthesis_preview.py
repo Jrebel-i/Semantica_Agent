@@ -105,7 +105,11 @@ def _pure_skip_alignment(run, merged_rows):
 def included_link(link):
     return link.get("destination") not in _EXCLUDED_DESTINATIONS or (
         link.get("destination") == "reuse"
-        and ("unbound_identity" in link or "physical_identity" in link)
+        and (
+            "unbound_identity" in link
+            or "physical_identity" in link
+            or bool(link.get("mapping_refs") or link.get("topic_owners"))
+        )
     )
 
 

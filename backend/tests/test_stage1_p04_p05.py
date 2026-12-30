@@ -704,7 +704,7 @@ def test_corrupt_repair_budget_receipt(env, bad):
 @pytest.mark.parametrize("legacy", [False, True])
 def test_reconciled_timeout_allows_later_budget_replan(env, monkeypatch, legacy):
     client, settings, gateway = env
-    settings.stage1_max_model_calls_per_task = 3
+    settings.stage1_max_model_calls_per_task = 4
     gateway.mode = "timeout"
     project_id = "proj_kb" if legacy else "proj_" + "a" * 27
     if not legacy:

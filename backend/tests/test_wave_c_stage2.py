@@ -567,9 +567,9 @@ def test_prompts_include_inventory_guidance_and_operational_derivation_rules():
 
 
 def test_stage2_revision_constants():
-    assert verify.RULES_V3 == "semantic-v14"
-    assert verify.STAGE2_BEHAVIORAL_REVISION == "stage2-wave-e-v1"
-    assert verify.STAGE2_BEHAVIOR_REVISION == "stage2-wave-e-v1"
+    assert verify.RULES_V3 == "semantic-v15"
+    assert verify.STAGE2_BEHAVIORAL_REVISION == "stage2-ossie-v1"
+    assert verify.STAGE2_BEHAVIOR_REVISION == "stage2-ossie-v1"
     assert verify.PROTOCOL_V3 == "verify-v3"
     assert verify.RULES_V2 == "semantic-v10"
     assert verify.PROTOCOL_V2 == "verify-v2"

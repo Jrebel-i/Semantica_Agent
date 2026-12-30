@@ -314,7 +314,7 @@ def mention_context(mention):
             "statement_type",
         )
     }
-    for key in ("object", "grain", "unit", "precision"):
+    for key in ("object", "grain", "unit", "precision", "physical_candidates"):
         if key in mention:
             context[key] = mention[key]
     return context

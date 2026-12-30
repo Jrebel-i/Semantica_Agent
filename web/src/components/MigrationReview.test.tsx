@@ -11,7 +11,7 @@ function evidence(destination:string,doc='指标字典'):Schema['SynthesisEviden
     reason:'已核实',rules:[{fingerprint:doc,status:'MERGED',destination,reason:'逐项核实',alternatives:[]}]};
 }
 it.each([['topic','专题段落'],['rule','业务规则'],['metric','正式指标候选'],['scenario','业务场景'],
-  ['pending_metrics','待绑定，不能取数'],['unassigned','待归属本体'],['reference','仅引用'],
+  ['review_blocker','审校受阻'],['pending_metrics','待绑定，不能取数'],['unassigned','待归属本体'],['reference','仅引用'],
   ['skip','确认跳过 · 无需生成资产'],['reuse','复用既有定义']])('展示 %s 的去向和理由',(key,label)=>{
   render(<StatementRoutes item={evidence(key)} projectId="dw"/>);
   expect(screen.getByText(label)).toBeVisible();
@@ -83,4 +83,39 @@ it('按修订读取两处原文与已发布口径，切换后清除上一修订'
   expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/dw/synthesis-reviews/p?expected_revision=3'),expect.anything());
   view.rerender(<MigrationReview key="4" access={access} proposal="p" revision={4}/>);
   expect(screen.queryByText('退款计入')).toBeNull();
+});
+
+it('按单条陈述去重展示核验映射，保留专题段落与未映射依据',()=>{
+  const item=evidence('concept');
+  const concept={...item.rules[0],display_name:'订单编号',target_ref:'concept:air__order_code',mapping_refs:['binding:air__order_code','binding:air__order_code']};
+  const pending={...evidence('pending_metrics','补充说明').rules[0],mapping_refs:[],reason:'缺少来源表',paragraph:'knowledge:air#gmv'};
+  item.rules=[concept,pending];
+  render(<StatementRoutes item={item} projectId="dw"/>);
+  expect(screen.getByText('订单编号')).toBeVisible();
+  expect(screen.getByText('已核验映射 1 项')).toBeVisible();
+  expect(screen.getByText('binding:air__order_code')).toBeVisible();
+  expect(screen.getByText('缺少来源表')).toBeVisible();
+  expect(screen.getByText(/专题段落.*knowledge:air#gmv/)).toBeVisible();
+  expect(screen.queryByText(/已核验映射 0 项/)).toBeNull();
+});
+
+it('旧概念无映射记录时保留未知，缺少范围时仍展示生效日期',()=>{
+  const item=evidence('concept');
+  item.rules[0].effective_from='2026-01-01';
+  render(<StatementRoutes item={item} projectId="dw"/>);
+  expect(screen.queryByText(/已核验映射|缺少映射/)).toBeNull();
+  expect(screen.getByText(/适用范围.*未记录.*2026-01-01/)).toBeVisible();
+});
+
+it('专题按段落展示引用方，独立流程专题保留原有理由',()=>{
+  const item=evidence('topic');
+  const topic={...item.rules[0],paragraph:'knowledge:air#order',topic_owners:['concept:air__order_code','rule:air__refund']};
+  const process={...evidence('topic','流程').rules[0],paragraph:'knowledge:air#process',topic_owners:[],reason:'独立流程专题'};
+  item.rules=[topic,process];
+  render(<StatementRoutes item={item} projectId="dw"/>);
+  expect(screen.getByText('专题引用方 2 项')).toBeVisible();
+  expect(screen.getByText('concept:air__order_code')).toBeVisible();
+  expect(screen.getByText('rule:air__refund')).toBeVisible();
+  expect(screen.getByText('独立流程专题')).toBeVisible();
+  expect(screen.queryByText(/缺少引用方|专题引用方 0 项/)).toBeNull();
 });

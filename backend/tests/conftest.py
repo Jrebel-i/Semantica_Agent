@@ -62,6 +62,11 @@ def migrated_settings_factory(
             static_dir=static_dir,
             distillation_require_manual_approval=distillation_require_manual_approval,
         )
+        # The shared fixtures replay pre-semantic protocol requests. Simulate the old
+        # implicit defaults, since explicitly selecting legacy is rejected for new work.
+        for field in ("stage1_verification_protocol", "stage2_verification_protocol"):
+            setattr(settings, field, "legacy")
+            settings.model_fields_set.discard(field)
         schema, ready = sqlite_templates
         key = settings.app_version, settings.git_sha, settings.resolved_build_id
         fresh = settings.migrations_dir is None and not db_path.exists()

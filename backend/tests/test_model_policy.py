@@ -7,6 +7,7 @@ from sqlalchemy import event
 from test_operations_admin import _seed_user
 
 from semantica_agent.app import create_app
+from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.distillation.semantic_batches import platform
 from semantica_agent.modules.operations.model_policy import resolve_model_policy
@@ -36,6 +37,23 @@ def policy_config(migrated_settings_factory):
         yield client.app.state.engine, settings, save, secret
 
 
+def test_default_migration_protocol_requires_two_independent_votes(policy_config):
+    engine, settings, save, _ = policy_config
+    defaults = Settings(_env_file=None)
+    assert (
+        defaults.stage1_verification_protocol
+        == defaults.stage2_verification_protocol
+        == "semantic_v2"
+    )
+    settings.stage1_verification_protocol = settings.stage2_verification_protocol = "semantic_v2"
+    summary = save(default_verify_model="first")["verification_policy"]
+    assert not summary["semantic_v2_ready"] and summary["quorum_required"] == 2
+    for stage2 in (False, True):
+        with pytest.raises(AppError) as err:
+            resolve_model_policy(engine, settings, stage2=stage2)
+        assert err.value.code == "MODEL_POLICY_INVALID"
+
+
 def test_policy_quorum_digest_and_windows(policy_config):
     engine, settings, save, secret = policy_config
     legacy = resolve_model_policy(engine, settings)
@@ -43,7 +61,7 @@ def test_policy_quorum_digest_and_windows(policy_config):
     assert not legacy.primary.window.configured_synthesis and legacy.primary.window.configured_audit
     data0 = save(default_distill_model="primary")
     assert data0["verification_policy"]["independent_verifier_count"] == 0
-    assert data0["verification_policy"]["quorum_required"] == 0
+    assert data0["verification_policy"]["quorum_required"] == 2
     settings.stage2_verification_protocol = "semantic_v2"
     with pytest.raises(AppError) as err:
         resolve_model_policy(engine, settings, stage2=True)
@@ -55,6 +73,9 @@ def test_policy_quorum_digest_and_windows(policy_config):
         summary = save(default_verify_model="first", secondary_verify_model=second)[
             "verification_policy"
         ]
+        if not second:
+            assert not summary["semantic_v2_ready"]
+            continue
         policy = resolve_model_policy(engine, settings, stage2=True)
         assert summary["semantic_v2_ready"]
         assert summary["quorum_required"] == count

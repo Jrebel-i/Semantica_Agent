@@ -30,7 +30,11 @@ from semantica_agent.modules.distillation.semantic_extract import (
     _independent_rules,
     validate_extract,
 )
-from semantica_agent.modules.distillation.semantic_reduce import ReduceBudgetError, reduce_rules_v2
+from semantica_agent.modules.distillation.semantic_reduce import (
+    ReduceBudgetError,
+    ReducerProtocolError,
+    reduce_rules_v2,
+)
 from semantica_agent.modules.documents import migrator, semantic_migration, semantic_repair
 from semantica_agent.modules.documents.batches import Piece
 from semantica_agent.modules.documents.semantic_extraction import Stage1ExtractResponse
@@ -160,7 +164,6 @@ def test_reduce_rechecks_every_replayed_pair_before_counting_verifier_votes():
             return [reply for reply in super().run_calls_parallel(specs) if reply is not None]
 
     sources = {str(i): [rule(i)] for i in range(3)}
-    originals = {semantic_fingerprint(r): r for (r,) in sources.values()}
     for legacy, role, damage in product(
         (True, False),
         ("primary", "verifier_1", "verifier_2"),
@@ -171,8 +174,9 @@ def test_reduce_rechecks_every_replayed_pair_before_counting_verifier_votes():
         journal = Replay(legacy=legacy)
         journal.role, journal.damage = role, damage
         journal.verdict = lambda *args: "EQUIVALENT"
-        reps, blocked = reduce_rules_v2(sources, journal=journal)
-        assert reps == originals and blocked == dict.fromkeys(sources, "归并结果待回读核实")
+        # A missing or corrupt reply is a technical failure, never a business vote.
+        with pytest.raises(ReducerProtocolError):
+            reduce_rules_v2(sources, journal=journal)
 
 
 def _pending_owner():
@@ -238,7 +242,7 @@ def test_unproven_sql_cannot_leak_into_a_pending_formula_by_adding_prose():
             assert plan.build() and claim.destination == "pending_metrics"
             asset = plan.assets[claim.ref]
             assert not asset.sql_eligible and not plan.physical
-            assert asset.payload["knowledge_refs"] and rhs not in str(plan.docs)
+            assert not asset.payload.get("knowledge_refs") and rhs not in str(plan.docs)
         elif rhs == "orders.paid":
             with pytest.raises(ValueError, match="物理"):
                 plan.build()

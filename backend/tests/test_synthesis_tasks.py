@@ -51,6 +51,20 @@ def test_preview_binds_model_policy_even_without_version_bump(published):
         assert response.json()["code"] == "SYNTHESIS_SCOPE_CHANGED"
 
 
+def test_new_task_requires_a_second_verifier_before_dispatch(published):
+    client = published[0]
+    client.app.state.settings.stage2_verification_protocol = "semantic_v2"
+    scope = {"mode": "full"}
+    preview = ok(client.post(TASKS + "/preview", json=scope))
+    response = client.post(
+        TASKS,
+        json=dict(
+            scope, preview_digest=preview["preview_digest"], idempotency_key="missing-verifier"
+        ),
+    )
+    assert response.status_code == 412 and response.json()["code"] == "MODEL_POLICY_INVALID"
+
+
 def test_no_applicable_evidence_is_reviewable(published, monkeypatch):
     from semantica_agent.modules.distillation import evidence_ledger
 

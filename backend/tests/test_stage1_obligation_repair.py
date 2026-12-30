@@ -1740,7 +1740,9 @@ def test_resume_660259f_extraction(env, monkeypatch, blocked, mixed):
                 ZoneAMigrationTask, task["task_id"]
             ).batch_plan_sha256 = "af3ab92d76d12efd1ce7c2d067c3dcdcee22f95b87b869ba1c2b669ef896ce51"
             row.request_sha256 = receipt["request_sha256"]
-            inventory = db.scalars(select(ZoneAMigrationCall).filter_by(stage="inventory_w1")).one()
+            inventory = db.scalars(
+                select(ZoneAMigrationCall).filter_by(stage="inventory_w1", role="verifier_1")
+            ).one()
             saved = json.loads(inventory.response_json)
             saved["node_digest"] = (
                 "d00d1f9c988dd6ff3da8819bfe70ca04b86b1ca06f004521eedc55f65be4e6df"
@@ -1758,11 +1760,10 @@ def test_resume_660259f_extraction(env, monkeypatch, blocked, mixed):
         assert task["error_code"] == "CHECKPOINT_INCOMPLETE"
         assert audit is None and not env[2].calls
         return
-    assert task["error_code"] != "CHECKPOINT_INCOMPLETE"
-    assert task["stage"] == ("verify_warning" if blocked else "staged_candidate")
-    assert not any(s.startswith(("extract", "inventory")) for s, _, _ in env[2].calls)
-    if blocked:
-        assert audit["candidates"][0]["physical_mapping_blocked"]
+    # The historical digest covers only one verifier. A dual-verifier plan
+    # cannot reuse its extraction or issue a second vote against it.
+    assert task["error_code"] == "BATCH_PLAN_CHANGED"
+    assert audit is None and not env[2].calls
 
 
 @pytest.mark.parametrize("discovery", ["extract", "repair"])
@@ -1920,7 +1921,9 @@ def test_frozen_replacement_receipt_preserves_pre_patch_defects(env, monkeypatch
     gateway.calls.clear()
     task, _ = resume(env, task)
     assert task["stage"] == "staged_candidate"
-    assert [s for s, _, _ in gateway.calls] == ["audit_repair_w1"]
+    assert [(s, model) for s, model, _ in gateway.calls] == [
+        ("audit_repair_w1", m) for m in MODELS[1:]
+    ]
 
 
 def test_four_source_mixed_outcomes_preserve_every_initial_vote(env):

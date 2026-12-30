@@ -582,7 +582,7 @@ describe('deployed background model limits', () => {
     expect(pane).toHaveTextContent('审计输入 12000 字节 · 输出预留 800');
     expect(screen.getByText(/独立核验模型 2 · 需通过 2 票/)).toBeVisible();
     const save=screen.getByTestId('btn-save-platform-sk');
-    const second=screen.getByLabelText('默认核验模型 2（可选）');
+    const second=screen.getByLabelText('默认核验模型 2');
     await user.type(second,'generator');
     await user.click(save);
     expect(screen.getByText(/不能重复/)).toBeVisible();
@@ -600,6 +600,15 @@ describe('deployed background model limits', () => {
     expect(second).toHaveValue('replacement');
   });
 
+  it('keeps missing migration slots explicit and hides sensitive policy details', async () => {
+    const pane = await visit([], {default_distill_model:'',default_verify_model:'first#hidden',secondary_verify_model:'',
+      verification_policy:{independent_verifier_count:1,quorum_required:1,blockers:['first#hidden']}});
+    expect(screen.getByText(/未配置核对模型 2/)).toBeVisible();
+    expect(pane).not.toHaveTextContent('qwen-plus');
+    expect(document.body).not.toHaveTextContent('first#hidden');
+    expect(screen.getByTestId('btn-save-platform-sk')).toBeEnabled();
+  });
+
   it('shows deployed model limits and blocks a verifier with no trusted window', async () => {
     const pane = await visit([generation]);
     expect(pane).toHaveTextContent('生成 · generator');
@@ -611,7 +620,7 @@ describe('deployed background model limits', () => {
     expect(pane).toHaveTextContent('目标输入 40000');
     expect(pane).toHaveTextContent('有效输入 26880');
     expect(pane).toHaveTextContent(generation.version);
-    expect(pane).toHaveTextContent('校验 · verifier');
+    expect(pane).toHaveTextContent('校验 1 · verifier');
     expect(pane).toHaveTextContent('缺少可信预算，已阻止调用');
     expect(pane.querySelector('input,button,select')).toBeNull();
   });

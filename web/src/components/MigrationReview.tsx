@@ -1,3 +1,4 @@
+import {operationText} from './operationLabels';
 import { Button } from './ui/Button';
 import { Notice } from './ui/Notice';
 import {useEffect,useState} from 'react';
@@ -5,29 +6,40 @@ import {apiRequest} from '../lib/apiClient';
 import {AccessibleModal} from './AccessibleModal';
 import {confirmDiscardEvidenceDrafts} from './MigrationEvidence';
 import {MigrationRun,MigrationSummary} from './MigrationRun';
-import {Pager,phase} from './MigrationProgress';
+import {Pager,phase,destinationLabel} from './MigrationProgress';
 import {useMigration,type Access,type Schema} from './useMigration';
 
-const labels:Record<string,string>={
-  topic:'专题段落',process:'背景与流程',concept:'本体概念',rule:'业务规则',scenario:'业务场景',
-  metric_candidate:'公式候选',metric:'正式指标候选',unassigned:'待归属本体',
-  pending_metrics:'待绑定，不能取数',reference:'仅引用',skip:'确认跳过 · 无需生成资产',
-  reuse:'复用既有定义',conflict:'待审冲突',
-};
 type Evidence=Schema['SynthesisEvidenceItem'];
+function RouteReferences({label,values}:{label:string;values?:string[]}){
+  if (!Array.isArray(values)) return null;
+  const refs = Array.from(new Set(values.filter((ref):ref is string=>typeof ref==='string' && !!ref.trim())));
+  if (!refs.length) return null;
+  return <div>
+    <p>{label} {refs.length} 项</p>
+    <ul className="space-y-1 text-xs text-[var(--sub)]">
+      {refs.map(ref=><li key={ref}><code>{operationText(ref)}</code></li>)}
+    </ul>
+  </div>;
+}
+
 export function StatementRoutes({item,projectId}:{item:Evidence;projectId:string}){
   return <div className="space-y-2 text-sm [overflow-wrap:anywhere]">
     {item.rules.map(link=><section key={link.fingerprint} className="space-y-1">
-      <strong>{link.conflict_quote?'业务分歧':link.destination?labels[link.destination]:'待核对'}</strong>
-      {link.target_ref && <p>{link.target_ref}</p>}
+      <header className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        {link.display_name && <strong>{operationText(link.display_name)}</strong>}
+        <span className="font-medium">{link.conflict_quote?'业务分歧':destinationLabel(link.destination)}</span>
+      </header>
+      {link.target_ref && <p className="text-xs text-[var(--sub)]"><code>{operationText(link.target_ref)}</code></p>}
+      <RouteReferences label="已核验映射" values={link.mapping_refs}/>
       {link.paragraph && <p>专题段落 · {link.paragraph}</p>}
-      {link.scope && <p>适用范围 · {link.scope}　{link.effective_from || '起始不限'} 至 {link.effective_to || '截止不限'}</p>}
+      <RouteReferences label="专题引用方" values={link.topic_owners}/>
+      {(link.scope || link.effective_from || link.effective_to) && <p>适用范围 · {link.scope || '未记录'}　{link.effective_from || '起始不限'} 至 {link.effective_to || '截止不限'}</p>}
       {link.conflict_quote && <blockquote className="whitespace-pre-wrap bg-[var(--tint)] p-2">{link.conflict_quote}</blockquote>}
       {link.alternatives?.map(a=><div key={a.ref} className="rounded border border-[var(--line)] p-2">
         <p>已发布 · {a.path} · {a.ref}</p><blockquote>{a.definition}</blockquote>
       </div>)}
-      <p>{link.reason}</p>
-      {link.proposal_id && <a className="underline" href={'/p/'+encodeURIComponent(projectId)+'/distillation/all?proposal='+encodeURIComponent(link.proposal_id)}>核对待归属提案</a>}
+      <p>{operationText(link.reason)}</p>
+      {link.proposal_id && <a className="underline" href={'/p/'+encodeURIComponent(projectId)+'/distillation/all?proposal='+encodeURIComponent(link.proposal_id)}>{link.destination==='unassigned'?'核对待归属提案':'核对关联提案'}</a>}
     </section>)}
   </div>;
 }

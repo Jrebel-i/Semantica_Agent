@@ -65,10 +65,14 @@ def _read_run(request, project_id, run_id, *, metadata_only=False):
         run = lock_run(db, run_id, pid=project_id, read=True)
         if not run or run.frozen.get("project_id") != project_id:
             raise AppError.not_found("SYNTHESIS_RUN_NOT_FOUND", "未找到该执行")
+
         def check_baseline():
             return reauthorize(
-                db, settings=request.app.state.settings, user_id=actor.user.user_id,
-                frozen=run.frozen, metadata_only=metadata_only and run.source == "migration",
+                db,
+                settings=request.app.state.settings,
+                user_id=actor.user.user_id,
+                frozen=run.frozen,
+                metadata_only=metadata_only and run.source == "migration",
             )
 
         stale = check_baseline()
@@ -302,6 +306,9 @@ class SynthesisRuleLink(BaseModel):
     fingerprint: str
     status: EvidenceStatus
     reason: str
+    display_name: str | None = None
+    mapping_refs: list[str] = Field(default_factory=list)
+    topic_owners: list[str] = Field(default_factory=list)
     destination: str | None = None
     target_ref: str | None = None
     paragraph: str | None = None
@@ -453,7 +460,17 @@ def _item(row, project_id, *, restricted=None):
         conflict = link["status"] == "CONFLICTED" and row.status == "CONFLICTED"
         # The quote may contain source-grounded identifiers. Do not publish it
         # or the scope if the persisted rule no longer matches its fingerprint.
-        visible = all_restricted if not conflict or _matches_recorded_rule(link) else None
+        matches = _matches_recorded_rule(link)
+        visible = all_restricted if not conflict or matches else None
+        label = rule.get("display_label") or rule.get("target")
+        show_name = (
+            matches
+            and visible is not None
+            and link["status"] in ("VERIFIED", "MERGED")
+            and is_safe_public_label(
+                rule["target"], label, restricted=visible, require_distinct=False
+            )
+        )
         alternatives = link.get("alternatives")
         if conflict and isinstance(alternatives, list):
             alternatives = [
@@ -478,6 +495,9 @@ def _item(row, project_id, *, restricted=None):
             SynthesisRuleLink.model_validate(
                 dict(
                     link,
+                    display_name=label if show_name else None,
+                    mapping_refs=_visible_refs(link, "mapping_refs", visible),
+                    topic_owners=_visible_refs(link, "topic_owners", visible),
                     **({"alternatives": alternatives} if alternatives is not None else {}),
                     target_ref=safe_target_ref,
                     paragraph=safe_paragraph,
@@ -497,6 +517,18 @@ def _item(row, project_id, *, restricted=None):
         mention_count=len(row.mentions),
         rules=links,
     )
+
+
+def _visible_refs(link, key, restricted):
+    from .native_plan import _ref_contains_restricted
+
+    if restricted is None:
+        return []
+    return [
+        ref
+        for ref in link.get(key, [])
+        if isinstance(ref, str) and not _ref_contains_restricted(ref, restricted)
+    ]
 
 
 @router.get("/api/v1/distillation/{project_id}/synthesis-reviews/{proposal_id}")

@@ -50,6 +50,7 @@ from semantica_agent.modules.warehouse.publication import (
 from semantica_agent.modules.warehouse.usecases import _scope
 
 from . import frozen_sources
+from .mapping_evidence import CandidateIndex
 
 _FIELDS = (
     "project_id",
@@ -280,6 +281,7 @@ def _iter_sources(
                 frozen_by_path[fpath] = (fdoc_id, fmeta)
     frozen_texts: dict[str, str] = {}
     originals = {}
+    candidates = CandidateIndex(view.manifest) if frozen["project_type"] == "warehouse" else None
     section_titles: dict[str, str] = {}
     data = None
     preview_lines: set[int] = set()
@@ -309,6 +311,8 @@ def _iter_sources(
                     db, pid, doc_id, meta["version_id"], meta["snapshot_sha256"]
                 )
                 originals = {m["mention_id"]: m for m in data["mentions"]}
+                if candidates:
+                    candidates.load_document(data)
                 if semantic_annotations:
                     section_titles = {
                         s["section_id"]: s.get("title", "")
@@ -379,6 +383,8 @@ def _iter_sources(
         ):
             raise frozen_sources._unavailable()
         anchor, text = _original(mention, meta, data)
+        if candidates:
+            mention = candidates.enrich(mention, text)
         if not semantic_annotations:
             yield mention, anchor, text
             continue

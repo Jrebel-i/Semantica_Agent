@@ -169,3 +169,27 @@ it('沿用现状要求理由并展示回执',async()=>{
   expect(await screen.findByText(reason)).toBeVisible();
   expect(screen.queryByRole('button',{name:'确认沿用现状'})).toBeNull();
 });
+
+it('按陈述展示去向，区分隔离来源、补充专题和待绑定指标',async()=>{
+  const coverage={...run.coverage,required_statements:6,routed_statements:5,quarantined_count:1,
+    quarantined_statements:1,denominator:3,merged:2,verified:2,by_status:{MERGED:2,QUARANTINED:1},
+    destinations:{concept:1,metric:1,topic:1,pending_metrics:2},blocked:false};
+  const detail={...run,coverage,phase:'merged',outcome:'pending_review',review_kind:null,
+    blocker_kind:null,blocker_code:null,blocker:null,blocker_details:null,available_actions:[],proposal_id:'p',revision:2};
+  vi.stubGlobal('fetch',async(url:string)=>reply(url.includes('/evidence?')?page:detail));
+  render(<MigrationRun id="run1" access={access} onChange={vi.fn()}/>);
+  const routes=await screen.findByRole('region',{name:'陈述去向'});
+  for(const label of ['本体概念 1 条','正式指标候选 1 条','专题段落 1 条','待绑定，不能取数 2 条','已隔离 1 处 · 1 条陈述'])
+    expect(routes).toHaveTextContent(label);
+  expect(routes).toHaveTextContent(/核对.*映射/);
+  expect(routes).toHaveTextContent(/人工审校/);
+  expect(routes).not.toHaveTextContent(/映射 [0-9]/);
+});
+
+it('阻断详情仅展示已知诊断，隐藏内部地址与嵌套信息',async()=>{
+  const detail={...run,blocker_details:{codes:['DEPENDENCY_BLOCKED','https://private.invalid'],raw:{secret:'private-value'}}};
+  vi.stubGlobal('fetch',async(url:string)=>reply(url.includes('/evidence?')?page:detail));
+  render(<MigrationRun id="run1" access={access} onChange={vi.fn()}/>);
+  expect(await screen.findByText('DEPENDENCY_BLOCKED')).toBeVisible();
+  expect(document.body).not.toHaveTextContent(/private/);
+});

@@ -5,7 +5,7 @@ import { PageHeader } from './ui/PageHeader';
 import { StatusBadge, type StatusBadgeProps } from './ui/StatusBadge';
 import { Notice } from './ui/Notice';
 import { Toolbar } from './ui/Toolbar';
-import { PlatformModelBudgets } from './PlatformModelBudgets';
+import { migrationModelIssues, PlatformModelBudgets } from './PlatformModelBudgets';
 import {
   Activity,
   CheckCircle2,
@@ -119,6 +119,7 @@ function PlatformConfiguration({
     setEditSecretAction('keep');
   });
 
+  const migrationIssues = platformConfig ? migrationModelIssues(platformConfig) : [];
   const syncPlatformForm = useCallback((cfg: PlatformSkConfigData) => {
     setBaseUrl(cfg.base_url);
     setDistillModel(null);
@@ -522,31 +523,32 @@ function PlatformConfiguration({
           <TextField
             id="plat-distill-model" data-testid="input-platform-distill-model" label="默认蒸馏/生成模型" mono
             disabled={savingPlatformSk} value={distillModel ?? ''} onValue={setDistillModel}
-            placeholder={distillModel===null && platformConfig?.default_distill_model ? '保留当前模型' : '留空使用平台默认值'}
+            placeholder={distillModel===null && platformConfig?.default_distill_model ? '保留当前模型' : '迁移需要推理模型'}
           >
             {platformConfig?.default_distill_model && <p>当前 · {modelLabel(platformConfig.default_distill_model)} <Button variant="ghost" size="sm" onClick={()=>setDistillModel('')}>清除生成模型</Button></p>}
           </TextField>
 
           <TextField
-            id="plat-verify-model" data-testid="input-platform-verify-model" label="默认双模型校验模型" mono
+            id="plat-verify-model" data-testid="input-platform-verify-model" label="默认核验模型 1" mono
             disabled={savingPlatformSk} value={verifyModel ?? ''} onValue={setVerifyModel}
-            placeholder={verifyModel===null && platformConfig?.default_verify_model ? '保留当前模型' : '留空沿用生成模型'}
+            placeholder={verifyModel===null && platformConfig?.default_verify_model ? '保留当前模型' : '迁移需要核验模型 1'}
           >
             {platformConfig?.default_verify_model && <p>当前 · {modelLabel(platformConfig.default_verify_model)} <Button variant="ghost" size="sm" onClick={()=>setVerifyModel('')}>清除校验模型</Button></p>}
           </TextField>
           <TextField
             id="plat-secondary-verify-model" data-testid="input-platform-secondary-verify-model"
-            label="默认核验模型 2（可选）" mono
+            label="默认核验模型 2" mono
             maxLength={128} disabled={savingPlatformSk} value={secondaryVerifyModel ?? ''}
             onValue={setSecondaryVerifyModel}
-            placeholder={secondaryVerifyModel === null && platformConfig?.secondary_verify_model ? '保留当前模型' : '留空不启用第二核验模型'}
+            placeholder={secondaryVerifyModel === null && platformConfig?.secondary_verify_model ? '保留当前模型' : '迁移需要核验模型 2'}
           >
             {platformConfig?.secondary_verify_model && <p>当前 · {modelLabel(platformConfig.secondary_verify_model)} <Button variant="ghost" size="sm" onClick={() => setSecondaryVerifyModel('')}>清除核验模型 2</Button></p>}
           </TextField>
         </fieldset>
-        {platformConfig?.verification_policy && <Notice>
-          语义核验策略：独立核验模型 {platformConfig.verification_policy.independent_verifier_count} · 需通过 {platformConfig.verification_policy.quorum_required} 票
-          {platformConfig.verification_policy.stage1_protocol && `（当前协议：阶段一 ${platformConfig.verification_policy.stage1_protocol} / 阶段二 ${platformConfig.verification_policy.stage2_protocol}）`}
+        {platformConfig && <Notice>
+          文档迁移需要 1 个推理模型和 2 个独立核验模型，三个模型须互不相同。可先保存部分配置。
+          {platformConfig.verification_policy && <p>已保存的独立核验模型 {platformConfig.verification_policy.independent_verifier_count} · 需通过 2 票</p>}
+          {migrationIssues.length > 0 && <p>当前配置暂不能迁移 · {migrationIssues.join('、')}。</p>}
         </Notice>}
         {platformSecretAction === 'clear' && <Notice tone="warning">保存后将清除全平台后台任务使用的 Platform SK。</Notice>}
         {platformSecretAction === 'replace' && (
@@ -559,7 +561,7 @@ function PlatformConfiguration({
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-[12px] text-[var(--muted)]">
-            仅供 A 区双模型与离线蒸馏使用；保持动作（keep）更新模型名不会覆盖密钥。
+            仅供 A 区迁移与离线蒸馏使用。选择保留现有密钥后，修改模型不会覆盖密钥。
           </span>
           <Button type="submit" variant="primary" data-testid="btn-save-platform-sk" loading={savingPlatformSk}>
             {savingPlatformSk ? '保存中…' : '保存后台模型配置'}
