@@ -83,7 +83,7 @@ from .semantic_wire import (
     normalize_extract,
     repair_payload,
 )
-from .synthesis_records import CallOutcome, NodeCallSpec, digest
+from .synthesis_records import CallOutcome, NodeCallSpec, _execution_config, digest
 
 PROTOCOL_V3 = "verify-v3"
 RULES_V3 = "semantic-v15"
@@ -1656,7 +1656,9 @@ def _spec(journal, group, call, *, parent=None, path="", harvest=None):
         digest([request_hash, call.get("candidate_digest", "")]),
         len(path),
     )
-    return NodeCallSpec(call, node, digest(getattr(journal, "config", {})), harvest)
+    return NodeCallSpec(
+        call, node, digest(_execution_config(getattr(journal, "config", {}))), harvest
+    )
 
 
 LEGACY_PARTITION_CAPS = {"extract": 6, "inventory": 3, "audit": 2}
@@ -1701,7 +1703,13 @@ def _verifier_request(model, target, sources, candidate, inventory, *, caps=None
     limits = caps or DEFAULT_PARTITION_CAPS
     if len(sources) > (limits["inventory"] if blind else limits["audit"]):
         raise BudgetError("核验批次源数超过上限")
-    payload = dict(target=target, sources=rows if rows is not None else _wire(sources, blind=blind))
+    # Blind requests always project original sources, never preassembled audit rows.
+    payload = dict(
+        target=target,
+        sources=_wire(sources, blind=True)
+        if blind
+        else (rows if rows is not None else _wire(sources)),
+    )
     _check_prediction(
         model, "inventory" if blind else "audit", sources, candidate=candidate, inventory=inventory
     )

@@ -38,16 +38,16 @@ from semantica_agent.modules.operations.models import PlatformModelConfig
 
 
 def setup(kb, count=1, dual=True, tails=None):
-    engine, settings, run = prepare(kb, count, tails=tails)
+    client, settings = kb
     settings.stage2_verification_protocol = "semantic_v2"
-    with Session(engine) as db, db.begin():
+    with Session(client.app.state.engine) as db, db.begin():
         config = db.get(PlatformModelConfig, "default")
-        if dual:
-            config.secondary_verify_model = "second"
-            settings.platform_model_budgets["second"] = settings.platform_model_budgets[
-                config.default_verify_model
-            ]
-    return engine, settings, run
+        config.secondary_verify_model = "second"
+        settings.platform_model_budgets["second"] = settings.platform_model_budgets[
+            config.default_verify_model
+        ]
+    # These S16 fixtures read historical S04 snapshots. Always run both S16 verifiers.
+    return prepare(kb, count, tails=tails)
 
 
 class ScriptedGateway:
@@ -1747,7 +1747,8 @@ def test_pause_between_rejection_and_retry_preserves_checkpoint(kb, monkeypatch,
 
     engine, settings, run = setup(kb) if dual else setup_two_batches(kb)
     job = dispatch(kb[0], run, "start")
-    ready = Barrier(2 if dual else 1, timeout=10)
+    # Both verifiers must have entered the gateway before the retry requests a pause.
+    ready = Barrier(2, timeout=10)
     retry_checked = Event()
     begin = records.Journal._begin
     attempts = 0
@@ -1899,6 +1900,7 @@ def test_earlier_sent_batch_blocks_pause_after_successful_batch(kb):
     engine, settings, run = setup_two_batches(kb)
     job = dispatch(kb[0], run, "start")
     batches = []
+    audits = Barrier(2, timeout=10)
 
     class PausingGateway(Gateway):
         def respond(self, **kwargs):
@@ -1909,6 +1911,8 @@ def test_earlier_sent_batch_blocks_pause_after_successful_batch(kb):
                 batches.append(source["id"])
                 if len(batches) == 1:
                     raise TimeoutError
+            if name == "AuditWireV3":
+                audits.wait()
             if name == "AuditWireV3" and kwargs["model"] != "second":
                 response = post(kb[0], run, "pause", command(job.payload["version"], "pause"))
                 assert response.json()["data"]["phase"] == "pausing"
@@ -1987,13 +1991,22 @@ def test_synthesis_guard_covers_slow_model_receipt(kb, monkeypatch):
     monkeypatch.setattr(synthesis_worker, "_utc_now", lambda: now)
     leases = []
 
+    def advance_clock():
+        nonlocal now
+        now += timedelta(seconds=130)
+
+    # Both parallel verifiers share one simulated interval per wave.
+    wave = Barrier(2, action=advance_clock, timeout=10)
+
     class SlowGateway(Gateway):
         def respond(self, **kwargs):
-            nonlocal now
             with Session(engine) as db:
                 (row,) = jobs_for(db, run)
                 leases.append(_as_utc(row.lease_until) - now)
-            now += timedelta(seconds=130)
+            if kwargs["model"] == "qwen-plus":
+                advance_clock()
+            else:
+                wave.wait()
             return super().respond(**kwargs)
 
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=SlowGateway(), job=job)
@@ -2811,6 +2824,8 @@ def test_cross_batch_isolation_demotes_leaked_source_on_budget_exit(kb, monkeypa
             raise synthesis.BudgetError("Budget exhausted")
         return orig_reserve(self, *args, **kwargs)
 
+    audits = Barrier(2, timeout=10)
+
     class CrossBatchLeakBudgetExit(Gateway):
         extract_calls = 0
 
@@ -2831,6 +2846,8 @@ def test_cross_batch_isolation_demotes_leaked_source_on_budget_exit(kb, monkeypa
                 and self.extract_calls == 2
                 and failure_mode == "pre_dispatch_budget"
             ):
+                # Exhaust the next batch only after both current audits have dispatched.
+                audits.wait()
                 expire_now = True
             return result
 

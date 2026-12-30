@@ -329,6 +329,7 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
 
             reauthorize(db, user_id=user_id, settings=settings, frozen=frozen)
             reconcile(db, run, ack=body.retry_uncertain)
+            pinned = ledger.pin_stage2_policy(db, settings)
             previous = run
             previous.version += 1
             previous.updated_at = _utc_now()
@@ -341,6 +342,7 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
                 frozen=frozen,
                 target=previous.target,
                 source=previous.source,
+                pinned=pinned,
             )
             run.previous_id = previous.run_id
             run.proposal_id = previous.proposal_id

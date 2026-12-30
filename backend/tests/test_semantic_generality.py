@@ -418,7 +418,10 @@ def test_explicit_legacy_requires_policy_migration(env):
 
     client, settings, gateway = env
     settings.stage1_verification_protocol = "legacy"
-    response = client.post(upload(client, "fresh") + "/run")
+    response = client.post(
+        "/api/v1/knowledge/proj_kb/zone-a/documents",
+        files=[("files", ("sample.md", b"fresh", "text/markdown"))],
+    )
     assert response.status_code == 412 and response.json()["code"] == "MODEL_POLICY_INVALID"
     assert not gateway.calls
     settings.model_fields_set.discard("stage1_verification_protocol")
