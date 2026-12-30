@@ -4,6 +4,24 @@ import { StatusBadge } from './ui/StatusBadge';
 import { modelLabel } from './operationLabels';
 import { modelSlotError, type PlatformSkConfigData } from '../lib/operationsApi';
 
+function hasBudget(config: PlatformSkConfigData, name: string, verifier: boolean) {
+  const row = config.model_budgets?.find(item => item.model === name);
+  return !!row && row.input_limit > 0 && (!verifier || (row.audit_input_limit ?? row.input_limit) > 0);
+}
+
+export function ModelReadiness({config,dirty=false}: {config: PlatformSkConfigData; dirty?: boolean}) {
+  const slots = [config.default_distill_model, config.default_verify_model, config.secondary_verify_model].map(name => name?.trim() || '');
+  const count = slots.filter(Boolean).length;
+  const distinct = count === 3 && !modelSlotError(config);
+  const funded = slots.every((name,i) => name && hasBudget(config,name,i>0));
+  const ready = !dirty && migrationModelIssues(config).length === 0;
+  return <div aria-live="polite" className="flex flex-wrap items-center gap-2 tabular-nums">
+    <StatusBadge tone={distinct?'green':'amber'}>{distinct?'三模型互不相同':count<3?`模型槽位 ${count}/3`:'模型重复'}</StatusBadge>
+    <StatusBadge tone={funded?'green':'amber'}>{funded?'预算齐备':'预算未齐备'}</StatusBadge>
+    <StatusBadge tone={ready?'green':dirty?'neutral':'amber'}>semantic_v2 {dirty?'保存后核对':ready?'已就绪':'未就绪'}</StatusBadge>
+  </div>;
+}
+
 // Saving incomplete slots is allowed. Only a confirmed, current policy can start a migration.
 export function migrationModelIssues(config: PlatformSkConfigData, dirty = false) {
   const policy = config.verification_policy;
@@ -23,8 +41,7 @@ export function migrationModelIssues(config: PlatformSkConfigData, dirty = false
       issues.push('未配置' + role);
       return;
     }
-    const row = config.model_budgets?.find(item => item.model === name);
-    if (!row || !(row.input_limit > 0) || (index > 0 && !((row.audit_input_limit ?? row.input_limit) > 0))) {
+    if (!hasBudget(config,name,index>0)) {
       issues.push(role + '缺少可用预算');
     }
   });

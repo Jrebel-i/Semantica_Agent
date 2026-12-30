@@ -445,7 +445,7 @@ function ProposalReviewPanel({
     setActionNotice(`已在 rev ${res.data.current_revision} 记录驳回并保留全部证据与差异。`);
   }
   const handleCommit = async (action: 'commit' | 'reconcile') => {
-    if (!detail || submitting || (detail.delivery?.group_id && !(action === 'commit' && problem === 'failed'))) return;
+    if (!detail || submitting || (action === 'commit' && reviewOnly) || (detail.delivery?.group_id && !(action === 'commit' && problem === 'failed'))) return;
     beginReviewAction();
     const { signal } = patchGuardRef.current.next();
     const revision = { proposal_id: detail.proposal_id, revision: detail.current_revision };
@@ -601,6 +601,7 @@ function ProposalReviewPanel({
   const approveResolution = resolveApproveAction({ canAlign: !!canAlign, canReadBuilds: !!canReadBuilds, evidenceOnly });
   const canApprove = !rejecting && !approvalBlocked && approveResolution.enabled && (evidenceOnly || !!detail?.files.length);
   const pending = !!scopedDetail && !isHistoricalView && project.status === 'active' && scopedDetail.status === 'pending_review';
+  const reviewOnly = scopedDetail?.impact_summary?.review_only_blocker === true;
   const canBatch = pending && !dirty && !sideDirty && !older && !conflictStale && !!detail?.manifest_sha256 && !!detail.evidence_sha256;
   useLayoutEffect(() => {
     if (dirty || sideDirty || conflictStale || (hasTopic && !disclosed)) setChecking(false);
@@ -1193,7 +1194,7 @@ function ProposalReviewPanel({
                             eligibilityNotice: status.eligibilityNotice,
                             needsReconcile: false,
                             canCommit:
-                              !problem &&
+                              !reviewOnly && !problem &&
                               !!canAlign &&
                               project.status === 'active' &&
                               !group &&
@@ -1220,7 +1221,7 @@ function ProposalReviewPanel({
                       resubmit={() => void handleCommit('commit')}
                       reopen={canReopen ? handleReopen : undefined}
                       busy={submitting}
-                      canCommit={!!canAlign && project.status === 'active' && (!evidenceOnly || (!!group && problem === 'needs_reconcile'))}
+                      canCommit={!reviewOnly && !!canAlign && project.status === 'active' && (!evidenceOnly || (!!group && problem === 'needs_reconcile'))}
                       canBuild={!!canReadBuilds && project.status === 'active'}
                       denied={denyReview}
                       reconcile={() => (group ? void reconcileGroup(group) : void handleCommit('reconcile'))}
@@ -1553,6 +1554,11 @@ function ProposalReviewPanel({
                     >
                       <summary>修订辅助工具</summary>
                       <ReviewRegenerate
+                        onSelectFile={(path) => {
+                          const panels = changes.current?.querySelectorAll<HTMLElement>('[data-file-path]');
+                          const panel = Array.from(panels ?? []).find(node => node.dataset.filePath === path);
+                          if (panel) jump(panel);
+                        }}
                         platformAdmin={platformAdmin}
                         key={detail.proposal_id + ':' + detail.current_revision}
                         detail={detail}

@@ -64,6 +64,7 @@ export function resolvePrimaryStatus(p: Proposal, options: {
   if (p.status === 'pending_review') {
     const code = options.blockingCode ?? '';
     const blocked = (label: string): PrimaryStatus => ({ label, tone: 'amber', isBlocking: true });
+    if (code === 'DISTILL_REVIEW_ONLY_BLOCKED' || p.impact_summary?.review_only_blocker === true) return blocked('只审阻断');
     if (code === 'DISTILL_CONFLICT_UNRESOLVED' || code === 'conflict' || (p.open_conflicts_count ?? 0) > 0 ||
         p.conflicts?.some(row => row.status !== 'resolved' || !String(row.resolution_rationale ?? '').trim()) ||
         p.related_cases?.some(row => row.has_conflict)) return { ...blocked('待解决冲突'), tone: 'danger' };

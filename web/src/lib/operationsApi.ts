@@ -9,10 +9,10 @@ export type PlatformSkConfigData = components['schemas']['PlatformSkConfigData']
 export type ModelSlots = Pick<PlatformSkConfigData, 'default_distill_model' | 'default_verify_model' | 'secondary_verify_model'>;
 
 export function modelSlotError(slots: ModelSlots) {
-  const first = slots.default_verify_model.trim();
+  const first = slots.default_verify_model?.trim();
   const second = slots.secondary_verify_model?.trim();
   if (second && !first) return '请先配置第一个核验模型';
-  const names = [slots.default_distill_model.trim(), first, second].filter(Boolean);
+  const names = [slots.default_distill_model?.trim(), first, second].filter(Boolean);
   if (new Set(names).size !== names.length) return '生成模型和各核验模型不能重复';
 }
 export type UpdatePlatformSkConfigInput = Omit<

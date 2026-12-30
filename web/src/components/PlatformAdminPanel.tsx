@@ -5,7 +5,7 @@ import { PageHeader } from './ui/PageHeader';
 import { StatusBadge, type StatusBadgeProps } from './ui/StatusBadge';
 import { Notice } from './ui/Notice';
 import { Toolbar } from './ui/Toolbar';
-import { migrationModelIssues, PlatformModelBudgets } from './PlatformModelBudgets';
+import { migrationModelIssues, ModelReadiness, PlatformModelBudgets } from './PlatformModelBudgets';
 import {
   Activity,
   CheckCircle2,
@@ -520,6 +520,7 @@ function PlatformConfiguration({
             <option value="clear">清除已保存密钥</option>
           </SelectField>
 
+          <div className="col-span-2 grid min-w-0 grid-cols-3 gap-3 [overflow-wrap:anywhere]">
           <TextField
             id="plat-distill-model" data-testid="input-platform-distill-model" label="默认蒸馏/生成模型" mono
             disabled={savingPlatformSk} value={distillModel ?? ''} onValue={setDistillModel}
@@ -544,11 +545,17 @@ function PlatformConfiguration({
           >
             {platformConfig?.secondary_verify_model && <p>当前 · {modelLabel(platformConfig.secondary_verify_model)} <Button variant="ghost" size="sm" onClick={() => setSecondaryVerifyModel('')}>清除核验模型 2</Button></p>}
           </TextField>
+          </div>
         </fieldset>
         {platformConfig && <Notice>
+          <ModelReadiness config={{...platformConfig,
+            default_distill_model:distillModel ?? platformConfig.default_distill_model,
+            default_verify_model:verifyModel ?? platformConfig.default_verify_model,
+            secondary_verify_model:secondaryVerifyModel ?? platformConfig.secondary_verify_model,
+          }} dirty={distillModel!==null || verifyModel!==null || secondaryVerifyModel!==null || baseUrl!==platformConfig.base_url || platformSecretAction!=='keep'}/>
           文档迁移需要 1 个推理模型和 2 个独立核验模型，三个模型须互不相同。可先保存部分配置。
           {platformConfig.verification_policy && <p>已保存的独立核验模型 {platformConfig.verification_policy.independent_verifier_count} · 需通过 2 票</p>}
-          {migrationIssues.length > 0 && <p>当前配置暂不能迁移 · {migrationIssues.join('、')}。</p>}
+          {migrationIssues.length > 0 && <p>已保存配置暂不能迁移 · {migrationIssues.join('、')}。</p>}
         </Notice>}
         {platformSecretAction === 'clear' && <Notice tone="warning">保存后将清除全平台后台任务使用的 Platform SK。</Notice>}
         {platformSecretAction === 'replace' && (

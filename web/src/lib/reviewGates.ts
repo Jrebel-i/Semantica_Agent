@@ -45,6 +45,9 @@ export function detectBlockingGate(detail: DistillationProposalDetail): {
   code: string;
   message: string;
 } {
+  if (detail.impact_summary?.review_only_blocker === true) return {
+    blocked: true, code: 'DISTILL_REVIEW_ONLY_BLOCKED', message: '只审阻断提案不能直接批准或提交，请先核对依据并修订草稿。',
+  };
   if (detail.synthesis_blocked) return {
     blocked: true, code: 'SYNTHESIS_BLOCKED', message: '跨篇依据尚未核实或版本已变化，请核对迁移任务和归并预览。',
   };

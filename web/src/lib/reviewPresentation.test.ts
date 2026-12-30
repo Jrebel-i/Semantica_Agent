@@ -93,6 +93,8 @@ describe('单一主状态', () => {
     expect(resolvePrimaryStatus(pending, { ...options, unverifiedCount: 0 }).label).toBe('待归属');
     expect(resolvePrimaryStatus({ ...pending, blocking_count: 2 }, { blockingCode: 'CLARIFICATION_REQUIRED' }).label).toBe('待澄清');
     expect(resolvePrimaryStatus({ ...pending, blocking_count: 2 }).label).toBe('待补证');
+    expect(resolvePrimaryStatus(pending,{blockingCode:'DISTILL_REVIEW_ONLY_BLOCKED'})).toMatchObject({label:'只审阻断',isBlocking:true});
+    expect(resolvePrimaryStatus({...pending, impact_summary:{review_only_blocker:true}}).label).toBe('只审阻断');
     expect(resolvePrimaryStatus(pending).label).toBe('待审批');
     expect(resolvePrimaryStatus(pending, { needsDisclosure: true }).hint).toContain('披露');
   });

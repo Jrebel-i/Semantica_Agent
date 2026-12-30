@@ -88,6 +88,25 @@ describe('AccessibleModal', () => {
     expect(screen.getAllByRole('dialog')).toHaveLength(1);
   });
 
+  it('跳过隐藏、非首个摘要及折叠内容',()=>{
+    const {container}=render(<><details hidden><summary>隐藏依据</summary></details>
+      <details><summary>可见依据</summary><summary tabIndex={0}>重复摘要</summary><button>展开后操作</button></details></>);
+    expect(getFocusableElements(container)).toEqual([screen.getByText('可见依据')]);
+  });
+
+  it('弹窗内多个物理依据摘要可正反向 Tab 并循环',async()=>{
+    const user=userEvent.setup();
+    render(<AccessibleModal open title="核对依据" onClose={()=>{}}>
+      <details><summary>依据一</summary><code>条件一</code></details>
+      <details><summary>依据二</summary><code>条件二</code></details>
+    </AccessibleModal>);
+    const close=screen.getByRole('button',{name:'关闭弹窗'});
+    const first=screen.getByText('依据一'),last=screen.getByText('依据二');
+    expect(getFocusableElements(screen.getByRole('dialog'))).toEqual([close,first,last]);
+    for(const element of [first,last,close]){await user.tab();expect(element).toHaveFocus();}
+    for(const element of [last,first,close]){await user.tab({shift:true});expect(element).toHaveFocus();}
+  });
+
   it('traps Tab/Shift+Tab inside dialog and restores focus on Escape', async () => {
     const user = userEvent.setup();
     render(<ModalHarness />);
