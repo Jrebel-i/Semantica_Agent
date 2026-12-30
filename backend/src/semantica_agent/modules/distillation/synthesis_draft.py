@@ -22,6 +22,8 @@ from .evidence_identity import _public_name, parse_statement, semantic_fingerpri
 from .evidence_ledger import Evidence, Run, _record, coverage, invalid
 from .evidence_sources import reauthorize
 from .feedback import digest
+from .filter_facts import FilterFact, verify_delivered_facts
+from .mapping_evidence import receipts_for
 from .models import DistillationProposal, DistillationRevision
 from .native_plan import Claim, NativePlan, PlanBlocker
 from .sql_variant_admission import PinnedZoneBCatalog
@@ -77,6 +79,33 @@ def _physical_identity(assets, metric):
     )
 
 
+def _mapping_identities(assets, target, refs):
+    """Bind the verified concept to its exact mapping and executable dataset."""
+    identities = {}
+    for ref in refs:
+        binding = assets.get(ref)
+        if not target or not binding or binding.kind != "binding" or not binding.dataset:
+            raise invalid()
+        concepts = (
+            [target.ref] if target.kind == "concept" else target.payload.get("concept_refs", [])
+        )
+        dataset = assets.get("dataset:" + binding.dataset)
+        if (
+            not dataset
+            or dataset.kind != "dataset"
+            or binding.payload["concept_ref"] not in concepts
+        ):
+            raise invalid()
+        data = dataset.payload
+        identities[ref] = digest(
+            binding.payload,
+            data["source"],
+            sorted(data["grain"]),
+            {name: f["expression"] for name, f in data["fields"].items()},
+        )
+    return identities
+
+
 def _span_key(anchor):
     return tuple(anchor[k] for k in SourceSpan.model_fields)
 
@@ -89,30 +118,79 @@ def _note_identity(topic):
     )
 
 
+def _note_identities(asset, assets, topics):
+    identities = {}
+    for link in asset.payload.get("knowledge_refs", []):
+        if link.get("purpose") != "explanation":
+            continue
+        ref = link["ref"]
+        topic = assets.get(ref)
+        if not topic or topic.kind != "knowledge":
+            raise invalid()
+        sections = {s["section_anchor"]: s["content_sha256"] for s in topic.payload["sections"]}
+        bound = [t for t in topics if t["knowledge_ref"] == ref]
+        if len(bound) != len(sections) or {t["section_anchor"] for t in bound} != sections.keys():
+            raise invalid()
+        identities[ref] = digest(
+            topic.payload["content_sha256"],
+            topic.payload["display_name"],
+            [
+                (s["section_anchor"], s["heading_path"], s["content_sha256"])
+                for s in topic.payload["sections"]
+            ],
+        )
+        for binding in bound:
+            anchor = binding["section_anchor"]
+            if binding.get("needs_rebind") or sections[anchor] != binding["content_sha256"]:
+                raise invalid()
+            identities[f"{ref}#{anchor}"] = _note_identity(binding)
+    return identities
+
+
 def _unbound_identity(link, asset, assets, topics, anchor):
-    ref, _, section = link["paragraph"].partition("#")
-    topic = assets.get(ref)
     if (
         not asset
         or asset.kind != "pending_metric"
-        or not topic
-        or topic.kind != "knowledge"
-        or asset.payload.get("knowledge_refs") != [dict(ref=ref, purpose="explanation")]
         or link["fingerprint"] != semantic_fingerprint(parse_statement(link["rule"]))
     ):
         raise invalid()
+    refs = asset.payload.get("knowledge_refs", [])
+    paragraph = link["paragraph"]
+    if not paragraph and (link["paragraph_sha256"] or link.get("topic_binding_required")):
+        raise invalid()
+    if not refs:
+        if paragraph:
+            raise invalid()
+        return digest(
+            asset.ref,
+            asset_identity(asset),
+            asset.payload,
+            link["unbound_variant"],
+            link["fingerprint"],
+            _span_key(anchor),
+        )
+    ref = refs[0]["ref"]
+    topic = assets.get(ref)
+    if not topic or topic.kind != "knowledge" or refs != [dict(ref=ref, purpose="explanation")]:
+        raise invalid()
     sections = {s["section_anchor"]: s["content_sha256"] for s in topic.payload["sections"]}
     bindings = {t["section_anchor"]: t for t in topics if t["knowledge_ref"] == ref}
-    if sections.get(section) != link["paragraph_sha256"]:
-        raise invalid()
     if sections.keys() != bindings.keys() or any(
         t.get("needs_rebind") or t["content_sha256"] != sections[key] for key, t in bindings.items()
     ):
         raise invalid()
-    if not any(
-        _span_key(s) == _span_key(anchor) for s in bindings[section]["source_evidence_refs"]
-    ):
-        raise invalid()
+    if paragraph:
+        target, _, section = paragraph.partition("#")
+        if (
+            target != ref
+            or section not in sections
+            or sections[section] != link["paragraph_sha256"]
+        ):
+            raise invalid()
+        if not any(
+            _span_key(s) == _span_key(anchor) for s in bindings[section]["source_evidence_refs"]
+        ):
+            raise invalid()
     return digest(
         asset.ref,
         asset_identity(asset),
@@ -123,6 +201,7 @@ def _unbound_identity(link, asset, assets, topics, anchor):
         ref,
         topic.payload["content_sha256"],
         {k: _note_identity(v) for k, v in bindings.items()},
+        *([] if paragraph else ["structured"]),
     )
 
 
@@ -185,6 +264,30 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
             if destination == "review_blocker":
                 raise invalid()
             asset = assets.get(link.get("target_ref"))
+            if "note_identities" in link:
+                if not asset or _note_identities(asset, assets, topics) != link["note_identities"]:
+                    raise invalid()
+                try:
+                    expected_facts = [
+                        FilterFact.model_validate(item) for item in link["delivered_facts"]
+                    ]
+                except (KeyError, TypeError, ValueError):
+                    raise invalid() from None
+                if any(
+                    (asset.ref, _span_key(span.model_dump())) not in signed_anchors
+                    for fact in expected_facts
+                    for span in fact.spans
+                ):
+                    raise invalid()
+                reachable = [
+                    assets[r["ref"]].payload
+                    for r in asset.payload.get("knowledge_refs", [])
+                    if r["ref"] in assets
+                ]
+                if not verify_delivered_facts(
+                    asset, reachable, expected_facts, topic_bindings=topics
+                )["ok"]:
+                    raise invalid()
             try:
                 rule = parse_statement(link["rule"])
             except (KeyError, ValueError):
@@ -207,8 +310,25 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                 or "shorthand_identity" in link
                 or "physical_identity" in link
                 or "unbound_identity" in link
+                or link.get("mapping_refs")
+                or link.get("topic_owners")
             ) and (link.get("target_ref") or "", _span_key(row.anchor)) not in signed_anchors:
                 raise invalid()
+            mappings = link.get("mapping_refs", [])
+            if _mapping_identities(assets, asset, mappings) != link.get("mapping_identities", {}):
+                raise invalid()
+            physical_refs.update(mappings)
+            for owner_ref in link.get("topic_owners", []):
+                owner = assets.get(owner_ref)
+                if (
+                    not owner
+                    or not asset
+                    or asset.kind != "knowledge"
+                    or not any(
+                        r["ref"] == asset.ref for r in owner.payload.get("knowledge_refs", [])
+                    )
+                ):
+                    raise invalid()
             if destination == "metric" or "physical_identity" in link:
                 if _physical_identity(assets, asset) != link.get("physical_identity"):
                     raise invalid()
@@ -220,9 +340,16 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                     ):
                         raise invalid()
             elif "unbound_variant" in link or "unbound_identity" in link:
-                if not link.get("unbound_variant") or link.get(
-                    "unbound_identity"
-                ) != _unbound_identity(link, asset, assets, topics, row.anchor):
+                variant = link.get("unbound_variant")
+                if not variant or link.get("unbound_identity") != _unbound_identity(
+                    link, asset, assets, topics, row.anchor
+                ):
+                    raise invalid()
+                if variant.get("signed_rows") and any(
+                    (asset.ref, _span_key(span)) not in signed_anchors
+                    for source in variant["rows"]
+                    for span in source["spans"]
+                ):
                     raise invalid()
             elif destination in ("skip", "unassigned"):
                 continue
@@ -407,17 +534,26 @@ def _separate_variants(claims, texts):
 
 
 def _anchors(claims):
+    seen = set()
     for c in claims:
-        for span in c.spans():
-            yield EvidenceAnchorInput(
-                evidence_id=digest(c.ref, span.model_dump()), target_ref=c.ref, **span.model_dump()
-            )
+        spans = [s.model_dump() for s in c.spans()]
+        spans.extend(span.model_dump() for fact in c.delivered_facts for span in fact.spans)
+        for row in c.unbound_evidence.get("rows", []):
+            spans.extend(row["spans"])
+        for span in spans:
+            key = digest(c.ref, span)
+            if key not in seen:
+                seen.add(key)
+                yield EvidenceAnchorInput(evidence_id=key, target_ref=c.ref, **span)
 
 
 def _claim_included(claim, sql_variant_refs):
     return claim.destination not in _EXCLUDED_DESTINATIONS or (
         claim.destination == "reuse"
-        and (bool(claim.unbound_evidence) or claim.ref in sql_variant_refs)
+        and (
+            bool(claim.unbound_evidence or claim.mapping_refs or claim.topic_owners)
+            or claim.ref in sql_variant_refs
+        )
     )
 
 
@@ -498,6 +634,42 @@ def _prune_excluded_fresh_bindings(plan, excluded_map):
     plan.bindings[:] = kept
 
 
+def _unbound_conflicts(db, pid, plan, prior):
+    # Without a topic key the public payload alone cannot distinguish two
+    # different operands. Compare private definitions from the approved revision.
+    owners = {}
+    expected = {}
+    for claim in plan.claims:
+        ref = claim.ref
+        if (
+            claim.destination == "reuse"
+            and claim.unbound_evidence
+            and not plan.assets[ref].payload.get("knowledge_refs")
+        ):
+            if (ref, None) not in prior:
+                raise invalid()
+            owner = prior[ref, None][0]
+            owners[ref] = (owner.proposal_id, owner.revision)
+            expected[ref] = digest(claim.unbound_evidence["definition"])
+    if not owners:
+        return set()
+    found = defaultdict(set)
+    for proposal_id, revision, links in db.execute(
+        select(Run.proposal_id, Run.revision, Evidence.rules)
+        .join(Evidence, Evidence.run_id == Run.run_id)
+        .where(
+            Run.project_id == pid,
+            tuple_(Run.proposal_id, Run.revision).in_(set(owners.values())),
+            Evidence.status == "MERGED",
+        )
+    ):
+        for link in links:
+            ref = link.get("target_ref")
+            if owners.get(ref) == (proposal_id, revision) and link.get("unbound_identity"):
+                found[ref].add(digest(link["unbound_variant"]["definition"]))
+    return {ref for ref in expected if found[ref] != {expected[ref]}}
+
+
 def _merge_reused_evidence(
     db,
     pid,
@@ -554,6 +726,15 @@ def _merge_reused_evidence(
     for path in sorted(paths):
         file = baseline[path]
         prior.update(approved_evidence.ledger(db, pid, path, file.commit_sha, overlays))
+    conflicts = _unbound_conflicts(db, pid, plan, prior)
+    if conflicts:
+        for claim in plan.claims:
+            if claim.ref in conflicts:
+                claim.route(
+                    "review_blocker", "", "待绑定指标与历史计算依据不一致", code="METRIC_CONFLICT"
+                )
+                plan.blocked_targets.add(claim.statement.target)
+        return None
     has_delta = False
     for binding in plan.bindings:
         if binding.knowledge_ref not in topics:
@@ -596,6 +777,11 @@ def _merge_reused_evidence(
         if (ref, None) not in prior:
             raise invalid()
         ref_excluded = set().union(*(excluded_map.get(t, set()) for t in targets_by_ref[ref]))
+        # Filter rows are signed independently of the owning formula. When the
+        # whole document was excluded for this target, retire those rows too.
+        excluded_versions = {span[:2] for span in ref_excluded} - {
+            (s.doc_id, s.version_id) for c in plan.claims if c.ref == ref for s in c.spans()
+        }
         prior_ids = set()
         for source in prior[ref, None][1]:
             if isinstance(source, str):
@@ -617,9 +803,13 @@ def _merge_reused_evidence(
             span = {k: source[k] for k in SourceSpan.model_fields}
             key = digest(ref, span)
             prior_ids.add(key)
-            if is_inactive_doc(
-                source["doc_id"], source["version_id"], active, incoming_versions, run_versions
-            ) or is_span_excluded(span_tuple(source), ref_excluded):
+            if (
+                (source["doc_id"], source["version_id"]) in excluded_versions
+                or is_inactive_doc(
+                    source["doc_id"], source["version_id"], active, incoming_versions, run_versions
+                )
+                or is_span_excluded(span_tuple(source), ref_excluded)
+            ):
                 continue
             anchors[key] = dict(source, evidence_id=key, excerpt="")
         merged_ids = {k for k, v in anchors.items() if v.get("target_ref") == ref}
@@ -647,13 +837,12 @@ def _freeze_metric_route(link, assets, variant_refs, bound, anchor):
     link["physical_identity"] = _physical_identity(assets, metric)
     if metric.ref not in variant_refs:
         return
-    for knowledge in metric.payload.get("knowledge_refs", []):
-        if topic := bound.get((knowledge["ref"], "p1")):
-            link["note_identity"] = _note_identity(topic.model_dump())
-            if not any(
-                _span_key(s.model_dump()) == _span_key(anchor) for s in topic.source_evidence_refs
-            ):
-                link.update(paragraph="", paragraph_sha256="", topic_binding_required=False)
+    if link.get("paragraph"):
+        topic = bound.get(tuple(link["paragraph"].split("#", 1)))
+        if not topic or not any(
+            _span_key(s.model_dump()) == _span_key(anchor) for s in topic.source_evidence_refs
+        ):
+            link.update(paragraph="", paragraph_sha256="", topic_binding_required=False)
 
 
 def _plan_kind(code: str) -> BlockerKind:
@@ -665,6 +854,7 @@ def _plan_kind(code: str) -> BlockerKind:
         "TABLE_MISMATCH",
         "GRAIN_MISMATCH",
         "BINDING_CONFLICT",
+        "MAPPING_AMBIGUOUS",
         "BUSINESS_CONFLICT",
         "RULE_CONFLICT",
         "METRIC_CONFLICT",
@@ -701,12 +891,23 @@ def _block_target(run, plan):
         diagnostics["DEPENDENCY_BLOCKED"] = "关联目标规划未通过"
     priority = {"authorization": 0, "conflict": 1, "evidence": 2, "dependency": 3}
     code = min(diagnostics, key=lambda key: priority[_plan_kind(key)])
+    missing = list(
+        dict.fromkeys(
+            message
+            for claim in candidates
+            for key, message in claim.diagnostics.items()
+            if key.split(":", 1)[0] == "FILTER_CONDITION_MISSING"
+        )
+    )
+    details = {"codes": list(diagnostics)}
+    if missing:
+        details["missing_conditions"] = missing
     set_run_blocker(
         run,
         kind=_plan_kind(code),
         code=code,
-        message=diagnostics[code],
-        details={"codes": list(diagnostics)},
+        message="；".join(missing) if code == "FILTER_CONDITION_MISSING" else diagnostics[code],
+        details=details,
     )
 
 
@@ -744,6 +945,11 @@ def _record_routes(db, runs, claims, user_id, plan):
                         topic_binding_required=tuple(c.paragraph.split("#", 1)) in bound,
                         destination=c.destination,
                         target_ref=c.ref,
+                        mapping_refs=c.mapping_refs,
+                        mapping_identities=_mapping_identities(
+                            assets, assets.get(c.ref), c.mapping_refs
+                        ),
+                        topic_owners=c.topic_owners,
                         paragraph=c.paragraph,
                         paragraph_sha256=c.paragraph_sha256,
                         reason=c.reason,
@@ -752,6 +958,13 @@ def _record_routes(db, runs, claims, user_id, plan):
                     )
                 )
                 route = links[-1]
+                route.pop("delivered_facts", None)
+                route.pop("note_identities", None)
+                if c.ref in plan.sql_variant_refs or c.ref in plan.unbound_variant_refs:
+                    route["delivered_facts"] = [
+                        fact.model_dump(mode="json") for fact in c.delivered_facts
+                    ]
+                    route["note_identities"] = _note_identities(assets[c.ref], assets, topics)
                 if aggregate_shorthand(c.statement):
                     route["shorthand_identity"] = _shorthand_identity(row, route)
                 route.pop("unbound_variant", None)
@@ -795,7 +1008,9 @@ def _preview(db, run, changes, plan, settings, user_id, reused_anchors=None):
                 and f["yaml_content"] != change.yaml_content
             ):
                 set_run_blocker(
-                    run, kind="conflict", code="DRAFT_CONFLICT",
+                    run,
+                    kind="conflict",
+                    code="DRAFT_CONFLICT",
                     message=f"业务分歧 · {path} 与人工稿存在差异，请核对文件后重新分析",
                 )
                 return None
@@ -931,7 +1146,9 @@ def _materialize(
                 or peer.blocker
             ):
                 set_run_blocker(
-                    live, kind="stale", code="PEER_BASELINE_CHANGED",
+                    live,
+                    kind="stale",
+                    code="PEER_BASELINE_CHANGED",
                     message="同提案其他目标的冻结版本已变化，请重建完整迁移任务",
                 )
                 return None
@@ -961,8 +1178,12 @@ def _materialize(
     try:
         restricted = _run_restricted(db, planning_run_ids)
     except (AppError, ValueError, TypeError, KeyError):
-        set_run_blocker(live, kind="technical", code="INVALID_RESTRICTIONS",
-                        message="受限标识记录无效，请重新分析")
+        set_run_blocker(
+            live,
+            kind="technical",
+            code="INVALID_RESTRICTIONS",
+            message="受限标识记录无效，请重新分析",
+        )
         return None
     claims_by_target: dict[str, list] = defaultdict(list)
     for claim in claims.values():
@@ -986,8 +1207,12 @@ def _materialize(
                 )
                 for claim in peer_claims
             ):
-                set_run_blocker(peer_run, kind="evidence", code="LABEL_UNPROVEN",
-                                message="目标显示名称需要人工核对")
+                set_run_blocker(
+                    peer_run,
+                    kind="evidence",
+                    code="LABEL_UNPROVEN",
+                    message="目标显示名称需要人工核对",
+                )
                 peer_run.version += 1
                 peer_run.updated_at = _utc_now()
                 _record_dropped_filter_lines(dropped_filter_lines, claims, peer_run.target)
@@ -1014,8 +1239,9 @@ def _materialize(
             or claim.statement.display_label.strip() != canonical_label
             for claim in peer_claims
         ):
-            set_run_blocker(peer_run, kind="evidence", code="LABEL_UNPROVEN",
-                            message="目标显示名称需要人工核对")
+            set_run_blocker(
+                peer_run, kind="evidence", code="LABEL_UNPROVEN", message="目标显示名称需要人工核对"
+            )
             peer_run.version += 1
             peer_run.updated_at = _utc_now()
             _record_dropped_filter_lines(dropped_filter_lines, claims, peer_run.target)
@@ -1024,8 +1250,12 @@ def _materialize(
             public_labels[peer_run.target] = canonical_label
     if offending:
         if warehouse and live.proposal_id and live.previous_id and live not in offending:
-            set_run_blocker(live, kind="dependency", code="PEER_LABEL_UNPROVEN",
-                            message="同提案其他目标的显示名称需要人工核对")
+            set_run_blocker(
+                live,
+                kind="dependency",
+                code="PEER_LABEL_UNPROVEN",
+                message="同提案其他目标的显示名称需要人工核对",
+            )
             live.version += 1
             live.updated_at = _utc_now()
         return None
@@ -1046,6 +1276,12 @@ def _materialize(
                 draft_ontology.append((file["file_path"], file["structured_doc"]))
 
     def _build_plan(active_claims, excluded):
+        if warehouse and live.source == "migration":
+            for claim in active_claims.values():
+                if claim.statement.statement_type == "definition":
+                    claim.mapping_evidence = receipts_for(
+                        claim.sources, semantic_fingerprint(claim.statement)
+                    )
         candidate_plan = NativePlan(
             docs,
             list(active_claims.values()),
@@ -1085,11 +1321,16 @@ def _materialize(
                     failures = [(peer, exc) for peer in runs]
             for peer, error in failures:
                 if isinstance(error, PlanBlocker):
-                    set_run_blocker(peer, kind=_plan_kind(error.code), code=error.code,
-                                    message=str(error))
+                    set_run_blocker(
+                        peer, kind=_plan_kind(error.code), code=error.code, message=str(error)
+                    )
                 else:
-                    set_run_blocker(peer, kind="technical", code="INVALID_CANDIDATE",
-                                    message="候选格式错误，需复核原文")
+                    set_run_blocker(
+                        peer,
+                        kind="technical",
+                        code="INVALID_CANDIDATE",
+                        message="候选格式错误，需复核原文",
+                    )
                 peer.version += 1
                 peer.updated_at = _utc_now()
                 _record_dropped_filter_lines(dropped_filter_lines, claims, peer.target)
@@ -1112,7 +1353,21 @@ def _materialize(
             return None
         plan, changes = built
         final_excluded = _excluded_by_target(db, planning_run_ids, plan=plan)
-    if plan.review_blockers:
+    if not plan.review_blockers:
+        _prune_excluded_fresh_bindings(plan, final_excluded)
+        reused_refs: list[str] = []
+        reused_anchors = _merge_reused_evidence(
+            db,
+            live.project_id,
+            baseline,
+            plan,
+            changes,
+            preview=bool(live.proposal_id),
+            run_ids=planning_run_ids,
+            extra_refs=reused_refs,
+            excluded_map=final_excluded,
+        )
+    if plan.review_blockers or reused_anchors is None:
         blocked_runs = [peer for peer in runs if peer.target in plan.blocked_targets]
         for peer in blocked_runs or runs:
             _record_dropped_filter_lines(dropped_filter_lines, claims, peer.target)
@@ -1121,32 +1376,23 @@ def _materialize(
             peer.updated_at = _utc_now()
             offending.append(peer)
         return None
-    _prune_excluded_fresh_bindings(plan, final_excluded)
-    reused_refs: list[str] = []
-    reused_anchors = _merge_reused_evidence(
-        db,
-        live.project_id,
-        baseline,
-        plan,
-        changes,
-        preview=bool(live.proposal_id),
-        run_ids=planning_run_ids,
-        extra_refs=reused_refs,
-        excluded_map=final_excluded,
-    )
     fresh = [
         a.model_dump()
         for a in _anchors(
             c
             for c in claims.values()
-            if c.destination not in ("skip", "unassigned", "reference", "reuse")
+            if c.destination not in _EXCLUDED_DESTINATIONS or c.mapping_refs or c.topic_owners
         )
     ]
     anchors = [*fresh, *reused_anchors]
     if not publication_closed(db, planning_runs, anchors, plan.bindings, reused_refs):
         for peer in runs:
-            set_run_blocker(peer, kind="technical", code="QUARANTINE_OVERLAP",
-                            message="隔离来源与提案证据重叠，请重新分析")
+            set_run_blocker(
+                peer,
+                kind="technical",
+                code="QUARANTINE_OVERLAP",
+                message="隔离来源与提案证据重叠，请重新分析",
+            )
             peer.version += 1
             peer.updated_at = _utc_now()
         return None
@@ -1171,8 +1417,12 @@ def _materialize(
         and live.proposal_id
         and any(c.destination == "conflict" for c in claims.values())
     ):
-        set_run_blocker(live, kind="conflict", code="RULE_CONFLICT",
-                        message="业务分歧 · 关联目标仍有未核实的口径")
+        set_run_blocker(
+            live,
+            kind="conflict",
+            code="RULE_CONFLICT",
+            message="业务分歧 · 关联目标仍有未核实的口径",
+        )
         return None
     if any(r.blocker for r in runs):
         return None

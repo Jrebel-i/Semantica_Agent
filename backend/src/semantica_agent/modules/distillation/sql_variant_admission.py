@@ -30,6 +30,7 @@ from semantica_agent.modules.semantics.scoped import _check_dataset_expression
 from semantica_agent.modules.semantics.scoped import predicate as scoped_predicate
 from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig, ZoneBTableSnapshot
 
+from .filter_facts import FilterFact
 from .formula_syntax import (
     aggregate_operands,
     executable_dataset_operands,
@@ -55,11 +56,21 @@ class SqlVariantEvidence(_StrictModel):
     source_tables: list[str] = Field(default_factory=list)
     required_filters: list[str] = Field(default_factory=list)
     filter_predicates: list[str] = Field(default_factory=list)
+    filter_facts: list[FilterFact] = Field(default_factory=list)
     dimension_columns: list[str] = Field(default_factory=list)
     dimensions: list[str] = Field(default_factory=list)
     grain_columns: list[str] = Field(default_factory=list)
     explanatory_notes: list[str] = Field(default_factory=list)
     logical_field_map: dict[str, str] = Field(default_factory=dict)
+
+    def business_context(self):
+        """Compare evidence independently of source coordinates and duplicate rows."""
+        return self.model_dump(exclude={"filter_facts"}), sorted(
+            {
+                (fact.fact_id, fact.predicate, fact.kind, fact.substantive_notes)
+                for fact in self.filter_facts
+            }
+        )
 
     @model_validator(mode="after")
     def normalize_sources(self) -> Self:
@@ -142,6 +153,12 @@ class PinnedTableProof(_Pinned):
         for key, exact in zip(self.columns, self.raw_columns, strict=True):
             names[key] = None if key in names else exact
         return names
+
+    def check_filter_field(self, field: str) -> None:
+        qualifier, _, name = field.rpartition(".")
+        if qualifier and not _qualifier_matches(qualifier, self.table_fqn):
+            raise ValueError("filter field belongs to another table")
+        self.exact_column_name(name.strip('"`'))
 
     def exact_column_name(self, physical: str) -> str:
         exact = self._lookup.get(_normalize_identifier(physical))
@@ -598,6 +615,11 @@ def _rewrite_columns(
         return exp.column(logical)
 
     return node.transform(replace_column).sql(dialect="presto")
+
+
+def rewrite_filter(expression, aliases):
+    """Use the same logical predicate for the proof and its source fact."""
+    return _rewrite_columns(_parse_single_sql(expression), aliases, predicate=True)
 
 
 def rewrite_physical_to_logical(

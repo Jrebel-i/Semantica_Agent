@@ -24,6 +24,7 @@ it('个人核验只接受本版合法结论，服务端剩余数不能被本地�
 });
 
 it.each([
+  [{ impact_summary: { review_only_blocker: true } }, 'DISTILL_REVIEW_ONLY_BLOCKED'],
   [{ synthesis_blocked: true }, 'SYNTHESIS_BLOCKED'],
   [{ join_reports: { order: { error: '关联证明失效' } } }, 'JOIN_REPORT_INVALID'],
   [{ conflicts: [{ status: 'resolved', resolution_rationale: ' ' }] }, 'DISTILL_CONFLICT_UNRESOLVED'],

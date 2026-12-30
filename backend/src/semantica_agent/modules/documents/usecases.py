@@ -39,7 +39,6 @@ from semantica_agent.modules.documents.models import (
     ZoneADocument,
     ZoneADocumentVersion,
     ZoneAFolder,
-    ZoneAMigrationBatch,
     ZoneAMigrationCall,
     ZoneAMigrationTask,
 )
@@ -721,6 +720,24 @@ def _duplicate_upload(
     )
 
 
+def _require_semantic_policy(settings):
+    if (
+        settings
+        and settings.app_env == "test"
+        and settings.stage1_verification_protocol == "legacy"
+        and "stage1_verification_protocol" not in settings.model_fields_set
+    ):
+        return
+    if not settings or settings.stage1_verification_protocol != "semantic_v2":
+        raise AppError.precondition_failed("MODEL_POLICY_INVALID", "新任务须启用独立语义核验")
+
+
+def _new_migration_policy(engine, settings):
+    _require_semantic_policy(settings)
+    if settings.stage1_verification_protocol == "semantic_v2":
+        return resolve_model_policy(engine, settings, stage2=False)
+
+
 def upload_zone_a_documents(
     engine: Engine,
     settings: Settings,
@@ -833,6 +850,7 @@ def upload_zone_a_documents(
                 session.add(doc)
                 session.flush()
 
+            _new_migration_policy(engine, settings)
             next_ver_no = int(doc.latest_version_number) + 1
             ver_id = f"ver_{uuid4().hex[:14]}"
             task_id = f"tsk_{uuid4().hex[:14]}"
@@ -1363,60 +1381,6 @@ def _migration_source(session, settings, doc, version, project_type, lines):
     return result
 
 
-def _window_replacement(session, settings, task, doc, version, project_type):
-    batch = task.batches[0]
-    receipt = _safe_json_obj(batch.generated_json, None)
-    lines = _safe_json_obj(version.lines_json, [])
-    config = session.get(PlatformModelConfig, "default")
-    if not (
-        settings
-        and config
-        and config.base_url
-        and config.default_distill_model
-        and task.batch_plan_sha256
-        and task.outstanding_call_id is None
-        and task.verification_payload_json is None
-        and _safe_json_obj(task.completed_stages_json, None) == ["generated"]
-        and batch.number == 1
-        and batch.stage == "verify_failed"
-        and batch.verified_json is None
-        and isinstance(receipt, dict)
-        and not receipt.get("truncated")
-        and all(
-            isinstance(receipt.get(k), list) and all(isinstance(i, dict) for i in receipt[k])
-            for k in batches.EMPTY
-        )
-        and all(batches.valid_mention(m) for m in receipt["mentions"])
-        and lines
-        and _safe_json_obj(batch.anchor_json, None) == batches.Piece(lines, []).anchor()
-        and "\n".join(r["text"] for r in lines) == version.normalized_text
-    ):
-        return None
-    source = _migration_source(session, settings, doc, version, project_type, lines)
-    names = (
-        config.default_distill_model.strip(),
-        (config.default_verify_model or config.default_distill_model).strip(),
-    )
-    try:
-        _, (_, pieces, digest), _ = batches.migration_plan(
-            settings,
-            names,
-            source,
-            lines,
-            _safe_json_obj(version.sections_json, None),
-            version.parser_version,
-            version.content_sha256,
-            config.base_url.strip(),
-            None,
-            False,
-        )
-    except DualModelCallError:
-        return None
-    if len(pieces) > 1 and digest != task.batch_plan_sha256:
-        return names, [json.dumps(piece.anchor()) for piece in pieces], digest
-    return None
-
-
 def _has_semantic_calls(session, task_id):
     return (
         session.scalar(
@@ -1712,25 +1676,12 @@ def retry_zone_a_migration_task(
     selector = settings.stage1_verification_protocol if settings else None
     semantic_enabled = selector == "semantic_v2"
     policy_version = select(PlatformModelConfig.version).filter_by(config_id="default")
-    replacement = None
     with read_snapshot(engine) as session:
         project, task, doc, version = _retry_rows(session, project_id, task_id, lock=False, **check)
         _parse_completed_stages(task.completed_stages_json)
         snapshot = _retry_state(project, task, doc, version)
         frozen_protocol = _frozen_protocol(session, task, settings)
         config_version = session.scalar(policy_version)
-        if (
-            task.status == "failed"
-            and task.error_code == "MODEL_WINDOW_EXCEEDED"
-            and task.failure_stage == "verify"
-            and len(task.batches) == 1
-            and frozen_protocol == "legacy"
-            and not semantic_enabled
-        ):
-            replacement = _window_replacement(
-                session, settings, task, doc, version, project.project_type
-            )
-
     budget_error = task.error_code in _BUDGET_ERRORS
     semantic_replan_error = task.status == "failed" and task.error_code in _REPLAN_ERRORS
     interrupted = task.status == "migrating" and task.outstanding_call_id is not None
@@ -1762,6 +1713,12 @@ def retry_zone_a_migration_task(
         if policy.config_version != config_version:
             raise AppError.conflict("TASK_NOT_RETRYABLE", "模型策略已更新，请重新核对")
         changed = _semantic_plan_changed(settings, policy, task, version, project.project_type)
+    elif semantic_enabled:
+        policy = _new_migration_policy(engine, settings)
+        if policy.config_version != config_version:
+            raise AppError.conflict("TASK_NOT_RETRYABLE", "模型策略已更新，请重新核对")
+    elif frozen_protocol in ("legacy", "unmarked") or not task.batch_plan_sha256:
+        _require_semantic_policy(settings)
 
     with database_session(engine) as session:
         project, task, doc, version = _retry_rows(session, project_id, task_id, lock=True, **check)
@@ -1880,10 +1837,7 @@ def retry_zone_a_migration_task(
                 raise AppError.conflict(
                     "TASK_NOT_RETRYABLE", "历史语义任务须启用独立核验后重新规划"
                 )
-            if selector == "legacy" and "stage1_verification_protocol" in settings.model_fields_set:
-                raise AppError.precondition_failed(
-                    "MODEL_POLICY_INVALID", "新任务须启用独立语义核验"
-                )
+            _require_semantic_policy(settings)
             # Keep historical checkpoints and receipts attached to their original task.
             new_id = f"tsk_{uuid4().hex[:14]}"
             fresh = ZoneAMigrationTask(
@@ -1900,17 +1854,6 @@ def retry_zone_a_migration_task(
                 created_at=ts,
                 updated_at=ts,
             )
-            if legacy_window and not semantic_enabled:
-                if not replacement:
-                    raise AppError.conflict(
-                        "TASK_NOT_RETRYABLE", "缺少完整生成记录或无法安全缩小分片"
-                    )
-                names, anchors, fresh.batch_plan_sha256 = replacement
-                fresh.generate_model, fresh.verify_model = names
-                fresh.batches = [
-                    ZoneAMigrationBatch(number=i, stage="pending", anchor_json=anchor)
-                    for i, anchor in enumerate(anchors, 1)
-                ]
             task.stale_ignored = True
             task.stage = "stale_ignored"
             doc.latest_task_id = new_id
@@ -2114,37 +2057,34 @@ def execute_zone_a_migration_task(
         initial_call = latest_migration_call(session, task_id)
         initial_call_id = initial_call.call_id if initial_call else None
         semantic = protocol not in ("legacy", "unmarked")
-        explicit_legacy = (
-            protocol == "legacy"
-            and not frozen_digest
-            and not task.batches
-            and settings.stage1_verification_protocol == "legacy"
-            and "stage1_verification_protocol" in settings.model_fields_set
-            and initial_call is None
-            and not task.generated_payload_json
+        explicit_legacy = not semantic and (
+            not settings or settings.stage1_verification_protocol == "legacy"
         )
         source = (
             {}
-            if semantic or explicit_legacy
+            if semantic
             else _migration_source(session, settings, doc, version, project_type, raw_lines)
         )
         parser_warnings = _safe_json_obj(version.parser_warnings_json, None)
         model_cfg = session.get(PlatformModelConfig, "default")
         base_url = (model_cfg.base_url if model_cfg else "").strip()
-        gen_model = ((model_cfg.default_distill_model if model_cfg else "") or "qwen-plus").strip()
-        ver_model = ((model_cfg.default_verify_model if model_cfg else "") or gen_model).strip()
+        gen_model = ((model_cfg.default_distill_model if model_cfg else "") or "").strip()
+        ver_model = ((model_cfg.default_verify_model if model_cfg else "") or "").strip()
 
     # Resolve Platform SK exclusively (zero fallback to caller personal LiteLLM SK).
     try:
         if explicit_legacy:
-            raise AppError.precondition_failed("MODEL_POLICY_INVALID", "新任务须启用独立语义核验")
+            _require_semantic_policy(settings)
         if protocol == STAGE1_PROTOCOL_V3:
             policy = resolve_model_policy(
                 engine, settings, stage2=False, protocol_version="semantic_v2"
             )
             base_url = policy.base_url
             platform_sk = policy.key
+            gen_model = policy.primary.model
         elif not semantic:
+            if not gen_model or not ver_model or gen_model == ver_model:
+                raise AppError.precondition_failed("MODEL_POLICY_INVALID", "缺少独立核验模型")
             platform_sk = resolve_credential_secret(
                 engine,
                 settings,

@@ -94,7 +94,7 @@ def test_stage1_repair_downgrade_keeps_round(env, monkeypatch):
 
 
 def test_stage2_verifier_downgrade(kb, monkeypatch):
-    case = scenario(kb, 1, dual=False)
+    case = scenario(kb, 1)
     monkeypatch.setattr(
         semantic_batches, "platform_policy", all_stages(semantic_batches.platform_policy)
     )

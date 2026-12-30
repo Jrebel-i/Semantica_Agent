@@ -35,7 +35,7 @@ export function KnowledgeMigration(props:Props){
     setOpen(false);
     if(!denied) props.onReview?.();
   }
-  const workspace = <div className="space-y-4 text-sm [overflow-wrap:anywhere]">
+  const workspace = <div className="min-w-0 space-y-4 text-sm tabular-nums [overflow-wrap:anywhere]">
     {denied?<Notice tone="danger">没有知识迁移权限，请核对项目授权。</Notice>:
       <Workspace key={JSON.stringify([props.projectId,props.platformAdmin,props.documents,props.folder,props.proposal?.proposal_id,props.proposal?.current_revision])}
         {...props} dirtyModels={props.inline?.dirty ?? dirtyModels} pending={pending} onDenied={result=>{
@@ -48,7 +48,7 @@ export function KnowledgeMigration(props:Props){
   if (props.inline) return workspace;
   return <>
     <Button disabled={props.disabled} onClick={()=>{setDenied(false);setOpen(true);}}>{title}</Button>
-    <AccessibleModal open={open} title={title} onClose={close} maxWidthClass="max-w-3xl">
+    <AccessibleModal open={open} title={title} onClose={close} maxWidthClass="max-w-6xl">
       {workspace}
     </AccessibleModal>
   </>;
@@ -85,7 +85,7 @@ function Workspace(props:Props & Access & {pending:Map<string,string>;dirtyModel
   const retry=preview && uncertain && pending.has(preview.preview_digest);
   const configuration = <Panel variant="subtle" className="space-y-3">
     <ModelPolicy/>
-    {platformAdmin?<PlatformModels models={models} disabled={launching || !!retry}/>:
+    {platformAdmin?<PlatformModels models={models} editingScope={task===null} disabled={launching || !!retry}/>:
       <p>当前推理与核对模型由平台统一配置。若缺少平台凭据、模型或预算，请联系平台管理员。</p>}
   </Panel>;
   if(task!==null) return <>
@@ -149,7 +149,7 @@ function Workspace(props:Props & Access & {pending:Map<string,string>;dirtyModel
       <p className="text-[var(--muted)]">跨篇合成即使只选一篇，仍可能补读同一发布版本内的其他授权文档。单篇核验请打开文档原文。</p>
     </fieldset>
     {configuration}
-    <Button variant={preview ? 'secondary' : 'primary'} loading={busy && !launching}
+    <Button variant={(preview?.target_count && !conflict) || locked ? 'secondary' : 'primary'} loading={busy && !launching}
       disabled={busy || !!retry || missing || locked} onClick={()=>void inspect()}>预览范围</Button>
     </Panel>
     {retry?<Notice tone="danger">发起结果未确认，请核对迁移任务或重试原请求。</Notice>:error && <Notice tone="danger">{error}</Notice>}
@@ -162,7 +162,7 @@ function Workspace(props:Props & Access & {pending:Map<string,string>;dirtyModel
       <p>每次最多 {preview.batch_limit} 批 · 任务输入上限 {preview.input_limit} / 输出上限 {preview.output_limit} tokens</p>
       {preview.target_count?<><p>{preview.target_count} 个概念{preview.target_count>preview.targets.length?'（仅展示前 '+preview.targets.length+' 个）':''}</p>
         <p className="max-h-28 overflow-auto">{preview.targets.join('、')}</p>
-        <Button variant="primary" loading={launching} disabled={busy || locked || conflict || !key} onClick={()=>void start()}>{retry?'重试原请求':'开始迁移'}</Button></>:
+        <Button variant={conflict ? 'secondary' : 'primary'} loading={launching} disabled={busy || locked || conflict || !key} onClick={()=>void start()}>{retry?'重试原请求':'开始迁移'}</Button></>:
         <Notice>{mode==='incremental'?'没有需要迁移的变更':'范围内没有可迁移的概念'}</Notice>}
     </Panel>}
   </>;

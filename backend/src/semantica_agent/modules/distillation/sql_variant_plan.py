@@ -7,7 +7,7 @@ import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import sqlglot
 from sqlglot import exp
@@ -40,8 +40,20 @@ from .evidence_identity import (
     verified_aggregate_expression,
 )
 from .feedback import digest
+from .filter_facts import (
+    FilterKind,
+    filter_conjuncts,
+    filter_role,
+    make_filter_fact,
+    merge_filter_facts,
+    public_filter_text,
+)
 from .formula_syntax import looks_like_aggregate, split_top_level_assignment
-from .sql_variant_admission import SqlVariantEvidence, is_sql_metric_expression
+from .sql_variant_admission import (
+    SqlVariantEvidence,
+    _canonical_filter_list,
+    is_sql_metric_expression,
+)
 from .topic_evidence import SourceSpan
 
 if TYPE_CHECKING:
@@ -91,7 +103,7 @@ _MANDATORY_NOTE_HINT = re.compile(
 )
 _FILTER_ROLE_CLAUSE = re.compile(
     r"^(?:(?:并非|不是|非)?(?:时间|日期)?(?:筛选|过滤|条件)?(?:值?仅为?|仅为?)?示例|"
-    r"必须执行|必需执行|必须|必需|必选|必填|强制(?:执行)?|默认筛选|默认范围|"
+    r"必须执行|必需执行|必须|必需|必选|必填|强制(?:执行)?|仅限|默认筛选|默认范围|"
     r"默认范围\(见示例说明\)|固定筛选|固定条件|业务筛选\(不固定\)|时间筛选\(值仅示例\)|"
     r"(?:时间|日期)?(?:筛选|过滤|条件)?\((?:值?仅为?示例|示例)\)|"
     r"\(不固定\)|不固定|参考|展示说明|补充说明|说明|备注|[A-Za-z0-9]+类|"
@@ -528,7 +540,7 @@ class VariantRow:
     predicate: str = ""
     notes: list[str] = field(default_factory=list)
     dimension: str = ""
-    filter_kind: Literal["note_only", "example", "exploratory", "required"] = "note_only"
+    filter_kind: FilterKind = "note_only"
     unrecoverable: bool = False
 
 
@@ -588,6 +600,10 @@ def _filter_row(number, header, cells):
             "业务筛选(不固定)": "exploratory",
             "时间筛选(值仅示例)": "example",
         }.get(approved[1], "required")
+    elif normalized and re.match(r"业务筛选\(不固定\)[，,；;。]", normalized[0]):
+        result.filter_kind = "exploratory"
+    elif normalized and re.match(r"(?:时间筛选\(值仅示例\)|值仅示例)[，,；;。]", normalized[0]):
+        result.filter_kind = "example"
     elif normalized and all(_EXPLORATORY_NOTE.fullmatch(note) for note in normalized):
         result.filter_kind = "exploratory"
     elif normalized and (
@@ -600,6 +616,7 @@ def _filter_row(number, header, cells):
         result.filter_kind = "example"
     else:
         result.filter_kind = "required"
+    result.filter_kind = filter_role(result.notes, result.filter_kind)
     return result
 
 
@@ -667,12 +684,27 @@ class VariantCandidate:
     restrictions: list[Claim] = field(default_factory=list)
     metadata: list[Claim] = field(default_factory=list)
     corroborating: list[Claim] = field(default_factory=list)
-    note_spans: dict[str, list[SourceSpan]] = field(default_factory=lambda: defaultdict(list))
     ambiguous: bool = False
     explicit_grain_invalid: bool = False
+    filter_mismatch: bool = False
     unrecoverable_filter: bool = False
 
     rows: list[tuple[VariantRow, list[SourceSpan], Claim | None]] = field(default_factory=list)
+
+    @property
+    def filter_facts(self):
+        facts = self.evidence.filter_facts.copy()
+        represented = {f.predicate for f in facts}
+        for predicate in self.evidence.filter_predicates:
+            if predicate not in represented:
+                facts.append(make_filter_fact(predicate, kind="required"))
+        return merge_filter_facts(
+            fact
+            if part == fact.predicate
+            else make_filter_fact(part, kind=fact.kind, notes=fact.notes, spans=fact.spans)
+            for fact in facts
+            for part in (filter_conjuncts(fact.predicate) if fact.executable else [fact.predicate])
+        )
 
     @property
     def claims(self) -> list[Claim]:
@@ -680,16 +712,22 @@ class VariantCandidate:
 
     def add_row(self, row, spans, peer=None):
         self.rows.append((row, spans, peer))
+        evidence = self.evidence
+        if row.predicate or row.notes:
+            fact = make_filter_fact(
+                row.predicate, kind=row.filter_kind, notes=row.notes, spans=spans
+            )
+            if fact.predicate or fact.notes:
+                evidence.filter_facts.append(fact)
         if row.unrecoverable:
             self.unrecoverable_filter = True
             return
         if row.filter_kind == "example":
             return
-        evidence = self.evidence
         if not self.override:
             if (
                 row.predicate
-                and row.filter_kind == "required"
+                and row.filter_kind in ("required", "default_freq")
                 and row.predicate not in evidence.required_filters
             ):
                 evidence.required_filters.append(row.predicate)
@@ -699,15 +737,14 @@ class VariantCandidate:
             for note in row.notes:
                 if note not in evidence.explanatory_notes:
                     evidence.explanatory_notes.append(note)
-        for note in row.notes:
-            if spans and note in evidence.explanatory_notes:
-                self.note_spans[note].extend(spans)
 
 
 def _candidate(claim, sections, overrides):
     rule = claim.statement
     if override := overrides.get(rule.target.casefold()):
-        return VariantCandidate(claim, SqlVariantEvidence.model_validate(override), True)
+        return VariantCandidate(
+            claim, SqlVariantEvidence.model_validate(override).model_copy(deep=True), True
+        )
     if not rule.formula:
         return None
     _, expression = split_top_level_assignment(rule.formula)
@@ -764,7 +801,7 @@ def variant_siblings(claims, candidates, targets, rows):
             index.setdefault((dimension, row.line, key), position)
         # Without an anchor a note cannot own a row, nor can a bare example predicate.
         index.setdefault((dimension, None, cells), position)
-        if row.filter_kind not in ("exploratory", "example"):
+        if row.filter_kind in ("required", "default_freq", "note_only"):
             index.setdefault((dimension, None, row.predicate), position)
     for peer in peers:
         if not (row := _sibling_row(peer, rows, index)):
@@ -808,9 +845,62 @@ def structured_evidence(claim):
     return items
 
 
-def _structured_variants(formulas):
+def public_field_names(text):
+    """Use only explicit, unambiguous field labels from the frozen document."""
+    names = defaultdict(set)
+    for _, header, cells in _rows(_sections(text).get("涉及字段", ())):
+        if header == ["字段", "业务名称"] and len(cells) == 2:
+            names[cells[0].casefold()].add(cells[1])
+    return {field: next(iter(labels)) for field, labels in names.items() if len(labels) == 1}
+
+
+def _structured_variants(formulas, text, lines):
+    formulas = list(formulas)
+    multiple = len(_equivalent_formula_groups([c for c, _ in formulas])) > 1
+    locations = defaultdict(list)
+    raw_lines = text.splitlines()
+    # In multi-metric documents a predicate alone is not an ownership proof.
+    # A complete row quote or a line reference can identify one owner.
+    owners = defaultdict(set)
+    if multiple:
+        for claim, items in formulas:
+            for item in items or ():
+                for f in item.filters:
+                    source = f.source_span.strip()
+                    if source != f.expression and f.kind != "EXPLANATORY":
+                        owners[source].add(id(claim))
+    by_owner = defaultdict(lambda: defaultdict(list))
+    missing_rows = []
+    ambiguous = False
+    for row in _document_rows(_sections(text)):
+        if not row.predicate:
+            if row.unrecoverable or (
+                row.notes
+                and make_filter_fact(
+                    "", kind=row.filter_kind, notes=row.notes
+                ).missing_condition_label
+            ):
+                missing_rows.append(row)
+            continue
+        owner = None
+        if multiple:
+            matched = (
+                owners[raw_lines[row.line - 1].strip()]
+                | owners[f"L{row.line}"]
+                | owners[f"L{row.line}-L{row.line}"]
+            )
+            if len(matched) != 1:
+                ambiguous = True
+                continue
+            owner = matched.pop()
+        by_owner[owner][_canonical_filter_list([row.predicate])].append(row)
+    table_predicates = {key for rows in by_owner.values() for key in rows}
+    for number, line in enumerate(raw_lines, 1):
+        if number in lines:
+            locations[line.strip()].append(lines[number])
     candidates = []
     for claim, items in formulas:
+        filter_rows = by_owner[id(claim) if multiple else None]
         rule = claim.statement
         if not items:
             _, rhs = split_top_level_assignment(rule.formula or "")
@@ -821,7 +911,9 @@ def _structured_variants(formulas):
                     formula=rhs,
                     source_tables=[],
                 )
-                candidates.append(VariantCandidate(claim, evidence, False))
+                candidate = VariantCandidate(claim, evidence, False)
+                candidate.filter_mismatch = ambiguous or bool(filter_rows) or bool(missing_rows)
+                candidates.append(candidate)
             continue
         item = items[0]
         evidence = SqlVariantEvidence(
@@ -832,23 +924,78 @@ def _structured_variants(formulas):
             grain_columns=item.grain_columns,
             dimension_columns=item.dimensions,
         )
-        candidate = VariantCandidate(claim, evidence, False)
+        candidate = VariantCandidate(
+            claim, evidence, False, filter_mismatch=ambiguous or (multiple and bool(missing_rows))
+        )
+        if not multiple:
+            for row in missing_rows:
+                origins = [lines[row.line]] if row.line in lines else []
+                candidate.add_row(row, origins)
         if len(items) > 1:
             first = item.model_dump(exclude={"candidate_id"})
             candidate.ambiguous = any(
                 other.model_dump(exclude={"candidate_id"}) != first for other in items[1:]
             )
-        spans = list(claim.spans())
+        represented = set()
         for f in item.filters:
             note = f.kind == "EXPLANATORY"
+            source = f.source_span.strip()
+            cells = _cells(source) or [source]
+            notes = (
+                [cell for cell in cells if cell != f.expression] if f.expression in cells else []
+            )
+            origins = locations.get(source, [])
+            key = _canonical_filter_list([f.expression]) if not note else ()
+            matches = filter_rows.get(key, [])
+            kind = "note_only" if note else f.kind.lower()
+            if matches:
+                represented.add(key)
+                labels = {
+                    tuple(" ".join(unicodedata.normalize("NFKC", n).split()) for n in r.notes)
+                    for r in matches
+                }
+                match = matches[0]
+                if (
+                    len(labels) != 1
+                    or (match.filter_kind in ("required", "default_freq") and kind != "required")
+                    or (
+                        source != f.expression
+                        and cells != match.cells
+                        and not any(
+                            source in (f"L{r.line}", f"L{r.line}-L{r.line}") for r in matches
+                        )
+                    )
+                ):
+                    candidate.filter_mismatch = True
+                    continue
+                cells, notes, kind = match.cells, match.notes, match.filter_kind
+                origins = [lines[r.line] for r in matches if r.line in lines]
+                if lines and len(origins) != len(matches):
+                    candidate.filter_mismatch = True
+            elif key in table_predicates:
+                candidate.filter_mismatch = True
+            elif lines and not origins:
+                # Only a verified source line may stand in for a table row.
+                if span := re.fullmatch(r"L(\d+)(?:-L\1)?", source):
+                    number = int(span[1])
+                    if (
+                        number in lines
+                        and 0 < number <= len(raw_lines)
+                        and f.expression in raw_lines[number - 1]
+                    ):
+                        origins = [lines[number]]
+                if not origins:
+                    candidate.filter_mismatch = True
             row = VariantRow(
                 0,
-                [f.expression],
+                cells,
                 predicate="" if note else f.expression,
-                notes=[f.expression] if note else [],
-                filter_kind="note_only" if note else f.kind.lower(),
+                notes=[f.expression] if note else notes,
+                filter_kind=filter_role(notes, kind),
             )
-            candidate.add_row(row, spans)
+            candidate.add_row(row, origins)
+        if filter_rows.keys() - represented:
+            candidate.filter_mismatch = True
         candidates.append(candidate)
     return candidates
 
@@ -870,7 +1017,7 @@ def document_variants(
     evidence = {id(c): structured_evidence(c) for c in formulas}
     structured = []
     if any(items is not None for items in evidence.values()):
-        structured = _structured_variants((c, evidence[id(c)]) for c in formulas)
+        structured = _structured_variants(((c, evidence[id(c)]) for c in formulas), text, lines)
         claims = [
             c
             for c in claims
@@ -940,7 +1087,7 @@ def document_variants(
             row.predicate or row.dimension or row.notes or row.unrecoverable
         ):
             continue
-        if len(candidates) > 1:
+        if len(candidates) > 1 or (structured and row.predicate):
             for candidate in candidates:
                 candidate.ambiguous = True
         else:
@@ -1086,7 +1233,7 @@ def _public_text(text):
     return projected
 
 
-def variant_metric(rule, admitted, dimensions, supported_notes):
+def variant_metric(rule, admitted, dimensions, facts):
     ref = admitted.metric_ref
     data = dict(ref=ref)
     if rule.unit != "不适用":
@@ -1095,9 +1242,8 @@ def variant_metric(rule, admitted, dimensions, supported_notes):
         data["required_filters"] = admitted.required_filters
     if dimensions:
         data["supported_dimensions"] = dimensions
-    notes = "；".join(filter(None, map(_public_text, admitted.explanatory_notes)))
     topic = None
-    grounded = "；".join(filter(None, map(_public_text, supported_notes)))
+    grounded = "\n\n".join(public_filter_text(f) for f in facts if f.spans and f.needs_prose)
     if grounded:
         path = f"knowledge/{ref.split(':')[1].split('__')[0]}/t{digest(ref)[:20]}.md"
         doc = parse_topic(path, f"# {rule.target}\n\n{grounded}\n")
@@ -1106,7 +1252,11 @@ def variant_metric(rule, admitted, dimensions, supported_notes):
     head = " · ".join(
         filter(None, (_public_text(rule.object), _public_text(rule.applicable_scope)))
     )
-    description = f"{head}\n{notes}" if (head and notes) else (head or notes)
+    description = "\n".join(
+        filter(
+            None, [head, *(public_filter_text(f) for f in facts if f.needs_prose and not f.spans)]
+        )
+    )
     return dict(
         name=ref.split("__", 1)[1],
         display_name=rule.target,

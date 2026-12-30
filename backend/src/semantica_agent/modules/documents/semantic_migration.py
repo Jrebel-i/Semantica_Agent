@@ -138,8 +138,9 @@ _SINGLE_LINE_GUIDANCE = (
 )
 _WAREHOUSE_EXTRACT_GUIDANCE = (
     "Preserve supported terminology, identifiers, and expressions faithfully from the source.\n"
-    "Emit proposed_table_ref, proposed_column or proposed_predicate only when the\n"
-    "candidate's frozen evidence directly owns that proposed mapping.\n"
+    "For an explicit definition-to-column mapping, emit proposed_table_ref and proposed_column\n"
+    "with the same term and span as the definition. Preserve any proposed_predicate.\n"
+    "Only emit mappings directly supported by that frozen evidence.\n"
     "Put structured conditions and exceptions in their typed fields.\n"
     + _SINGLE_LINE_GUIDANCE
     + "\n"
@@ -675,6 +676,7 @@ def prepare_plan(
     file_format="",
     structural_index: StructuralIndex | None = None,
 ):
+    policy.require_dual_verification()
     wire = replacement_wire if legacy_replacement else None
 
     if legacy_replacement:
@@ -1014,6 +1016,7 @@ _KEEP_RESPONSE_KEYS = frozenset(
         "claim_sha256",
         "protocol",
         "policy_digest",
+        "batch_plan_sha256",
         "primary_model",
         "verifier_models",
         "quorum_required",
@@ -2327,7 +2330,7 @@ class Runner:
             jobs[path] = group, payload, validator
             return node
 
-        def build(node):
+        def build_for(model, node):
             group, payload, _ = jobs[node.path]
             legacy = self.is_legacy_replacement
             if (
@@ -2377,6 +2380,15 @@ class Runner:
                 structural_index=self.structural_index,
                 legacy=self.legacy_wire,
             )
+
+        def build(node):
+            # Both verifiers must audit the same cross-piece partitions, even with
+            # different input windows, output reserves or provider envelopes.
+            if kind == "cross_piece_audit" and not self.is_legacy_replacement:
+                for peer in self.policy.verifiers:
+                    if peer.role != model.role:
+                        build_for(peer, replace(node, role=peer.role))
+            return build_for(model, node)
 
         def validate(node, request, children):
             label = stage
@@ -4163,6 +4175,7 @@ def run_stage1_semantic_v3(
     replacement_wire=_WAVE_C_WIRE,
     file_format="",
 ):
+    policy.require_dual_verification()
     partial_quarantine_enabled = getattr(checkpoints, "partial_quarantine_enabled", False)
     if isinstance(checkpoints, Checkpoints):
         checkpoints.select_frozen_repair(
@@ -4309,6 +4322,7 @@ def finish_semantic(
     models = [v.model for v in policy.verifiers]
     receipt = dict(
         protocol=protocol,
+        batch_plan_sha256=getattr(checkpoints, "digest", None),
         policy_digest=(getattr(policy, "legacy_policy_digest", "") or policy.policy_digest)
         if runner.is_legacy_replacement
         else policy.policy_digest,

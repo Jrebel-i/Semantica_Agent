@@ -468,10 +468,13 @@ def test_single_verifier_cannot_approve_a_label_absent_from_evidence(kb):
                 answer["claims"][0]["rule"]["display_label"] = "合格订单"
             return answer
 
-    done = analyze(case, Paraphrase())
+    gateway = Paraphrase()
+    done = analyze(case, gateway)
+    assert done.phase == "blocked" and done.blocker_code == "MODEL_POLICY_INVALID"
+    assert not gateway.calls
     with Session(case[0]) as db:
         item = db.scalars(select(Evidence).filter_by(run_id=done.run_id)).one()
-        assert item.status == "PENDING" and "UNSUPPORTED_CLAIM" in item.reason
+        assert item.status == "PENDING"
         assert not item.rules
 
 
@@ -503,7 +506,6 @@ def test_single_verifier_blocks_unsafe_target_even_with_verbatim_label(kb):
         "single_verifier_unsafe",
         tails=["有效订单 " + target],
         dual=False,
-        configure=True,
     )
     case = engine, settings, run
 
@@ -513,10 +515,13 @@ def test_single_verifier_blocks_unsafe_target_even_with_verbatim_label(kb):
                 answer["claims"][0]["rule"].update(target=target, display_label="有效订单")
             return answer
 
-    done = analyze(case, VerbatimLabel())
+    gateway = VerbatimLabel()
+    done = analyze(case, gateway)
+    assert done.phase == "blocked" and done.blocker_code == "MODEL_POLICY_INVALID"
+    assert not gateway.calls
     with Session(engine) as db:
         item = db.scalars(select(Evidence).filter_by(run_id=done.run_id)).one()
-        assert item.status == "PENDING" and "UNSUPPORTED_CLAIM" in item.reason
+        assert item.status == "PENDING"
         assert not item.rules
 
 
@@ -1752,7 +1757,7 @@ def test_r7_scoped_ref_fullwidth_grounding_and_same_batch_label_regressions():
         assert a1.destination == expected_dest and a2.destination == expected_dest
 
     unbound_cat = _amount_catalog(has_grain=False)
-    cu = _amount_claim(display_label="订单合计")
+    cu = _amount_claim(display_label="订单合计", exceptions=["测试单除外"])
     pu = NativePlan({}, [cu], True, zone_b_catalog=unbound_cat)
     assert pu.build()
     wrong_ref = _narrative(
@@ -1774,7 +1779,7 @@ def test_r7_scoped_ref_fullwidth_grounding_and_same_batch_label_regressions():
     p_pa = NativePlan(mapped, [c_pa], True, restricted_identifiers={"Amount"})
     assert p_pa.build()
     assert c_pa.destination == "pending_metrics" and "精度" in c_pa.reason
-    assert p_pa.assets[c_pa.ref].payload["knowledge_refs"]
+    assert not p_pa.assets[c_pa.ref].payload.get("knowledge_refs")
     assert "用 Amount 汇总" in c_pa.statement.assertion
     assert not p_pa.physical
 
@@ -1850,7 +1855,10 @@ def test_r8_remaining_grounding_identity_and_formal_sql_regressions():
 
     unbound_cat = _amount_catalog(has_grain=False)
     cu = _amount_claim(
-        target="OrderTotalGrossRevenue", display_label="订单合计", business_domain="统计"
+        target="OrderTotalGrossRevenue",
+        display_label="订单合计",
+        business_domain="统计",
+        exceptions=["测试单除外"],
     )
     pu = NativePlan({}, [cu], True, zone_b_catalog=unbound_cat)
     assert pu.build()
@@ -1890,7 +1898,7 @@ def test_r8_remaining_grounding_identity_and_formal_sql_regressions():
         assert p_sql.build()
         assert c_sql.destination == "pending_metrics" and not p_sql.physical
         assert suffix in c_sql.statement.assertion and suffix not in str(p_sql.docs)
-        assert p_sql.assets[c_sql.ref].payload["knowledge_refs"]
+        assert not p_sql.assets[c_sql.ref].payload.get("knowledge_refs")
 
 
 def test_r9_grounding_scope_and_dated_scenario_fixes():

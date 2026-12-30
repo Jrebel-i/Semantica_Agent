@@ -34,6 +34,10 @@ def test_native_candidate_chapters_and_scenario_members(
     monkeypatch.setattr(
         client.app.state.settings, "platform_model_budgets", settings.platform_model_budgets
     )
+    monkeypatch.setattr(
+        client.app.state.settings, "stage1_verification_protocol", "legacy"
+    )
+    client.app.state.settings.model_fields_set.discard("stage1_verification_protocol")
     span = sources("结算流程")
     paragraph = "逐笔复核异常款项。"
     commit(

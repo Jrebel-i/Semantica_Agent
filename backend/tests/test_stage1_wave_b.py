@@ -889,7 +889,9 @@ def test_legacy_replacement_v1_preserves_frozen_plan_and_resumes_end_to_end(env)
             limits=stage1_limits(settings),
         )
         cp.repair_protocol = "replacement-v1"
-    cp.freeze_semantic_v3(legacy_pieces, policy.primary.model, policy.verifiers[0].model)
+    cp.freeze_semantic_v3(
+        legacy_pieces, policy.primary.model, ",".join(v.model for v in policy.verifiers)
+    )
     done = client.post(url + "/run").json()["data"]
     assert done["stage"] == "staged_candidate" and done["error_code"] is None
     assert gateway.calls

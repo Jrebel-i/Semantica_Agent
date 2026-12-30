@@ -69,6 +69,27 @@ def _encode(data: dict) -> bytes:
     ).encode()
 
 
+def semantic_receipt_digest(receipt):
+    return hashlib.sha256(_encode(receipt)).hexdigest()
+
+
+def dual_receipt_models(task, receipt):
+    from .checkpoints import STAGE1_PROTOCOL_V3
+
+    models = receipt.get("verifier_models")
+    return (
+        receipt.get("protocol") == STAGE1_PROTOCOL_V3
+        and type(receipt.get("quorum_required")) is int
+        and receipt["quorum_required"] == 2
+        and receipt.get("primary_model") == task.generate_model
+        and isinstance(models, list)
+        and len(models) == 2
+        and all(isinstance(m, str) and m.strip() for m in [task.generate_model, *models])
+        and len({m.strip() for m in [task.generate_model, *models]}) == 3
+        and task.verify_model == ",".join(models)[:128]
+    )
+
+
 def _validate_partial(task, audited, mentions, lines):
     from .checkpoints import STAGE1_PROTOCOL_V3
 
@@ -132,13 +153,9 @@ def _validate_partial(task, audited, mentions, lines):
     by_id = {row["source_id"]: row for row in coverage}
     quorum = receipt.get("quorum_required")
     votes = receipt.get("verifier_verdicts")
-    models = receipt.get("verifier_models")
     if (
         len(by_id) != len(coverage)
-        or type(quorum) is not int
-        or quorum not in (1, 2)
-        or not isinstance(models, list)
-        or len(models) != quorum
+        or not dual_receipt_models(task, receipt)
         or not isinstance(votes, dict)
         or set(votes) != {f"verifier_{i}" for i in range(1, quorum + 1)}
     ):
@@ -187,6 +204,63 @@ def _validate_partial(task, audited, mentions, lines):
                 or any(spans_overlap(item, source) for source in sources)
             ):
                 raise _invalid()
+
+
+def _validate_staged_receipt(task, receipt):
+    from .checkpoints import STAGE1_PROTOCOL_V3
+
+    try:
+        protocols = {
+            json.loads(batch.anchor_json).get("_execution", {}).get("protocol")
+            for batch in task.batches
+        }
+        if STAGE1_PROTOCOL_V3 not in protocols and (
+            receipt is None or receipt.get("protocol") != STAGE1_PROTOCOL_V3
+        ):
+            return  # Frozen pre-v3 output remains readable.
+        if protocols != {STAGE1_PROTOCOL_V3} or not dual_receipt_models(task, receipt):
+            raise _invalid()
+        coverage = receipt["source_coverage"]
+        keys = {row["source_id"] for row in coverage}
+        votes = receipt["verifier_verdicts"]
+        if not keys or len(keys) != len(coverage) or set(votes) != {"verifier_1", "verifier_2"}:
+            raise _invalid()
+        if votes["verifier_1"].keys() != votes["verifier_2"].keys():
+            raise _invalid()
+        cross = votes["verifier_1"].keys() - keys
+        if len(task.batches) > 1:
+            # Cross-piece calls use batch zero and are journaled in batch one.
+            # The two summaries could otherwise omit the same wave.
+            ledger = json.loads(task.batches[0].verified_json)["_restriction_ledger"]
+            calls = [
+                stage
+                for stage, kind, *_ in ledger.values()
+                if kind == "success" and stage.startswith("cross_piece_audit")
+            ]
+            waves = len(set(calls))
+            expected = (
+                {"doc_cross_piece"}
+                if waves == 1
+                else {f"doc_cross_piece_w{i}" for i in range(1, waves + 1)}
+            )
+            if not waves or len(calls) != 2 * waves or cross != expected:
+                raise _invalid()
+        elif cross:
+            raise _invalid()
+        for rows in votes.values():
+            # Multi-piece plans also carry document-level cross-piece audit votes.
+            if not keys <= rows.keys() or any(
+                vote["verdict"] != "PASS"
+                or (
+                    vote["source_id"] != key
+                    if key in keys
+                    else not key.startswith("doc_cross_piece")
+                )
+                for key, vote in rows.items()
+            ):
+                raise _invalid()
+    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        raise _invalid() from exc
 
 
 def _serialize_mention(row: ZoneAConceptMention) -> dict:
@@ -243,10 +317,12 @@ def candidate_bytes(session: Session, project_id: str, task_id: str) -> bytes:
     lines = json.loads(version.lines_json)
     if partial:
         _validate_partial(task, audited, mentions, lines)
+    elif task.stage == "staged_candidate":
+        _validate_staged_receipt(task, audited.get("semantic_audit"))
     semantic = {}
     if receipt := audited.get("semantic_audit"):
         semantic = dict(
-            semantic_audit_receipt_sha256=hashlib.sha256(_encode(receipt)).hexdigest(),
+            semantic_audit_receipt_sha256=semantic_receipt_digest(receipt),
             semantic_mentions=receipt["mentions_full"],
         )
     payload = dict(
@@ -689,6 +765,12 @@ def resolve_snapshot_ref(session: Session, project_id: str, snapshot_ref: str | 
         return current_snapshot_ref(session, project_id)
     if snapshot_ref == "a_snap_empty":
         return snapshot_ref
+    snapshot_catalog(session, project_id, snapshot_ref)
+    return snapshot_ref
+
+
+def snapshot_catalog(session: Session, project_id: str, snapshot_ref: str):
+    """Resolve document versions and content digests at the authenticated event cutoff."""
     parts = snapshot_ref.split("_")
     cutoff = (
         int(parts[2])
@@ -709,6 +791,6 @@ def resolve_snapshot_ref(session: Session, project_id: str, snapshot_ref: str | 
         else:
             active[event.doc_id] = (event.version_id, event.snapshot_sha256)
     actual = _snapshot_ref(project_id, last, [(key, *active[key]) for key in sorted(active)])
-    if snapshot_ref and actual != snapshot_ref:
+    if actual != snapshot_ref:
         raise AppError.not_found("DOC_VERSION_NOT_FOUND", "指定文档快照不可用")
-    return actual
+    return active

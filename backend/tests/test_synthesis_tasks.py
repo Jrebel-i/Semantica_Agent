@@ -2,10 +2,12 @@
 
 import pytest
 from test_document_snapshots import kb as kb
+from test_native_knowledge_topics import sources as sources
 from test_synthesis_control import command
 from test_synthesis_router import ROOT
 from test_synthesis_router import published as published
 from test_synthesis_worker import queue as queue
+from test_zone_b_publication import warehouse as warehouse
 
 TASKS = "/api/v1/distillation/proj_kb/synthesis-tasks"
 
@@ -49,6 +51,154 @@ def test_preview_binds_model_policy_even_without_version_bump(published):
         )
         assert response.status_code == 409
         assert response.json()["code"] == "SYNTHESIS_SCOPE_CHANGED"
+
+
+@pytest.mark.parametrize("change", ["model", "budget", "missing_budget", "resume"])
+def test_worker_rejects_policy_change_after_multi_target_start(warehouse, sources, change):
+    from native_adp_helpers import build_release, prepare
+    from sqlalchemy import select
+    from test_cross_doc_migration import TASKS as path
+    from test_cross_doc_migration import upload
+    from test_stage2_semantic_v2 import Gateway
+
+    from semantica_agent.modules.distillation.evidence_ledger import Run
+    from semantica_agent.modules.distillation.semantic_pipeline import analyze
+    from semantica_agent.modules.jobs.models import BackgroundJob
+    from semantica_agent.modules.jobs.usecases import claim_job
+    from semantica_agent.modules.operations.models import PlatformModelConfig
+
+    client, _, factory, _ = warehouse
+    prepare(warehouse)
+    for target in ("手续费", "订单金额"):
+        upload(client, target, [(target, "definition", target + "指已出票金额。")])
+    build_release(client)
+    settings = client.app.state.settings
+    settings.stage2_verification_protocol = "semantic_v2"
+    with factory.begin() as db:
+        cfg = db.get(PlatformModelConfig, "default")
+        cfg.secondary_verify_model = "second"
+        settings.platform_model_budgets["second"] = settings.platform_model_budgets[
+            cfg.default_verify_model
+        ]
+    preview = ok(client.post(path + "/preview", json={"mode": "full"}))
+    task = ok(
+        client.post(
+            path,
+            json=dict(mode="full", preview_digest=preview["preview_digest"], idempotency_key="pin"),
+        )
+    )
+    with factory.begin() as db:
+        runs = db.scalars(select(Run).filter_by(task_id=task["task_id"])).all()
+        assert len(runs) == 2 and runs[0].config == runs[1].config
+        pinned = runs[0].config
+        cfg = db.get(PlatformModelConfig, "default")
+        budget = settings.platform_model_budgets["second"]
+        if change == "model":
+            settings.platform_model_budgets["other"] = budget
+            cfg.secondary_verify_model = "other"
+        elif change == "missing_budget":
+            del settings.platform_model_budgets["second"]
+        elif change == "budget":
+            settings.platform_model_budgets["second"] = budget.model_copy(
+                update={"audit_target_input": 1000}
+            )
+        jobs = [
+            (
+                r.run_id,
+                db.scalar(
+                    select(BackgroundJob.job_id).filter_by(
+                        kind="synthesis", dedupe_key=f"{r.run_id}:{r.version}"
+                    )
+                ),
+            )
+            for r in runs
+        ]
+    engine = client.app.state.engine
+    gateway = Gateway()
+    claimed = [(rid, claim_job(engine, jid)) for rid, jid in jobs]
+    if change == "resume":
+        from semantica_agent.modules.distillation.semantic_batches import Calls
+        from semantica_agent.modules.distillation.synthesis_records import Journal
+
+        for rid, job in claimed:
+            with factory() as db:
+                live = db.get(Run, rid)
+                db.expunge(live)
+            journal = Journal(Calls(engine, settings, live, gateway, job), job)
+            assert journal.config["pinned_models"] == pinned["pinned_models"]
+        settings.platform_model_budgets["second"] = budget.model_copy(
+            update={"audit_target_input": 1000}
+        )
+    for rid, job in claimed:
+        result = analyze(engine, settings, rid, client=gateway, job=job)
+        assert not gateway.calls
+        assert result.phase == "blocked" and result.blocker_code == "MODEL_POLICY_CHANGED"
+    assert pinned["pinned_policy_digest"] and pinned["pinned_models"][-1]["model"] == "second"
+
+
+def test_reanalyze_pins_stage2_policy_and_blocks_post_enqueue_change(published):
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from test_stage2_semantic_v2 import Gateway
+
+    from semantica_agent.db.engine import create_session_factory
+    from semantica_agent.modules.distillation.evidence_ledger import Run
+    from semantica_agent.modules.distillation.semantic_pipeline import analyze
+    from semantica_agent.modules.jobs.models import BackgroundJob
+    from semantica_agent.modules.jobs.usecases import claim_job
+    from semantica_agent.modules.operations.models import PlatformModelConfig
+    from semantica_agent.request_budget import ModelBudget
+
+    client, _, args, run = published
+    settings = args["settings"]
+    engine = args["engine"]
+    settings.stage2_verification_protocol = "semantic_v2"
+    budget = ModelBudget(window=64000, output=4096, margin=512, audit_output=2048)
+    factory = create_session_factory(engine)
+    with factory.begin() as db:
+        cfg = db.get(PlatformModelConfig, "default")
+        cfg.secondary_verify_model = "second"
+        for name in (cfg.default_distill_model, cfg.default_verify_model, "second"):
+            settings.platform_model_budgets[name] = budget
+
+    response = client.post(
+        ROOT + run.run_id + "/reanalyze",
+        json=command(run.version, "reanalyze-pinned"),
+    )
+    assert response.status_code == 200
+    child = response.json()["data"]
+    with Session(engine) as db:
+        live = db.get(Run, child["synthesis_run_id"])
+        assert live.config.get("pinned_policy_digest")
+        assert live.config.get("pinned_models")[-1]["model"] == "second"
+        job_id = db.scalar(
+            select(BackgroundJob.job_id).filter_by(
+                kind="synthesis", dedupe_key=f"{live.run_id}:{live.version}"
+            )
+        )
+    settings.platform_model_budgets["second"] = budget.model_copy(
+        update={"audit_target_input": 1000}
+    )
+    gateway = Gateway()
+    result = analyze(
+        engine, settings, child["synthesis_run_id"], client=gateway, job=claim_job(engine, job_id)
+    )
+    assert not gateway.calls
+    assert result.phase == "blocked" and result.blocker_code == "MODEL_POLICY_CHANGED"
+
+
+def test_new_task_requires_a_second_verifier_before_dispatch(published):
+    client = published[0]
+    client.app.state.settings.stage2_verification_protocol = "semantic_v2"
+    scope = {"mode": "full"}
+    preview = ok(client.post(TASKS + "/preview", json=scope))
+    response = client.post(
+        TASKS,
+        json=dict(
+            scope, preview_digest=preview["preview_digest"], idempotency_key="missing-verifier"
+        ),
+    )
+    assert response.status_code == 412 and response.json()["code"] == "MODEL_POLICY_INVALID"
 
 
 def test_no_applicable_evidence_is_reviewable(published, monkeypatch):

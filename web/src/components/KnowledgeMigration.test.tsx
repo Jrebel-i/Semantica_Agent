@@ -64,10 +64,35 @@ it('shows tasks and model policy inline only with migration permission',async()=
   expect(screen.queryByText('暂无迁移任务。')).toBeNull();
 });
 
-it('只有平台管理员可以保留凭据修改双模型，改后保留文档并重新预览，历史保持未知',async()=>{
+const readyModels = {
+  default_distill_model:'old', default_verify_model:'first', secondary_verify_model:'second',
+  verification_policy:{stage1_protocol:'semantic_v2',stage2_protocol:'semantic_v2',independent_verifier_count:2,
+    quorum_required:2,semantic_v2_ready:true,blockers:[]},
+  model_budgets:['old','new','first','next','second'].map(model=>({model,input_limit:5000,audit_input_limit:4000})),
+};
+
+it.each([
+  ['未返回策略',{verification_policy:null}],
+  ['旧提取协议',{verification_policy:{...readyModels.verification_policy,stage1_protocol:'legacy'}}],
+  ['旧核验协议',{verification_policy:{...readyModels.verification_policy,stage2_protocol:'legacy'}}],
+  ['仅一票',{verification_policy:{...readyModels.verification_policy,quorum_required:1}}],
+  ['缺第二核验模型',{secondary_verify_model:''}],
+  ['推理和核验模型重复',{secondary_verify_model:'old'}],
+  ['服务端阻断',{verification_policy:{...readyModels.verification_policy,blockers:['private#blocked']}}],
+] as const)('%s 时阻止预览并提供平台治理入口',async(_, overrides)=>{
   const user=userEvent.setup();
-  const config={default_distill_model:'old',default_verify_model:'',version:4,bound:true,base_url:'https://private.invalid',
-    model_budgets:['old','new'].map(model=>({model,input_limit:5000}))};
+  vi.stubGlobal('fetch',async(url:string)=>reply(url.endsWith('/platform-sk')
+    ? {...readyModels,version:1,bound:true,base_url:'https://gateway.invalid',...overrides} : page));
+  render(<ZoneADocumentsPanel project={project} platformAdmin canMigrate/>);
+  await openScope(user);
+  expect(await screen.findByRole('link',{name:/平台配置/})).toHaveAttribute('href','/governance?tab=platform#platform-models');
+  expect(button('预览范围')).toBeDisabled();
+  expect(document.body).not.toHaveTextContent('private#blocked');
+});
+
+it('只有平台管理员可以保留凭据修改迁移模型，改后保留文档并重新预览，历史保持未知',async()=>{
+  const user=userEvent.setup();
+  const config={...readyModels,version:4,bound:true,base_url:'https://private.invalid'};
   const writes:unknown[]=[];
   const requests:string[]=[];
   vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
@@ -99,12 +124,13 @@ it('只有平台管理员可以保留凭据修改双模型，改后保留文档�
   await user.clear(screen.getByLabelText('推理模型'));
   await user.type(screen.getByLabelText('推理模型'),'new');
   await user.click(button('保存平台模型'));
-  expect(writes).toEqual([{expected_version:4,base_url:config.base_url,secret_action:'keep',default_distill_model:'new',default_verify_model:'',secondary_verify_model:''}]);
+  expect(writes).toEqual([{expected_version:4,base_url:config.base_url,secret_action:'keep',default_distill_model:'new',default_verify_model:'first',secondary_verify_model:'second'}]);
   expect(screen.queryByText('开始迁移')).toBeNull();
   expect(screen.getByRole('tabpanel',{name:'迁移任务'})).toHaveTextContent('目录/定义.md');
   await user.click(button('预览范围'));
   await user.click(button('开始迁移'));
-  expect(await screen.findByText(/启动时配置.*未知.*实际调用.*未知/)).toBeVisible();
+  expect(await screen.findByText('历史记录未知')).toBeVisible();
+  expect(screen.getByText('semantic_v2 已就绪')).toBeVisible();
   expect(requests.some(url=>url.includes('credentials'))).toBe(false);
 });
 
@@ -130,8 +156,7 @@ it('普通操作员遇到模型预算阻塞时只收到处理指引，不读取�
 
 it('模型编辑中止旧预览，保存期间不能预览，迟到结果不能用于新配置',async()=>{
   const user=userEvent.setup();
-  const config={version:3,bound:true,base_url:'https://private.invalid',default_distill_model:'old',default_verify_model:'',
-    model_budgets:['old','next'].map(model=>({model,input_limit:5000}))};
+  const config={version:3,bound:true,base_url:'https://private.invalid',...readyModels};
   let finishLoad!:(value:Response)=>void;
   let finishSave!:(value:Response)=>void;
   let finishPreview!:(value:Response)=>void;
@@ -153,6 +178,7 @@ it('模型编辑中止旧预览，保存期间不能预览，迟到结果不能�
   expect(button('预览范围')).toBeDisabled();
   await act(async()=>finishLoad(reply(config)));
   await user.click(button('预览范围'));
+  await user.clear(screen.getByLabelText('核对模型'));
   await user.type(screen.getByLabelText('核对模型'),'next');
   expect(signal?.aborted).toBe(true);
   expect(button('预览范围')).toBeDisabled();
@@ -166,6 +192,21 @@ it('模型编辑中止旧预览，保存期间不能预览，迟到结果不能�
   await user.click(button('预览范围'));
   expect(await screen.findByText(/发布基准 fresh/)).toBeVisible();
   expect(button('开始迁移')).toBeEnabled();
+});
+
+it('残缺配置缺少推理模型时仍可保存第二核验模型',async()=>{
+  const user=userEvent.setup();
+  const writes:unknown[]=[];
+  vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
+    if(!url.endsWith('/admin/platform-sk')) return reply(page);
+    if(init.method==='PUT') writes.push(JSON.parse(String(init.body)));
+    return reply({version:1,bound:true,default_verify_model:' first ',model_budgets:[]});
+  });
+  render(<ZoneADocumentsPanel project={project} platformAdmin canMigrate/>);
+  await openScope(user);
+  await user.type(await screen.findByLabelText('核对模型 2'),' second ');
+  await user.click(button('保存平台模型'));
+  expect(writes).toEqual([expect.objectContaining({default_distill_model:'',default_verify_model:'first',secondary_verify_model:'second'})]);
 });
 
 it('核对模型 2 校验独立性和预算，支持保存及清空，并对敏感后缀脱敏保护',async()=>{
@@ -186,8 +227,8 @@ it('核对模型 2 校验独立性和预算，支持保存及清空，并对敏�
   });
   render(<ZoneADocumentsPanel project={project} platformAdmin canMigrate/>);
   await openScope(user);
-  const second=await screen.findByLabelText('核对模型 2（可选）');
-  expect(screen.getByText(/至少需要一个独立核验模型/)).toBeVisible();
+  const second=await screen.findByLabelText('核对模型 2');
+  expect(screen.getByText(/未配置核对模型 2/)).toBeVisible();
   await user.type(second,'first');
   expect(screen.getByText(/请先配置第一个核验模型/)).toBeVisible();
   expect(button('保存平台模型')).toBeDisabled();
@@ -232,11 +273,14 @@ it.each(['legacy', 'semantic_v2'].flatMap(protocol =>
   });
   render(<ZoneADocumentsPanel project={project} platformAdmin canMigrate/>);
   await openScope(user);
+  if(protocol==='semantic_v2'){
+    expect(await screen.findByText(/独立核验模型 2 个.*需 2 个全部通过/)).toBeVisible();
+    expect(document.body).not.toHaveTextContent('留空时沿用推理模型');
+  }
   expect(await screen.findByText(/版本 2.*核对 2 protected/)).toBeVisible();
   expect(document.body).not.toHaveTextContent(suffix);
-  expect(screen.getByLabelText('核对模型 2（可选）')).toHaveValue('');
-  if (protocol === 'legacy') expect(button('预览范围')).toBeEnabled();
-  else expect(button('预览范围')).toBeDisabled();
+  expect(screen.getByLabelText('核对模型 2')).toHaveValue('');
+  expect(button('预览范围')).toBeDisabled();
   await user.clear(screen.getByLabelText('推理模型'));
   await user.type(screen.getByLabelText('推理模型'),'primary-2');
   await user.click(button('保存平台模型'));
@@ -262,12 +306,12 @@ it('平台配置版本冲突保留输入，撤权移除模型与预览且不再�
   expect(button('预览范围')).toBeDisabled();
   await user.type(screen.getByLabelText('推理模型'),'model-1');
   await user.type(screen.getByLabelText('核对模型'),'first');
-  await user.type(screen.getByLabelText('核对模型 2（可选）'),'second');
+  await user.type(screen.getByLabelText('核对模型 2'),'second');
   await user.click(button('保存平台模型'));
   expect(await screen.findByText(/平台配置版本已变化/)).toBeVisible();
   await user.click(button('重新读取平台配置'));
   expect(await screen.findByText(/版本 3.*server-model/)).toBeVisible();
-  expect(screen.getByLabelText('核对模型 2（可选）')).toHaveValue('second');
+  expect(screen.getByLabelText('核对模型 2')).toHaveValue('second');
   expect(screen.getByLabelText('推理模型')).toHaveValue('model-1');
   await user.click(button('迁移任务'));
   await user.click(button('返回范围选择'));
@@ -443,6 +487,26 @@ it.each(['synced', 'migrating'].flatMap(status => [false, true].flatMap(partial_
   if (status === 'migrating') expect(screen.queryByText(/部分同步/)).toBeNull();
 });
 
+it('按任务展示全量新增和复用，刷新后明确统计不完整',async()=>{
+  const asset_summary={complete:true,ontology_created:11,ontology_reused:12,semantic_models_created:13,semantic_models_reused:14,
+    mapping_files_created:15,mapping_files_reused:16,bindings_created:17,bindings_reused:18,topics_created:19,topics_reused:20,
+    pending_metrics_count:21,evidence_blocked_count:22,conflict_blocked_count:23};
+  vi.stubGlobal('fetch',async(url:string)=>reply({...page,total:24,total_pages:3,items:url.includes('tasks?')?
+    [{mode:'full',task_id:'task1',merged:3,total:24,asset_summary}]:[run]}));
+  render(<KnowledgeMigration projectId="kb" inline={{dirty:{current:false}}}/>);
+  const task=await screen.findByRole('button',{name:/全量/});
+  for(const text of ['本体 新增 11 · 复用 12','语义模型 新增 13 · 复用 14','Mapping 文件 新增 15 · 复用 16',
+    '绑定条目 新增 17 · 复用 18','知识专题 新增 19 · 复用 20','待绑定指标 21','待补证 22','待裁决 23']) expect(task).toHaveTextContent(text);
+  await userEvent.click(task);
+  expect(screen.getByText(/绑定条目 新增 17/)).toBeVisible();
+  Object.assign(asset_summary,{complete:false,bindings_created:0,bindings_reused:0,pending_metrics_count:0});
+  await userEvent.click(button('刷新进度'));
+  expect(await screen.findByText('统计不完整')).toBeVisible();
+  expect(screen.queryByText(/新增 0|复用 0|待绑定指标 0/)).toBeNull();
+  expect(screen.getByText('绑定条目 新增 未知 · 复用 未知')).toBeVisible();
+  expect(screen.getByText(/待补证 22（部分统计）/)).toBeVisible();
+});
+
 it('逐条核实原文版本与行号才能排除，逐级返回后恢复焦点',async()=>{
   const user=userEvent.setup();
   const writes:unknown[]=[];
@@ -450,7 +514,7 @@ it('逐条核实原文版本与行号才能排除，逐级返回后恢复焦点'
   const evidence={anchor,required:true,status:'PENDING',fingerprint:'fp',rules:[],reason:'需核实'};
   vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
     if(url.includes('tasks?')) return reply({...page,items:[{mode:'full',task_id:'task1',total:1,merged:0,blocked:1}]});
-    if(url.includes('tasks/task1?')) return reply({...page,items:[run],total:1});
+    if(url.includes('tasks/task1?')) return reply({...page,items:[run,{...run,target:'其他概念',synthesis_run_id:'run2'}],total:2});
     if(url.endsWith('synthesis-runs/run1')) return reply(run);
     if(url.endsWith('/evidence/fp/exclude')){
       writes.push(JSON.parse(String(init.body)));
@@ -472,6 +536,13 @@ it('逐条核实原文版本与行号才能排除，逐级返回后恢复焦点'
   expect(await screen.findByText(/本段仅作示例/)).toBeVisible();
   expect(button('排除此条并记录')).toBeDisabled();
   await user.type(screen.getByLabelText('排除理由'),'仅作演示');
+  const confirm=vi.spyOn(window,'confirm').mockReturnValue(false);
+  const other=screen.getByRole('button',{name:/其他概念/});
+  other.focus();
+  await user.keyboard('{Enter}');
+  expect(confirm).toHaveBeenCalledOnce();
+  expect(screen.getByRole('button',{name:/合规订单/})).toHaveAttribute('aria-pressed','true');
+  expect(screen.getByLabelText('排除理由')).toHaveValue('仅作演示');
   await user.click(button('排除此条并记录'));
   expect(writes).toEqual([{reason:'仅作演示',expected_version:3,idempotency_key:expect.any(String)}]);
   await user.click(button('返回概念列表'));
@@ -480,6 +551,55 @@ it('逐条核实原文版本与行号才能排除，逐级返回后恢复焦点'
   expect(await screen.findByRole('button',{name:/全量.*task1/})).toHaveFocus();
   await user.click(button('返回范围选择'));
   expect(button('迁移任务')).toHaveFocus();
+});
+
+it.each([false,true])('重新分析切换任务和统计，刷新基准过期=%s',async(stale)=>{
+  const user=userEvent.setup();
+  let expired=false,created=false;
+  let finishHistory!:()=>void;
+  const delayedHistory=new Promise<void>(resolve=>{finishHistory=resolve;});
+  const next={...run,task_id:'task2',synthesis_run_id:'run2',target:'新订单'};
+  const anchor={doc_id:'doc1',version_id:'v5',parser_version:'parser1',section_id:'intro',start_line:4,end_line:4};
+  vi.stubGlobal('fetch',async(url:string)=>{
+    if(created && url.includes('tasks?')) await delayedHistory;
+    if(url.includes('tasks?')) return reply({...page,items:[{mode:'full',task_id:'task1',asset_summary:{complete:true,ontology_created:91}},
+      ...(created?[{mode:'full',task_id:'task2',asset_summary:{complete:true,ontology_created:32}}]:[])]});
+    if(url.includes('tasks/task1?page=1')) return reply({...page,total_pages:2,total:11});
+    if(url.includes('tasks/task1?page=2')) return expired?reply(null,409):reply({...page,page:2,total_pages:2,total:11,items:[run]});
+    if(url.endsWith('/references')) return reply({items:[run]});
+    if(url.endsWith('/reanalyze')) {created=true;return reply({previous_id:'run1',synthesis_run_id:'run2'});}
+    if(url.includes('tasks/task2?page=1')) return reply({...page,items:[next]});
+    if(url.endsWith('runs/run2')) return reply(next);
+    if(url.endsWith('runs/run1')) return reply(run);
+    if(url.includes('documents/doc1?')) return reply({project_id:'kb',doc_id:'doc1',active_version:anchor,lines:[{line_no:4,section_id:'intro',text:'旧版原文'}]});
+    return reply({...page,version:3,items:created?[]:[{anchor,required:true,status:'PENDING',fingerprint:'fp',rules:[]}]});
+  });
+  render(<KnowledgeMigration projectId="kb" inline={{dirty:{current:false}}}/>);
+  await user.click(await screen.findByRole('button',{name:/全量.*task1/}));
+  await user.click(await screen.findByRole('button',{name:'下一页'}));
+  await user.click(await screen.findByRole('button',{name:/合规订单/}));
+  expect(screen.getByText(/本体 新增 91/)).toBeVisible();
+  if(stale){
+    await user.click(await screen.findByText('核对原文'));
+    expect(await screen.findByText(/旧版原文/)).toBeVisible();
+    await user.type(screen.getByLabelText('排除理由'),'草稿保留');
+    expect(button('排除此条并记录')).toBeEnabled();
+    expired=true;
+    await user.click(button('刷新进度'));
+    await screen.findByText(/版本或范围已变化/);
+    expect(screen.queryByText(/旧版原文/)).toBeNull();
+    expect(screen.queryByText('排除此条并记录')).toBeNull();
+    expect(screen.getByText('草稿保留')).toBeVisible();
+    expect(await screen.findByText(/执行 run1/)).toBeVisible();
+  }
+  await user.click(await screen.findByText('用最新版重新分析'));
+  await user.click(button('确认用最新版重新分析'));
+  expect(await screen.findByText(/任务 task2 ·/)).toBeVisible();
+  expect(screen.queryByText(/本体 新增 91/)).toBeNull();
+  expect(await screen.findByRole('button',{name:/新订单/})).toHaveAttribute('aria-pressed','true');
+  expect(screen.getByText('资产统计未知')).toBeVisible();
+  finishHistory();
+  expect(await screen.findByText(/本体 新增 32/)).toBeVisible();
 });
 
 it('过期任务只提供执行编号，明确确认后按最新发布版重分析',async()=>{
@@ -520,7 +640,7 @@ it('归档或无权时隐藏入口，撤权后不再展示已选范围',async()=
   vi.stubGlobal('fetch',async(url:string)=>{
     if(url.endsWith('/platform-sk')){
       reads++;
-      return reply({version:2,base_url:'https://private.invalid',bound:true,default_distill_model:'old',default_verify_model:'',model_budgets:[{model:'old',input_limit:100}]});
+      return reply({version:2,base_url:'https://private.invalid',bound:true,...readyModels});
     }
     if(url.includes('synthesis-tasks?')) return reply(page);
     return url.endsWith('/preview')?reply(null,403):reply({...page,project_id:'kb',folders:[],status_counts:{all:1},items:[{doc_id:'private',filename:'范围.md'}]});

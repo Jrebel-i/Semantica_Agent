@@ -11,6 +11,11 @@ from types import SimpleNamespace
 import pytest
 from bench_common import measure
 from native_adp_helpers import REVIEW, data
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from test_native_scenarios_pending import pending
+from test_zone_b_publication import warehouse as warehouse
+
 from semantica_agent.modules.distillation import synthesis_records as records
 from semantica_agent.modules.distillation import synthesis_tasks as tasks
 from semantica_agent.modules.distillation.evidence_ledger import Evidence, Run
@@ -24,10 +29,6 @@ from semantica_agent.modules.documents.models import ZoneADocument, ZoneADocumen
 from semantica_agent.modules.iam.models import IamRole, IamUser
 from semantica_agent.modules.projects.models import Project, ProjectMember
 from semantica_agent.modules.semantics.batch_validator import manifest_digest, manifest_version
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
-from test_native_scenarios_pending import pending
-from test_zone_b_publication import warehouse as warehouse
 
 pytest_plugins = ("conftest",)
 
@@ -39,14 +40,21 @@ def _engine(*models):
     return engine
 
 
-@pytest.mark.parametrize("protocol", ["legacy", "semantic_v2"])
-def test_frozen_configuration(protocol):
+@pytest.mark.parametrize(
+    ("protocol", "names"),
+    [
+        ("legacy", ("primary", "verifier")),
+        ("semantic_v2", ("primary", "verifier_1", "verifier_2")),
+    ],
+)
+def test_frozen_configuration(protocol, names):
     window = SimpleNamespace(version="v", output_reserve=8000, audit_output_reserve=4000)
     models = [
-        SimpleNamespace(model=m, version=1, disable_thinking=False, window=window)
-        for m in ("primary", "verifier")
+        SimpleNamespace(model=m, version=1, disable_thinking=False, window=window) for m in names
     ]
     policy = SimpleNamespace(protocol_version=protocol, policy_digest="frozen", escalation=None)
+    if protocol == "semantic_v2":
+        assert len(names) == len(set(names)) == 3
     clear = getattr(getattr(records, "_protocol_digests", None), "cache_clear", None)
     for phase in ("cold", "warm"):
         measure(
@@ -263,7 +271,7 @@ def test_review(n):
                         "project_type": "warehouse",
                         "manifest_digest": "a" * 64,
                     },
-                    config={"rules": "semantic-v14", "policy_digest": "b" * 64},
+                    config={"rules": "semantic-v15", "policy_digest": "b" * 64},
                     phase="merged",
                     proposal_id="review",
                     revision=1,

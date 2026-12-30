@@ -126,10 +126,8 @@ def test_new_analysis_can_replace_an_invalidated_preview_after_manual_save(kb):
 
 
 def test_formula_is_not_silently_dropped(kb):
-    import pytest
     from test_evidence_ledger import pair, rule, step
 
-    from semantica_agent.core.errors import AppError
     from semantica_agent.modules.distillation.evidence_ledger import Evidence, Run, change
     from semantica_agent.modules.distillation.synthesis_draft import materialize
 
@@ -147,6 +145,8 @@ def test_formula_is_not_silently_dropped(kb):
                 expected_version=run.version,
             )
         run.phase = "merged"
-        with pytest.raises(AppError):
-            materialize(db, run, settings=kb[1], user_id=uid)
+        assert materialize(db, run, settings=kb[1], user_id=uid) is None
+        assert run.phase == "blocked" and run.blocker_kind == "evidence"
+        assert run.blocker_code == "EVIDENCE_MISSING"
+        assert "公式" in run.blocker
         assert db.scalar(select(DistillationProposal)) is None

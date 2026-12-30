@@ -1081,7 +1081,10 @@ def migrate(client, key, *, model=None):
             )
         assert jid, run
         result = analyze(
-            state.engine, state.settings, rid, client=model or MapClient(),
+            state.engine,
+            state.settings,
+            rid,
+            client=model or MapClient(),
             job=claim_job(state.engine, jid),
         )
         results.append(result)
@@ -1119,16 +1122,17 @@ def test_three_documents_one_topic_two_scenarios_and_one_pending_metric(warehous
         s["metric_groups"][0]["metrics"] == [metric["ref"]] for s in root["scenarios"]
     )
     assert root["rules"][0]["exceptions"] == ["退款排除"]
-    assert (
-        len(
-            {
-                s["doc_id"]
-                for row in item["impact_summary"]["topic_evidence"]
-                for s in row["source_evidence_refs"]
-            }
-        )
-        == 3
-    )
+    (topic,) = [f for f in item["files"] if f["layer"] == "knowledge"]
+    assert topic["yaml_content"].strip() == "# ADP 流程\n\n出票后按订单结算。"
+    (paragraph,) = item["impact_summary"]["topic_evidence"]
+    assert len(paragraph["source_evidence_refs"]) == 1
+    assert len({a["doc_id"] for a in item["evidence_items"]}) == 3
+    scenarios = {s["display_name"]: s for s in root["scenarios"]}
+    assert scenarios["ADP"]["knowledge_refs"] == [
+        {"ref": paragraph["knowledge_ref"], "purpose": "background"}
+    ]
+    assert not scenarios["大盘"].get("knowledge_refs")
+    assert not metric.get("knowledge_refs")
     assert {r["proposal_id"] for r in migrate(client, "repeat")} == {pid}
     with warehouse[2]() as db:
         assert len(list(db.scalars(select(DistillationProposal)))) == 1
@@ -1140,7 +1144,11 @@ def test_three_documents_one_topic_two_scenarios_and_one_pending_metric(warehous
         "scenario",
         "pending_metrics",
     }
-    assert all(link["paragraph"] for row in review["items"] for link in row["rules"])
+    for row in review["items"]:
+        for link in row["rules"]:
+            is_topic = link["destination"] == "topic"
+            assert bool(link["paragraph"]) == is_topic
+            assert link["topic_owners"] == ([scenarios["ADP"]["ref"]] if is_topic else [])
     assert client.get(page, params={"expected_revision": 2}).status_code == 409
     assert (
         client.get(page, params={"expected_revision": 1}, headers={"Authorization": ""}).status_code
@@ -1217,6 +1225,37 @@ def test_disagreement_preserves_both_originals(warehouse, sources, a, b):
     assert not run["proposal_id"]
 
 
+def test_process_link_cannot_be_removed_from_its_verified_owner(warehouse, sources):
+    client = warehouse[0]
+    prepare(warehouse)
+    upload(
+        client,
+        "出票",
+        [
+            ("出票", "definition", "出票指订单出票完成。"),
+            ("出票流程", "process", "核实后发送行程单。"),
+        ],
+    )
+    build_release(client)
+    runs = migrate(client, "topic-owner")
+    path = REVIEW + "/items/" + runs[0]["proposal_id"]
+    proposal = data(client.get(path))
+    files = []
+    for file in proposal["files"]:
+        entry = {k: file[k] for k in ("file_path", "operation")}
+        if file["layer"] == "ontology":
+            doc = entry["structured_doc"] = file["structured_doc"]
+            (concept,) = doc["ontology"]
+            assert concept["annotations"]["semantica"].pop("knowledge_refs")
+        else:
+            entry["yaml_content"] = file["yaml_content"]
+        files.append(entry)
+    updated = data(client.patch(path + "/draft", json=dict(expected_revision=1, files=files)))
+    response = decide(client, updated)
+    assert response.status_code == 409 and response.json()["code"] == "SYNTHESIS_UNRESOLVED"
+    assert not data(client.get(path))["decisions"]
+
+
 def test_verified_logical_mapping_and_pending_precision_change_together(warehouse, sources):
     import yaml
     from native_adp_helpers import MAPPING, MODEL, ONTOLOGY, commit_adp, native_files
@@ -1247,7 +1286,16 @@ def test_verified_logical_mapping_and_pending_precision_change_together(warehous
     files = {f["file_path"]: f["structured_doc"] for f in item["files"]}
     assert set(files) >= {MAPPING, ONTOLOGY} and MODEL not in files
     (pending,) = files[ONTOLOGY]["annotations"]["semantica"]["pending_metrics"]
-    assert "精度" in pending["pending_reason"] and pending["knowledge_refs"]
+    assert "精度" in pending["pending_reason"] and not pending.get("knowledge_refs")
+    review = data(
+        client.get(
+            REVIEW + "/synthesis-reviews/" + runs[0]["proposal_id"], params={"expected_revision": 1}
+        )
+    )
+    bindings = files[MAPPING]["nonportable_extensions"][0]["data"]["bindings"]
+    (mapped,) = [link for row in review["items"] for link in row["rules"] if link["mapping_refs"]]
+    assert mapped["display_name"] == "订单终端"
+    assert mapped["mapping_refs"] == [bindings[-1]["ref"]]
     assert files[ONTOLOGY]["ontology"][0] == docs[ONTOLOGY]["ontology"][0]
     assert files[MAPPING]["concept_mappings"][0] == docs[MAPPING]["concept_mappings"][0]
     assert (
@@ -1512,11 +1560,7 @@ def test_approval_checks_original_semantics_and_source(warehouse, sources, chang
         rows = item["impact_summary"]["topic_evidence"]
         binding = {k: rows[0][k] for k in ("knowledge_ref", "section_anchor", "content_sha256")}
         first = rows[0]["source_evidence_refs"][0]
-        other = next(
-            r["source_evidence_refs"][0]
-            for r in rows
-            if r["source_evidence_refs"][0]["doc_id"] != first["doc_id"]
-        )
+        other = next(r for r in item["evidence_items"] if r["doc_id"] != first["doc_id"])
         binding["source_evidence_refs"] = [
             {k: other[k] for k in ("doc_id", "version_id", "start_line", "end_line")}
         ]
@@ -1718,9 +1762,13 @@ def test_missing_sql_field_stays_pending_without_fake_dataset(warehouse, sources
     (run,) = migrate(client, "sql")
     assert run["phase"] == "merged" and run["coverage"]["destinations"] == {"pending_metrics": 1}
     item = data(client.get(REVIEW + "/items/" + run["proposal_id"]))
-    paths = [f["file_path"] for f in item["files"]]
-    assert any(p.startswith("knowledge/") for p in paths)
-    assert not any(p.startswith("semantic_models/") for p in paths)
+    (ontology,) = item["files"]
+    assert ontology["layer"] == "ontology"
+    (pending,) = ontology["structured_doc"]["annotations"]["semantica"]["pending_metrics"]
+    assert pending["pending_reason"] and not pending.get("knowledge_refs")
+    assert "见关联专题" not in pending["business_formula"]
+    assert column not in pending["business_formula"]
+    assert not item["impact_summary"].get("topic_evidence")
 
 
 def test_effective_periods_coexist_and_overlapping_variants_keep_both_sides():

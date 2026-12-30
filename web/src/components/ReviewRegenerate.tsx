@@ -10,11 +10,12 @@ import {field,SavedFiles} from './ReviewBatch';
 
 type Preview=components['schemas']['Preview'];
 type Props={
+  onSelectFile?:(path:string)=>void;
   platformAdmin?:boolean;
   detail:Detail;canGenerate:boolean;canMigrate?:boolean;blocked:boolean;busy:boolean;
   onSave:(data:Detail)=>void;onBusy:(value:boolean)=>void;onDenied:(result:ApiResult<unknown>)=>void;
 };
-export function ReviewRegenerate({detail:d,platformAdmin,canGenerate,canMigrate,blocked,busy,onSave,onBusy,onDenied}:Props){
+export function ReviewRegenerate({detail:d,onSelectFile,platformAdmin,canGenerate,canMigrate,blocked,busy,onSave,onBusy,onDenied}:Props){
   const eligible=canGenerate && ['correction','gaps','conversation','coldstart'].includes(d.source);
   const canLink=canMigrate && (eligible || d.source==='b_zone_alignment');
   const canRead=eligible || canLink || (canMigrate && d.source==='migration');
@@ -85,7 +86,7 @@ export function ReviewRegenerate({detail:d,platformAdmin,canGenerate,canMigrate,
       </>}
       <Button disabled={busy || pending || blocked} onClick={()=>setReset(true)}>恢复初稿</Button>
     </div>
-    {canMigrate && (canLink || d.source==='migration') && <MigrationReview access={{projectId:d.project_id,onDenied}} proposal={d.proposal_id} revision={expected_revision}/>}
+    {canMigrate && (canLink || d.source==='migration') && <MigrationReview access={{projectId:d.project_id,onDenied}} proposal={d.proposal_id} revision={expected_revision} files={d.files} onSelectFile={onSelectFile}/>}
     {error && <p role="alert">{error}</p>}
     {preview?.status==='queued' && <p role="status">正在重生成，已有修订保持不变。</p>}
     {preview?.status==='failed' && <p role="alert">重生成失败 · {preview.error_code}，人工稿未更改。</p>}

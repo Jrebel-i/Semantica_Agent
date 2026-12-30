@@ -38,16 +38,16 @@ from semantica_agent.modules.operations.models import PlatformModelConfig
 
 
 def setup(kb, count=1, dual=True, tails=None):
-    engine, settings, run = prepare(kb, count, tails=tails)
+    client, settings = kb
     settings.stage2_verification_protocol = "semantic_v2"
-    with Session(engine) as db, db.begin():
+    with Session(client.app.state.engine) as db, db.begin():
         config = db.get(PlatformModelConfig, "default")
-        if dual:
-            config.secondary_verify_model = "second"
-            settings.platform_model_budgets["second"] = settings.platform_model_budgets[
-                config.default_verify_model
-            ]
-    return engine, settings, run
+        config.secondary_verify_model = "second"
+        settings.platform_model_budgets["second"] = settings.platform_model_budgets[
+            config.default_verify_model
+        ]
+    # These S16 fixtures read historical S04 snapshots. Always run both S16 verifiers.
+    return prepare(kb, count, tails=tails)
 
 
 class ScriptedGateway:
@@ -559,7 +559,7 @@ def test_parallel_pre_dispatch_error_prevents_sibling_validation_retry(kb):
 def run_parallel_with_pending_pause(kb, expected_error, *, dual=True):
     from test_synthesis_control import command, post
 
-    engine, settings, run = setup(kb, dual=dual)
+    engine, settings, run = setup(kb)
     job = dispatch(kb[0], run, "start")
     with Session(engine) as db:
         run = db.get(Run, run.run_id)
@@ -583,8 +583,10 @@ def run_parallel_with_pending_pause(kb, expected_error, *, dual=True):
     calls = semantic_batches.Calls(engine, settings, run, Gateway(), job)
     journal = records.Journal(calls, job)
     with pytest.raises(expected_error):
-        journal.run_calls_parallel(verifier_specs(calls))
-    assert Counter(dispatched) == Counter(model.model for model in calls.models[1:])
+        journal.run_calls_parallel(verifier_specs(calls)[: 2 if dual else 1])
+    assert Counter(dispatched) == Counter(
+        model.model for model in calls.models[1 : 3 if dual else 2]
+    )
     return engine, run
 
 
@@ -719,7 +721,7 @@ def test_stage2_retry_reservation_denied_preserves_rejection(kb):
 
 
 def test_stage2_rejected_replies_keep_private_details_out_of_status(kb):
-    engine, settings, run = setup(kb, dual=False)
+    engine, settings, run = setup(kb)
     gateway = ScriptedGateway({"private": "raw reply"}, {"private": "raw reply"})
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway)
     assert done.phase == "blocked" and len(gateway.timeouts) == 2
@@ -882,9 +884,9 @@ def test_analyze_pauses_between_parallel_verifier_registrations(kb, monkeypatch)
 def test_analyze_verifier_failure_precedes_pending_pause(kb, dual):
     from test_synthesis_control import command, post
 
-    engine, settings, run = setup(kb, dual=dual)
+    engine, settings, run = setup(kb)
     job = dispatch(kb[0], run, "start")
-    ready = Barrier(2 if dual else 1, timeout=10)
+    ready = Barrier(2, timeout=10)
     pauses = []
 
     class PausingGateway(Gateway):
@@ -892,7 +894,7 @@ def test_analyze_verifier_failure_precedes_pending_pause(kb, dual):
             result = super().respond(request=request, model=model, **kwargs)
             if "inventories" in result:
                 ready.wait()
-                if not dual or model == "second":
+                if (model == "second") == dual:
                     response = post(kb[0], run, "pause", command(job.payload["version"], "pause"))
                     pauses.append(response.json()["data"]["phase"])
                     if dual:
@@ -982,7 +984,7 @@ def test_legacy_takeover_denies_reservation_before_dispatch(kb, monkeypatch, sta
 
 
 def test_suspended_validation_retry_loses_lease_before_reservation(kb, monkeypatch):
-    engine, settings, run = setup(kb, dual=False)
+    engine, settings, run = setup(kb)
     job = dispatch(kb[0], run, "start")
     stale = ScriptedGateway(None, {})
     registered, resume = Event(), Event()
@@ -1047,7 +1049,7 @@ def test_suspended_validation_retry_loses_lease_before_reservation(kb, monkeypat
 
 
 def test_unsent_first_extraction_takeover_preserves_batch_allowance(kb, monkeypatch):
-    engine, settings, run = setup(kb, dual=False)
+    engine, settings, run = setup(kb)
     settings.synthesis_map_batches_per_job = 1
     job = dispatch(kb[0], run, "start")
 
@@ -1075,7 +1077,7 @@ def test_unsent_first_extraction_takeover_preserves_batch_allowance(kb, monkeypa
 def test_pending_pause_after_unsent_serial_retry_crash_commits_paused_on_takeover(kb, monkeypatch):
     from test_synthesis_control import command, post
 
-    engine, settings, run = setup(kb, dual=False)
+    engine, settings, run = setup(kb)
     job = dispatch(kb[0], run, "start")
     original_reserve = budget_ledger.Ledger.reserve
     calls = 0
@@ -1119,7 +1121,7 @@ def test_partial_usage_overrun_prevents_validation_retry_and_keeps_upper_bound(k
     from semantica_agent.modules.distillation import evidence_ledger as ledger_mod
     from semantica_agent.modules.distillation import synthesis_control
 
-    engine, settings, run = setup(kb, dual=False)
+    engine, settings, run = setup(kb)
     calls = semantic_batches.Calls(engine, settings, run, None)
     spec = stage2_request(calls)
     req_len = len(spec["request_bytes"])
@@ -1336,7 +1338,7 @@ def test_admit_registered_call_preloads_evidence_before_row_locks(warehouse, mon
 def test_delayed_final_reauthorization_aborts_on_lease_expiry(kb, monkeypatch):
     from sqlalchemy import event as sa_event
 
-    engine, settings, run = setup(kb, dual=False)
+    engine, settings, run = setup(kb)
     job = dispatch(kb[0], run, "start")
     with Session(engine) as db, db.begin():
         live = db.get(Run, run.run_id)
@@ -1431,8 +1433,8 @@ def _limit_rule(scope, index, unit="不适用", **fields):
 
 
 def test_reduce_audit_input_limit_classified_as_window_limit(kb):
-    engine, settings, run = setup(kb, 6, dual=False)
-    primary, verifier = semantic_batches.platform(engine, settings)
+    engine, settings, run = setup(kb, 6)
+    primary, verifier, _ = semantic_batches.platform(engine, settings)
     settings.platform_model_budgets[primary.model] = settings.platform_model_budgets[
         primary.model
     ].model_copy(update={"output": 1400})
@@ -1475,7 +1477,7 @@ def test_reduce_audit_input_limit_classified_as_window_limit(kb):
 
 @pytest.mark.parametrize("oversized_count", [129, 130])
 def test_reduce_cardinality_limit_129_and_130_stop_subsequent_groups(kb, oversized_count):
-    engine, settings, run = setup(kb, dual=False)
+    engine, settings, run = setup(kb)
     gateway = Gateway("EQUIVALENT")
     calls = semantic_batches.Calls(engine, settings, run, gateway)
     _freeze_pre_tile_reduce(calls)
@@ -1508,7 +1510,7 @@ def test_reduce_cardinality_limit_129_and_130_stop_subsequent_groups(kb, oversiz
 
 
 def test_reduce_oversized_groups_still_report_conflicts_and_unresolved_formulas(kb):
-    engine, settings, run = setup(kb, dual=False)
+    engine, settings, run = setup(kb)
     gateway = Gateway("EQUIVALENT")
     calls = semantic_batches.Calls(engine, settings, run, gateway)
     _freeze_pre_tile_reduce(calls)
@@ -1548,7 +1550,7 @@ def test_reduce_oversized_groups_still_report_conflicts_and_unresolved_formulas(
 
 
 def test_post_response_deadline_expiry_classified_as_reduce_budget_not_uncertain(kb, monkeypatch):
-    engine, settings, run = setup(kb, 2, dual=False)
+    engine, settings, run = setup(kb, 2)
     job = dispatch(kb[0], run, "start")
     orig_left = budget_ledger.Ledger.left
     expire_next_left = False
@@ -1586,7 +1588,7 @@ def test_post_response_deadline_expiry_classified_as_reduce_budget_not_uncertain
 def test_dispatch_admission_revalidates_authorization_before_reservation(kb, monkeypatch):
     from semantica_agent.modules.projects.models import Project
 
-    engine, settings, run = setup(kb, dual=False)
+    engine, settings, run = setup(kb)
     job = dispatch(kb[0], run, "start")
     gateway = Gateway()
     reserve = budget_ledger.Ledger.reserve
@@ -1608,7 +1610,7 @@ def test_dispatch_admission_revalidates_authorization_before_reservation(kb, mon
 def test_pause_after_budget_receipt_defers_to_worker_save(kb, monkeypatch, takeover):
     from test_synthesis_control import command, post
 
-    engine, settings, run = setup(kb, dual=False)
+    engine, settings, run = setup(kb)
     job = dispatch(kb[0], run, "start")
     save = semantic_pipeline._save
 
@@ -1654,7 +1656,7 @@ def test_pause_after_budget_receipt_defers_to_worker_save(kb, monkeypatch, takeo
 def test_reduce_budget_failure_preserves_earlier_conflicts(kb, pause):
     from test_synthesis_control import command, post
 
-    engine, settings, run = setup(kb, 6, dual=False)
+    engine, settings, run = setup(kb, 6)
     job = dispatch(kb[0], run, "start")
     groups = []
     source_indices = {}
@@ -1671,7 +1673,7 @@ def test_reduce_budget_failure_preserves_earlier_conflicts(kb, pause):
             if "relations" in result:
                 sources = self.calls[-1][2]["source_ids"]
                 groups.append({source for ids in sources.values() for source in ids})
-                if len(groups) == 3:
+                if len(groups) == 4:
                     if pause:
                         response = post(
                             kb[0], run, "pause", command(job.payload["version"], "pause")
@@ -1684,8 +1686,8 @@ def test_reduce_budget_failure_preserves_earlier_conflicts(kb, pause):
 
     gateway = GroupGateway("CONTRADICTORY")
     stopped = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=job)
-    first, audit, second = groups
-    assert first == audit and first.isdisjoint(second)
+    first, audit, other_audit, second = groups
+    assert first == audit == other_audit and first.isdisjoint(second)
     assert len(first) == len(second) == 2
     with Session(engine) as db:
         current = db.get(Run, run.run_id)
@@ -1705,7 +1707,7 @@ def test_reduce_budget_failure_preserves_earlier_conflicts(kb, pause):
     resumed = dispatch(kb[0], stopped, "resume")
     semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=resumed)
     assert gateway.calls and {name for _, name, _ in gateway.calls} == {"ReduceRelationResponse"}
-    assert second in groups[3:]
+    assert second in groups[4:]
     with Session(engine) as db:
         for key in first:
             item = db.get(Evidence, (run.run_id, key))
@@ -1717,7 +1719,7 @@ def test_reduce_budget_failure_preserves_earlier_conflicts(kb, pause):
 def test_reduce_verifier_budget_error_precedes_pending_pause(kb):
     from test_synthesis_control import command, post
 
-    engine, settings, run = setup(kb, 2, dual=False)
+    engine, settings, run = setup(kb, 2)
     job = dispatch(kb[0], run, "start")
     verifier = semantic_batches.platform(engine, settings)[1]
 
@@ -1743,9 +1745,10 @@ def test_reduce_verifier_budget_error_precedes_pending_pause(kb):
 def test_pause_between_rejection_and_retry_preserves_checkpoint(kb, monkeypatch, dual):
     from test_synthesis_control import command, post
 
-    engine, settings, run = setup(kb) if dual else setup_two_batches(kb, dual=False)
+    engine, settings, run = setup(kb) if dual else setup_two_batches(kb)
     job = dispatch(kb[0], run, "start")
-    ready = Barrier(2 if dual else 1, timeout=10)
+    # Both verifiers must have entered the gateway before the retry requests a pause.
+    ready = Barrier(2, timeout=10)
     retry_checked = Event()
     begin = records.Journal._begin
     attempts = 0
@@ -1792,7 +1795,7 @@ def test_pause_between_rejection_and_retry_preserves_checkpoint(kb, monkeypatch,
         done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=job)
         assert done.phase == "blocked"
     assert retry_checked.is_set()
-    assert len(gateway.calls) == 3
+    assert len(gateway.calls) == (3 if dual else 4)
     with Session(engine) as db:
         assert db.get(Run, run.run_id).phase == ("paused" if dual else "blocked")
         rows = {row.stage: row for row in db.scalars(select(records.BatchRecord))}
@@ -1801,8 +1804,8 @@ def test_pause_between_rejection_and_retry_preserves_checkpoint(kb, monkeypatch,
             assert rows["inv_2"].state == "verified"
 
 
-def setup_two_batches(kb, *, dual):
-    engine, settings, run = setup(kb, 2, dual=dual)
+def setup_two_batches(kb):
+    engine, settings, run = setup(kb, 2)
     primary = semantic_batches.platform(engine, settings)[0].model
     settings.platform_model_budgets[primary] = settings.platform_model_budgets[primary].model_copy(
         update={"output": 1400, "synthesis_response_bytes": 2000}
@@ -1813,7 +1816,7 @@ def setup_two_batches(kb, *, dual):
 def test_cached_parallel_wave_cannot_pause_before_takeover_budget_blocker(kb, monkeypatch):
     from test_synthesis_control import command, post
 
-    engine, settings, run = setup_two_batches(kb, dual=True)
+    engine, settings, run = setup_two_batches(kb)
     job = dispatch(kb[0], run, "start")
     version = job.payload["version"]
 
@@ -1862,7 +1865,7 @@ def test_cached_parallel_wave_cannot_pause_before_takeover_budget_blocker(kb, mo
 
 @pytest.mark.parametrize("budget_second", [True, False], ids=["timeout_first", "budget_first"])
 def test_parallel_budget_error_stops_before_next_batch(kb, budget_second):
-    engine, settings, run = setup_two_batches(kb, dual=True)
+    engine, settings, run = setup_two_batches(kb)
     job = dispatch(kb[0], run, "start")
     ready = Barrier(2, timeout=10)
 
@@ -1894,9 +1897,10 @@ def test_parallel_budget_error_stops_before_next_batch(kb, budget_second):
 def test_earlier_sent_batch_blocks_pause_after_successful_batch(kb):
     from test_synthesis_control import command, post
 
-    engine, settings, run = setup_two_batches(kb, dual=False)
+    engine, settings, run = setup_two_batches(kb)
     job = dispatch(kb[0], run, "start")
     batches = []
+    audits = Barrier(2, timeout=10)
 
     class PausingGateway(Gateway):
         def respond(self, **kwargs):
@@ -1908,6 +1912,8 @@ def test_earlier_sent_batch_blocks_pause_after_successful_batch(kb):
                 if len(batches) == 1:
                     raise TimeoutError
             if name == "AuditWireV3":
+                audits.wait()
+            if name == "AuditWireV3" and kwargs["model"] != "second":
                 response = post(kb[0], run, "pause", command(job.payload["version"], "pause"))
                 assert response.json()["data"]["phase"] == "pausing"
             return result
@@ -1978,20 +1984,29 @@ def test_synthesis_claim_and_heartbeat_cover_model_timeout(tmp_path, monkeypatch
 
 
 def test_synthesis_guard_covers_slow_model_receipt(kb, monkeypatch):
-    engine, settings, run = setup(kb, dual=False)
+    engine, settings, run = setup(kb)
     settings.zone_a_migration_timeout_seconds = 300
     job = dispatch(kb[0], run, "start")
     now = synthesis_worker._utc_now()
     monkeypatch.setattr(synthesis_worker, "_utc_now", lambda: now)
     leases = []
 
+    def advance_clock():
+        nonlocal now
+        now += timedelta(seconds=130)
+
+    # Both parallel verifiers share one simulated interval per wave.
+    wave = Barrier(2, action=advance_clock, timeout=10)
+
     class SlowGateway(Gateway):
         def respond(self, **kwargs):
-            nonlocal now
             with Session(engine) as db:
                 (row,) = jobs_for(db, run)
                 leases.append(_as_utc(row.lease_until) - now)
-            now += timedelta(seconds=130)
+            if kwargs["model"] == "qwen-plus":
+                advance_clock()
+            else:
+                wave.wait()
             return super().respond(**kwargs)
 
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=SlowGateway(), job=job)
@@ -2002,21 +2017,20 @@ def test_synthesis_guard_covers_slow_model_receipt(kb, monkeypatch):
         assert jobs_for(db, run)[0].state == "succeeded"
 
 
-@pytest.mark.parametrize("dual", [False, True])
-def test_verified_paraphrases_merge_all_origins(kb, dual):
-    engine, settings, run = setup(kb, 2, dual)
+def test_verified_paraphrases_merge_all_origins(kb):
+    engine, settings, run = setup(kb, 2)
     gateway = Gateway()
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway)
     assert done.phase == "merged", (done.blocker, gateway.calls)
-    assert done.config["rules"] == "semantic-v14" and done.config["protocol"] == "verify-v3"
-    assert len(done.config["models"]) == 2 + dual
+    assert done.config["rules"] == "semantic-v15" and done.config["protocol"] == "verify-v3"
+    assert len(done.config["models"]) == 3
     with Session(engine) as db:
         rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
         assert len(rows) == 2 and all(r.status == "MERGED" for r in rows)
         assert len({r.rules[0]["fingerprint"] for r in rows}) == 1
         stages = set(db.scalars(select(records.BatchRecord.stage)))
         assert {"reduce", "red_audit_1", "audit_1", "inv_1", "extract"} <= stages
-        assert ("red_audit_2" in stages) == dual
+        assert {"red_audit_2", "audit_2", "inv_2"} <= stages
 
 
 @pytest.mark.parametrize(
@@ -2302,7 +2316,7 @@ def _set_primary_budget(engine, settings, **limits):
 
 
 def test_auto_continue_counts_extractions_only(kb):
-    engine, settings, run = setup(kb, 3, False)
+    engine, settings, run = setup(kb, 3)
     settings.synthesis_auto_continue = True
     settings.synthesis_map_batches_per_job = 2
     _set_primary_budget(engine, settings, output=1400, synthesis_response_bytes=2000)
@@ -2810,6 +2824,8 @@ def test_cross_batch_isolation_demotes_leaked_source_on_budget_exit(kb, monkeypa
             raise synthesis.BudgetError("Budget exhausted")
         return orig_reserve(self, *args, **kwargs)
 
+    audits = Barrier(2, timeout=10)
+
     class CrossBatchLeakBudgetExit(Gateway):
         extract_calls = 0
 
@@ -2830,6 +2846,8 @@ def test_cross_batch_isolation_demotes_leaked_source_on_budget_exit(kb, monkeypa
                 and self.extract_calls == 2
                 and failure_mode == "pre_dispatch_budget"
             ):
+                # Exhaust the next batch only after both current audits have dispatched.
+                audits.wait()
                 expire_now = True
             return result
 
@@ -3142,7 +3160,7 @@ def test_empty_source_tables_physical_evidence_and_reference_neutral_classificat
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=RefNeutral())
     assert done.phase == "merged", done.blocker
 
-    engine2, settings2, run2 = setup(kb, 1, False)
+    engine2, settings2, run2 = setup(kb, 1)
 
     class RefHidesRequired(RefNeutral):
         def respond(self, **kwargs):
@@ -3479,7 +3497,7 @@ def test_occupied_legacy_task_concurrency_waits_without_poisoning_version(kb, mo
 
 
 def test_stale_platform_config_during_concurrency_wait_aborts_unsent(kb, monkeypatch):
-    engine, settings, run = setup(kb, 2, dual=False)
+    engine, settings, run = setup(kb, 2)
     sibling = _sibling_ledger(engine, run, slots=1)
     sibling.reserve("sib-only", calls=1, timeout=15)
     job = dispatch(kb[0], run, "start")
@@ -3517,7 +3535,7 @@ def test_platform_credential_unbind_aborts_unsent_without_dispatch(kb, monkeypat
     from semantica_agent.modules.credentials.models import Credential
     from semantica_agent.modules.credentials.usecases import PURPOSE_PLATFORM_LLM_SK
 
-    engine, settings, run = setup(kb, 2, dual=False)
+    engine, settings, run = setup(kb, 2)
     sibling = _sibling_ledger(engine, run, slots=1)
     sibling.reserve("sib-only", calls=1, timeout=15)
     job = dispatch(kb[0], run, "start")
@@ -3587,7 +3605,7 @@ def _reject_formula_drift(vote):
 
 
 def test_large_batch_repair_partitions_to_fit_primary_input_window(kb):
-    engine, settings, run = setup(kb, 10, dual=False)
+    engine, settings, run = setup(kb, 10)
     with Session(engine) as db:
         primary = db.get(PlatformModelConfig, "default").default_distill_model
     _large_budgets(settings, narrow_model=primary)
@@ -3667,7 +3685,6 @@ def test_repair_partition_backward_identifier_leak_and_unique_claim_ids(kb):
     engine, settings, run = setup(
         kb,
         10,
-        dual=False,
         tails=[f"公式 SUM(SecretMetricCol{i}) 非测试单" for i in range(10)],
     )
     with Session(engine) as db:
@@ -3774,7 +3791,7 @@ def test_repair_partition_backward_identifier_leak_and_unique_claim_ids(kb):
 
 def _restricted_formula_run(kb, identifier="SecretMetricCol"):
     engine, settings, run = setup(
-        kb, 4, dual=False, tails=["统计非测试单"] + [f"公式 SUM({identifier}) 非测试单"] * 3
+        kb, 4, tails=["统计非测试单"] + [f"公式 SUM({identifier}) 非测试单"] * 3
     )
     _large_budgets(settings)
     return engine, settings, run
@@ -3898,7 +3915,6 @@ def test_cross_batch_restricted_identifiers_scrub_earlier_batch_on_reaudit_failu
     engine, settings, run = setup(
         kb,
         4,
-        dual=False,
         tails=[f"公式 SUM(SecretMetricCol{i}) 非测试单" for i in range(4)],
     )
     _set_primary_budget(
@@ -4069,7 +4085,7 @@ def _invalid_physical_record():
     ],
 )
 def test_corrupt_persisted_restriction_checkpoints_fail_closed(kb, corruption):
-    engine, settings, run = setup(kb, 2, dual=False)
+    engine, settings, run = setup(kb, 2)
     with Session(engine) as db, db.begin():
         if corruption == "bad_checksum":
             db.add(
@@ -4142,7 +4158,7 @@ def test_corrupt_persisted_restriction_checkpoints_fail_closed(kb, corruption):
 
 
 def test_post_dispatch_app_error_preserves_uncertain_receipt_and_ungrounded_formula_ignored(kb):
-    engine, settings, run = setup(kb, 2, dual=False)
+    engine, settings, run = setup(kb, 2)
     job = dispatch(kb[0], run, "start")
 
     class PostDispatchErrorGateway(Gateway):
@@ -4665,7 +4681,7 @@ def test_four_way_worker_pause_and_resume_cleanly_settles_reservations(kb):
 
 
 def _business_arithmetic_run(kb):
-    return setup(kb, 1, dual=False, tails=["有效订单=实付-退款，扣除退款且非测试单"])
+    return setup(kb, 1, tails=["有效订单=实付-退款，扣除退款且非测试单"])
 
 
 def _replace_with_formula(data, payload, cid, formula, *, conditions=()):
@@ -4717,7 +4733,6 @@ def test_legacy_non_ascii_formula_only_checkpoint_recovery_blocks_leak(
     engine, settings, run = setup(
         kb,
         2,
-        dual=False,
         tails=[
             f"汇总口径 {formula_expr} 非测试单",
             "业务说明按全量非测试单统计",
@@ -4834,7 +4849,6 @@ def test_rejected_repair_non_explanatory_filters_and_null_statement_type_block_l
     engine, settings, run = setup(
         kb,
         2,
-        dual=False,
         tails=[
             (
                 "过滤 SecretFlag 秘密标志 = <time> 金额 < 100 AND 秘密标志 > 0 "
@@ -5027,7 +5041,7 @@ def test_malformed_business_arithmetic_physical_evidence_retry_succeeds(kb):
 def test_same_run_cached_extract_fabricated_quote_fails_closed(kb):
     from test_synthesis_control import command, post
 
-    engine, settings, run = setup(kb, 2, dual=False)
+    engine, settings, run = setup(kb, 2)
     job = dispatch(kb[0], run, "start")
 
     class PauseAfterExtractGateway(Gateway):
@@ -5072,7 +5086,6 @@ def test_business_target_assignment_to_physical_aggregate_succeeds_without_false
     engine, settings, run = setup(
         kb,
         1,
-        dual=False,
         tails=["有效订单=SUM(secretAmt)，非测试单"],
     )
 
@@ -5190,7 +5203,7 @@ def test_conflict_quote_http_endpoint_keeps_source_supported_identifier_after_re
     from test_synthesis_router import ROOT
 
     tail = f"按口径汇总，过滤 {term}，非测试单"
-    engine, settings, run = setup(kb, 2, dual=False, tails=[tail, tail])
+    engine, settings, run = setup(kb, 2, tails=[tail, tail])
 
     class RejectedThenConflictGateway(Gateway):
         def __init__(self):

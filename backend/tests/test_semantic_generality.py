@@ -250,14 +250,13 @@ def test_historical_verify_v2_proposal_remains_readable_and_approvable(kb):
 def test_stage2_general_prompt_snapshot():
     from semantica_agent.modules.distillation import semantic_verify
 
-    # #85 cdaaea9 revised extraction, audit and repair together. Keep both
-    # the revision marker and byte identities pinned to the same protocol.
-    assert semantic_verify.STAGE2_BEHAVIOR_REVISION == "stage2-wave-e-v1"
+    # Changing routing guidance must invalidate prior extraction and audit checkpoints.
+    assert semantic_verify.STAGE2_BEHAVIOR_REVISION == "stage2-ossie-v1"
     assert [sha256(prompt.encode()).hexdigest() for prompt in semantic_verify.PROMPTS] == [
-        "ff14e308a080858f3962d4fb316cf4586538fa6c49300f648311803bbf8ef09f",
+        "a8f627b4fd710bfe46d9a094dbedcfb32758db93fc69e31e5a9736793844cb9e",
         "4225d05fa63195ff93b881b593c66ddf232a3222242009c069ca651c6286e5e8",
-        "057921ae1a71e89aa6579379a0ac83fbc3b9dbcfdb9a5538776614d42c7b941a",
-        "2ea477b11dc84351be1cb87dfd9293e268176bc2299d061112ebf4fc165cb540",
+        "12ccf1f1254373ac29e63b3dea61006d014e0ae6f88b9552e8018fef30d6b619",
+        "f3d22ddd821536acd0b0a550632f74a9d595a0ee7217bda3467b8bbea4b24a81",
         "634243c2bf51aba03d7297b1d6b914a5dfbc41a19487428e88ad791723e46f91",
     ]
 
@@ -419,7 +418,10 @@ def test_explicit_legacy_requires_policy_migration(env):
 
     client, settings, gateway = env
     settings.stage1_verification_protocol = "legacy"
-    response = client.post(upload(client, "fresh") + "/run")
+    response = client.post(
+        "/api/v1/knowledge/proj_kb/zone-a/documents",
+        files=[("files", ("sample.md", b"fresh", "text/markdown"))],
+    )
     assert response.status_code == 412 and response.json()["code"] == "MODEL_POLICY_INVALID"
     assert not gateway.calls
     settings.model_fields_set.discard("stage1_verification_protocol")

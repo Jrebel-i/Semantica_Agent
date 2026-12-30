@@ -14,7 +14,8 @@ from test_native_knowledge_topics import sources as sources
 from test_postgres_projects import pg as pg
 from test_semantic_pipeline import Local, prepare
 from test_snapshot_approval import QUEUE
-from test_sql_variant_integration import DOCUMENT, propose, setup_release
+from test_sql_variant_integration import DOCUMENT, FIELD_LABELS, propose, setup_release
+from test_stage2_semantic_v2 import Gateway
 from test_synthesis_checkpoints import dispatch
 from test_zone_b_publication import warehouse as warehouse
 
@@ -86,12 +87,48 @@ def test_unverifiable_peer_paths_are_not_empty(raw, commit_run):
     assert error.value.code == "OVERLAP_CHECK_UNAVAILABLE"
 
 
+def setup(kb, count=1):
+    """Publish real S04 receipts before discovering the S16 target."""
+    from test_document_snapshots import confirm
+    from test_evidence_sources import scope
+    from test_stage1_semantic_v2 import ZONE
+    from test_stage1_semantic_v2 import Gateway as ExtractionGateway
+
+    from semantica_agent.modules.distillation.evidence_ledger import discover
+    from semantica_agent.modules.operations.models import PlatformModelConfig
+
+    client, settings = kb
+    engine = client.app.state.engine
+    settings.stage1_verification_protocol = settings.stage2_verification_protocol = "semantic_v2"
+    with Session(engine) as db, db.begin():
+        cfg = db.get(PlatformModelConfig, "default")
+        cfg.secondary_verify_model = "second"
+        settings.platform_model_budgets["second"] = settings.platform_model_budgets[
+            cfg.default_verify_model
+        ]
+    gateway = ExtractionGateway()
+    gateway.changes = dict(normalized_term="有效订单", business_domain="运营订单")
+    client.app.state.zone_a_migration_client = gateway
+    for i in range(count):
+        text = "有效订单需已出票且非测试单。".encode()
+        upload = data(
+            client.post(
+                ZONE + "/documents", files=[("files", (f"rules{i}.md", text, "text/markdown"))]
+            )
+        )["items"][0]
+        task = data(client.post(f"{ZONE}/migration-tasks/{upload['task_id']}/run"))
+        assert task["stage"] == "staged_candidate", task
+        confirm(client, settings, task)
+    assert len({m for op, m, _ in gateway.calls if op.startswith("audit")}) == 2
+    return engine, settings, discover(**scope(client), target="有效订单", task_id="task")
+
+
 def test_migration_auto_approves_ontology_and_commits_to_zone_c(kb):
     client, settings = kb
     settings.distillation_require_manual_approval = False
-    engine, _, run = prepare(kb, 2)
+    engine, _, run = setup(kb, 1)
     job = dispatch(client, run, "auto-ontology")
-    result = analyze(engine, settings, run.run_id, client=Local(), job=job)
+    result = analyze(engine, settings, run.run_id, client=Gateway(), job=job)
     assert result.proposal_id and result.revision == 1
     item = data(client.get(f"{QUEUE}/items/{result.proposal_id}"))
     assert item["status"] == "approved"
@@ -163,7 +200,7 @@ def test_entity_sub_type_avoids_rule_scope_overflow():
 
 
 def _setup_empty_grain_warehouse_release(warehouse, sources, document):
-    return setup_release(warehouse, document=document, grain="")
+    return setup_release(warehouse, document=document + FIELD_LABELS, grain="")
 
 
 def _verified_variant(warehouse, context, task, formula=None):
@@ -191,36 +228,101 @@ def _verified_variant(warehouse, context, task, formula=None):
         run.version += 1
         db.flush()
         materialize(db, run, settings=client.app.state.settings, user_id=run.user_id)
+        assert run.proposal_id, run.blocker
         pid = run.proposal_id
     return data(client.get(f"{REVIEW}/items/{pid}"))
 
 
-def test_migration_auto_approves_sql_variant_and_topic_by_policy_and_commits(warehouse, sources):
+def _semantic_amount_release(warehouse):
+    from test_sql_variant_integration import TABLE
+    from test_stage1_semantic_v2 import Gateway as ExtractionGateway
+
+    from semantica_agent.modules.distillation.evidence_ledger import discover
+    from semantica_agent.modules.operations.models import PlatformModelConfig
+
+    class AmountExtraction(ExtractionGateway):
+        def extract(self, spans, stage):
+            response = super().extract(spans, stage)
+            for mention in response["mentions"]:
+                if "Category" in mention["summary_claim"]:
+                    mention.update(normalized_term="有效订单", business_domain="运营订单")
+            return response
+
+    client, _, factory, _ = warehouse
+    settings = client.app.state.settings
+    settings.stage1_verification_protocol = settings.stage2_verification_protocol = "semantic_v2"
+    with factory.begin() as db:
+        config = db.get(PlatformModelConfig, "default")
+        config.secondary_verify_model = "second"
+        settings.platform_model_budgets["second"] = settings.platform_model_budgets[
+            config.default_verify_model
+        ]
+    client.app.state.zone_a_migration_client = AmountExtraction()
+    document = (
+        "有效订单需已出票且非测试单。每笔有效订单按业务范围汇总 SUM(Amount)，"
+        f"来自 {TABLE}，主键 EventID。"
+        "固定 Category = 'A'，探索 Category = 'B'，示例 Category = 'C'。"
+    )
+    frozen, user, _ = setup_release(warehouse, document=document, formula="")
+    engine = client.app.state.engine
+    run = discover(
+        engine, settings, user_id=user, task_id="auto-metric", frozen=frozen, target="有效订单"
+    )
+    return engine, settings, factory, user, run
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["dual", "legacy_requires_review"])
+def test_migration_auto_approves_verified_metric(warehouse, sources, legacy):
+    from test_native_knowledge_topics import decide
+    from test_stage2_semantic_v2 import _amount_release, _AmountGateway
+
+    from semantica_agent.modules.distillation.evidence_ledger import Run
+    from semantica_agent.modules.distillation.synthesis_draft import materialize
+
+    if legacy:
+        engine, settings, factory, user, run = _amount_release(
+            warehouse, "auto-metric", "每笔有效订单按业务范围汇总"
+        )
+    else:
+        engine, settings, factory, user, run = _semantic_amount_release(warehouse)
+    settings.distillation_require_manual_approval = False
+    gateway = _AmountGateway(("FILTER", "REQUIRED", "Category = 'A'"))
+    done = analyze(engine, settings, run.run_id, client=gateway)
+    assert done.phase == "merged", done.blocker
+    with factory.begin() as db:
+        live = db.get(Run, done.run_id)
+        materialize(db, live, settings=settings, user_id=user)
+        pid = live.proposal_id
+    item = data(warehouse[0].get(f"{REVIEW}/items/{pid}"))
+    if legacy:
+        assert item["status"] == "pending_review" and item["commit_job_id"] is None
+        data(decide(warehouse[0], item))
+        item = data(warehouse[0].get(f"{REVIEW}/items/{pid}"))
+    assert item["status"] == "approved" and item["commit_status"] == "queued"
+    assert run_claimed_job(engine, item["commit_job_id"], settings=settings) == "succeeded"
+    with factory() as db:
+        assert any(
+            f.file_path.startswith("semantic_models/") for f in db.scalars(select(ZoneCFile))
+        )
+
+
+def test_sql_variant_without_model_receipts_requires_review(warehouse, sources):
     client, _, factory, _ = warehouse
     settings = client.app.state.settings
     settings.distillation_require_manual_approval = False
     no_grain_doc = DOCUMENT.split("## 物理粒度")[0]
     context = _setup_empty_grain_warehouse_release(warehouse, sources, no_grain_doc)
     item = _verified_variant(warehouse, context, task="auto-variant")
-    assert item["status"] == "approved"
-    assert item["commit_status"] == "queued"
-    assert item["summary"] == "跨篇迁移，已自动通过"
-    assert item["decisions"][0]["comment"] == "按配置策略自动确认项目知识读者可见并自动通过。"
-    assert run_claimed_job(client.app.state.engine, item["commit_job_id"], settings=settings) == (
-        "succeeded"
-    )
-    with factory() as db:
-        paths = sorted(row.file_path for row in db.scalars(select(ZoneCFile)))
-        assert not any(p.startswith("semantic_models/") for p in paths)
-        assert any(p.startswith("ontology/") for p in paths)
-        assert any(p.startswith("knowledge/") and p.endswith(".md") for p in paths)
+    assert item["status"] == "pending_review"
+    assert not item["decisions"] and item["commit_job_id"] is None
 
 
-def test_manual_mode_blocks_auto_approval_and_requires_topic_disclosure(warehouse, sources):
+def test_manual_mode_blocks_auto_approval_without_a_business_topic(warehouse, sources):
     client, _, factory, _ = warehouse
     settings = client.app.state.settings
     assert settings.distillation_require_manual_approval is True
-    no_grain_doc = DOCUMENT.split("## 物理粒度")[0]
+    # Default and example filters now require an explanation topic, even when pending.
+    no_grain_doc = DOCUMENT.split("## WHERE 过滤条件")[0]
     context = _setup_empty_grain_warehouse_release(warehouse, sources, no_grain_doc)
     item = propose(warehouse, context, task="manual-variant")
     assert item["status"] == "pending_review"
@@ -237,7 +339,8 @@ def test_manual_mode_blocks_auto_approval_and_requires_topic_disclosure(warehous
             comment="",
         ),
     )
-    assert resp.status_code == 409 and resp.json()["code"] == "TOPIC_DISCLOSURE_REQUIRED"
+    assert not item["impact_summary"].get("topic_evidence")
+    assert data(resp)["status"] == "approved"
 
 
 def test_auto_approval_keeps_blocked_manual_and_overlapping_proposals_pending(warehouse, sources):
@@ -344,10 +447,10 @@ def test_auto_approval_keeps_blocked_manual_and_overlapping_proposals_pending(wa
 def test_auto_approval_savepoint_rollback_and_strict_eligibility_gates(kb, monkeypatch):
     client, settings = kb
     settings.distillation_require_manual_approval = False
-    engine, _, run = prepare(kb, 2)
+    engine, _, run = setup(kb, 1)
     settings.distillation_require_manual_approval = True
     job = dispatch(client, run, "manual-first")
-    result = analyze(engine, settings, run.run_id, client=Local(), job=job)
+    result = analyze(engine, settings, run.run_id, client=Gateway(), job=job)
     pid = result.proposal_id
     settings.distillation_require_manual_approval = False
 
@@ -521,17 +624,35 @@ def test_feedback_worker_keeps_admin_and_chat_only_corrections_pending(chat, mon
     assert viewer_status == "pending_review" and viewer_job is None
 
 
+def test_unrenderable_case_filter_stops_before_approval(warehouse, sources):
+    from test_sql_variant_integration import FILTER, materialize, merged_run
+
+    client, _, factory, _ = warehouse
+    settings = client.app.state.settings
+    settings.distillation_require_manual_approval = False
+    extra = "| CASE WHEN category = 'A' THEN 'X' ELSE 'Y' END = 'X' | 业务筛选(不固定) |"
+    formula = "SUM(CASE WHEN category IN ('A') AND '是' = '是' THEN amount ELSE 0 END)"
+    doc = DOCUMENT.replace(FILTER, f"{FILTER}\n{extra}") + FIELD_LABELS
+    context = setup_release(warehouse, document=doc, formula=formula)
+    with factory.begin() as db:
+        run = merged_run(db, context, formula=formula)
+        materialize(db, run, settings=settings, user_id=run.user_id)
+        assert run.blocker_code == "FILTER_UNCOVERED" and not run.proposal_id
+
+
 @pytest.mark.parametrize(
     "kind",
     ["missing_table", "missing_formula_column", "exploratory_and_literal_admitted"],
 )
-def test_unbound_fallback_and_precision_variants_auto_approve_and_commit(warehouse, sources, kind):
+def test_variants_without_model_receipts_require_manual_approval_to_commit(
+    warehouse, sources, kind
+):
     from test_sql_variant_integration import FILTER, FORMULA, TABLE
 
     client, _, factory, _ = warehouse
     settings = client.app.state.settings
     settings.distillation_require_manual_approval = False
-    base_doc = DOCUMENT
+    base_doc = DOCUMENT + FIELD_LABELS
     formula = FORMULA
     if kind == "missing_table":
         doc = base_doc.replace(TABLE, "hive.demo.missing_events").replace(
@@ -542,13 +663,17 @@ def test_unbound_fallback_and_precision_variants_auto_approve_and_commit(warehou
         doc = base_doc.replace("Amount", "MissingAmount")
     else:
         formula = "SUM(CASE WHEN category IN ('A') AND '是' = '是' THEN amount ELSE 0 END)"
-        extra = "| CASE WHEN category = 'A' THEN 'X' ELSE 'Y' END = 'X' | 业务筛选(不固定) |"
+        extra = "| Amount > 10 | 业务筛选(不固定) |"
         doc = base_doc.replace(FILTER, f"{FILTER}\n{extra}")
 
     context = setup_release(warehouse, document=doc, formula=formula)
     item = _verified_variant(warehouse, context, task=f"auto-{kind}", formula=formula)
-    assert item["status"] == "approved"
-    assert item["commit_status"] == "queued"
+    from test_native_knowledge_topics import decide
+
+    assert item["status"] == "pending_review" and item["commit_job_id"] is None
+    data(decide(client, item))
+    item = data(client.get(f"{REVIEW}/items/{item['proposal_id']}"))
+    assert item["status"] == "approved" and item["commit_status"] == "queued"
     assert not item["impact_summary"].get("review_only_blocker")
     assert run_claimed_job(client.app.state.engine, item["commit_job_id"], settings=settings) == (
         "succeeded"
@@ -559,14 +684,56 @@ def test_unbound_fallback_and_precision_variants_auto_approve_and_commit(warehou
             assert any(p.startswith("semantic_models/") for p in paths)
         else:
             assert any(p.startswith("ontology/") for p in paths)
-            assert any(p.startswith("knowledge/") and p.endswith(".md") for p in paths)
+            assert any(p.startswith("knowledge/") for p in paths)
+            assert item["impact_summary"]["topic_evidence"]
             assert not any(p.startswith("semantic_models/") for p in paths)
 
 
 @pytest.mark.parametrize(
     "problem",
     [
+        "s04_failed",
+        "s04_no_plan",
+        "s04_manifest",
+        "s04_no_call",
+        "s04_call_model",
+        "s04_cross",
+        "lost_group",
+        "lost_one_group",
+        "inactive_group",
+        "request_empty",
+        "request_tampered",
+        "request_unsent",
+        "request_failed",
+        "request_minimal",
+        "s04_quorum",
+        "s04_duplicate",
+        "s04_missing_vote",
+        "s04_digest",
+        "s04_stale",
+        "s04_wrong_span",
+        "s04_old_protocol",
+        "s04_no_receipt",
+        "s04_unreadable",
+        "s04_quarantined_sources",
+        "s04_pending_verification_items",
+        "s04_business_questions",
+        "s04_verification_diffs",
+        "s04_rejected",
+        "changed_retry_model",
+        "missing_rules",
+        "missing_models",
+        "repair_missing_vote",
+        "reduction_disagreement",
+        "equivalent_fingerprint",
         "missing_verification",
+        "missing_second_vote",
+        "missing_reduce_vote",
+        "wrong_candidate",
+        "missing_first_inventory",
+        "duplicate_model",
+        "invalid_vote",
+        "blocking_vote",
         "different_rule",
         "prior_conflict",
         "pending_manual",
@@ -576,13 +743,58 @@ def test_unbound_fallback_and_precision_variants_auto_approve_and_commit(warehou
         "review_only_peer",
     ],
 )
-def test_only_independently_verified_uncontested_migration_can_auto_approve(kb, problem):
-    from semantica_agent.modules.distillation.evidence_ledger import Decision
+def test_only_independently_verified_uncontested_migration_can_auto_approve(
+    kb, problem, monkeypatch
+):
+    from semantica_agent.modules.distillation import migration_verification as verification_policy
+    from semantica_agent.modules.distillation.evidence_ledger import Decision, Run
+    from semantica_agent.modules.distillation.evolution_policy import verified_migration
+    from semantica_agent.modules.distillation.synthesis_records import BatchRecord, digest
+    from semantica_agent.modules.documents.models import ZoneAMigrationTask
+    from semantica_agent.modules.documents.snapshots import (
+        semantic_receipt_digest,
+        verified_payload,
+    )
+
+    class RepairGateway(Gateway):
+        def respond(self, **kwargs):
+            result = super().respond(**kwargs)
+            if "core_definitions" in result:
+                self.mutation = None
+            return result
 
     client, settings = kb
-    engine, _, run = prepare(kb, 2)
+    multiple = (
+        problem
+        in (
+            "review_only_peer",
+            "missing_reduce_vote",
+            "reduction_disagreement",
+            "equivalent_fingerprint",
+        )
+        or problem.startswith("s04_")
+        or problem.endswith("_group")
+    )
+    engine, _, run = setup(kb, 4 if problem == "lost_one_group" else 2 if multiple else 1)
     job = dispatch(client, run, "verify-auto")
-    result = analyze(engine, settings, run.run_id, client=Local(), job=job)
+    gateway = Gateway("EQUIVALENT" if problem == "equivalent_fingerprint" else "COMPLEMENTARY")
+    if problem == "lost_one_group":
+
+        class TwoGroups(Gateway):
+            def respond(self, **kwargs):
+                response = super().respond(**kwargs)
+                for i, claim in enumerate(response.get("core_definitions", [])):
+                    claim["rule"]["applicable_scope"] = ("线上", "线下")[i // 2]
+                    claim["rule"]["assertion"] = (
+                        "出票且非测试的订单有效",
+                        "有效订单指排除测试单后的出票订单",
+                    )[i % 2]
+                return response
+
+        gateway = TwoGroups("COMPLEMENTARY")
+    if problem == "repair_missing_vote":
+        gateway = RepairGateway(mutation="exception")
+    result = analyze(engine, settings, run.run_id, client=gateway, job=job)
     pid = result.proposal_id
     original = data(client.get(f"{QUEUE}/items/{pid}"))
     if problem == "pending_manual" or problem.endswith("_peer"):
@@ -601,6 +813,9 @@ def test_only_independently_verified_uncontested_migration_can_auto_approve(kb, 
         )
         assert duplicate["proposal_id"] != pid
     with create_session_factory(engine).begin() as db:
+        if problem != "equivalent_fingerprint":
+            revision = db.scalars(select(DistillationRevision).filter_by(proposal_id=pid)).one()
+            assert verified_migration(db, revision, set())
         if problem.endswith("_peer"):
             peer = db.scalar(
                 select(DistillationRevision).filter_by(proposal_id=duplicate["proposal_id"])
@@ -619,6 +834,180 @@ def test_only_independently_verified_uncontested_migration_can_auto_approve(kb, 
                 peer.evidence_sha256 = _revision_digest(peer, impact)
             else:
                 peer.files_json = "[]" if problem == "empty_peer" else "[broken"
+        elif problem.startswith("s04_"):
+            first, task = db.scalars(
+                select(ZoneAMigrationTask).order_by(ZoneAMigrationTask.created_at)
+            )
+            assert first.task_id != task.task_id
+            payload = json.loads(task.verification_payload_json)
+            audit = payload["semantic_audit"]
+            original_digest = semantic_receipt_digest(audit)
+            if problem == "s04_failed":
+                task.status = "failed"
+            elif problem == "s04_no_plan":
+                task.batch_plan_sha256 = None
+            elif problem == "s04_manifest":
+                task.candidate_manifest_sha256 = "0" * 64
+            elif problem == "s04_cross":
+                audit["verifier_verdicts"]["verifier_1"]["doc_cross_piece"] = dict(verdict="PASS")
+            elif problem in ("s04_no_call", "s04_call_model"):
+                from semantica_agent.modules.documents.models import ZoneAMigrationCall
+
+                call = db.scalars(
+                    select(ZoneAMigrationCall)
+                    .filter_by(task_id=task.task_id, role="verifier_2")
+                    .where(ZoneAMigrationCall.stage.startswith("audit"))
+                ).one()
+                if problem == "s04_no_call":
+                    db.delete(call)
+                else:
+                    call.model_name = "other"
+                db.flush()
+            elif problem == "s04_quorum":
+                audit["quorum_required"] = 1
+            elif problem == "s04_duplicate":
+                audit["verifier_models"][1] = audit["verifier_models"][0]
+                task.verify_model = ",".join(audit["verifier_models"])
+            elif problem == "s04_missing_vote":
+                audit["verifier_verdicts"]["verifier_2"].clear()
+            elif problem == "s04_rejected":
+                next(iter(audit["verifier_verdicts"]["verifier_1"].values()))["verdict"] = (
+                    "FAIL_BLOCKING"
+                )
+            elif problem == "s04_wrong_span":
+                audit["source_coverage"][0]["start_line"] += 1
+            elif problem == "s04_stale":
+                task.stale_ignored = True
+            elif problem == "s04_old_protocol":
+                audit["protocol"] = "stage1-semantic-v2"
+            elif problem == "s04_digest":
+                audit["policy_digest"] = "tampered"
+            elif problem == "s04_unreadable":
+                from semantica_agent.modules.documents import snapshots
+
+                def unavailable(*args):
+                    raise OSError("snapshot unavailable")
+
+                monkeypatch.setattr(snapshots, "read_snapshot", unavailable)
+            elif problem != "s04_no_receipt":
+                payload[problem.removeprefix("s04_")] = [
+                    dict(source_id=audit["source_coverage"][0]["source_id"])
+                ]
+            task.verification_payload_json = json.dumps(payload)
+
+            def snapshot(*args):
+                value = verified_payload(*args)
+                if value["task_id"] == task.task_id:
+                    if problem == "s04_no_receipt":
+                        del value["semantic_audit_receipt_sha256"]
+                    else:
+                        # Isolate semantic checks from the digest check.
+                        value["semantic_audit_receipt_sha256"] = semantic_receipt_digest(audit)
+                        value["verify_model"] = task.verify_model
+                return value
+
+            if problem == "s04_no_receipt" or (
+                problem != "s04_digest" and semantic_receipt_digest(audit) != original_digest
+            ):
+                monkeypatch.setattr(verification_policy, "verified_payload", snapshot)
+            assert not verified_migration(db, revision, set())
+        elif problem.endswith("_group"):
+            records = list(
+                db.scalars(
+                    select(BatchRecord).where(
+                        BatchRecord.stage.in_(["reduce", "red_audit_1", "red_audit_2"])
+                    )
+                )
+            )
+            assert len(records) == (6 if problem == "lost_one_group" else 3)
+            for record in records:
+                if record.group_digest == records[0].group_digest:
+                    if problem == "inactive_group":
+                        record.state = "rejected"
+                    else:
+                        db.delete(record)
+            db.flush()
+            assert not verified_migration(db, revision, set())
+        elif problem.startswith("request_"):
+            record = db.scalars(select(BatchRecord).filter_by(stage="audit_2")).one()
+            if problem == "request_empty":
+                record.request_ids = []
+            elif problem == "request_minimal":
+                record.request_ids = []
+                record.attempts = [dict(model=record.attempts[-1]["model"])]
+            else:
+                patch = {
+                    "request_tampered": dict(request_id="other"),
+                    "request_unsent": dict(fenced_dispatch=False),
+                    "request_failed": dict(outcome="terminal_invalid"),
+                }[problem]
+                record.attempts = [dict(record.attempts[-1], **patch)]
+            db.flush()
+            assert not verified_migration(db, revision, set())
+        elif problem in ("missing_models", "missing_rules"):
+            live = db.get(Run, run.run_id)
+            live.config = {
+                k: v for k, v in live.config.items() if k != problem.removeprefix("missing_")
+            }
+        elif problem == "equivalent_fingerprint":
+            assert (
+                db.scalar(select(BatchRecord).filter_by(stage="reduce")).result["relations"][0][
+                    "relation"
+                ]
+                == "EQUIVALENT"
+            )
+        elif problem == "duplicate_model":
+            live = db.get(Run, run.run_id)
+            models = live.config["models"]
+            live.config = dict(live.config, models=[models[0], models[1], models[1]])
+        elif problem in {
+            "missing_second_vote",
+            "missing_first_inventory",
+            "invalid_vote",
+            "blocking_vote",
+            "missing_reduce_vote",
+            "wrong_candidate",
+            "changed_retry_model",
+            "repair_missing_vote",
+            "reduction_disagreement",
+        }:
+            stage = {
+                "missing_first_inventory": "inv_1",
+                "missing_reduce_vote": "red_audit_2",
+                "reduction_disagreement": "red_audit_1",
+            }.get(problem, "audit_2")
+            record = db.scalar(
+                select(BatchRecord).filter_by(
+                    run_id=run.run_id,
+                    stage=stage,
+                    state="verified",
+                    repair_round=int(problem == "repair_missing_vote"),
+                )
+            )
+            assert record is not None
+            if problem == "changed_retry_model":
+                record.attempts = [dict(record.attempts[0], model="other"), *record.attempts]
+            elif problem == "reduction_disagreement":
+                changed = json.loads(json.dumps(record.result))
+                changed["relations"][0]["relation"] = "EQUIVALENT"
+                record.result, record.checksum = changed, digest(changed)
+            elif problem == "wrong_candidate":
+                record.candidate_digest = "0" * 64
+            elif problem == "invalid_vote":
+                record.result = {}
+            elif problem == "blocking_vote":
+                from semantica_agent.semantic_audit.contracts import SemanticAuditResponse
+
+                result = json.loads(json.dumps(record.result))
+                result["verdicts"][0].update(
+                    verdict="FAIL_BLOCKING",
+                    defects=[dict(code="FORMULA_OR_UNIT_DRIFT", severity="SUBSTANTIVE")],
+                )
+                SemanticAuditResponse.model_validate(result)
+                record.result = result
+                record.checksum = digest(result)
+            else:
+                db.delete(record)
         elif problem != "pending_manual":
             verification = db.scalar(
                 select(Decision).filter_by(run_id=run.run_id, status="VERIFIED")
@@ -911,12 +1300,16 @@ def test_merge_dimensions_require_the_same_scope_domain_and_validity():
     from semantica_agent.modules.distillation.proposal_merge import _same_dimensions
 
     rule = dict(
-        applicable_scope="运营订单", business_domain="机票",
-        effective_from="2025-01-01", effective_to="2025-12-31",
+        applicable_scope="运营订单",
+        business_domain="机票",
+        effective_from="2025-01-01",
+        effective_to="2025-12-31",
     )
     fields = dict(
-        scope=" 运营订单 ", domain_key="机票",
-        effective_from="2025-01-01", effective_to="2025-12-31",
+        scope=" 运营订单 ",
+        domain_key="机票",
+        effective_from="2025-01-01",
+        effective_to="2025-12-31",
     )
     assert _same_dimensions(fields, rule)
     assert _same_dimensions(dict.fromkeys(fields, " "), {})
@@ -1049,3 +1442,32 @@ def test_manual_delete_existing_file_rechecks_dependencies_and_commits(kb):
     submit(item)
     with Session(engine) as db:
         assert not db.scalar(select(ZoneCFile).filter_by(project_id="proj_kb", file_path=path))
+
+
+@pytest.mark.parametrize(
+    "entry", [None, {}, {"model": None}, {"model": 1}, {"model": "  "}, {"model": " qwen-max "}]
+)
+def test_incomplete_model_settings_cannot_auto_approve(kb, entry):
+    from semantica_agent.modules.distillation.evidence_ledger import Evidence, Run
+    from semantica_agent.modules.distillation.migration_verification import has_dual_verification
+
+    engine, settings, run = setup(kb)
+    analyze(engine, settings, run.run_id, client=Gateway(), job=dispatch(kb[0], run, "models"))
+    with Session(engine) as db:
+        live = db.get(Run, run.run_id)
+        evidence = db.scalars(select(Evidence).filter_by(run_id=run.run_id, status="MERGED")).one()
+        verified = {
+            (run.run_id, evidence.fingerprint): {
+                (link["fingerprint"], tuple(sorted(link["mention_ids"]))) for link in evidence.rules
+            }
+        }
+        assert has_dual_verification(db, [live], verified)
+        models = list(live.config["models"])
+        if entry is None:
+            models.pop()
+        elif not entry:
+            models[-1] = {k: v for k, v in models[-1].items() if k != "model"}
+        else:
+            models[-1] = dict(models[-1], **entry)
+        live.config = dict(live.config, models=models)
+        assert not has_dual_verification(db, [live], verified)

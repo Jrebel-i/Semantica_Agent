@@ -122,8 +122,8 @@ def test_inventory_second_wave_failure_preserves_first_wave(env, gateway):
 
     gateway.respond = respond
     assert run(env, document(6))[0]["stage"] == "staged_candidate"
-    assert paths(gateway, "inventory") == ["", "", "L", "R"]
-    assert sum(s == "inventory_w1" for s, *_ in gateway.requests) == 1
+    assert paths(gateway, "inventory") == ["", "", "L", "R"] * 2
+    assert sum(s == "inventory_w1" for s, *_ in gateway.requests) == 2
 
 
 def test_audit_failure_preserves_other_verifier(env, gateway):
@@ -235,7 +235,7 @@ def test_cross_boundary_claim_is_audited_in_full(env, gateway):
     text = "first statement\nsecond statement"
     assert run(env, text)[0]["stage"] == "staged_candidate"
     children = [p["sources"][0] for s, _, path, p in gateway.requests if s == "audit_w1" and path]
-    assert [len(c["own_inventory"]) for c in children] == [1, 0]
+    assert [len(c["own_inventory"]) for c in children] == [1, 0] * 2
     assert all(
         c["claims"][0]["claim"] == text and c["dependencies"][0]["text"] == text for c in children
     )
@@ -258,7 +258,7 @@ def test_cross_piece_split_preserves_pair_space(env, gateway):
         for s, _, path, p in gateway.requests
         if s.startswith("cross_piece") and path
     ]
-    assert set(pairs) == set(combinations([1, 2, 3], 2)) and pairs.count((1, 2)) == 3
+    assert set(pairs) == set(combinations([1, 2, 3], 2)) and pairs.count((1, 2)) == 6
 
 
 def test_cross_piece_split_partitions_claims_and_rejects_empty_sides_and_unique_stages(
@@ -294,7 +294,7 @@ def test_cross_piece_split_partitions_claims_and_rejects_empty_sides_and_unique_
     assert run(env, "a" * 800 + "\n" + "b" * 800)[0]["stage"] == "staged_candidate"
     stages = [s for s, _, path, _ in gateway.requests if s.startswith("cross_piece") and path]
     assert set(stages) == {f"cross_piece_audit_w{i}" for i in (2, 3, 4, 5, 8, 9)}
-    assert len(stages) == 6
+    assert Counter(stages) == {s: 2 for s in set(stages)}
 
 
 def test_large_cross_piece_split_preserves_all_pairs():
@@ -388,7 +388,7 @@ def test_missing_parent_cannot_reissue_a_successful_child(env, gateway, monkeypa
 
 
 def test_missing_extract_after_inventory_fails_closed_before_budget(env, gateway, monkeypatch):
-    env[1].stage1_max_model_calls_per_task = 2
+    env[1].stage1_max_model_calls_per_task = 3
     url = upload(env[0], "short") + "/run"
     with monkeypatch.context() as patch:
         orig_waves = semantic_migration.Runner.waves
@@ -400,13 +400,13 @@ def test_missing_extract_after_inventory_fails_closed_before_budget(env, gateway
 
         patch.setattr(semantic_migration.Runner, "waves", stop_on_audit)
         env[0].post(url)
-    assert [s for s, _, _, _ in gateway.requests] == ["extract", "inventory_w1"]
+    assert [s for s, _, _, _ in gateway.requests] == ["extract", "inventory_w1", "inventory_w1"]
     with Session(env[0].app.state.engine) as db, db.begin():
         row = db.scalars(select(ZoneAMigrationCall).filter_by(stage="extract")).one()
         db.delete(row)
     res = env[0].post(url).json()["data"]
     assert res["error_code"] == "CHECKPOINT_INCOMPLETE"
-    assert [s for s, _, _, _ in gateway.requests] == ["extract", "inventory_w1"]
+    assert [s for s, _, _, _ in gateway.requests] == ["extract", "inventory_w1", "inventory_w1"]
 
 
 def test_missing_left_sibling_receipt_fails_closed_on_restart(env, gateway, monkeypatch):
@@ -578,7 +578,7 @@ def test_large_inventory_is_grounded_and_audited_in_bounded_parts(
     task, audit = run(env, "same\nsame")
     assert task["stage"] == "staged_candidate"
     rows = [p["sources"][0] for stage, _, _, p in gateway.requests if stage.startswith("audit")]
-    assert [len(r["own_inventory"]) for r in rows] == sizes
+    assert [len(r["own_inventory"]) for r in rows] == sizes + [65, 63, 2]
     assert all(r["id"].split(".")[0] == "p1_s1" for r in rows)
     assert {tuple(o["evidence"]["lines"]) for r in rows for o in r["own_inventory"]} == {
         (1, 1),
@@ -606,7 +606,8 @@ def test_split_repair_keeps_crossing_claim_and_checks_budget(env, gateway, limit
         ]
         return
     assert task["stage"] == "staged_candidate"
-    assert paths(gateway, "repair") == paths(gateway, "audit_repair") == ["", "L", "R"]
+    assert paths(gateway, "repair") == ["", "L", "R"]
+    assert paths(gateway, "audit_repair") == ["", "L", "R"] * 2
     assert [s["source_id"] for s in audit["semantic_audit"]["source_coverage"]] == [
         "p1_s1",
         "p1_s2",
@@ -846,18 +847,10 @@ def test_prediction_packs_groups_and_attempts_atomic_evidence(env, gateway):
     env[1].platform_model_budgets[MODELS[1]] = BUDGET.model_copy(update=dict(audit_output=256))
     task, _ = run(env, document(4))
     assert task["stage"] == "staged_candidate"
-    assert [len(p["sources"]) for s, _, _, p in gateway.requests if s.startswith("inventory")] == [
-        1,
-        1,
-        1,
-        1,
-    ]
-    assert [len(p["sources"]) for s, _, _, p in gateway.requests if s.startswith("audit")] == [
-        1,
-        1,
-        1,
-        1,
-    ]
+    for prefix in ("inventory", "audit"):
+        sizes = [(m, len(p["sources"])) for s, m, _, p in gateway.requests if s.startswith(prefix)]
+        second_sizes = [4] if prefix == "inventory" else [3, 1]
+        assert sizes == [(MODELS[1], 1)] * 4 + [(MODELS[2], n) for n in second_sizes]
 
 
 @pytest.mark.parametrize("finish,overflow", [("length", 0), ("stop", 1)])

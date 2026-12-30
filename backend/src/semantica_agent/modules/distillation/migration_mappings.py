@@ -1,0 +1,442 @@
+"""Bind a verified definition to a single frozen source, without guessing a role."""
+
+import re
+from dataclasses import dataclass
+
+from semantica_agent.modules.semantics.ledger import _append_binding
+from semantica_agent.modules.semantics.scoped import predicate
+
+from .feedback import digest
+from .sql_variant_admission import (
+    AdmissionBlocker,
+    _column_qualifiers,
+    _columns_from_node,
+    _parse_column_reference,
+    _parse_single_sql,
+    _prove_column,
+    _rewrite_columns,
+    _validate_filter_ast,
+)
+from .sql_variant_plan import extensions, variant_dataset
+
+_LOGICAL = re.compile(
+    r"逻辑字段[ ：:]*([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*){0,2})(?![A-Za-z0-9_.])"
+)
+_ROLE = re.compile(
+    r"下单人|支付人|购买人|收款人|承运人|经办人|角色|(?<![a-z0-9_])role(?:_alias)?(?![a-z0-9_])",
+    re.I,
+)
+_LINK = r"\s*(?:对应|映射到|绑定到|使用|用|为|[:：=])\s*"
+_FILTER = re.compile(r"筛选|过滤|仅限|\b(?:where|filter_predicate)\b", re.I)
+
+
+class MappingUnproven(ValueError):
+    code = "MAPPING_UNPROVEN"
+
+
+class MappingAmbiguous(MappingUnproven):
+    code = "MAPPING_AMBIGUOUS"
+
+
+def _unique(values):
+    if len(values) > 1:
+        raise MappingAmbiguous("映射候选有歧义，请核实模型、字段与绑定范围")
+    return next(iter(values), None)
+
+
+def _column_pattern(column):
+    return r"(?<![a-z0-9_])" + re.escape(column) + r"(?![a-z0-9_])"
+
+
+def _key_labels(owner, concept):
+    displays = {
+        c["concept"]: c["annotations"]["semantica"].get("display_name") for c in owner["ontology"]
+    }
+    relations = {r["name"]: r for r in concept.get("relationships", [])}
+    for key in concept["identify_by"]:
+        labels = {key}
+        roles = relations.get(key, {}).get("roles", [])
+        if len(roles) == 1 and (display := displays.get(roles[0].get("concept"))):
+            labels.add(display)
+        yield r"(?<![a-z0-9_])(?:" + "|".join(map(re.escape, sorted(labels))) + ")"
+
+
+def _proven_columns(excerpts, columns, role, composite, owner, concept):
+    parts = [_column_pattern(c) for c in columns]
+    separator = r"\s*[,，、]\s*"
+    list_sep = r"\s*(?:[,，、]|和|与|及)\s*"
+    if composite:
+        if not concept or len(concept.get("identify_by", [])) != len(columns):
+            return False
+        labels = list(_key_labels(owner, concept))
+        itemized = separator.join(
+            label + _LINK + column for label, column in zip(labels, parts, strict=True)
+        )
+        paired = (
+            list_sep.join(labels)
+            + r"\s*(?:分别)?"
+            + _LINK
+            + r"(?:[^。！？；;\n]{0,80}?的\s*)?"
+            + list_sep.join(parts)
+        )
+        ordered = f"(?:{itemized}|{paired})"
+    else:
+        ordered = separator.join(parts)
+    if role:
+        prefix = rf"(?:{_ROLE.pattern})\s*[（(：:=]?\s*{role}(?![a-z0-9_])[）)]?"
+        ordered = prefix + _LINK + r"(?:字段|列)?\s*" + ordered
+    return any(
+        re.search(ordered, sentence, re.I)
+        for text in excerpts
+        for sentence in re.split(r"[。！？；;\n]", text)
+    )
+
+
+def _evidence(claim, source_lines, owner, concept):
+    rule = claim.statement
+    # Qualified logical names cannot be copied into public business descriptions.
+    # Recover explicit declarations from this definition's frozen lines only.
+    excerpts = []
+    for source in claim.sources:
+        anchor = source.anchor
+        lines = source_lines((anchor["doc_id"], anchor["version_id"]))
+        span = lines[anchor["start_line"] - 1 : anchor["end_line"]]
+        left, right = anchor.get("start_offset"), anchor.get("end_offset")
+        if left is not None or right is not None:
+            if (
+                len(span) != 1
+                or type(left) is not int
+                or type(right) is not int
+                or not 0 <= left < right <= len(span[0])
+            ):
+                raise MappingUnproven("逻辑字段声明缺少原文依据，请核实")
+            span = [span[0][left:right]]
+        excerpts.append("\n".join(span))
+    names = set(_LOGICAL.findall(rule.assertion))
+    declaration = re.compile(
+        re.escape(rule.target) + r"[ ：:]*(?:对应|映射到|绑定到|的)?[ ：:]*" + _LOGICAL.pattern
+    )
+    declared = {name for line in excerpts for name in declaration.findall(line)}
+    if names and not declared:
+        raise MappingUnproven("逻辑字段声明缺少原文依据，请核实")
+    logical = _unique(names | declared)
+    context = "\n".join([rule.assertion, *excerpts])
+    candidates = set()
+    for item in claim.mapping_evidence:
+        table = item.get("proposed_table_ref")
+        column = item.get("proposed_column")
+        columns = item.get("proposed_columns", [column])
+        condition = item.get("proposed_predicate")
+        if (
+            item.get("physical_mapping_blocked")
+            or not isinstance(columns, list)
+            or not columns
+            or not all(isinstance(v, str) and v.strip() for v in (table, *columns))
+            or (column is not None and column != columns[0])
+            or (
+                "proposed_predicate" in item
+                and (not isinstance(condition, str) or not condition.strip())
+            )
+        ):
+            raise MappingUnproven("物理映射依据不完整，请核实来源表、列和适用条件")
+        columns = tuple(c.strip().casefold() for c in columns)
+        composite = "proposed_columns" in item
+        role = item.get("proposed_role_alias")
+        if item.get("role_alias", role) != role or (
+            role is not None
+            and (
+                not isinstance(role, str)
+                or role.casefold() == "default"
+                or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,47}", role)
+                or item.get("role_verified") is False
+            )
+        ):
+            raise MappingUnproven("角色别名不合法，请核实原文依据")
+        if (composite or role) and not _proven_columns(
+            excerpts, columns, role, composite, owner, concept
+        ):
+            raise MappingUnproven("请核实冻结原文中的角色及有序复合键列")
+        candidates.add((table.casefold(), columns, condition, role, composite))
+    table, columns, condition, role_alias, composite = _unique(candidates) or (
+        None,
+        (),
+        None,
+        None,
+        False,
+    )
+    if not logical and not table:
+        return None
+    if _ROLE.search(context) and not role_alias:
+        raise MappingUnproven("请核实映射角色、筛选条件及有效范围")
+    if (
+        (_FILTER.search(context) and not condition)
+        or rule.exceptions
+        or rule.effective_from
+        or rule.effective_to
+        or any(c != condition for c in rule.conditions)
+    ):
+        raise MappingUnproven("请核实映射角色、筛选条件及有效范围")
+    return dict(
+        logical=logical,
+        table=table,
+        columns=columns,
+        condition=condition,
+        grain=rule.grain,
+        role_alias=role_alias,
+        composite=composite,
+    )
+
+
+@dataclass
+class _DatasetEvidence:
+    source_table_fqn: str
+    raw_table_fqn: str
+    logical_fields: dict[str, str]
+    partition_fields: dict[str, str]
+    physical_column_casing: dict[str, str]
+    grain_columns: list[str]
+
+
+def _role_field(role, sql):
+    return "role_" + digest(role, sql.casefold())[:24]
+
+
+def _role_projections(docs):
+    # Only ignore aliases created for an actual role binding. Arbitrary duplicate
+    # expressions in an existing model must still fail the ambiguity check.
+    return {
+        (doc["semantic_model_ref"]["name"], field): binding["role_alias"]
+        for path, doc in docs.items()
+        if path.startswith("mappings/")
+        for binding in doc["nonportable_extensions"][0]["data"].get("bindings", [])
+        if binding.get("role_alias")
+        for field in binding["fields"]
+        if field.split(".")[1].startswith("role_")
+    }
+
+
+def _distinct_role_fields(model, fields, role):
+    # Ossie identifies a standard mapping by concept and expressions. Give the
+    # second role its own logical name while preserving the proven SQL verbatim.
+    dataset, base = fields[0].split(".")
+    ds = next(d for d in model["datasets"] if d["name"] == dataset)
+    by_name = {f["name"]: f for f in ds["fields"]}
+    expression = by_name[base]["expression"]
+    alias = _role_field(role, expression["sql"])
+    if alias in by_name and by_name[alias]["expression"] != expression:
+        raise MappingAmbiguous("角色字段与既有逻辑字段冲突，请核实")
+    if alias not in by_name:
+        updated = dict(ds, fields=[*ds["fields"], dict(name=alias, expression=dict(expression))])
+        model = dict(model, datasets=[updated if d is ds else d for d in model["datasets"]])
+    return model, [dataset + "." + alias, *fields[1:]]
+
+
+def _dataset(docs, catalog, logical, table_name, columns, condition, declared_grain):
+    if not catalog:
+        raise MappingUnproven("缺少冻结的 B 区快照，请核实")
+    table = catalog.resolve_table(table_name) if table_name else None
+    if isinstance(table, AdmissionBlocker):
+        raise MappingUnproven("请核实冻结快照中的来源表及查询权限")
+    requested_columns = []
+    for value in columns:
+        reference = _parse_column_reference(value)
+        if _prove_column(table, reference, "mapping"):
+            raise MappingUnproven("请核实限定列名与来源表的一致性")
+        requested_columns.append(reference.name.casefold())
+    if len(set(requested_columns)) != len(requested_columns):
+        raise MappingUnproven("复合键物理列重复，请核实")
+    column = requested_columns[0] if requested_columns else None
+
+    projections = _role_projections(docs)
+    datasets = []
+    matches = []
+    for path, model in docs.items():
+        if not path.startswith("semantic_models/"):
+            continue
+        for dataset in model["datasets"]:
+            if table and dataset["source"].casefold() != table.table_fqn:
+                continue
+            if table:
+                datasets.append((path, model, dataset))
+            for field in dataset["fields"]:
+                name = field["name"]
+                qualified = dataset["name"] + "." + name
+                if logical and logical not in (name, qualified, model["name"] + "." + qualified):
+                    continue
+                sql = field["expression"]["sql"].casefold()
+                role = projections.get((model["name"], qualified))
+                if role and name == _role_field(role, sql):
+                    continue
+                if not column or column == sql:
+                    matches.append((path, model, dataset, name, sql))
+    match = _unique(matches)
+    if match:
+        path, model, dataset, name, column = match
+        if not requested_columns:
+            requested_columns = [column]
+        if not table:
+            table = catalog.resolve_table(dataset["source"])
+    elif logical or not table:
+        raise MappingUnproven("请核实逻辑字段、模型与来源列的一致性")
+    else:
+        path, model, dataset = _unique(datasets) or (None, None, None)
+        name = column
+    if isinstance(table, AdmissionBlocker) or len(table.grain_candidates) != 1:
+        raise MappingUnproven("请核实冻结快照中的来源表及唯一粒度")
+    (grain,) = table.grain_candidates
+    if not grain or len(set(grain)) != len(grain):
+        raise MappingUnproven("请核实冻结快照中的粒度字段")
+    node = None
+    required = [*requested_columns, *grain, *table.partition_columns]
+    if condition:
+        node = _parse_single_sql(condition)
+        _validate_filter_ast(node)
+        for qualifier in _column_qualifiers(node):
+            if catalog.resolve_table(qualifier) != table:
+                raise MappingUnproven("请核实筛选字段的来源表")
+        required.extend(c.name.casefold() for c in _columns_from_node(node))
+    exact = {key: table.exact_column_name(key) for key in required}
+    aliases = {}
+    if dataset:
+        for field in dataset["fields"]:
+            sql = field["expression"]["sql"].casefold()
+            role = projections.get((model["name"], dataset["name"] + "." + field["name"]))
+            if role and field["name"] == _role_field(role, sql):
+                continue
+            if sql in exact:
+                if sql in aliases:
+                    raise MappingAmbiguous("同一来源列有多个逻辑字段，请核实歧义")
+                aliases[sql] = field["name"]
+        ext = dataset.get("nonportable_extensions")
+        if (
+            not set(grain).issubset(aliases)
+            or not ext
+            or set(ext[0]["data"].get("grain", [])) != {aliases[g] for g in grain}
+        ):
+            raise MappingUnproven("请核实既有模型的粒度、分区列和筛选字段")
+    if aliases.keys() != exact.keys():
+        for key in exact:
+            aliases.setdefault(key, key)
+        if len(set(aliases.values())) != len(aliases):
+            raise MappingAmbiguous("新增来源列与既有逻辑字段有歧义，请核实")
+        evidence = _DatasetEvidence(
+            table.table_fqn, table.raw_table_fqn, aliases, {}, exact, [aliases[g] for g in grain]
+        )
+        path, model, dataset = variant_dataset(docs, docs, evidence)
+        # Keep the updated dataset detached until the binding also passes.
+        model = dict(
+            model,
+            datasets=[dataset if ds["name"] == dataset["name"] else ds for ds in model["datasets"]]
+            or [dataset],
+        )
+
+    if declared_grain != "不适用":
+        keys = re.split(r"[,，、]\s*", declared_grain.casefold())
+        if keys not in (list(grain), [aliases[key].casefold() for key in grain]):
+            raise MappingUnproven("请核实定义中的粒度与冻结快照的一致性")
+    rewritten = None
+    if node is not None:
+        rewritten = _rewrite_columns(node, aliases, predicate=True)
+        predicate(rewritten, set(aliases.values()), "filter_predicate")
+    fields = [dataset["name"] + "." + aliases[value] for value in requested_columns]
+    return path, model, fields, rewritten
+
+
+def bind_definition(docs, catalog, source_lines, claim, owner, concept_ref):
+    concept = next(
+        (
+            c
+            for c in (owner or {}).get("ontology", [])
+            if c["annotations"]["semantica"]["ref"] == concept_ref
+        ),
+        None,
+    )
+    evidence = _evidence(claim, source_lines, owner, concept)
+    if not evidence:
+        return None
+    if not concept:
+        raise MappingUnproven("请核实概念归属和完整标识字段")
+    identify_by = concept.get("identify_by", [])
+    if len(identify_by) > 1 and (
+        not evidence["composite"] or len(evidence["columns"]) != len(identify_by)
+    ):
+        raise MappingUnproven("复合键必须提供完整、有序且已证实的物理列组合")
+    if len(identify_by) <= 1 and evidence["composite"]:
+        raise MappingUnproven("非复合概念不能携带复合键列组合")
+    try:
+        path, model, fields, condition = _dataset(
+            docs,
+            catalog,
+            evidence["logical"],
+            evidence["table"],
+            evidence["columns"],
+            evidence["condition"],
+            evidence["grain"],
+        )
+    except MappingUnproven:
+        raise
+    except (ValueError, KeyError) as exc:
+        raise MappingUnproven("请核实冻结快照中的列、粒度与筛选条件") from exc
+    pair = (owner["name"], model["name"])
+    mapping = _unique(
+        [
+            doc
+            for file, doc in docs.items()
+            if file.startswith("mappings/")
+            and (doc["ontology_ref"]["name"], doc["semantic_model_ref"]["name"]) == pair
+        ]
+    )
+    mapping_path = None
+    if not mapping:
+        name = "mapping_" + digest(*pair)[:20]
+        mapping_path = f"mappings/{name}.mapping.yaml"
+        if mapping_path in docs:
+            raise MappingAmbiguous("映射路径有歧义，请核实")
+        mapping = dict(
+            version="0.3.0.dev0",
+            name=name,
+            ontology_ref=dict(name=pair[0]),
+            semantic_model_ref=dict(name=pair[1]),
+            nonportable_extensions=extensions(),
+        )
+    ref = concept_ref
+    role_alias = evidence["role_alias"] or "default"
+    dataset_name = fields[0].split(".")[0]
+    related = [
+        b
+        for b in mapping["nonportable_extensions"][0]["data"].get("bindings", [])
+        if b["concept_ref"] == ref and b["fields"][0].split(".")[0] == dataset_name
+    ]
+    if (
+        not evidence["role_alias"]
+        and related
+        and not any(b.get("role_alias", "default") == "default" for b in related)
+    ):
+        raise MappingAmbiguous("已有角色绑定，未声明角色的新增绑定不安全")
+    if any(b["fields"] == fields and b.get("role_alias", "default") != role_alias for b in related):
+        model, fields = _distinct_role_fields(model, fields, role_alias)
+    for existing in related:
+        if existing.get("role_alias", "default") != role_alias:
+            continue
+        if existing["fields"] == fields and existing.get("filter_predicate") == condition:
+            docs[path] = model
+            return existing["ref"]
+        raise MappingAmbiguous("已有绑定与本次字段、角色或筛选条件有歧义，请核实")
+    identity = fields if role_alias == "default" else [*fields, role_alias]
+    binding = dict(
+        ref="binding:migration__b" + digest(ref, model["name"], *identity)[:24],
+        concept_ref=ref,
+        fields=fields,
+    )
+    if role_alias != "default":
+        binding["role_alias"] = role_alias
+    if len(fields) > 1:
+        binding["composite_keys"] = [field.split(".")[1] for field in fields]
+        binding["relationship_path"] = list(identify_by)
+    if condition:
+        binding["filter_predicate"] = condition
+    _append_binding(mapping, concept, binding)
+    docs[path] = model
+    if mapping_path:
+        docs[mapping_path] = mapping
+    return binding["ref"]

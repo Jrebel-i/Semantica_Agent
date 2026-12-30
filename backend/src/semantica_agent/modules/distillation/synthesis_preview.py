@@ -105,7 +105,11 @@ def _pure_skip_alignment(run, merged_rows):
 def included_link(link):
     return link.get("destination") not in _EXCLUDED_DESTINATIONS or (
         link.get("destination") == "reuse"
-        and ("unbound_identity" in link or "physical_identity" in link)
+        and (
+            "unbound_identity" in link
+            or "physical_identity" in link
+            or bool(link.get("mapping_refs") or link.get("topic_owners"))
+        )
     )
 
 
@@ -160,6 +164,20 @@ def merged_anchors(db, run, *, merged_rows=None):
         for target in sorted(targets or {""}):
             key = digest(target, span) if target else source.fingerprint
             fresh[key] = EvidenceAnchorInput(evidence_id=key, target_ref=target, **span)
+        for link in included:
+            target = link.get("target_ref") or ""
+            for fact in link.get("delivered_facts") or ():
+                for fact_span in fact.get("spans") or ():
+                    if not all(
+                        fact_span.get(k) is not None
+                        for k in ("doc_id", "version_id", "start_line", "end_line")
+                    ):
+                        continue
+                    fspan = {
+                        k: fact_span[k] for k in ("doc_id", "version_id", "start_line", "end_line")
+                    }
+                    fkey = digest(target, fspan)
+                    fresh[fkey] = EvidenceAnchorInput(evidence_id=fkey, target_ref=target, **fspan)
     return fresh
 
 

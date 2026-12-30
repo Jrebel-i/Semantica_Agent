@@ -62,7 +62,7 @@ def test_missing_metadata_is_pending(changes, code):
     assert code in decision.missing_metadata_codes
     assert code in MISSING_PHYSICAL_CODES
     assert decision.outcome is AdmissionOutcome.PENDING
-    assert decision.requires_knowledge_refs and not decision.sql_eligible
+    assert not decision.sql_eligible
     assert not decision.blocking_codes
 
 
@@ -111,7 +111,7 @@ def test_integrity_errors_dominate_pending(changes, code):
     decision = evaluate_metric_admission(proof, exceptions=["exception"])
     assert decision.outcome is AdmissionOutcome.REVIEW_REQUIRED
     assert code in decision.blocking_codes
-    assert not decision.sql_eligible and not decision.requires_knowledge_refs
+    assert not decision.sql_eligible
 
 
 DENIED = dict(table_fqn="lake.dw.excluded", query_policy="excluded")

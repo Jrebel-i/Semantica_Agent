@@ -33,6 +33,7 @@ def _verified_rules(links, status):
 def verified_migration(db, rev, changed_refs):
     """Every merged source needs its own clean history, including reused runs."""
     from .evidence_ledger import Decision, Evidence, Run
+    from .migration_verification import has_dual_verification
     from .synthesis_review import requires_migration_review
 
     runs = list(
@@ -62,30 +63,13 @@ def verified_migration(db, rev, changed_refs):
     ):
         return False
     ids = {run.run_id for run in runs}
-    verified = {}
-    merged = set()
-    for run_id, key, status, links in db.execute(
+    decisions = db.execute(
         select(Decision.run_id, Decision.fingerprint, Decision.status, Decision.rules)
         .where(Decision.run_id.in_(ids))
         .order_by(Decision.version)
         .execution_options(yield_per=128)
-    ):
-        if status not in ("PENDING", "EXTRACTED", "VERIFIED", "MERGED", "EXCLUDED"):
-            return False
-        identity = run_id, key
-        if status == "VERIFIED":
-            rules = _verified_rules(links, status)
-            if identity in merged or not rules or len(rules) != len(links):
-                return False
-            verified[identity] = rules
-        elif status == "MERGED":
-            rules = _verified_rules(links, status)
-            if len(rules) != len(links) or verified.get(identity) != rules:
-                return False
-            merged.add(identity)
-        elif identity in verified:
-            return False
-    for run_id, key, status, required, links in db.execute(
+    )
+    evidence = db.execute(
         select(
             Evidence.run_id,
             Evidence.fingerprint,
@@ -95,20 +79,9 @@ def verified_migration(db, rev, changed_refs):
         )
         .where(Evidence.run_id.in_(ids))
         .execution_options(yield_per=128)
-    ):
-        if status == "EXCLUDED" and not required:
-            continue
-        identity = run_id, key
-        if (
-            status != "MERGED"
-            or identity not in merged
-            or not links
-            or len(links) != len(verified[identity])
-            or _verified_rules(links, status) != verified[identity]
-        ):
-            return False
-        ids.discard(run_id)
-    if ids:
+    )
+    verified = _verified_history(ids, decisions, evidence)
+    if not verified or not has_dual_verification(db, runs, verified):
         return False
     # A supplement can precede its draft and has no target ref until the asset exists.
     targets = {run.target.strip().casefold() for run in runs}
@@ -133,6 +106,41 @@ def verified_migration(db, rev, changed_refs):
         )
         .limit(1)
     )
+
+
+def _verified_history(ids, decisions, evidence):
+    verified = {}
+    merged = set()
+    for run_id, key, status, links in decisions:
+        if status not in ("PENDING", "EXTRACTED", "VERIFIED", "MERGED", "EXCLUDED"):
+            return False
+        identity = run_id, key
+        if status == "VERIFIED":
+            rules = _verified_rules(links, status)
+            if identity in merged or not rules or len(rules) != len(links):
+                return False
+            verified[identity] = rules
+        elif status == "MERGED":
+            rules = _verified_rules(links, status)
+            if len(rules) != len(links) or verified.get(identity) != rules:
+                return False
+            merged.add(identity)
+        elif identity in verified:
+            return False
+    for run_id, key, status, required, links in evidence:
+        if status == "EXCLUDED" and not required:
+            continue
+        identity = run_id, key
+        if (
+            status != "MERGED"
+            or identity not in merged
+            or not links
+            or len(links) != len(verified[identity])
+            or _verified_rules(links, status) != verified[identity]
+        ):
+            return False
+        ids.discard(run_id)
+    return verified if not ids else False
 
 
 def _manual_marker(data):

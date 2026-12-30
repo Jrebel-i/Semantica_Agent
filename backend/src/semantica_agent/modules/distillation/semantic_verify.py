@@ -83,11 +83,11 @@ from .semantic_wire import (
     normalize_extract,
     repair_payload,
 )
-from .synthesis_records import CallOutcome, NodeCallSpec, digest
+from .synthesis_records import CallOutcome, NodeCallSpec, _execution_config, digest
 
 PROTOCOL_V3 = "verify-v3"
-RULES_V3 = "semantic-v14"
-STAGE2_BEHAVIOR_REVISION = "stage2-wave-e-v1"
+RULES_V3 = "semantic-v15"
+STAGE2_BEHAVIOR_REVISION = "stage2-ossie-v1"
 STAGE2_BEHAVIORAL_REVISION = STAGE2_BEHAVIOR_REVISION
 RULES_V2 = "semantic-v10"
 PROTOCOL_V2 = "verify-v2"
@@ -150,6 +150,11 @@ substring of the cited lines or ref.
 Omit optional fields when absent."""
 _DERIVE = """Derive structured semantic statements for the supplied target from
 each source.
+Prefer typed definitions, formulas, filters and scenarios. Use process only
+for procedural knowledge that cannot be represented in those structures.
+For definitions, preserve the mention carrying the explicit mapping.
+Physical candidates are evidence only. A verified B column proves existence,
+never business meaning. Keep physical names out of public descriptions.
 Preserve all supported meaning, qualifications and relationships.
 Associate every statement with its supporting source, evidence and
 relevant mention identifiers.
@@ -192,6 +197,8 @@ Return each source exactly once."""
 )
 _ASSESS = """Independently assess the completeness and semantic equivalence of the
 candidate statements against the supplied sources and your own inventory.
+Check each definition's mapping, role and restrictions against the original
+source. Reject unsupported bindings or structured rules reduced to prose.
 Verify each display_label faithfully names the frozen target from the
 evidence. Reject unsupported or misleading labels with UNSUPPORTED_CLAIM.
 Use only that source's allowed_claim_aliases and allowed_obligation_aliases.
@@ -1649,7 +1656,9 @@ def _spec(journal, group, call, *, parent=None, path="", harvest=None):
         digest([request_hash, call.get("candidate_digest", "")]),
         len(path),
     )
-    return NodeCallSpec(call, node, digest(getattr(journal, "config", {})), harvest)
+    return NodeCallSpec(
+        call, node, digest(_execution_config(getattr(journal, "config", {}))), harvest
+    )
 
 
 LEGACY_PARTITION_CAPS = {"extract": 6, "inventory": 3, "audit": 2}
@@ -1694,7 +1703,13 @@ def _verifier_request(model, target, sources, candidate, inventory, *, caps=None
     limits = caps or DEFAULT_PARTITION_CAPS
     if len(sources) > (limits["inventory"] if blind else limits["audit"]):
         raise BudgetError("核验批次源数超过上限")
-    payload = dict(target=target, sources=rows if rows is not None else _wire(sources, blind=blind))
+    # Blind requests always project original sources, never preassembled audit rows.
+    payload = dict(
+        target=target,
+        sources=_wire(sources, blind=True)
+        if blind
+        else (rows if rows is not None else _wire(sources)),
+    )
     _check_prediction(
         model, "inventory" if blind else "audit", sources, candidate=candidate, inventory=inventory
     )

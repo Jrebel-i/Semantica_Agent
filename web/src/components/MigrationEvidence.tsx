@@ -32,7 +32,7 @@ function subscribeDrafts(listener: () => void) {
   };
 }
 
-function getRunDraftsSnapshot(projectId: string, runId: string): Record<string, string> {
+export function getRunDraftsSnapshot(projectId: string, runId: string): Record<string, string> {
   return runDraftStore.get(scopeKey(projectId, runId)) ?? EMPTY_DRAFTS;
 }
 
@@ -138,7 +138,7 @@ export function MigrationEvidence(props:Props){
     setData(result);
   }
   useEffect(()=>{void load();},[page,status,run.version]);
-  return <section className="space-y-3">
+  return <section className="min-w-0 space-y-3 tabular-nums [overflow-wrap:anywhere]">
     {!!run.coverage.by_status.PENDING && <p>未读依据须逐条回看原文。阅读本身不会改变核验状态。适用的出处需继续核验，不适用时请逐条说明排除理由。</p>}
     <label className="flex flex-wrap items-center gap-2">证据状态
       <select className="wb-field min-h-9 py-2" value={status} onChange={e=>{
@@ -154,7 +154,7 @@ export function MigrationEvidence(props:Props){
     {busy && <Notice>正在读取证据…</Notice>}
     {error && <Notice tone="danger">{error} <Button onClick={()=>void load()}>重试</Button></Notice>}
     {data && !data.items.length && <p>没有符合条件的出处。</p>}
-    <div className="grid gap-3 grid-cols-2">
+    <div className="grid min-w-0 grid-cols-1 gap-3">
       {data?.items.map(item=><Source {...props} key={item.fingerprint} item={item}
         reason={drafts[item.fingerprint] ?? ''} onReasonChange={value=>updateDraft(item.fingerprint,value)}/>)}
     </div>
@@ -169,7 +169,7 @@ function Source({access,item,run,path,refresh,disabled:parentDisabled,reason,onR
   const {anchor:a}=item;
   const [lines,setLines]=useState<Schema['DocumentLineItem'][]>();
   const {request,send,error,setError,busy}=useMigration(access);
-  const locked = busy || !!parentDisabled;
+  const locked = busy || !!parentDisabled || run.baseline_stale;
   async function read(){
     const doc=await request(signal=>fetchZoneADocumentDetail(access.projectId,a.doc_id,
       {versionId:a.version_id,sectionId:a.section_id,range:a},signal));

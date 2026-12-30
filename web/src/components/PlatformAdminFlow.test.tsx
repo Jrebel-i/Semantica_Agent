@@ -578,12 +578,17 @@ describe('deployed background model limits', () => {
       secondary_verify_model:'second',verification_policy:{independent_verifier_count:2,quorum_required:2},
     },writes);
     expect(pane).toHaveTextContent('校验 1 · verifier');
+    expect(screen.getByText('三模型互不相同')).toBeVisible();
+    expect(screen.getByText('预算未齐备')).toBeVisible();
+    expect(screen.getByText('semantic_v2 未就绪')).toBeVisible();
     expect(pane).toHaveTextContent('校验 2 · second');
     expect(pane).toHaveTextContent('审计输入 12000 字节 · 输出预留 800');
     expect(screen.getByText(/独立核验模型 2 · 需通过 2 票/)).toBeVisible();
     const save=screen.getByTestId('btn-save-platform-sk');
-    const second=screen.getByLabelText('默认核验模型 2（可选）');
+    const second=screen.getByLabelText('默认核验模型 2');
     await user.type(second,'generator');
+    expect(screen.getByText('模型重复')).toBeVisible();
+    expect(screen.getByText('semantic_v2 保存后核对')).toBeVisible();
     await user.click(save);
     expect(screen.getByText(/不能重复/)).toBeVisible();
     await user.click(screen.getByText('清除校验模型'));
@@ -600,6 +605,22 @@ describe('deployed background model limits', () => {
     expect(second).toHaveValue('replacement');
   });
 
+  it('reports absent model fields as incomplete platform configuration', async () => {
+    await visit([], {default_distill_model:undefined,default_verify_model:undefined});
+    expect(screen.getByText('模型槽位 0/3')).toBeVisible();
+    expect(screen.getByText(/未配置推理模型.*未配置核对模型/)).toBeVisible();
+    expect(screen.getByText('semantic_v2 未就绪')).toBeVisible();
+  });
+
+  it('keeps missing migration slots explicit and hides sensitive policy details', async () => {
+    const pane = await visit([], {default_distill_model:'',default_verify_model:'first#hidden',secondary_verify_model:'',
+      verification_policy:{independent_verifier_count:1,quorum_required:1,blockers:['first#hidden']}});
+    expect(screen.getByText(/未配置核对模型 2/)).toBeVisible();
+    expect(pane).not.toHaveTextContent('qwen-plus');
+    expect(document.body).not.toHaveTextContent('first#hidden');
+    expect(screen.getByTestId('btn-save-platform-sk')).toBeEnabled();
+  });
+
   it('shows deployed model limits and blocks a verifier with no trusted window', async () => {
     const pane = await visit([generation]);
     expect(pane).toHaveTextContent('生成 · generator');
@@ -611,7 +632,7 @@ describe('deployed background model limits', () => {
     expect(pane).toHaveTextContent('目标输入 40000');
     expect(pane).toHaveTextContent('有效输入 26880');
     expect(pane).toHaveTextContent(generation.version);
-    expect(pane).toHaveTextContent('校验 · verifier');
+    expect(pane).toHaveTextContent('校验 1 · verifier');
     expect(pane).toHaveTextContent('缺少可信预算，已阻止调用');
     expect(pane.querySelector('input,button,select')).toBeNull();
   });

@@ -6,8 +6,10 @@ from test_native_scenarios_pending import files
 from test_query_business_target import queries as queries
 from test_query_business_target import warehouse as warehouse
 from test_sql_variant_integration import (
+    FIELD_LABELS,
     SINGLE_TABLE,
     TABLE,
+    _filter_plan,
     _new_run,
     add_document,
     claim,
@@ -42,21 +44,111 @@ def planned(expression="SUM(Amount)", *, document=SINGLE_TABLE, docs=None, snaps
     return plan, item
 
 
+@pytest.mark.parametrize("stage", ["validate_tree", "_changes"])
+def test_unexpected_failure_clears_all_outputs(monkeypatch, stage):
+    from semantica_agent.modules.distillation import native_plan
+
+    def fail(*args):
+        raise ValueError("late failure")
+
+    item = claim()
+    document = (
+        SINGLE_TABLE + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n| Amount > 10 | 必须执行 |"
+    )
+    plan = NativePlan(
+        {}, [item], True, zone_b_catalog=pinned(), document_texts={("a", "v1"): document}
+    )
+    monkeypatch.setattr(native_plan if stage == "validate_tree" else NativePlan, stage, fail)
+    with pytest.raises(ValueError, match="late failure"):
+        plan.build()
+    assert plan.docs == plan.before == {} and not plan.assets and not plan.sql_variant_refs
+    assert item.ref == "" and item.delivered_facts == [] and item.mapping_refs == []
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "| Amount > 10 | 可选筛选 |\n| Category > 10 | 可选筛选 |",
+        "| DayKey = '<time>' | 值仅示例 |",
+    ],
+)
+def test_pending_requires_public_field_names(row):
+    catalog = pinned()
+    table = catalog.tables[0].model_copy(update={"grain_candidates": ()})
+    plan, item = _filter_plan(row, catalog=catalog.model_copy(update={"tables": (table,)}))
+    assert item.blocker_code == "FILTER_FIELD_UNPROVEN" and not plan.docs
+    assert "缺少可公开的业务字段名称" in item.reason and "DayKey" not in item.reason
+
+
+@pytest.mark.parametrize("different", [True, False])
+@pytest.mark.parametrize("row", ["| — | 仅统计已支付订单 |", "| Amount > 10 | 可选筛选 |"])
+def test_pending_filter_context_compares_business_facts(different, row):
+    from semantica_agent.modules.distillation.topic_evidence import SourceSpan
+
+    claims = [claim(doc=d) for d in "ab"]
+    text = (
+        SINGLE_TABLE + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n" + row + "\n" + FIELD_LABELS
+    )
+    texts = {
+        ("a", "v1"): text,
+        ("b", "v1"): text.replace("已支付", "已完成").replace("> 10", "> 20")
+        if different
+        else text,
+    }
+    lines = {
+        (d, "v1"): {8: SourceSpan(doc_id=d, version_id="v1", start_line=8, end_line=8)}
+        for d in "ab"
+    }
+    plan = NativePlan({}, claims, True, document_texts=texts, document_lines=lines)
+    plan.build()
+    if different:
+        assert any(b["code"] == "METRIC_CONFLICT" for b in plan.review_blockers)
+    else:
+        assert not plan.review_blockers and claims[0].ref == claims[1].ref
+        assert {s.doc_id for s in plan.bindings[0].source_evidence_refs} == {"a", "b"}
+
+
+def test_distinct_pending_fields_keep_their_own_lines():
+    plan, item = _filter_plan(
+        "| Amount > 10 | 可选筛选 |\n| Category > 10 | 可选筛选 |",
+        catalog=pinned("hive.demo.other"),
+        extra=FIELD_LABELS,
+    )
+    assert_pending(plan, item)
+    topic = plan.assets[item.delivered_facts[0].knowledge_ref].payload
+    assert "订单金额严格大于 10" in topic["markdown"] and "事件类别严格大于 10" in topic["markdown"]
+    assert [[s.start_line for s in b.source_evidence_refs] for b in plan.bindings] == [[8], [9]]
+
+
 def assert_pending(plan, item):
     assert not plan.review_blockers and item.destination == "pending_metrics"
     asset = plan.assets[item.ref]
     assert asset.kind == "pending_metric" and not asset.sql_eligible
     assert not plan.physical and not any(p.startswith("semantic_models/") for p in plan.docs)
-    (knowledge,) = [doc for path, doc in plan.docs.items() if path.startswith("knowledge/")]
-    assert asset.payload["knowledge_refs"] == [dict(ref=knowledge["ref"], purpose="explanation")]
-    assert len(knowledge["sections"]) == len(plan.bindings) >= 2
-    assert all(binding.source_evidence_refs for binding in plan.bindings)
+    assert "关联专题" not in asset.payload["business_formula"]
+    topics = [doc for path, doc in plan.docs.items() if path.startswith("knowledge/")]
+    if topics:
+        (knowledge,) = topics
+        assert asset.payload["knowledge_refs"] == [
+            dict(ref=knowledge["ref"], purpose="explanation")
+        ]
+        assert len(knowledge["sections"]) == len(plan.bindings) > 0
+        assert all(binding.source_evidence_refs for binding in plan.bindings)
+        for text in ("固定快照", "绑定", "核验", "取数", "关联专题", "SUM(", "Amount", "EventID"):
+            assert text not in knowledge["markdown"]
+    else:
+        assert not asset.payload.get("knowledge_refs") and not plan.bindings
+        assert not item.paragraph and not item.paragraph_sha256
     assert not list(validate_tree(plan.docs, "warehouse"))
 
 
 @pytest.mark.parametrize("source", ["", "demo.absent", "逻辑来源", "Logical Events"])
 def test_missing_sources(source):
-    assert_pending(*planned(document=SINGLE_TABLE.replace(TABLE, source) if source else ""))
+    plan, item = planned(document=SINGLE_TABLE.replace(TABLE, source) if source else "")
+    assert_pending(plan, item)
+    assert not plan.bindings
+    assert "求和" in plan.assets[item.ref].payload["business_formula"]
+    assert item.unbound_evidence["definition"]["formula"] == "SUM(Amount)"
 
 
 @pytest.mark.parametrize(
@@ -72,7 +164,12 @@ def test_missing_sources(source):
     ],
 )
 def test_uncompiled_obligations(fields):
-    assert_pending(*planned(**fields))
+    plan, item = planned(**fields)
+    assert_pending(plan, item)
+    assert len(plan.bindings) == int(bool({"conditions", "exceptions"} & fields.keys()))
+    for key in ("effective_from", "effective_to", "precision"):
+        if key in fields:
+            assert fields[key] in plan.assets[item.ref].payload["scope"]
 
 
 @pytest.mark.parametrize(
@@ -115,6 +212,17 @@ def test_opaque_sql_reaches_planner(expression):
     assert _unresolved(
         item.statement.model_copy(update={"formula": expression + " + ${missing}"}), {}
     )
+
+
+def test_pending_business_assertion_and_private_operands_stay_separate():
+    assertion = "合计为有效订单的含税金额之和"
+    plan, item = planned(
+        document="", assertion=assertion, conditions=["仅统计 Amount 大于零的订单"]
+    )
+    assert_pending(plan, item)
+    assert plan.assets[item.ref].payload["business_formula"] == assertion
+    assert not plan.bindings and "Amount" not in str(plan.docs)
+    assert item.unbound_evidence["definition"]["formula"] == "SUM(Amount)"
 
 
 def test_structured_empty_sources_cannot_inherit_markdown_binding():
@@ -462,7 +570,11 @@ def test_pending_peer_conditions():
         update=dict(conditions=[*peer.statement.conditions, "仅统计会员"])
     )
     plan = NativePlan(
-        {}, [item, peer], True, zone_b_catalog=pinned(), document_texts={("a", "v1"): SINGLE_TABLE}
+        {},
+        [item, peer],
+        True,
+        zone_b_catalog=pinned(),
+        document_texts={("a", "v1"): SINGLE_TABLE + FIELD_LABELS},
     )
     assert plan.build()
     assert_pending(plan, item)
@@ -603,7 +715,7 @@ def test_materialization_retry_keeps_conflict_dependents_blocked(warehouse, sour
 
 
 def test_pending_topic_cannot_submit(warehouse, queries, sources):
-    plan, item = planned(snapshot=False)
+    plan, item = planned(snapshot=False, exceptions=["测试单除外"])
     assert_pending(plan, item)
     client = warehouse[0]
     prepare(warehouse)
@@ -1217,6 +1329,7 @@ def test_sqlite_promotion_rejects_formula_embedded_filter_even_with_physical_onl
 def test_substantive_note_condition_prevents_silent_executable_admission():
     doc_text = (
         SINGLE_TABLE
+        + FIELD_LABELS
         + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n"
         + "| Category = 'A' | 仅统计金额大于零的订单 |\n"
     )
@@ -1468,6 +1581,7 @@ def test_round9_substantive_notes_contradictions_and_unattributed_rows():
     for note in ("测试单除外", "金额须大于零"):
         doc = (
             SINGLE_TABLE
+            + FIELD_LABELS
             + f"## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n| Category = 'A' | {note} |\n"
         )
         f_item = claim(text="SUM(Amount)", target="合计", doc="n1")
@@ -1488,6 +1602,7 @@ def test_round9_substantive_notes_contradictions_and_unattributed_rows():
     # 2. Unattributed Markdown row with substantive note degrades even without filter claim
     doc_pos = (
         SINGLE_TABLE
+        + FIELD_LABELS
         + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n"
         + "| Category = 'A' | 仅统计金额大于零的订单 |\n"
     )
@@ -1518,6 +1633,7 @@ def test_round9_substantive_notes_contradictions_and_unattributed_rows():
 
     doc_neg = (
         SINGLE_TABLE
+        + FIELD_LABELS
         + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n"
         + "| Category = 'A' | 仅统计金额小于零的订单 |\n"
     )
@@ -1676,6 +1792,7 @@ def test_round10_fail_closed_notes_bullets_alias_filters_and_agg_deps():
     for note in ("Only paid orders", "支付成功才计入"):
         doc = (
             SINGLE_TABLE
+            + FIELD_LABELS
             + f"## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n| Category = 'A' | {note} |\n"
         )
         f_item = claim(text="SUM(Amount)", target="合计", doc="fc1")
@@ -1840,12 +1957,16 @@ def test_round11_dash_notes_bullet_contradiction_paren_filter_and_sql_literal_is
             ],
         )
     ]
-    exp_plan = NativePlan({}, [exp_claim], True, zone_b_catalog=catalog)
+    exp_plan = NativePlan(
+        {}, [exp_claim], True, zone_b_catalog=catalog, document_texts={("se1", "v1"): FIELD_LABELS}
+    )
     exp_plan.build()
     assert exp_claim.destination == "pending_metrics"
     assert not exp_plan.sql_variant_refs
 
     # 2. Contradictory WHERE bullets (- 金额须大于零 vs - 金额须小于零) conflict & keep topic text
+    from semantica_agent.modules.distillation.topic_evidence import SourceSpan
+
     b_pos = claim(text="SUM(Amount)", target="合计", doc="bp1")
     p_pos = NativePlan(
         {},
@@ -1853,6 +1974,9 @@ def test_round11_dash_notes_bullet_contradiction_paren_filter_and_sql_literal_is
         True,
         zone_b_catalog=catalog,
         document_texts={("bp1", "v1"): SINGLE_TABLE + "## WHERE 过滤条件\n- 金额须大于零\n"},
+        document_lines={
+            ("bp1", "v1"): {6: SourceSpan(doc_id="bp1", version_id="v1", start_line=6, end_line=6)}
+        },
     )
     p_pos.build()
     assert b_pos.destination == "pending_metrics"
@@ -1865,6 +1989,9 @@ def test_round11_dash_notes_bullet_contradiction_paren_filter_and_sql_literal_is
         True,
         zone_b_catalog=catalog,
         document_texts={("bp2", "v1"): SINGLE_TABLE + "## WHERE 过滤条件\n- 金额须小于零\n"},
+        document_lines={
+            ("bp2", "v1"): {6: SourceSpan(doc_id="bp2", version_id="v1", start_line=6, end_line=6)}
+        },
     )
     p_neg.build()
     assert b_neg.destination == "review_blocker"
@@ -1873,6 +2000,7 @@ def test_round11_dash_notes_bullet_contradiction_paren_filter_and_sql_literal_is
     # 4. Parenthesized predicate `(Category = 'A')` conflicts with pending `Category = 'A'`
     doc_a = (
         SINGLE_TABLE
+        + FIELD_LABELS
         + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n| Category = 'A' | 固定条件 |\n"
     )
     doc_p = (
@@ -2140,6 +2268,7 @@ def test_wave_g_round12_regressions():
     # 4. Pending `Category = 'A' AND Amount > 0` blocks `(Category = 'A') AND Amount > 0` replay
     doc_raw = (
         SINGLE_TABLE
+        + FIELD_LABELS
         + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n"
         + "| Category = 'A' AND Amount > 0 | 固定条件 |\n"
     )
@@ -2171,6 +2300,7 @@ def test_wave_g_round12_regressions():
     # 5. Legacy `6a28300` missing-table pending with `(Category = 'A')` never coexists on replay
     doc_p5 = (
         SINGLE_TABLE
+        + FIELD_LABELS
         + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n| (Category = 'A') | 固定条件 |\n"
     )
     empty_cat = PinnedZoneBCatalog(b_snapshot_ref="empty")
@@ -2390,11 +2520,13 @@ def test_wave_g_round13_structural_regressions():
     # 4. Legacy 6a28300 pending `(Category = 'A') AND Amount > 0` never coexists without parens
     doc_paren_and = (
         SINGLE_TABLE
+        + FIELD_LABELS
         + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n"
         + "| (Category = 'A') AND Amount > 0 | 固定条件 |\n"
     )
     doc_plain_and = (
         SINGLE_TABLE
+        + FIELD_LABELS
         + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n"
         + "| Category = 'A' AND Amount > 0 | 固定条件 |\n"
     )
@@ -2475,6 +2607,7 @@ def test_wave_g_round13_structural_regressions():
         {}, [p5_exc], True, zone_b_catalog=catalog, document_texts={("r13_5a", "v1"): doc_plain_and}
     )
     plan5_a.build()
+    assert p5_exc.destination == "pending_metrics"
     for alt_doc in (doc_rev, doc_split):
         p5_alt = claim(text="SUM(Amount)", target="合计", doc="r13_5b")
         plan5_alt = NativePlan(
@@ -2491,6 +2624,7 @@ def test_wave_g_round13_structural_regressions():
     # 6. Mandatory calendar-month note `必须执行，限自然月核算` degrades to pending_metrics
     doc_month = (
         SINGLE_TABLE
+        + FIELD_LABELS
         + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n"
         + "| Category = 'A' | 必须执行，限自然月核算 |\n"
     )

@@ -803,7 +803,11 @@ def test_unstarted_legacy_config_freezes_actual_planner_and_calibration(kb):
         assert db.get(Run, run.run_id).config == config
 
 
-def test_recovered_sibling_does_not_reaudit_already_verified_sibling(kb):
+def test_verified_sibling_survives_a_block_until_explicit_supplement(kb):
+    from test_synthesis_control import command, post
+
+    from semantica_agent.modules.jobs.usecases import claim_job
+
     class BlockRight(Adaptive):
         def result(self, stage, keys, answer):
             if stage == "audit_1":
@@ -820,12 +824,27 @@ def test_recovered_sibling_does_not_reaudit_already_verified_sibling(kb):
     with Session(case[0]) as db:
         assert db.get(Evidence, (first.run_id, left)).status == "MERGED"
         assert db.get(Evidence, (first.run_id, right)).status == "PENDING"
-    recovery = Adaptive()
-    done = analyze(case, recovery, job=dispatch(kb[0], first, "resume"))
-    assert done.phase == "merged"
-    assert sorted(recovery.requests) == [
-        (stage, [right]) for stage in ("audit_1", "audit_2", "inv_1", "inv_2")
+    assert post(kb[0], first, body=command(first.version, "resume")).status_code == 409
+    body = dict(command(first.version, "review"), decision="supplement", reason="核实订单范围")
+    response = post(kb[0], first, "review", body)
+    assert response.status_code == 200, response.text
+
+    class Corrected(Adaptive):
+        def result(self, stage, keys, answer):
+            if stage == "extract" and keys == [right]:
+                answer["claims"][0]["rule"]["assertion"] = "已出票的非测试订单为有效订单"
+            return super().result(stage, keys, answer)
+
+    recovery = Corrected()
+    done = analyze(case, recovery, job=claim_job(case[0], response.json()["data"]["job_id"]))
+    assert done.phase == "merged", (done.blocker, done.blocker_code, recovery.requests)
+    # A supplement changes the primary request for the entire target. Original blind
+    # inventories stay valid, while both reviewers must audit the changed batch.
+    assert sorted((op, keys) for op, keys in recovery.requests if op != "extract") == [
+        (stage, [left, right]) for stage in ("audit_1", "audit_2")
     ]
+    with Session(case[0]) as db:
+        assert all(db.get(Evidence, (done.run_id, k)).status == "MERGED" for k in (left, right))
 
 
 def test_same_job_takeover_preserves_verified_child_progress_for_continuation(kb, monkeypatch):
