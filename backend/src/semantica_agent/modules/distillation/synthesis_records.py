@@ -471,6 +471,19 @@ def _restored_unsent_request_ids(run_id: str, stage: str, state: str, attempts: 
     return []
 
 
+_PINNED_KEYS = ("pinned_policy_digest", "pinned_models")
+
+
+def _execution_config(config):
+    return {k: v for k, v in config.items() if k not in _PINNED_KEYS}
+
+
+def _same_execution_config(left, right):
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    return _execution_config(left) == _execution_config(right)
+
+
 def _has_valid_inheritance_provenance(db, run: Run, stage: str, record_digest: str) -> bool:
     if not run.previous_id:
         return False
@@ -478,7 +491,7 @@ def _has_valid_inheritance_provenance(db, run: Run, stage: str, record_digest: s
     seen = {run.run_id}
     while cur.previous_id and cur.previous_id not in seen:
         parent = db.get(Run, cur.previous_id)
-        if not _same_lineage(parent, run) or parent.config != run.config:
+        if not _same_lineage(parent, run) or not _same_execution_config(parent.config, run.config):
             return False
         seen.add(parent.run_id)
         prior = db.get(BatchRecord, (parent.run_id, stage, record_digest))
@@ -591,6 +604,24 @@ def _validate_record_receipts(
     if not token or request_ids != _expected_request_ids(run.run_id, stage, token):
         raise invalid()
     return used
+
+
+def verified_request_ids(db, run, row, model):
+    """Automatic approval requires local dispatch, even for reusable checkpoints."""
+    if row.state != "verified" or not row.request_ids or not row.attempts:
+        raise invalid()
+    _validate_record_receipts(
+        db, run, row.stage, row.digest, row.state, row.request_ids, row.attempts
+    )
+    for attempt in row.attempts:
+        if (
+            attempt.get("fenced_dispatch") is not True
+            or attempt.get("model") != model
+            or not attempt.get("request")
+            or attempt.get("request_id") != request_id(run.run_id, attempt["request"], row.stage)
+        ):
+            raise invalid()
+    return [attempt["request_id"] for attempt in row.attempts]
 
 
 def _is_provably_unsent(
@@ -1083,7 +1114,17 @@ class Journal:
                             select(BatchRecord.stage).filter_by(run_id=run.run_id).distinct()
                         )
                     )
-                    existing_config = run.config or {}
+                    existing_config = dict(run.config or {})
+                    pinned = {
+                        key: existing_config.pop(key)
+                        for key in ("pinned_policy_digest", "pinned_models")
+                        if key in existing_config
+                    }
+                    if any(
+                        (calls.run.config or {}).get(key) != (run.config or {}).get(key)
+                        for key in ("pinned_policy_digest", "pinned_models")
+                    ):
+                        raise StaleExecutionConfig()
                     if existing_config == {"partial_quarantine_enabled": True}:
                         if self.config.get("partial_quarantine_enabled") is not True:
                             raise StaleExecutionConfig()
@@ -1167,6 +1208,7 @@ class Journal:
                         else budget_ledger._CONCEPT.concurrency
                     )
                     self.max_parallel = max(1, min(wave_cap, concept_limit, task_limit))
+                    self.config.update(pinned)
                     run.config = self.config
                     calls.run.config = self.config
                     calls.usage = run.usage
@@ -1231,7 +1273,9 @@ class Journal:
     def load_or_save_map_plan(self, roots=None):
         with self.factory.begin() as db:
             run = self.lock(db)
-            key = digest([run.frozen, self.config, run.target, planning.PLANNER_VERSION])
+            key = digest(
+                [run.frozen, _execution_config(self.config), run.target, planning.PLANNER_VERSION]
+            )
             rows = list(
                 db.scalars(select(BatchRecord).filter_by(run_id=run.run_id, stage="map_plan"))
             )
@@ -1328,7 +1372,13 @@ class Journal:
         key = (
             self.calls.run.run_id,
             stage,
-            digest([self.calls.run.frozen, self.config, [sha256(r).hexdigest() for r in requests]]),
+            digest(
+                [
+                    self.calls.run.frozen,
+                    _execution_config(self.config),
+                    [sha256(r).hexdigest() for r in requests],
+                ]
+            ),
         )
         token = uuid4().hex
         ids = _expected_request_ids(key[0], stage, token)
@@ -1373,7 +1423,9 @@ class Journal:
                 batch = dict(stage=stage, digest=key[2], ordinal=ordinal, inputs=inputs, **metadata)
             if not row and run.previous_id:
                 parent = db.get(Run, run.previous_id)
-                if _same_lineage(parent, run) and parent.config == self.config:
+                if _same_lineage(parent, run) and _same_execution_config(
+                    parent.config, self.config
+                ):
                     prior = db.get(BatchRecord, (parent.run_id, stage, key[2]))
                     matches = (
                         prior
@@ -1886,7 +1938,7 @@ class Journal:
             digest(
                 [
                     run.frozen,
-                    self.config,
+                    _execution_config(self.config),
                     stage,
                     protocol_version,
                     role,
@@ -1894,6 +1946,12 @@ class Journal:
                     group_digest,
                     candidate_digest,
                     sha256(request_bytes).hexdigest(),
+                    # A supplement reopens all required evidence. Inventory remains blind.
+                    *(
+                        [self.supplement_id]
+                        if getattr(self, "supplement_id", None) and stage not in ("inv_1", "inv_2")
+                        else []
+                    ),
                     *(
                         [node_spec.node_digest]
                         if node_spec and (node_spec.node.path or "planner" in self.config)

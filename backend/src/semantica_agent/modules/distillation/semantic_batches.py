@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 
 from semantica_agent.core import llm_protocol
+from semantica_agent.core.errors import AppError
 from semantica_agent.core.structured_output import (
     ProtocolErrorInfo,
     canonical_schema_json,
@@ -178,6 +179,32 @@ class PreDispatchAppError(Exception):
         self.original = original
 
 
+class ModelPolicyChanged(BudgetError):
+    def __init__(self):
+        super().__init__("已确认的模型或预算已变化，请重新分析")
+
+
+def checked_policy(engine, settings, config):
+    pinned = "pinned_policy_digest" in config or "pinned_models" in config
+    try:
+        policy = platform_policy(engine, settings)
+    except AppError as exc:
+        if pinned and exc.code in ("MODEL_POLICY_INVALID", "MODEL_WINDOW_UNKNOWN"):
+            raise ModelPolicyChanged() from exc
+        raise
+    if pinned and (
+        policy.protocol_version != "semantic_v2"
+        or policy.policy_digest != config.get("pinned_policy_digest")
+        or config.get("pinned_models")
+        != [
+            dict(role=m.role, model=m.model, budget=m.window.version)
+            for m in (policy.primary, *policy.verifiers)
+        ]
+    ):
+        raise ModelPolicyChanged()
+    return policy
+
+
 class Calls:
     """Keep model calls outside the transactions that publish verified results."""
 
@@ -192,7 +219,7 @@ class Calls:
         self.settings = settings
         self.run = run
         self.client = client
-        self.policy = platform_policy(engine, settings)
+        self.policy = checked_policy(engine, settings, run.config or {})
         self.models = _platforms(self.policy)
         self.received = False
         self.dispatched = False
@@ -200,7 +227,7 @@ class Calls:
         self.usage = {}
 
     def check_policy(self):
-        current = platform_policy(self.engine, self.settings)
+        current = checked_policy(self.engine, self.settings, self.run.config or {})
         if (
             self.models != _platforms(current)
             or self.policy.protocol_version != current.protocol_version

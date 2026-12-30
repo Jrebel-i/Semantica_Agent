@@ -41,6 +41,105 @@ def blocked(kb, kind, code, reason):
     return engine, settings, run
 
 
+@pytest.mark.parametrize("reject", ["audit", "reduce"])
+def test_supplement_reaudits_identical_candidates(kb, reject):
+    from test_distillation_auto_approval import setup
+    from test_stage2_semantic_v2 import Gateway, _reject_formula_drift
+    from test_synthesis_checkpoints import dispatch
+
+    class ReviewGateway(Gateway):
+        rejecting = True
+
+        def respond(self, **kwargs):
+            response = super().respond(**kwargs)
+            if self.rejecting and reject == "audit":
+                for vote in response.get("verdicts", []):
+                    _reject_formula_drift(vote)
+            return response
+
+    client, settings = kb
+    engine, _, run = setup(kb, 2)
+    settings.distillation_require_manual_approval = False
+    gateway = ReviewGateway("CONTRADICTORY" if reject == "reduce" else "COMPLEMENTARY")
+    first = analyze(
+        engine, settings, run.run_id, client=gateway, job=dispatch(client, run, "before-review")
+    )
+    assert first.phase == "blocked", first.blocker
+    reason = "SUPPLEMENT-UNCHANGED-421"
+    queued = data(
+        post(
+            client,
+            run,
+            "review",
+            dict(command(first.version), decision="supplement", reason=reason),
+        )
+    )
+    gateway.rejecting = False
+    gateway.relation = "COMPLEMENTARY"
+    before = len(gateway.calls)
+    done = analyze(
+        engine, settings, run.run_id, client=gateway, job=claim_job(engine, queued["job_id"])
+    )
+    retried = gateway.calls[before:]
+    assert {m for m, kind, _ in retried if kind == "AuditWireV3"} == {"qwen-max", "second"}
+    assert {m for m, kind, _ in retried if kind == "ReduceRelationResponse"} == {
+        "qwen-plus",
+        "qwen-max",
+        "second",
+    }
+    assert all(
+        "review_hint" not in p and reason not in str(p)
+        for _, kind, p in gateway.calls
+        if kind == "InventoryWireV3"
+    )
+    assert done.phase == "merged", done.blocker
+    draft = data(client.get(f"{QUEUE}/items/{done.proposal_id}"))
+    assert draft["status"] == "pending_review" and not draft["commit_job_id"]
+
+
+def test_semantic_supplement_keeps_both_inventory_requests_blind(kb):
+    from test_distillation_auto_approval import setup
+    from test_stage2_semantic_v2 import Gateway
+
+    from semantica_agent.modules.distillation.synthesis_review import requires_migration_review
+
+    client, settings = kb
+    engine, _, run = setup(kb)
+    settings.distillation_require_manual_approval = False
+    with create_session_factory(engine).begin() as db:
+        set_run_blocker(
+            db.get(Run, run.run_id), kind="evidence", code="EVIDENCE_MISSING", message="待补证"
+        )
+    reason = "SUPPLEMENT-ONLY-8237"
+    queued = data(
+        post(client, run, "review", dict(command(), decision="supplement", reason=reason))
+    )
+
+    class InspectGateway(Gateway):
+        def respond(self, **kwargs):
+            body = kwargs["request"].decode()
+            if "InventoryWireV3" in body:
+                assert reason not in body and "review_hint" not in body
+            return super().respond(**kwargs)
+
+    gateway = InspectGateway()
+    done = analyze(
+        engine, settings, run.run_id, client=gateway, job=claim_job(engine, queued["job_id"])
+    )
+    assert {m for m, kind, _ in gateway.calls if kind == "InventoryWireV3"} == {
+        "qwen-max",
+        "second",
+    }
+    assert [p["review_hint"] for _, kind, p in gateway.calls if kind == "Stage2ExtractWireV3"] == [
+        reason
+    ]
+    assert done.phase == "merged" and done.proposal_id
+    with create_session_factory(engine)() as db:
+        assert requires_migration_review(db, run.project_id, done.proposal_id)
+    draft = data(client.get(f"{QUEUE}/items/{done.proposal_id}"))
+    assert draft["status"] == "pending_review" and not draft["commit_job_id"]
+
+
 def test_keep_existing_closes_only_business_item_with_versioned_reason(kb):
     client, _ = kb
     engine, settings, run = blocked(kb, "conflict", "GRAIN_CONFLICT", "退款归属日待确认")

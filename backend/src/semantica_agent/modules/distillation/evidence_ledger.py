@@ -288,10 +288,13 @@ def _record(db, run, item, user_id, *, attempt_digest=None):
 
 def require_new_verification_policy(settings):
     if (
-        settings is not None
+        settings
+        and settings.app_env == "test"
         and settings.stage2_verification_protocol == "legacy"
-        and "stage2_verification_protocol" in settings.model_fields_set
+        and "stage2_verification_protocol" not in settings.model_fields_set
     ):
+        return
+    if settings is None or settings.stage2_verification_protocol != "semantic_v2":
         raise AppError.precondition_failed("MODEL_POLICY_INVALID", "新任务须启用独立语义核验")
 
 
@@ -322,10 +325,13 @@ def mention_context(mention):
 
 def gather_many(engine, settings, *, user_id, frozen, targets):
     """Read each source document once across all concepts in this task."""
+    from semantica_agent.modules.operations.model_policy import resolve_model_policy
+
     from .evidence_identity import classify, evidence_fingerprint
     from .evidence_sources import iter_sources
 
     require_new_verification_policy(settings)
+    resolve_model_policy(engine, settings, stage2=True)
     names = {t.strip().casefold(): t for t in targets}
     groups = {t: {} for t in targets}
     for mention, anchor, text in iter_sources(
@@ -408,7 +414,31 @@ def discover(engine, settings, *, user_id, frozen, target, task_id, source="migr
         )
 
 
-def record_discovery(db, settings, gathered, *, user_id, task_id, frozen, target, source):
+def pinned_policy_config(policy, settings):
+    if not settings or policy.stage2_protocol != "semantic_v2":
+        return {}
+    names = [policy.primary_model, *policy.verifier_models]
+    return dict(
+        pinned_policy_digest=policy.policy_digest,
+        pinned_models=[
+            dict(role=role, model=name, budget=settings.platform_model_budgets[name].version)
+            for role, name in zip(("primary", "verifier_1", "verifier_2"), names, strict=True)
+        ],
+    )
+
+
+def pin_stage2_policy(db, settings):
+    if not settings or settings.stage2_verification_protocol != "semantic_v2":
+        return {}
+    from semantica_agent.modules.operations.model_policy import read_policy_snapshot
+
+    policy = read_policy_snapshot(db, settings, lock_read=True, stage2=True)
+    return pinned_policy_config(policy, settings)
+
+
+def record_discovery(
+    db, settings, gathered, *, user_id, task_id, frozen, target, source, pinned=None
+):
     """Attach verified evidence in the same transaction as any downstream outbox entry."""
     from .evidence_sources import reauthorize
 
@@ -423,14 +453,18 @@ def record_discovery(db, settings, gathered, *, user_id, task_id, frozen, target
         target=target,
         source=source,
         settings=settings,
+        pinned=pinned,
     )
 
 
-def attach_discovery(db, gathered, *, user_id, task_id, frozen, target, source, settings=None):
+def attach_discovery(
+    db, gathered, *, user_id, task_id, frozen, target, source, settings=None, pinned=None
+):
     """Caller holds the project lock and has reauthorized this frozen release."""
     run = create(db, user_id=user_id, task_id=task_id, frozen=frozen, target=target, source=source)
+    run.config = dict(pinned or {})
     if settings is not None and settings.stage2_partial_quarantine_enabled:
-        run.config = {"partial_quarantine_enabled": True}
+        run.config["partial_quarantine_enabled"] = True
     for item in gathered.values():
         item.run_id = run.run_id
         db.add(item)
