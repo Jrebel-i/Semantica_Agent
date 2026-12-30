@@ -4,11 +4,16 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
-from native_adp_helpers import MAPPING, MODEL, native_files
+from native_adp_helpers import MAPPING, MODEL, ONTOLOGY, native_files
 from test_cross_doc_migration import sources as sources
 from test_cross_doc_migration import warehouse as warehouse
 
 from semantica_agent.modules.distillation.evidence_identity import Rule
+from semantica_agent.modules.distillation.migration_mappings import (
+    MappingAmbiguous,
+    MappingUnproven,
+    bind_definition,
+)
 from semantica_agent.modules.distillation.native_plan import Claim, NativePlan, PlanBlocker
 from semantica_agent.modules.distillation.sql_variant_admission import PinnedZoneBCatalog
 from semantica_agent.modules.semantics.native import validate_tree
@@ -147,6 +152,187 @@ def test_no_candidate_or_knowledge_only_never_guesses_a_binding():
         plan.build()
         assert not claim.mapping_refs and not plan.physical
         assert all(p.startswith("ontology/") for p in plan.docs)
+
+
+@pytest.mark.parametrize("payer_column", ["paid_cny", "client_os"])
+def test_verified_role_aliases_coexist_but_unverified_role_is_blocked(payer_column):
+    first = definition(
+        dict(CANDIDATE, proposed_role_alias="buyer", role_verified=True),
+        text="订单终端是下单人角色 buyer。",
+    )
+    second = definition(
+        dict(CANDIDATE, proposed_column=payer_column, proposed_role_alias="payer"),
+        text="订单终端是支付人角色 payer。",
+    )
+    plan = plan_for(
+        first,
+        source=f"下单人角色 buyer 用 client_os。\n支付人角色 payer 用 {payer_column}。",
+    )
+    second.sources.append(
+        SimpleNamespace(anchor=dict(doc_id="doc", version_id="v", start_line=2, end_line=2))
+    )
+    plan.claims.append(second)
+    plan.build()
+    mapping = next(doc for path, doc in plan.docs.items() if path.startswith("mappings/"))
+    assert not list(validate_tree(plan.docs, "warehouse"))
+    assert binding(plan, first)["concept_ref"] == binding(plan, second)["concept_ref"]
+    assert {
+        item["role_alias"] for item in mapping["nonportable_extensions"][0]["data"]["bindings"]
+    } == {"buyer", "payer"}
+    assert (
+        NativePlan(
+            plan.docs,
+            [first, second],
+            True,
+            zone_b_catalog=plan.zone_b_catalog,
+            document_texts=plan.document_texts,
+        ).build()
+        == []
+    )
+    with pytest.raises(PlanBlocker):
+        plan_for(
+            definition(dict(CANDIDATE), text="订单终端是下单人角色 buyer。"),
+            plan.docs,
+        ).build()
+
+
+@pytest.mark.parametrize("role", ["bad-role", "buyer", "pay"])
+def test_role_needs_exact_frozen_proof_even_with_verified_flag(role):
+    claim = definition(dict(CANDIDATE, proposed_role_alias=role, role_verified=True))
+    with pytest.raises(PlanBlocker):
+        plan_for(claim, source="订单终端角色 payer。").build()
+
+
+@pytest.mark.parametrize(
+    "source, role",
+    [
+        ("下单人用 client_os，支付人用 paid_cny。", None),
+        ("角色 buyer 用 paid_cny，角色 payer 用 client_os。", "buyer"),
+        ("角色 buyer 用 paid_cny 和角色 payer 用 client_os。", "buyer"),
+        ("角色 buyer。另用 client_os。", "buyer"),
+    ],
+)
+def test_role_and_column_require_direct_frozen_correspondence(source, role):
+    claim = definition(dict(CANDIDATE, proposed_role_alias=role))
+    plan = plan_for(claim, source=source)
+    with pytest.raises(PlanBlocker) as blocked:
+        plan.build()
+    assert isinstance(blocked.value.__cause__, MappingUnproven)
+
+
+def test_same_role_conflicts_on_field_or_filter():
+    claim = definition(dict(CANDIDATE, proposed_role_alias="buyer"))
+    plan = plan_for(claim, source="订单终端角色 buyer 用 client_os。")
+    plan.build()
+    ref = binding(plan, claim)["concept_ref"]
+    owner = next(d for p, d in plan.docs.items() if p.startswith("ontology/"))
+    for change in (dict(proposed_column="paid_cny"), dict(proposed_predicate="paid_cny > 0")):
+        candidate = dict(CANDIDATE, proposed_role_alias="buyer", **change)
+        updated = definition(candidate)
+        other = plan_for(updated, source=f"角色 buyer 用 {candidate['proposed_column']}。")
+        with pytest.raises(MappingAmbiguous):
+            bind_definition(
+                plan.docs, plan.zone_b_catalog, other._mapping_lines, updated, owner, ref
+            )
+
+
+def composite_plan(
+    columns, *, source=f"客票的订单编号和渠道分别对应 {TABLE} 的 order_no、client_os。"
+):
+    docs = documents()
+    concepts = docs[ONTOLOGY]["ontology"]
+    concepts.append(
+        dict(
+            concepts[0],
+            concept="Channel",
+            annotations={
+                "semantica": dict(schema_version=1, ref="concept:air__channel", display_name="渠道")
+            },
+        )
+    )
+    keys = ["code", "channel"]
+    concepts.append(
+        dict(
+            concept="Ticket",
+            type="EntityType",
+            description="客票",
+            identify_by=keys,
+            relationships=[
+                dict(
+                    name=k,
+                    roles=[dict(concept=c)],
+                    verbalizes=["业务标识"],
+                    annotations={"semantica": dict(schema_version=1, type="identified-by")},
+                )
+                for k, c in zip(keys, ["OrderCode", "Channel"], strict=True)
+            ],
+            annotations={
+                "semantica": dict(schema_version=1, ref="concept:air__ticket", display_name="客票")
+            },
+        )
+    )
+    claim = definition(dict(proposed_table_ref=TABLE, proposed_columns=columns), target="客票")
+    plan = plan_for(claim, docs, source=source)
+    return (
+        plan.docs,
+        plan.zone_b_catalog,
+        plan._mapping_lines,
+        claim,
+        plan.docs[ONTOLOGY],
+        "concept:air__ticket",
+    )
+
+
+@pytest.mark.parametrize("cold", [True, False])
+def test_composite_keys_align_relationships_with_ordered_fields(cold):
+    args = composite_plan(["order_no", "client_os"])
+    docs = args[0]
+    if cold:
+        del docs[MODEL], docs[MAPPING]
+    ref = bind_definition(*args)
+    assert bind_definition(*args) == ref
+    assert not list(validate_tree(docs, "warehouse"))
+    mapping = next(d for p, d in docs.items() if p.startswith("mappings/"))
+    item = mapping["nonportable_extensions"][0]["data"]["bindings"][-1]
+    names = ["order_no", "client_os"] if cold else ["order_code", "os_type"]
+    assert item["composite_keys"] == names
+    assert [f.split(".")[1] for f in item["fields"]] == names
+    target = mapping["concept_mappings"][-1]["object_mappings"][0]
+    assert target["referent_mappings"] == [
+        dict(relationship=k, expression=f)
+        for k, f in zip(["code", "channel"], item["fields"], strict=True)
+    ]
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        ["order_no"],
+        ["order_no", "missing"],
+        ["order_no", "paid_cny"],
+        ["order_no", "order_no"],
+        ["client_os", "order_no"],
+    ],
+)
+def test_composite_keys_cannot_be_partial_or_ungrounded(columns):
+    with pytest.raises(MappingUnproven):
+        bind_definition(*composite_plan(columns))
+
+
+def test_composite_keys_require_each_named_attribute_in_identify_by_order():
+    for source in (
+        f"客票对应 {TABLE} 的 client_os、order_no。",
+        f"客票的渠道和订单编号分别对应 {TABLE} 的 client_os、order_no。",
+        "渠道对应 client_os，编号对应 order_no。",
+        "列为 client_os、order_no。渠道对应 client_os，编号对应 order_no。",
+    ):
+        with pytest.raises(MappingUnproven):
+            bind_definition(*composite_plan(["client_os", "order_no"], source=source))
+    assert bind_definition(
+        *composite_plan(
+            ["order_no", "client_os"], source="订单编号对应 order_no，渠道对应 client_os。"
+        )
+    )
 
 
 def test_multiple_definitions_on_the_same_table_extend_one_dataset_and_mapping():
