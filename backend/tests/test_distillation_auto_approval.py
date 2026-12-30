@@ -14,7 +14,7 @@ from test_native_knowledge_topics import sources as sources
 from test_postgres_projects import pg as pg
 from test_semantic_pipeline import Local, prepare
 from test_snapshot_approval import QUEUE
-from test_sql_variant_integration import DOCUMENT, propose, setup_release
+from test_sql_variant_integration import DOCUMENT, FIELD_LABELS, propose, setup_release
 from test_stage2_semantic_v2 import Gateway
 from test_synthesis_checkpoints import dispatch
 from test_zone_b_publication import warehouse as warehouse
@@ -200,7 +200,7 @@ def test_entity_sub_type_avoids_rule_scope_overflow():
 
 
 def _setup_empty_grain_warehouse_release(warehouse, sources, document):
-    return setup_release(warehouse, document=document, grain="")
+    return setup_release(warehouse, document=document + FIELD_LABELS, grain="")
 
 
 def _verified_variant(warehouse, context, task, formula=None):
@@ -228,6 +228,7 @@ def _verified_variant(warehouse, context, task, formula=None):
         run.version += 1
         db.flush()
         materialize(db, run, settings=client.app.state.settings, user_id=run.user_id)
+        assert run.proposal_id, run.blocker
         pid = run.proposal_id
     return data(client.get(f"{REVIEW}/items/{pid}"))
 
@@ -320,7 +321,8 @@ def test_manual_mode_blocks_auto_approval_without_a_business_topic(warehouse, so
     client, _, factory, _ = warehouse
     settings = client.app.state.settings
     assert settings.distillation_require_manual_approval is True
-    no_grain_doc = DOCUMENT.split("## 物理粒度")[0]
+    # Default and example filters now require an explanation topic, even when pending.
+    no_grain_doc = DOCUMENT.split("## WHERE 过滤条件")[0]
     context = _setup_empty_grain_warehouse_release(warehouse, sources, no_grain_doc)
     item = propose(warehouse, context, task="manual-variant")
     assert item["status"] == "pending_review"
@@ -622,6 +624,22 @@ def test_feedback_worker_keeps_admin_and_chat_only_corrections_pending(chat, mon
     assert viewer_status == "pending_review" and viewer_job is None
 
 
+def test_unrenderable_case_filter_stops_before_approval(warehouse, sources):
+    from test_sql_variant_integration import FILTER, materialize, merged_run
+
+    client, _, factory, _ = warehouse
+    settings = client.app.state.settings
+    settings.distillation_require_manual_approval = False
+    extra = "| CASE WHEN category = 'A' THEN 'X' ELSE 'Y' END = 'X' | 业务筛选(不固定) |"
+    formula = "SUM(CASE WHEN category IN ('A') AND '是' = '是' THEN amount ELSE 0 END)"
+    doc = DOCUMENT.replace(FILTER, f"{FILTER}\n{extra}") + FIELD_LABELS
+    context = setup_release(warehouse, document=doc, formula=formula)
+    with factory.begin() as db:
+        run = merged_run(db, context, formula=formula)
+        materialize(db, run, settings=settings, user_id=run.user_id)
+        assert run.blocker_code == "FILTER_UNCOVERED" and not run.proposal_id
+
+
 @pytest.mark.parametrize(
     "kind",
     ["missing_table", "missing_formula_column", "exploratory_and_literal_admitted"],
@@ -634,7 +652,7 @@ def test_variants_without_model_receipts_require_manual_approval_to_commit(
     client, _, factory, _ = warehouse
     settings = client.app.state.settings
     settings.distillation_require_manual_approval = False
-    base_doc = DOCUMENT
+    base_doc = DOCUMENT + FIELD_LABELS
     formula = FORMULA
     if kind == "missing_table":
         doc = base_doc.replace(TABLE, "hive.demo.missing_events").replace(
@@ -645,7 +663,7 @@ def test_variants_without_model_receipts_require_manual_approval_to_commit(
         doc = base_doc.replace("Amount", "MissingAmount")
     else:
         formula = "SUM(CASE WHEN category IN ('A') AND '是' = '是' THEN amount ELSE 0 END)"
-        extra = "| CASE WHEN category = 'A' THEN 'X' ELSE 'Y' END = 'X' | 业务筛选(不固定) |"
+        extra = "| Amount > 10 | 业务筛选(不固定) |"
         doc = base_doc.replace(FILTER, f"{FILTER}\n{extra}")
 
     context = setup_release(warehouse, document=doc, formula=formula)
@@ -666,7 +684,8 @@ def test_variants_without_model_receipts_require_manual_approval_to_commit(
             assert any(p.startswith("semantic_models/") for p in paths)
         else:
             assert any(p.startswith("ontology/") for p in paths)
-            assert not any(p.startswith("knowledge/") for p in paths)
+            assert any(p.startswith("knowledge/") for p in paths)
+            assert item["impact_summary"]["topic_evidence"]
             assert not any(p.startswith("semantic_models/") for p in paths)
 
 

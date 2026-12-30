@@ -1,6 +1,5 @@
 """Read-only migration projections. Callers authorize the frozen project before disclosure."""
 
-import hashlib
 import json
 import re
 from collections import defaultdict
@@ -11,26 +10,45 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 from sqlalchemy import select, tuple_
+from sqlalchemy.orm import selectinload
 
 from semantica_agent.core.errors import AppError
-from semantica_agent.modules.documents.checkpoints import STAGE1_PROTOCOL_V3
-from semantica_agent.modules.documents.models import ZoneADocumentVersion, ZoneAMigrationTask
-from semantica_agent.modules.documents.snapshots import _encode, verified_payload
-from semantica_agent.modules.semantics.baselines import load_baseline_file_records
+from semantica_agent.modules.documents.models import (
+    ZoneADocumentVersion,
+    ZoneAMigrationCall,
+    ZoneAMigrationTask,
+)
+from semantica_agent.modules.documents.snapshots import (
+    _validate_staged_receipt,
+    dual_receipt_models,
+    semantic_receipt_digest,
+    verified_payload,
+)
+from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.semantics.baselines import base_c_commit, load_baseline_file_records
 from semantica_agent.modules.semantics.mapping_types import MappingAsset, build_assets
-from semantica_agent.modules.semantics.validator import load_zone_c
-from semantica_agent.semantic_audit.contracts import SemanticAuditResponse
+from semantica_agent.modules.semantics.validator import StrictYamlError, load_zone_c
 from semantica_agent.semantic_audit.grounding import has_sensitive_content
 
+from .budget_ledger import _Reservation
 from .evidence_ledger import Evidence, Run
-from .filter_facts import FilterFact, public_filter_text
+from .filter_facts import FilterFact, public_filter_text, verify_delivered_facts
 from .mapping_evidence import CandidateRecallIndex, classify_binding_need
-from .migration_verification import _check_target, _verified_batches
+from .migration_eligibility import evaluate_proposals
+from .migration_verification import (
+    _ROLES,
+    _match_receipts,
+    _span,
+    _stage1_calls_verified,
+    _stage1_references_verified,
+    _verified_batches,
+)
 from .models import DistillationRevision
 from .native_plan import _ref_contains_restricted
-from .semantic_verify import PROTOCOL_V3
+from .semantic_verify import PROTOCOL_V3, RULES_V3, STAGE2_BEHAVIOR_REVISION
 from .sql_variant_admission import _canonical_filter_list
-from .synthesis_records import Operation, digest
+from .synthesis_records import BatchRecord, Operation, digest, request_id
+from .topic_evidence import SourceSpan
 
 
 class MigrationAssetSummary(BaseModel):
@@ -53,6 +71,7 @@ class MigrationAssetSummary(BaseModel):
 class MigrationVerificationSummary(BaseModel):
     protocol: str | None = None
     rules_version: str | None = None
+    escalation_model: str | None = None
     primary_model: str | None = None
     verifier_1_model: str | None = None
     verifier_2_model: str | None = None
@@ -86,6 +105,10 @@ class SynthesisTopicLink(BaseModel):
     standalone: bool
 
 
+class SynthesisFilterSourceSpan(SourceSpan):
+    """Authorized document coordinates for a delivered condition."""
+
+
 class SynthesisFilterFactView(BaseModel):
     fact_id: str
     kind: str
@@ -96,6 +119,7 @@ class SynthesisFilterFactView(BaseModel):
     predicate: str | None = None
     issues: list[str] = Field(default_factory=list)
     source_lines: list[int] = Field(default_factory=list)
+    source_spans: list[SynthesisFilterSourceSpan] = Field(default_factory=list)
 
 
 @dataclass
@@ -104,17 +128,36 @@ class AssetProjection:
     added: set[str] = field(default_factory=set)
     changed: set[str] = field(default_factory=set)
     complete: bool = True
-    candidate_terms: set[str] = field(default_factory=set)
+    created_paths: set[str] = field(default_factory=set)
+    topic_bindings: list = field(default_factory=list)
+    topic_owners: dict = field(init=False)
+    candidate_rules: set = field(default_factory=set)
+
+    def __post_init__(self):
+        self.topic_owners = defaultdict(list)
+        for asset in self.assets.values():
+            for item in asset.payload.get("knowledge_refs", []):
+                self.topic_owners[item["ref"]].append(asset)
 
 
-_INVALID = (AppError, ValueError, TypeError, KeyError, IndexError, AttributeError)
+_INVALID = (
+    AppError,
+    StrictYamlError,
+    ValueError,
+    TypeError,
+    KeyError,
+    IndexError,
+    AttributeError,
+    RecursionError,
+)
 
 
 def _revision_assets(baseline, revision):
     from .usecases import reviewed_files, verify_review_evidence
 
     docs = {}
-    changes = verify_review_evidence(revision)["changed_keys"]
+    impact = verify_review_evidence(revision)
+    changes = impact["changed_keys"]
     files, paths = reviewed_files(revision)
     for item in files:
         if item["operation"] != "delete":
@@ -126,37 +169,75 @@ def _revision_assets(baseline, revision):
         assets,
         {c["ref"] for c in changes if c["change"] == "added"},
         {c["ref"] for c in changes if c["change"] != "removed"},
+        created_paths={f["file_path"] for f in files if f["operation"] == "create"},
+        topic_bindings=impact.get("topic_evidence", []),
     )
 
 
-def _projections(db, project_id, keys):
-    try:
-        baseline = build_assets(
-            {p: f.structured_doc for p, f in load_baseline_file_records(db, project_id).items()},
-            include_yaml=False,
+def _baseline_assets(db, project, commit, current, settings):
+    from semantica_agent.modules.semantics.usecases import _resolve_git_adapter
+
+    if commit == "empty_tree":
+        return {}
+    if commit == current:
+        docs = {
+            p: f.structured_doc
+            for p, f in load_baseline_file_records(db, project.project_id).items()
+        }
+    else:
+        if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", commit):
+            raise ValueError("无法恢复冻结提交")
+        repo = _resolve_git_adapter(
+            db.get_bind(),
+            project,
+            zone_c_git_root=settings.resolved_zone_c_git_root if settings else None,
         )
-        if (None, None) in keys:
-            yield (None, None), AssetProjection(baseline)
-    except _INVALID:
-        return
-    requested = {(pid, rev) for pid, rev in keys if pid and rev}
+        docs = {p: load_zone_c(p, text) for p, text in repo.read_tree(commit).items()}
+    return build_assets(docs, include_yaml=False)
+
+
+def _projections(db, project, keys, settings):
+    baselines = {}
+    commits = {key[0] for key in keys if key[0]}
+    current = base_c_commit(db, project) if commits - {"empty_tree"} else None
+    for commit in commits:
+        try:
+            assets = _baseline_assets(db, project, commit, current, settings)
+            if (commit, None, None) in keys:
+                yield (commit, None, None), AssetProjection(assets)
+            baselines[commit] = assets
+        except (*_INVALID, OSError):
+            continue
+    requested = {(pid, rev) for commit, pid, rev in keys if pid and rev and commit in baselines}
     if not requested:
         return
     rev = DistillationRevision
     for revision in db.scalars(
         select(rev)
-        .where(rev.project_id == project_id, tuple_(rev.proposal_id, rev.revision).in_(requested))
+        .where(
+            rev.project_id == project.project_id,
+            tuple_(rev.proposal_id, rev.revision).in_(requested),
+        )
         .execution_options(yield_per=16)
     ):
         try:
-            yield (revision.proposal_id, revision.revision), _revision_assets(baseline, revision)
+            key = revision.base_c_commit, revision.proposal_id, revision.revision
+            if key in keys:
+                yield key, _revision_assets(baselines[key[0]], revision)
         except _INVALID:
             continue
 
 
+def _candidate_key(link):
+    return (
+        link.get("fingerprint") or digest(link["rule"]),
+        tuple(sorted(link.get("mention_ids", []))),
+    )
+
+
 def review_assets(db, run, entries, *, user_id, settings):
-    key = run.proposal_id, run.revision
-    projection = dict(_projections(db, run.project_id, {key})).get(
+    key = run.frozen.get("base_c_commit"), run.proposal_id, run.revision
+    projection = dict(_projections(db, db.get(Project, run.project_id), {key}, settings)).get(
         key, AssetProjection(complete=False)
     )
     frozen = run.frozen
@@ -165,7 +246,7 @@ def review_assets(db, run, entries, *, user_id, settings):
     # The ledger retains explicit physical proof, but discards recall-only hints.
     # Rebuild just the presence flag for this page against the same sealed release.
     terms = {
-        link["rule"]["target"]
+        _candidate_key(link): link["rule"]["target"]
         for row in entries
         for link in row.rules
         if not link.get("mapping_refs")
@@ -189,17 +270,22 @@ def review_assets(db, run, entries, *, user_id, settings):
             frozen["backend"],
             source_only=True,
         )
-        if actual["manifest_digest"] != frozen["manifest_digest"] or not view.a_recall_enabled:
+        if actual["manifest_digest"] != frozen["manifest_digest"]:
             raise AppError.conflict("A_EVIDENCE_STALE", "请重新核对来源")
+        if not view.a_recall_enabled:
+            return projection
         index = CandidateRecallIndex(
             view.manifest,
             project_id=run.project_id,
             release_id=frozen["release_id"],
             manifest_digest=frozen["manifest_digest"],
         )
-        projection.candidate_terms = {
-            t for t in terms if any(not c.get("exclusion_reason") for c in index.recall(t))
+        recalled = {
+            t
+            for t in set(terms.values())
+            if any(not c.get("exclusion_reason") for c in index.recall(t))
         }
+        projection.candidate_rules = {key for key, term in terms.items() if term in recalled}
     return projection
 
 
@@ -259,8 +345,14 @@ class _TaskAssets:
             if not asset:
                 self.summary.complete = False
             elif group := _GROUPS.get(asset.kind):
-                bucket = self.created if ref in projection.added else self.reused
-                bucket[group].add(asset.file_path if group == "mapping_files" else ref)
+                if group in ("semantic_models", "mapping_files", "topics"):
+                    identity = asset.file_path
+                    created = identity in projection.created_paths
+                else:
+                    identity = ref
+                    created = ref in projection.added
+                bucket = self.created if created else self.reused
+                bucket[group].add(identity)
 
     def result(self):
         for group in set(_GROUPS.values()):
@@ -273,7 +365,7 @@ class _TaskAssets:
         return self.summary
 
 
-def task_asset_summaries(db, project_id, task_ids):
+def task_asset_summaries(db, project_id, task_ids, *, settings=None):
     """Read all targets in the requested tasks, independent of run/evidence pagination."""
     tasks = {key: _TaskAssets() for key in task_ids}
     if not tasks:
@@ -281,12 +373,24 @@ def task_asset_summaries(db, project_id, task_ids):
     scope = (Run.project_id == project_id, Run.task_id.in_(tasks))
     by_revision = defaultdict(set)
     missing = {}
+    run_keys = {}
     for run in db.execute(
         select(
-            Run.run_id, Run.task_id, Run.proposal_id, Run.revision, Run.phase, Run.blocker_kind
-        ).where(*scope)
+            Run.run_id,
+            Run.task_id,
+            Run.proposal_id,
+            Run.revision,
+            Run.phase,
+            Run.blocker_kind,
+            Run.frozen["base_c_commit"].as_string().label("commit"),
+            Project,
+        )
+        .join(Project, Project.project_id == Run.project_id)
+        .where(*scope)
     ):
-        key = run.proposal_id, run.revision
+        project = run.Project
+        key = run.commit, run.proposal_id, run.revision
+        run_keys[run.run_id] = key
         task = tasks[run.task_id]
         if run.proposal_id or run.phase == "merged":
             by_revision[key].add(run.task_id)
@@ -326,13 +430,13 @@ def task_asset_summaries(db, project_id, task_ids):
                 assigned = {mid for link in row.rules for mid in link.get("mention_ids", [])}
                 if any(m.get("mention_id") not in assigned for m in row.mentions):
                     task.summary.complete = False
-                task.collect((row.proposal_id, row.revision), row.rules)
+                task.collect(run_keys[row.run_id], row.rules)
             except _INVALID:
                 task.summary.complete = False
     for task in missing.values():
         task.summary.complete = False
     if by_revision:
-        for key, projection in _projections(db, project_id, by_revision):
+        for key, projection in _projections(db, project, by_revision, settings):
             for tid in by_revision.pop(key):
                 tasks[tid].count(key, projection)
         for ids in by_revision.values():
@@ -341,36 +445,28 @@ def task_asset_summaries(db, project_id, task_ids):
     return {key: task.result() for key, task in tasks.items()}
 
 
-def _snapshot_status(raw, snapshot):
+def _snapshot_status(db, task, snapshot, calls):
     try:
-        audited = json.loads(raw)
+        audited = json.loads(task.verification_payload_json)
         audit = audited["semantic_audit"]
         if (
-            audit["protocol"] != STAGE1_PROTOCOL_V3
-            or hashlib.sha256(_encode(audit)).hexdigest()
-            != snapshot.get("semantic_audit_receipt_sha256")
-            or not isinstance(audit["verifier_models"], list)
+            semantic_receipt_digest(audit) != snapshot["semantic_audit_receipt_sha256"]
+            or not task.batch_plan_sha256
+            or audit["batch_plan_sha256"] != task.batch_plan_sha256
+            or audit["mentions_full"] != snapshot["semantic_mentions"]
+            or task.generate_model != snapshot["generate_model"]
+            or task.verify_model != snapshot["verify_model"]
         ):
             return "unknown"
-        models = [audit["primary_model"], *audit["verifier_models"]]
-        coverage = audit["source_coverage"]
-        keys = {item["source_id"] for item in coverage}
-        votes = audit["verifier_verdicts"]
         if (
-            not keys
-            or len(keys) != len(coverage)
-            or not all(isinstance(m, str) and m.strip() for m in models)
+            not dual_receipt_models(task, audit)
+            or task.stage != "import_confirmed"
+            or task.stale_ignored
+            or task.status not in ("migrating", "synced", "completed")
+            or not task.generated_payload_json
+            or not {"generated", "verified"}.issubset(json.loads(task.completed_stages_json))
         ):
-            return "unknown"
-        if audit["quorum_required"] != 2 or len(models) != 3 or len(set(models)) != 3:
             return "incomplete"
-        if set(votes) != {"verifier_1", "verifier_2"}:
-            return "unknown"
-        for rows in votes.values():
-            if rows.keys() != keys or any(v["source_id"] != k for k, v in rows.items()):
-                return "unknown"
-            if any(v["verdict"] != "PASS" for v in rows.values()):
-                return "incomplete"
         if audited["final_status"] != "migrating" or any(
             audited.get(k)
             for k in (
@@ -381,12 +477,20 @@ def _snapshot_status(raw, snapshot):
             )
         ):
             return "incomplete"
-        return "verified_dual"
+        try:
+            _validate_staged_receipt(task, audit)
+        except AppError:
+            return "incomplete"
+        return (
+            "verified_dual"
+            if _stage1_calls_verified(db, task, audit, calls=calls)
+            else "incomplete"
+        )
     except _INVALID:
         return "unknown"
 
 
-def _snapshot_statuses(db, project_id, versions):
+def _snapshot_statuses(db, project_id, versions, *, references=None, checksums=None):
     if not versions:
         return {}
     v, t = ZoneADocumentVersion, ZoneAMigrationTask
@@ -396,9 +500,9 @@ def _snapshot_statuses(db, project_id, versions):
             v.version_id,
             v.parser_version,
             v.snapshot_sha256,
-            t.task_id,
-            t.verification_payload_json,
+            t,
         )
+        .options(selectinload(t.batches))
         .join(t, t.version_id == v.version_id)
         .where(
             v.project_id == project_id,
@@ -407,19 +511,34 @@ def _snapshot_statuses(db, project_id, versions):
             v.version_id.in_(versions),
             v.snapshot_sha256 == t.candidate_manifest_sha256,
             v.snapshot_sha256 != "",
-            t.stage == "import_confirmed",
-            ~t.stale_ignored,
         )
     )
-    statuses = {}
-    for doc, version, parser, sha, task_id, raw in db.execute(
-        query.execution_options(yield_per=32)
+    tasks = db.execute(query).all()
+    calls = defaultdict(list)
+    for call in db.scalars(
+        select(ZoneAMigrationCall).where(
+            ZoneAMigrationCall.task_id.in_([r[-1].task_id for r in tasks]),
+            ZoneAMigrationCall.state == "succeeded",
+        )
     ):
+        calls[call.task_id].append(call)
+    statuses = {}
+    for doc, version, parser, sha, task in tasks:
         key = doc, version, parser
         try:
             snapshot = verified_payload(db, project_id, doc, version, sha)
-            if snapshot["task_id"] == task_id and snapshot["parser_version"] == parser:
-                statuses[key] = _snapshot_status(raw, snapshot)
+            if snapshot["task_id"] == task.task_id and snapshot["parser_version"] == parser:
+                statuses[key] = _snapshot_status(db, task, snapshot, calls[task.task_id])
+                if checksums is not None:
+                    checksums[doc, version] = sha
+                if references and statuses[key] == "verified_dual":
+                    payload = json.loads(task.verification_payload_json)
+                    for rid, refs in references.get(key, {}).items():
+                        try:
+                            if not refs or not _stage1_references_verified(snapshot, payload, refs):
+                                statuses[rid, key] = "incomplete"
+                        except _INVALID:
+                            statuses[rid, key] = "unknown"
         except _INVALID:
             statuses[key] = "unknown"
     return statuses
@@ -438,7 +557,7 @@ def _identifier(value):
 
 def _frozen_plan(run):
     config = run.config if isinstance(run.config, dict) else {}
-    models = config.get("models")
+    models = config.get("models") or config.get("pinned_models")
     names = (
         [_identifier(m.get("model")) if isinstance(m, dict) else None for m in models]
         if isinstance(models, list)
@@ -455,15 +574,16 @@ def _frozen_plan(run):
     return summary, len(names) == len(set(names)) == 3 and None not in names
 
 
-def _receipt(run, rows, evidence, snapshots, manual, settings):
+def _receipt(db, run, rows, evidence, snapshots, dispatched, started):
     summary, independent = _frozen_plan(run)
     verified = {}
     statuses = set()
+    evidence = [entry for entry in evidence if entry.required]
     for entry in evidence:
         anchor = entry.anchor
         key = anchor.get("doc_id"), anchor.get("version_id"), anchor.get("parser_version")
         statuses.add(
-            snapshots.get(key, "unknown")
+            snapshots.get((run.run_id, key), snapshots.get(key, "unknown"))
             if anchor.get("project_id") == run.project_id
             else "unknown"
         )
@@ -480,22 +600,40 @@ def _receipt(run, rows, evidence, snapshots, manual, settings):
                 verified[entry.fingerprint] = rules
     if statuses and "unknown" not in statuses:
         summary.stage1_status = "incomplete" if "incomplete" in statuses else "verified_dual"
-    if summary.protocol == PROTOCOL_V3:
-        if rows:
-            summary.stage2_status = "incomplete"
-            if independent and len(verified) == len(evidence) and _check_target(rows, verified):
+    if not started and run.phase in ("discovered", "running", "extracting", "verifying", "queued"):
+        summary.stage2_status = "pending"
+    elif started and summary.protocol == PROTOCOL_V3:
+        summary.stage2_status = "incomplete"
+        config = run.config
+        if (
+            independent
+            and config.get("models")
+            and verified
+            and len(verified) == len(evidence)
+            and config.get("rules") == config.get("rules_version", RULES_V3) == RULES_V3
+            and config.get("behavior_revision") == STAGE2_BEHAVIOR_REVISION
+        ):
+            models = dict(zip(_ROLES, (m["model"] for m in config["models"]), strict=True))
+            counts = defaultdict(int)
+            try:
+                matched = _match_receipts(
+                    db, run, rows, verified, models, dispatched=dispatched, counts=counts
+                )
+            except _INVALID:
+                return summary
+            if matched:
                 summary.stage2_status = "verified_dual"
-        elif run.phase in ("discovered", "running", "extracting", "verifying", "queued"):
-            summary.stage2_status = "pending"
-        _count_votes(summary, rows)
-    _approval_status(summary, run, evidence, manual, settings)
+            elif all(counts[role, "passed"] == len(verified) for role in _ROLES[1:]):
+                # A failed group reduction invalidates an otherwise unanimous result.
+                return summary
+            for role in _ROLES[1:]:
+                for kind in ("total", "passed"):
+                    setattr(summary, f"{role}_{kind}", counts[role, kind])
     return summary
 
 
-def _approval_status(summary, run, evidence, manual, settings):
+def _approval_status(summary, run, evidence, manual):
     reasons = summary.auto_approval_blockers
-    if settings and settings.distillation_require_manual_approval:
-        reasons.append("平台当前要求全人工审批")
     if manual:
         reasons.append("存在人工补证或排除记录")
     if run.previous_id or (run.revision or 0) > 1:
@@ -504,46 +642,60 @@ def _approval_status(summary, run, evidence, manual, settings):
         e.status in ("CONFLICTED", "QUARANTINED") for e in evidence
     ):
         reasons.append("存在业务分歧或待补证阻断")
-    elif run.phase != "merged" or run.blocker or not run.proposal_id:
+    elif (
+        run.phase != "merged"
+        or run.blocker
+        or run.blocker_code
+        or run.blocker_kind
+        or not run.proposal_id
+    ):
         reasons.append("尚无可批准的合并提案")
-    if "unknown" in (summary.stage1_status, summary.stage2_status):
+    if summary.stage2_status == "pending":
+        reasons.append("等待执行核验")
+    elif "unknown" in (summary.stage1_status, summary.stage2_status):
         reasons.append("历史执行记录缺失，无法核实三模型回执")
     elif summary.stage1_status != "verified_dual" or summary.stage2_status != "verified_dual":
         reasons.append("缺少完整的两阶段三模型核验回执")
-    summary.auto_approval_eligible = False if reasons else (True if settings else None)
+    if reasons:
+        summary.auto_approval_eligible = False
 
 
-def _count_votes(summary, rows):
-    # A repair invalidates both prior votes for exactly its input sources.
-    repaired = {
-        key
-        for row in rows
-        if row.stage == "repair" and isinstance(row.inputs, list)
-        for key in row.inputs
-        if isinstance(key, str)
-    }
-    for slot in (1, 2):
-        votes = {}
-        for row in rows:
+def _batch_history(db, runs, project_id):
+    dispatched = defaultdict(set)
+    for rid, tid, aid, req in db.execute(
+        select(
+            _Reservation.concept_id,
+            _Reservation.task_id,
+            _Reservation.attempt_id,
+            _Reservation.request_id,
+        ).where(_Reservation.project_id == project_id, _Reservation.concept_id.in_(runs))
+    ):
+        if runs[rid].task_id == tid:
+            dispatched[rid].add((aid, req))
+    started = set(
+        db.scalars(select(BatchRecord.run_id).where(BatchRecord.run_id.in_(runs)).distinct())
+    )
+    escalations = {}
+    for rid, stage, attempts in db.execute(
+        select(BatchRecord.run_id, BatchRecord.stage, BatchRecord.attempts)
+        .where(BatchRecord.run_id.in_(runs), BatchRecord.stage.in_(("extract", "repair")))
+        .order_by(BatchRecord.ordinal)
+    ):
+        for attempt in attempts if isinstance(attempts, list) else ():
             if (
-                row.stage != f"audit_{slot}"
-                or row.role != f"verifier_{slot}"
-                or row.protocol_version != PROTOCOL_V3
-                or not isinstance(row.inputs, list)
-                or row.group_digest != digest(row.inputs)
-                or row.checksum != digest(row.result)
+                isinstance(attempt, dict)
+                and attempt.get("tier") == "escalation"
+                and attempt.get("fenced_dispatch") is True
+                and isinstance(attempt.get("request"), str)
+                and isinstance(runs[rid].config, dict)
+                and attempt.get("escalation_fingerprint")
+                and attempt["escalation_fingerprint"] == runs[rid].config.get("escalation")
             ):
-                continue
-            try:
-                for vote in SemanticAuditResponse.model_validate(row.result).verdicts:
-                    if vote.source_id in row.inputs and row.repair_round == int(
-                        vote.source_id in repaired
-                    ):
-                        votes[vote.source_id] = vote.verdict == "PASS"
-            except _INVALID:
-                continue
-        setattr(summary, f"verifier_{slot}_passed", sum(votes.values()))
-        setattr(summary, f"verifier_{slot}_total", len(votes))
+                # Escalated sends persist the token, not a separate attempt request_id.
+                key = request_id(rid, attempt["request"], stage)
+                if (key, f"{key}/model/1") in dispatched[rid]:
+                    escalations[rid] = _identifier(attempt.get("model"))
+    return dispatched, started, escalations
 
 
 def verification_summaries(db, runs, *, settings=None):
@@ -553,6 +705,15 @@ def verification_summaries(db, runs, *, settings=None):
     project_id = next(iter(runs.values())).project_id
     if any(r.project_id != project_id for r in runs.values()):
         raise ValueError("执行不属于同一项目")
+    requested = set(runs)
+    proposal_ids = {r.proposal_id for r in runs.values() if r.proposal_id}
+    if proposal_ids:
+        runs.update(
+            (r.run_id, r)
+            for r in db.scalars(
+                select(Run).where(Run.project_id == project_id, Run.proposal_id.in_(proposal_ids))
+            )
+        )
     manual = set(
         db.scalars(
             select(Operation.run_id).where(
@@ -564,22 +725,50 @@ def verification_summaries(db, runs, *, settings=None):
     )
     evidence = defaultdict(list)
     versions = set()
+    references = defaultdict(lambda: defaultdict(set))
+    checksums = {}
     for row in db.execute(
         select(
-            Evidence.run_id, Evidence.fingerprint, Evidence.anchor, Evidence.status, Evidence.rules
-        ).where(Evidence.run_id.in_(runs), Evidence.required)
+            Evidence.run_id,
+            Evidence.fingerprint,
+            Evidence.anchor,
+            Evidence.status,
+            Evidence.rules,
+            Evidence.required,
+        ).where(Evidence.run_id.in_(runs))
     ):
         evidence[row.run_id].append(row)
-        versions.add(row.anchor.get("version_id"))
-    snapshots = _snapshot_statuses(db, project_id, versions)
+        if not row.required:
+            continue
+        anchor = row.anchor
+        versions.add(anchor.get("version_id"))
+        key = anchor.get("doc_id"), anchor.get("version_id"), anchor.get("parser_version")
+        if row.status in ("MERGED", "VERIFIED"):
+            refs = references[key][row.run_id]
+            try:
+                for link in row.rules:
+                    ids = link["mention_ids"]
+                    if not ids:
+                        raise ValueError
+                    refs.update((mid, anchor["section_id"], _span(anchor)) for mid in ids)
+            except _INVALID:
+                refs.add((None, None, ()))
+    snapshots = _snapshot_statuses(
+        db, project_id, versions, references=references, checksums=checksums
+    )
+    dispatched, started, escalations = _batch_history(db, runs, project_id)
     result = {}
     for rid, rows in groupby(_verified_batches(db, list(runs)), attrgetter("run_id")):
-        result[rid] = _receipt(
-            runs[rid], list(rows), evidence[rid], snapshots, rid in manual, settings
-        )
+        result[rid] = _receipt(db, runs[rid], rows, evidence[rid], snapshots, dispatched[rid], True)
     for rid in runs.keys() - result.keys():
-        result[rid] = _receipt(runs[rid], [], evidence[rid], snapshots, rid in manual, settings)
-    return result
+        result[rid] = _receipt(
+            db, runs[rid], [], evidence[rid], snapshots, dispatched[rid], rid in started
+        )
+    for rid, summary in result.items():
+        summary.escalation_model = escalations.get(rid)
+        _approval_status(summary, runs[rid], evidence[rid], rid in manual)
+    evaluate_proposals(db, project_id, runs, evidence, result, settings, checksums)
+    return {rid: result[rid] for rid in requested}
 
 
 def run_verification_summary(db, run, *, settings=None):
@@ -656,41 +845,60 @@ def _mapping_status(link, projection, mentions, blocker_code):
         if not c.get("exclusion_reason")
     ]
     explicit = any(item.get("physical_candidates") for item in [link, rule, *related])
-    need = classify_binding_need(
-        rule, has_explicit_mapping=explicit or bool(candidates), recall_candidates=candidates
-    )
-    if rule.get("statement_type") in ("process", "skip", "reference", "catalog", "directory"):
+    need = classify_binding_need(rule, has_explicit_mapping=explicit)
+    if need == "not_required":
         return "not_required"
-    if candidates or (not explicit and rule.get("target") in projection.candidate_terms):
-        return "candidate_pending"
-    if (
-        need != "not_required"
-        or blocker_code in ("MAPPING_UNPROVEN", "MAPPING_AMBIGUOUS")
-        or link.get("destination") == "pending_metrics"
-    ):
+    if blocker_code in ("MAPPING_UNPROVEN", "MAPPING_AMBIGUOUS"):
         return "missing_evidence"
-    return "not_required"
+    if candidates or (not explicit and _candidate_key(link) in projection.candidate_rules):
+        return "candidate_pending"
+    return "missing_evidence"
 
 
-def _topic_details(link, assets, restricted):
-    if link.get("destination") not in ("topic", "reuse"):
-        return None
+def _topic_details(link, projection, restricted, source):
+    assets = projection.assets
+    target = assets.get(link.get("target_ref"))
     ref, _, anchor = (link.get("paragraph") or link.get("target_ref") or "").partition("#")
+    if not link.get("paragraph") and target and target.kind != "knowledge":
+        refs = target.payload.get("knowledge_refs", [])
+        explanations = [r for r in refs if r.get("purpose") == "explanation"]
+        choices = explanations or refs
+        if len(choices) != 1:
+            return None
+        ref = choices[0]["ref"]
     topic = assets.get(ref)
     if not topic or topic.kind != "knowledge" or not _safe(ref, restricted):
         return None
-    owners = [
-        assets[r]
-        for r in link.get("topic_owners", [])
-        if r in assets
-        and _safe(r, restricted)
-        and any(item["ref"] == ref for item in assets[r].payload.get("knowledge_refs", []))
-    ]
-    anchors = {s["section_anchor"] for s in topic.payload["sections"]}
+    owners = projection.topic_owners.get(ref, [])
+    declared = set(link.get("topic_owners", []))
+    owners = sorted(owners, key=lambda asset: asset.ref not in declared)
+    sections = {s["section_anchor"]: s["content_sha256"] for s in topic.payload["sections"]}
+    if anchor and (
+        anchor not in sections
+        or (link.get("paragraph_sha256") and link["paragraph_sha256"] != sections[anchor])
+    ):
+        return None
+    if link.get("topic_binding_required"):
+
+        def matches(binding):
+            row = binding.model_dump() if hasattr(binding, "model_dump") else binding
+            return (
+                row.get("knowledge_ref") == ref
+                and row.get("section_anchor") == anchor
+                and not row.get("needs_rebind")
+                and row.get("content_sha256") == sections.get(anchor)
+                and any(
+                    all(span.get(k) == source.get(k) for k in SourceSpan.model_fields)
+                    for span in row.get("source_evidence_refs", [])
+                )
+            )
+
+        if not source or not any(matches(binding) for binding in projection.topic_bindings):
+            return None
     return SynthesisTopicLink(
         knowledge_ref=ref,
         title=_name(topic, restricted),
-        section_anchor=anchor if anchor in anchors else None,
+        section_anchor=_safe(anchor, restricted),
         write_reason=_safe(link.get("reason"), restricted),
         owner_names=list(
             dict.fromkeys(name for owner in owners if (name := _name(owner, restricted)))
@@ -699,10 +907,76 @@ def _topic_details(link, assets, restricted):
     )
 
 
-def _filter_views(link, assets, restricted):
-    raw = link.get("delivered_facts")
-    if not isinstance(raw, list) or not raw:
+def _warning(index, issue):
+    return SynthesisFilterFactView(
+        fact_id=f"warning-{index}",
+        kind="unknown",
+        purpose_label="待核对",
+        public_text="",
+        issues=[issue],
+    )
+
+
+def _diagnostics(link, blocker_code, details):
+    rule = link["rule"]
+    codes = set()
+    missing = set()
+    sources = [link, rule]
+    if rule.get("statement_type") in ("formula", "filter", "metric"):
+        sources.append(details or {})
+        codes.add(blocker_code)
+    for source in sources:
+        codes.add(source.get("blocker_code"))
+        diagnostics = source.get("diagnostics") or {}
+        for key in [*source.get("codes", []), *diagnostics]:
+            codes.add(key.split(":", 1)[0])
+            if (
+                key.startswith("FILTER_CONDITION_MISSING")
+                and isinstance(diagnostics, dict)
+                and key in diagnostics
+            ):
+                missing.add(digest(diagnostics[key]))
+        missing.update(digest(item) for item in source.get("missing_conditions", []))
+        if source.get("missing_condition_label"):
+            missing.add(digest(source["missing_condition_label"]))
+    for _ in range(max(len(missing), int("FILTER_CONDITION_MISSING" in codes))):
+        yield "缺少取值"
+    if "FILTER_MANDATORY_UNPROVEN" in codes:
+        yield "待确认强制性"
+    if "FILTER_UNCOVERED" in codes:
+        yield "筛选条件无法安全表述"
+
+
+def _filter_views(link, projection, restricted, blocker_code, details):
+    raw = link.get("delivered_facts", [])
+    if not isinstance(raw, list):
+        raw = [None]
+    rows = []
+    for index, item in enumerate(raw):
+        try:
+            fact = FilterFact.model_validate(item)
+            public_filter_text(fact)  # A historical operator may no longer be renderable.
+            rows.append(fact)
+        except _INVALID:
+            rows.append(_warning(index, "筛选事实记录损坏"))
+    facts = [row for row in rows if isinstance(row, FilterFact)]
+    issues = list(_diagnostics(link, blocker_code, details))
+    for fact in facts:
+        issue = (
+            "缺少取值"
+            if fact.missing_condition_label
+            else "待确认强制性"
+            if fact.kind == "default_unconfirmed"
+            else None
+        )
+        if issue in issues:
+            issues.remove(issue)
+    for index, issue in enumerate(issues, len(raw)):
+        yield _warning(index, issue)
+    if not facts:
+        yield from rows
         return
+    assets = projection.assets
     target = assets.get(link.get("target_ref"))
     payload = target.payload if target else {}
     required = set(_canonical_filter_list(payload.get("required_filters", [])))
@@ -718,12 +992,21 @@ def _filter_views(link, assets, restricted):
         for section in topic.get("sections", []):
             text = "\n".join(lines[section["start_line"] - 1 : section["end_line"]])
             paragraphs[ref, text] = ref + "#" + section["section_anchor"]
-    for item in raw:
-        try:
-            fact = FilterFact.model_validate(item)
-            text = public_filter_text(fact)
-        except _INVALID:
+    try:
+        checked = verify_delivered_facts(
+            target,
+            [assets[ref] for ref in owners if ref in assets],
+            facts,
+            topic_bindings=projection.topic_bindings,
+        )
+        failures = {item["fact_id"]: item["reason"] for item in checked["missing"]}
+    except _INVALID:
+        failures = {f.fact_id: "筛选事实记录损坏" for f in facts}
+    for fact in rows:
+        if isinstance(fact, SynthesisFilterFactView):
+            yield fact
             continue
+        text = public_filter_text(fact)
         issues = []
         predicate = fact.logical_predicate or fact.predicate
         compiled = set(_canonical_filter_list([predicate])) if predicate else set()
@@ -747,8 +1030,19 @@ def _filter_views(link, assets, restricted):
             issues.append("仅剩分类")
         elif fact.knowledge_ref and not paragraph:
             issues.append("未找到对应段落")
-        if fact.executable and not structured:
+        if fact.executable and target and target.kind == "metric" and not structured:
             issues.append("未编入必选过滤")
+        if fact.fact_id in failures:
+            paragraph = None
+            if not issues:
+                reason = failures[fact.fact_id]
+                issues.append(
+                    "筛选事实记录损坏"
+                    if reason == "筛选事实记录损坏"
+                    else "筛选段落或来源绑定不一致"
+                )
+        if not target:
+            issues.append("未找到引用方")
         if structured and not fact.executable:
             issues.append("非必选条件进入必选过滤")
         # Match the actual paragraph before masking its field name for this reader.
@@ -763,12 +1057,56 @@ def _filter_views(link, assets, restricted):
             structured_target=structured,
             topic_paragraph=paragraph,
             predicate=_safe(predicate, restricted) if _safe(fact.predicate, restricted) else None,
-            issues=issues,
+            issues=list(dict.fromkeys(issues)),
             source_lines=sorted({span.start_line for span in fact.spans}),
+            source_spans=[
+                SynthesisFilterSourceSpan(**span.model_dump())
+                for span in fact.spans
+                if span.start_line <= span.end_line
+                and all(
+                    _identifier(v) and _safe(v, restricted) for v in (span.doc_id, span.version_id)
+                )
+            ],
+        )
+    expected_required = (
+        set()
+        if not target or target.kind != "metric"
+        else set(
+            _canonical_filter_list(
+                [
+                    f.logical_predicate or f.predicate
+                    for f in facts
+                    if f.executable and (f.logical_predicate or f.predicate)
+                ]
+            )
+        )
+    )
+    extra_required = sorted(required - expected_required)
+    if "required_filters" in failures and extra_required:
+        yield SynthesisFilterFactView(
+            fact_id="required_filters",
+            kind="required",
+            purpose_label="必选过滤",
+            public_text="存在未经核实的必选过滤条件",
+            structured_target="required_filters",
+            topic_paragraph=None,
+            predicate=_safe("; ".join(extra_required), restricted),
+            issues=["存在未核实的必选过滤"],
+            source_lines=[],
+            source_spans=[],
         )
 
 
-def enrich_rule_link(link, projection, *, restricted, mentions=(), blocker_code=None):
+def enrich_rule_link(
+    link,
+    projection,
+    *,
+    restricted,
+    mentions=(),
+    blocker_code=None,
+    blocker_details=None,
+    source=None,
+):
     """Only emit resolved fields. Never accept a precomputed projection from the ledger."""
     visible = restricted is not None and projection.complete
     assets = projection.assets if visible else {}
@@ -780,6 +1118,10 @@ def enrich_rule_link(link, projection, *, restricted, mentions=(), blocker_code=
         mapping_details=list(_mapping_details(link.get("mapping_refs", []), projection, restricted))
         if visible
         else [],
-        topic_details=_topic_details(link, assets, restricted),
-        filter_facts=list(_filter_views(link, assets, restricted)) if visible else [],
+        topic_details=_topic_details(link, projection, restricted, source) if visible else None,
+        filter_facts=list(
+            _filter_views(link, projection, restricted, blocker_code, blocker_details)
+        )
+        if visible
+        else [],
     )

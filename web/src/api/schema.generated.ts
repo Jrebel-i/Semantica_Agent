@@ -7133,6 +7133,8 @@ export interface components {
             auto_approval_blockers?: string[];
             /** Auto Approval Eligible */
             auto_approval_eligible?: boolean | null;
+            /** Escalation Model */
+            escalation_model?: string | null;
             /** Primary Model */
             primary_model?: string | null;
             /** Protocol */
@@ -10167,10 +10169,26 @@ export interface components {
             purpose_label: string;
             /** Source Lines */
             source_lines?: number[];
+            /** Source Spans */
+            source_spans?: components["schemas"]["SynthesisFilterSourceSpan"][];
             /** Structured Target */
             structured_target?: string | null;
             /** Topic Paragraph */
             topic_paragraph?: string | null;
+        };
+        /**
+         * SynthesisFilterSourceSpan
+         * @description Authorized document coordinates for a delivered condition.
+         */
+        SynthesisFilterSourceSpan: {
+            /** Doc Id */
+            doc_id: string;
+            /** End Line */
+            end_line: number;
+            /** Start Line */
+            start_line: number;
+            /** Version Id */
+            version_id: string;
         };
         /** SynthesisMappingLink */
         SynthesisMappingLink: {

@@ -18478,6 +18478,17 @@
             ],
             "title": "Auto Approval Eligible"
           },
+          "escalation_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Escalation Model"
+          },
           "primary_model": {
             "anyOf": [
               {
@@ -27010,6 +27021,13 @@
             "title": "Source Lines",
             "type": "array"
           },
+          "source_spans": {
+            "items": {
+              "$ref": "#/components/schemas/SynthesisFilterSourceSpan"
+            },
+            "title": "Source Spans",
+            "type": "array"
+          },
           "structured_target": {
             "anyOf": [
               {
@@ -27040,6 +27058,42 @@
           "public_text"
         ],
         "title": "SynthesisFilterFactView",
+        "type": "object"
+      },
+      "SynthesisFilterSourceSpan": {
+        "additionalProperties": false,
+        "description": "Authorized document coordinates for a delivered condition.",
+        "properties": {
+          "doc_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Doc Id",
+            "type": "string"
+          },
+          "end_line": {
+            "minimum": 1.0,
+            "title": "End Line",
+            "type": "integer"
+          },
+          "start_line": {
+            "minimum": 1.0,
+            "title": "Start Line",
+            "type": "integer"
+          },
+          "version_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Version Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "doc_id",
+          "version_id",
+          "start_line",
+          "end_line"
+        ],
+        "title": "SynthesisFilterSourceSpan",
         "type": "object"
       },
       "SynthesisMappingLink": {

@@ -110,7 +110,7 @@ def migration_tasks(
             for row in counts:
                 phases[row.task_id][row.phase] += row.amount
                 outcomes[row.task_id][migration_outcome(row, proposals)] += row.amount
-        summaries = task_asset_summaries(db, pid, phases)
+        summaries = task_asset_summaries(db, pid, phases, settings=request.app.state.settings)
         items = [
             MigrationTaskSummary(
                 asset_summary=summaries[task.task_id],

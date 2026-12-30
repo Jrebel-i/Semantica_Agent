@@ -276,10 +276,22 @@ def run_detail(
     outcome = "pausing" if phase == "pausing" else migration_outcome(run, proposals)
     if outcome == "merged" and not run.proposal_id and set(stats["destinations"]) == {"reuse"}:
         outcome = "reused"
-    return SynthesisRunDetail(
-        verification_receipt=receipts.get(run.run_id)
+    receipt = (
+        receipts.get(run.run_id)
         if receipts is not None
-        else run_verification_summary(db, run, settings=settings),
+        else run_verification_summary(db, run, settings=settings)
+    )
+    if baseline_stale and receipt is not None:
+        receipt = receipt.model_copy(
+            update={
+                "auto_approval_eligible": False,
+                "auto_approval_blockers": list(
+                    dict.fromkeys([*receipt.auto_approval_blockers, "基准快照已过期"])
+                ),
+            }
+        )
+    return SynthesisRunDetail(
+        verification_receipt=receipt,
         outcome=outcome,
         usage=usage,
         uncertain_batches=uncertain,
@@ -480,7 +492,9 @@ def _matches_recorded_rule(link):
         return False
 
 
-def _item(row, project_id, *, restricted=None, projection=None, blocker_code=None):
+def _item(
+    row, project_id, *, restricted=None, projection=None, blocker_code=None, blocker_details=None
+):
     from .feedback import digest
     from .native_plan import _ref_contains_restricted
     from .semantic_verify import collect_restricted_from_links
@@ -540,7 +554,9 @@ def _item(row, project_id, *, restricted=None, projection=None, blocker_code=Non
                         projection or AssetProjection(),
                         restricted=visible if matches else None,
                         mentions=row.mentions,
+                        source=row.anchor,
                         blocker_code=blocker_code,
+                        blocker_details=blocker_details,
                     ),
                     display_name=label if show_name else None,
                     mapping_refs=_visible_refs(link, "mapping_refs", visible),
@@ -653,6 +669,7 @@ def review_statements(
         shown = [r for r in runs if r.run_id in page_ids or not total]
         proposals = proposal_outcomes(db, project_id, {proposal_id})
         histories = review_history(db, shown)
+        by_run = {r.run_id: r for r in shown}
         receipts = verification_summaries(db, shown, settings=request.app.state.settings)
         projection = review_assets(
             db, runs[0], entries, user_id=actor.user.user_id, settings=request.app.state.settings
@@ -671,7 +688,14 @@ def review_statements(
                 for r in shown
             ],
             items=[
-                _item(row, project_id, restricted=restricted, projection=projection)
+                _item(
+                    row,
+                    project_id,
+                    restricted=restricted,
+                    projection=projection,
+                    blocker_code=by_run[row.run_id].blocker_code,
+                    blocker_details=by_run[row.run_id].blocker_details,
+                )
                 for row in entries
             ],
             page=page,
@@ -718,6 +742,7 @@ def list_synthesis_evidence(
                 restricted=restricted,
                 projection=projection,
                 blocker_code=run.blocker_code,
+                blocker_details=run.blocker_details,
             )
             for row in entries
         ]
