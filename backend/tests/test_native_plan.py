@@ -29,7 +29,14 @@ def test_two_identical_unbound_variants_keep_both_sources():
         [dict(table_fqn=TABLE, columns=["Amount", "Category", "EventID"], grain_candidates=[])],
         b_snapshot_ref="snapshot",
     )
-    plan = NativePlan({}, sales, True, zone_b_catalog=catalog)
+    field_doc = "## 涉及字段\n| 字段 | 业务名称 |\n|---|---|\n| Category | 业务分类 |\n"
+    plan = NativePlan(
+        {},
+        sales,
+        True,
+        zone_b_catalog=catalog,
+        document_texts={("first", "v1"): field_doc, ("second", "v1"): field_doc},
+    )
     assert plan.build() and not plan.review_blockers
     assert len(plan.unbound_variant_refs) == 1 and all(
         c.destination == "pending_metrics" for c in sales
@@ -85,7 +92,10 @@ def test_structured_grain_controls_native_eligibility(grain, code):
     assert evidence.required_filters == ["Category = 'A'"]
     assert evidence.explanatory_notes == ["按业务范围汇总"]
     proof = prove_sql_variant(evidence, catalog)
-    plan = NativePlan({}, [sales], True, zone_b_catalog=catalog)
+    field_doc = "## 涉及字段\n| 字段 | 业务名称 |\n|---|---|\n| Category | 业务分类 |\n"
+    plan = NativePlan(
+        {}, [sales], True, zone_b_catalog=catalog, document_texts={("a", "v1"): field_doc}
+    )
     changes = plan.build()
     if code:
         assert [(b.code, b.location) for b in proof.blockers] == [(code, "grain")]
