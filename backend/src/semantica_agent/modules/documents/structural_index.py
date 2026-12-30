@@ -16,6 +16,7 @@ from .parser import _MD_HEADING_RE, ParsedLine, ParsedSection
 from .statements import table_cells
 
 _DENSE_FACTOR = 1.25  # One bounded allowance, even for slices overlapping several regions.
+_MAX_READONLY_CONTEXT_BYTES = 4096
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ class SqlBlockRegion:
 class StructuralIndex:
     tables: tuple[TableRegion, ...] = ()
     sql_blocks: tuple[SqlBlockRegion, ...] = ()
+    heading_path_starts: tuple[tuple[int, tuple[int, ...]], ...] = ()
 
     @property
     def is_empty(self) -> bool:
@@ -79,6 +81,45 @@ class StructuralIndex:
                 return nearest(cuts) or nearest((block.fence_start_line - 1, block.fence_end_line))
         return None
 
+    def readonly_context(self, lines, start_line: int, end_line: int) -> dict:
+        """Return bounded, syntax-only context strictly outside the owned span."""
+        if not lines or end_line < start_line:
+            return {}
+        first = _field(lines[0], "line_no")
+        result = {}
+
+        def include(key, numbers):
+            if not numbers:
+                return
+            rows = []
+            char_lower_bound = 0
+            for number in numbers:
+                offset = number - first
+                if not 0 <= offset < len(lines) or _field(lines[offset], "line_no") != number:
+                    return
+                text = _field(lines[offset], "text")
+                char_lower_bound += len(text)
+                if char_lower_bound > _MAX_READONLY_CONTEXT_BYTES:
+                    return
+                rows.append([number, text])
+            candidate = {**result, key: rows}
+            size = len(json.dumps(candidate, ensure_ascii=False).encode())
+            if size <= _MAX_READONLY_CONTEXT_BYTES:
+                result[key] = rows
+
+        pos = bisect_right(self.heading_path_starts, start_line, key=lambda entry: entry[0])
+        if pos:
+            include(
+                "heading_path",
+                tuple(n for n in self.heading_path_starts[pos - 1][1] if n < start_line),
+            )
+        pos = bisect_right(self.tables, start_line, key=lambda table: table.start_line)
+        if pos:
+            table = self.tables[pos - 1]
+            if start_line > table.separator_line and end_line <= table.end_line:
+                include("table_header", (table.header_line, table.separator_line))
+        return result
+
     def readonly_context_lines(self, start_line: int, end_line: int) -> list[int]:
         if end_line < start_line:
             return []
@@ -105,7 +146,12 @@ class StructuralIndex:
         if self.is_empty:
             return ""
         return sha256(
-            json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode()
+            json.dumps(
+                {"tables": self.tables, "sql_blocks": self.sql_blocks},
+                default=asdict,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
         ).hexdigest()
 
 
@@ -431,8 +477,17 @@ def build_structural_index(
     ]
     if any(right.line_no != left.line_no + 1 for left, right in pairwise(rows)):
         return StructuralIndex()
-    levels = {_field(s, "start_line"): _field(s, "level") for s in sections}
+    levels = {}
+    for s in sections:
+        try:
+            start = _field(s, "start_line")
+            level = _field(s, "level")
+        except (KeyError, AttributeError, TypeError):
+            continue
+        if isinstance(start, int) and isinstance(level, int):
+            levels[start] = level
     path: list[tuple[int, int]] = []
+    heading_starts: list[tuple[int, tuple[int, ...]]] = []
     tables = []
     blocks = []
     pos = 0
@@ -467,10 +522,11 @@ def build_structural_index(
                 while path and path[-1][0] >= level:
                     path.pop()
                 path.append((level, row.line_no))
+                heading_starts.append((row.line_no, tuple(n for _, n in path)))
         elif "|" in row.text and pos + 1 < len(rows):
             table, pos = _table(rows, pos, tuple(n for _, n in path))
             if table:
                 tables.append(table)
             continue
         pos += 1
-    return StructuralIndex(tuple(tables), tuple(blocks))
+    return StructuralIndex(tuple(tables), tuple(blocks), tuple(heading_starts))

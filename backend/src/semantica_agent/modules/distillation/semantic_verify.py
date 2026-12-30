@@ -149,6 +149,12 @@ Evidence pointers must use either a two-integer inclusive lines pair
 never both; omit value_or_operator unless it is an exact verbatim
 substring of the cited lines or ref.
 Omit optional fields when absent."""
+_READONLY_CONTEXT_GUIDANCE = """Omitted readonly_context means no structural context was available.
+When present, readonly_context contains heading_path and/or table_header from
+the same frozen document and is read-only context for interpreting inherited
+subject, scope, and table column labels. Never emit context-only claims,
+evidence pointers into readonly_context, physical bindings based solely on
+readonly_context, or new obligations based solely on readonly_context."""
 _DERIVE = """Derive structured semantic statements for the supplied target from
 each source.
 Prefer typed definitions, formulas, filters and scenarios. Use process only
@@ -229,8 +235,12 @@ Contradictory statements must be mutually incompatible under the same
 applicable conditions.
 Use insufficient evidence when a reliable determination is impossible.
 Return one relationship for every supplied pair in its original order."""
-_EXTRACT, _INVENTORY, _AUDIT, _REPAIR, _RELATION = PROMPTS = tuple(
-    _BASE + "\n" + body for body in (_DERIVE, _LIST, _ASSESS, _CORRECT + "\n" + _DERIVE, _COMPARE)
+_EXTRACT, _INVENTORY, _AUDIT, _REPAIR, _RELATION = PROMPTS = (
+    _BASE + "\n" + _READONLY_CONTEXT_GUIDANCE + "\n" + _DERIVE,
+    _BASE + "\n" + _READONLY_CONTEXT_GUIDANCE + "\n" + _LIST,
+    _BASE + "\n" + _READONLY_CONTEXT_GUIDANCE + "\n" + _ASSESS,
+    _BASE + "\n" + _READONLY_CONTEXT_GUIDANCE + "\n" + _CORRECT + "\n" + _DERIVE,
+    _BASE + "\n" + _COMPARE,
 )
 
 
@@ -1604,7 +1614,12 @@ def calibration(model, stage):
 def _check_prediction(model, stage, group, *, candidate=None, inventory=(), decision=None):
     inputs = dict(
         sources=len(group),
-        source_bytes=sum(len(s["text"].encode()) for s in group),
+        source_bytes=sum(len(s["text"].encode()) for s in group)
+        + sum(
+            len(json.dumps(s["readonly_context"], ensure_ascii=False).encode())
+            for s in group
+            if s.get("readonly_context")
+        ),
         mentions=sum(len(s["mentions"]) for s in group),
         claims=sum(len((candidate or {}).get(g, ())) for g in legacy._GROUPS),
         obligations=sum(len(r.obligations) for r in inventory),

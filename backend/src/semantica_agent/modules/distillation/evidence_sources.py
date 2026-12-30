@@ -14,7 +14,11 @@ from semantica_agent.modules.builds.delivery_identity import matches_snapshot
 from semantica_agent.modules.builds.models import Build, CurrentRelease
 from semantica_agent.modules.documents import notices, references
 from semantica_agent.modules.documents.models import ZoneADocument, ZoneASnapshotEvent
-from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
+from semantica_agent.modules.documents.parser import (
+    ParsedLine,
+    scan_sensitive_content,
+    validate_filename,
+)
 from semantica_agent.modules.documents.review import (
     is_clean_overview_boilerplate,
     is_clean_variant_boilerplate,
@@ -37,6 +41,7 @@ from semantica_agent.modules.documents.statements import (
     unfenced_rows,
     variant_header_titles,
 )
+from semantica_agent.modules.documents.structural_index import build_structural_index
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.models import AuthAuditLog
 from semantica_agent.modules.iam.usecases import resolve_job_actor
@@ -245,6 +250,7 @@ def _iter_sources(
     mention_ids=None,
     rank=None,
     semantic_annotations: bool = False,
+    include_readonly_context: bool = False,
     pinned_view=None,
 ):
     """Keep repeated anchors and all triage categories. Never hold a session over a yield."""
@@ -296,6 +302,7 @@ def _iter_sources(
     preview_lines: set[int] = set()
     prov_lines: set[int] = set()
     corroborated_titles: list[str] = []
+    structural_index = None
     for mention in sorted(
         items,
         key=lambda m: (
@@ -322,6 +329,20 @@ def _iter_sources(
                 originals = {m["mention_id"]: m for m in data["mentions"]}
                 if candidates:
                     candidates.load_document(data)
+                if include_readonly_context:
+                    # Frozen v1 snapshots carry the upload format only in the manifest path.
+                    try:
+                        _, file_format = validate_filename(posixpath.basename(meta["file_path"]))
+                        headings = [
+                            s
+                            for s in data["sections"]
+                            if isinstance(s, dict) and "start_line" in s and "level" in s
+                        ]
+                        structural_index = build_structural_index(
+                            data["lines"], headings, file_format
+                        )
+                    except (AppError, KeyError, TypeError, AttributeError):
+                        structural_index = None
                 if semantic_annotations:
                     section_titles = {
                         s["section_id"]: s.get("title", "")
@@ -392,6 +413,12 @@ def _iter_sources(
         ):
             raise frozen_sources._unavailable()
         anchor, text = _original(mention, meta, data)
+        if structural_index is not None:
+            context = structural_index.readonly_context(
+                data["lines"], anchor["start_line"], anchor["end_line"]
+            )
+            if context:
+                mention = dict(mention, _readonly_context=context)
         if candidates:
             mention = candidates.enrich(mention, text)
         if not semantic_annotations:
@@ -503,6 +530,7 @@ def iter_sources(
     mention_ids=None,
     rank=None,
     semantic_annotations: bool = False,
+    include_readonly_context: bool = False,
     pinned_view=None,
     _limit=None,
 ):
@@ -522,6 +550,7 @@ def iter_sources(
             mention_ids=mention_ids,
             rank=rank,
             semantic_annotations=semantic_annotations,
+            include_readonly_context=include_readonly_context,
             pinned_view=pinned_view,
         )
         yield from islice(sources, _limit)
