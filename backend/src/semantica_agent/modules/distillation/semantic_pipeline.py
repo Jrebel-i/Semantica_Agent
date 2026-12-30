@@ -311,16 +311,21 @@ def _save(
             reason.endswith((" · INCOMPLETE", " · PHYSICAL_LEAK")) for reason in issues.values()
         ):
             set_run_blocker(
-                live, kind="technical", code="EXTRACTION_INCOMPLETE",
+                live,
+                kind="technical",
+                code="EXTRACTION_INCOMPLETE",
                 message="提取或独立核验不完整，请回读原文",
             )
-        elif limit := next((r for r in issues.values() if r in (
-            semantic_reduce._LIMIT, semantic_reduce._BUDGET
-        )), None):
+        elif limit := next(
+            (r for r in issues.values() if r in (semantic_reduce._LIMIT, semantic_reduce._BUDGET)),
+            None,
+        ):
             set_run_blocker(live, kind="budget", code="REDUCE_LIMIT", message=limit)
         elif conflicted:
             set_run_blocker(
-                live, kind="conflict", code="RULE_CONFLICT",
+                live,
+                kind="conflict",
+                code="RULE_CONFLICT",
                 message="业务分歧 · 两阶段已核实双方原文，请核对范围、有效期和口径",
             )
         elif stats["blocked"]:
@@ -412,6 +417,19 @@ def _collect_run_restriction_records(db, run):
     return attempt_ids, verified_payloads
 
 
+class _SemanticJournal(records.Journal):
+    """Freeze the actual role model alongside each request, including validation retries."""
+
+    def _begin(self, *args, protocol_attempt=None, **kwargs):
+        model = next(m.model for m in self.calls.models if m.role == kwargs["role"])
+
+        def identity(attempts):
+            fields = protocol_attempt(attempts) if protocol_attempt else {}
+            return {"model": model, **fields}
+
+        return super()._begin(*args, protocol_attempt=identity, **kwargs)
+
+
 def analyze(engine, settings, run_id, *, client=None, job=None):
     """Keep verified results across job leases and bounded Map allocations."""
     with create_session_factory(engine).begin() as db:
@@ -421,11 +439,19 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         if not run or run.phase != ("queued" if job else "discovered"):
             raise ledger.invalid()
         user_id = records.authorize(db, run, settings, job)
-        from .synthesis_review import review_hint
-
-        hint = review_hint(db, run)
-        if not run.config or set(run.config) == {"partial_quarantine_enabled"}:
-            ledger.require_new_verification_policy(settings)
+        supplement = (
+            db.scalar(
+                select(records.Operation)
+                .filter_by(run_id=run_id, action="supplement")
+                .order_by(records.Operation.expected_version.desc())
+                .limit(1)
+            )
+            if run.source == "migration"
+            else None
+        )
+        hint = supplement.result["review"]["reason"] if supplement else None
+        supplement_id = supplement.id if supplement else None
+        ledger.require_new_verification_policy(settings)
         v2 = settings.stage2_verification_protocol == "semantic_v2"
         metadata = {} if v2 else None
         representatives = {}
@@ -559,8 +585,11 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                 metadata=metadata,
             )
         calls = semantic_batches.Calls(engine, settings, run, client, job)
-        journal = records.Journal(calls, job)
+        if v2:
+            calls.policy.require_dual_verification()
+        journal = _SemanticJournal(calls, job) if v2 else records.Journal(calls, job)
         journal.review_hint = hint
+        journal.supplement_id = supplement_id
         if v2:
             journal.on_pause = scrub_leaks
         batches = (
@@ -635,6 +664,8 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             code="REDUCER_PROTOCOL_FAILED",
             message="归并响应未通过协议校验，请重试",
         )
+    except semantic_batches.ModelPolicyChanged as exc:
+        blocker = dict(kind="stale", code="MODEL_POLICY_CHANGED", message=str(exc))
     except records.StaleExecutionConfig as exc:
         blocker = dict(kind="technical", code="STALE_EXECUTION_CONFIG", message=str(exc))
     except BudgetError as exc:

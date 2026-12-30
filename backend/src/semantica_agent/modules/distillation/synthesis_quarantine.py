@@ -20,7 +20,7 @@ from .semantic_verify import PROTOCOL_V3, BatchSemanticExtractV2
 def _attempt(db, run, row, ancestors):
     for rid in ancestors:
         owner = db.get(ledger.Run, rid)
-        if owner.config != run.config:
+        if not records._same_execution_config(owner.config, run.config):
             break
         receipt = db.get(records.BatchRecord, (rid, row.stage, row.digest))
         if not receipt:

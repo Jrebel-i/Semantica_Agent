@@ -418,10 +418,12 @@ def start(engine, settings, pid, user, body):
             dependencies=docs,
         )
         db.add(task)
+        pinned = ledger.pinned_policy_config(policy, settings)
         for target, items in gathered.items():
             run = ledger.attach_discovery(
                 db,
                 items,
+                pinned=pinned,
                 settings=settings,
                 user_id=user,
                 task_id=task.task_id,

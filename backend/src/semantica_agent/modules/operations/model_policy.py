@@ -213,11 +213,24 @@ class ResolvedModelPolicy:
     escalation: EscalationSpec | None = None
     legacy_policy_digest: str = ""
 
+    def require_dual_verification(self) -> None:
+        models = (self.primary, *self.verifiers)
+        if (
+            self.protocol_version != "semantic_v2"
+            or self.quorum != 2
+            or tuple(m.role for m in models) != ("primary", "verifier_1", "verifier_2")
+            or not all(m.model and m.model.strip() for m in models)
+            or slot_error(*(m.model for m in models))
+        ):
+            raise AppError.precondition_failed("MODEL_POLICY_INVALID", "需要两个独立核验模型")
+
 
 def slot_error(primary: str, first: str, second: str) -> str | None:
     if second and not first:
         return "第二核验模型需要先配置第一核验模型"
-    names = [name for name in (primary, first, second) if name]
+    names = [name.strip() for name in (primary, first, second) if name]
+    if any(not name for name in names):
+        return "模型名不能为空白"
     if len(set(names)) != len(names):
         return "生成模型和各核验模型必须互不相同"
     return None
@@ -458,15 +471,14 @@ def resolve_model_policy(
             cfg.default_verify_model,
             cfg.secondary_verify_model,
         )
-        if protocol == "semantic_v2":
-            problem = slot_error(primary, first, second)
-            if problem or not first or not second:
-                raise AppError.precondition_failed(
-                    "MODEL_POLICY_INVALID", problem or "需要两个独立核验模型"
-                )
+        problem = slot_error(primary, first, second)
+        if problem or not first or (protocol == "semantic_v2" and not second):
+            raise AppError.precondition_failed(
+                "MODEL_POLICY_INVALID", problem or "需要独立核验模型"
+            )
         url = _validate_approved_gateway(cfg.base_url, settings)
         generator = spec("primary", primary)
-        verifiers = [spec("verifier_1", first or primary)]
+        verifiers = [spec("verifier_1", first)]
         if protocol == "semantic_v2" and second:
             verifiers.append(spec("verifier_2", second))
         escalation = (

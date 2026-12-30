@@ -54,11 +54,42 @@ def test_default_migration_protocol_requires_two_independent_votes(policy_config
         assert err.value.code == "MODEL_POLICY_INVALID"
 
 
+@pytest.mark.parametrize("stage2", [False, True])
+def test_duplicate_models_rejected_before_dispatch(policy_config, stage2):
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.operations.models import PlatformModelConfig
+
+    engine, settings, _, _ = policy_config
+    settings.stage1_verification_protocol = settings.stage2_verification_protocol = "semantic_v2"
+    with Session(engine) as db, db.begin():
+        cfg = db.get(PlatformModelConfig, "default")
+        cfg.default_verify_model = cfg.secondary_verify_model = "first"
+    with pytest.raises(AppError) as err:
+        resolve_model_policy(engine, settings, stage2=stage2)
+    assert err.value.code == "MODEL_POLICY_INVALID"
+
+
+def test_no_implicit_legacy_synthesis(policy_config):
+    from semantica_agent.modules.distillation.evidence_ledger import require_new_verification_policy
+
+    _, settings, _, _ = policy_config
+    require_new_verification_policy(settings)
+    for config in (
+        None,
+        settings.model_copy(update={"app_env": "development"}),
+        settings.model_copy(update={"stage2_verification_protocol": "legacy"}),
+    ):
+        with pytest.raises(AppError) as err:
+            require_new_verification_policy(config)
+        assert err.value.code == "MODEL_POLICY_INVALID"
+
+
 def test_policy_quorum_digest_and_windows(policy_config):
     engine, settings, save, secret = policy_config
-    legacy = resolve_model_policy(engine, settings)
-    assert legacy.protocol_version == "legacy" and legacy.verifiers[0].model == "primary"
-    assert not legacy.primary.window.configured_synthesis and legacy.primary.window.configured_audit
+    with pytest.raises(AppError) as err:
+        resolve_model_policy(engine, settings)
+    assert err.value.code == "MODEL_POLICY_INVALID"
     data0 = save(default_distill_model="primary")
     assert data0["verification_policy"]["independent_verifier_count"] == 0
     assert data0["verification_policy"]["quorum_required"] == 2

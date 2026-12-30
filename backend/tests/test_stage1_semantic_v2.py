@@ -472,6 +472,37 @@ def test_targeted_repair_once(env, mode, expected):
             assert [s["id"] for s in payload["sources"]] == ["p1_s2"]
 
 
+@pytest.mark.parametrize("stage", ["repair", "audit_repair_w1"])
+def test_confirmed_repair_requires_actual_calls(env, stage):
+    from test_document_snapshots import confirm
+
+    from semantica_agent.modules.distillation.migration_verification import _stage1_verified
+    from semantica_agent.modules.documents.snapshots import verified_payload
+
+    client, settings, gateway = env
+    gateway.mode = "repair"
+    task, _ = run(env, "# accepted\n# needs correction")
+    confirm(client, settings, task)
+    with Session(client.app.state.engine) as db:
+        identity = (
+            db,
+            task["project_id"],
+            task["doc_id"],
+            task["version_id"],
+            task["candidate_manifest_sha256"],
+        )
+        mentions = verified_payload(*identity)["mentions"]
+        refs = {
+            (m["mention_id"], m["section_id"], (m["start_line"], m["end_line"], None, None))
+            for m in mentions
+        }
+        assert refs and _stage1_verified(*identity, refs)
+        call = db.scalar(select(ZoneAMigrationCall).filter_by(task_id=task["task_id"], stage=stage))
+        db.delete(call)
+        db.flush()
+        assert not _stage1_verified(*identity, refs)
+
+
 @pytest.mark.parametrize("value", ["secret", None])
 def test_knowledge_receipt_replays_block_without_physical_keys(env, monkeypatch, value):
     from semantica_agent.modules.documents.checkpoints import Checkpoints, Superseded
@@ -666,6 +697,24 @@ def _legacy_verify_failure(env):
     return client, settings, gateway, task
 
 
+@pytest.mark.parametrize("entry", ["run", "retry"])
+def test_explicit_legacy_cannot_dispatch_or_retry(env, entry):
+    if entry == "retry":
+        client, settings, gateway, task = _legacy_verify_failure(env)
+        url = f"{ZONE}/migration-tasks/{task['task_id']}/retry"
+        before = len(gateway.verify_calls)
+    else:
+        client, settings, gateway = env
+        url = upload(client, "Example") + "/run"
+    settings.stage1_verification_protocol = "legacy"
+    response = client.post(url)
+    assert response.status_code == 412 and response.json()["code"] == "MODEL_POLICY_INVALID"
+    if entry == "retry":
+        assert len(gateway.verify_calls) == before
+    else:
+        assert not gateway.calls
+
+
 def test_frozen_legacy_plan_does_not_switch_protocol(env):
     client, settings, gateway, task = _legacy_verify_failure(env)
     assert task["batches"][0]["stage"] == "verify_failed"
@@ -837,13 +886,50 @@ def test_changed_semantic_policy_is_fenced(env):
     assert len(g.calls) == 4
 
 
+@pytest.mark.parametrize("problem", ["legacy", "implicit_legacy", "missing_verifier", "budget"])
+def test_upload_rejects_unready_plan_before_enqueue(env, problem):
+    client, settings, gateway = env
+    if problem == "budget":
+        del settings.platform_model_budgets[MODELS[2]]
+    elif problem == "missing_verifier":
+        assert client.put(
+            "/api/v1/admin/platform-sk", json={"secondary_verify_model": ""}
+        ).is_success
+    else:
+        settings.stage1_verification_protocol = "legacy"
+        if problem == "implicit_legacy":
+            settings.app_env = "development"
+            settings.model_fields_set.discard("stage1_verification_protocol")
+    response = client.post(
+        ZONE + "/documents", files=[("files", ("a.md", b"Sales", "text/markdown"))]
+    )
+    assert response.status_code == 412
+    with Session(client.app.state.engine) as db:
+        assert db.scalar(select(ZoneAMigrationTask)) is None
+    assert not gateway.calls
+
+
+def test_duplicate_and_invalid_upload_do_not_require_model_policy(env):
+    client, settings, gateway = env
+    files = [("files", ("valid.md", b"Sales", "text/markdown"))]
+    assert client.post(ZONE + "/documents", files=files).is_success
+    settings.stage1_verification_protocol = "legacy"
+    response = client.post(
+        ZONE + "/documents", files=[*files, ("files", ("bad.md", b"", "text/markdown"))]
+    )
+    duplicate, failed = response.json()["data"]["items"]
+    assert duplicate["outcome"] == "duplicate"
+    assert failed["outcome"] == "failed" and failed["error_code"] != "MODEL_POLICY_INVALID"
+    assert not gateway.calls
+
+
 def test_missing_second_verifier_fails_before_call_and_can_resume(env):
     client, _, gateway = env
+    url = upload(client, "A definition.") + "/run"
     assert (
         client.put("/api/v1/admin/platform-sk", json={"secondary_verify_model": ""}).status_code
         == 200
     )
-    url = upload(client, "A definition.") + "/run"
     blocked = client.post(url)
     assert blocked.status_code == 412 and blocked.json()["code"] == "MODEL_POLICY_INVALID"
     assert not gateway.calls
@@ -856,8 +942,8 @@ def test_missing_second_verifier_fails_before_call_and_can_resume(env):
 
 def test_missing_budget_fails_before_network(env):
     client, settings, g = env
-    del settings.platform_model_budgets[MODELS[1]]
     url = upload(client, "A definition")
+    del settings.platform_model_budgets[MODELS[1]]
     response = client.post(url + "/run")
     assert response.status_code == 412 and response.json()["code"] == "MODEL_WINDOW_UNKNOWN"
     assert not g.calls
@@ -1399,7 +1485,7 @@ def test_cross_piece_budget_and_shared_evidence(env, input_limit):
         update=dict(audit_target_input=input_limit)
     )
     texts = ["sales " + chr(97 + i) * 650 for i in range(5)]
-    task, _ = run(env, "\n\n".join(texts))
+    task, audit = run(env, "\n\n".join(texts))
     # Interior pieces carry both neighbors. Their audit is over 8,000 bytes.
     if input_limit == 8000:
         assert task["stage"] == "failed" and task["error_code"] == "MODEL_WINDOW_EXCEEDED"
@@ -1412,6 +1498,22 @@ def test_cross_piece_budget_and_shared_evidence(env, input_limit):
         if stage.startswith("cross_piece_audit") and model == MODELS[1]
     ]
     assert [stage for stage, _ in waves] == [f"cross_piece_audit_w{i}" for i in range(16, 26)]
+    assert [(stage, p["pieces"]) for stage, p in waves] == [
+        (stage, p["pieces"])
+        for stage, model, p in g.calls
+        if stage.startswith("cross_piece_audit") and model == MODELS[2]
+    ]
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.documents.snapshots import candidate_bytes
+
+    with Session(env[0].app.state.engine) as db:
+        row = db.get(ZoneAMigrationTask, task["task_id"])
+        assert candidate_bytes(db, row.project_id, row.task_id)
+        for role in ("verifier_2", "verifier_1"):
+            del audit["semantic_audit"]["verifier_verdicts"][role]["doc_cross_piece_w10"]
+            row.verification_payload_json = json.dumps(audit)
+            with pytest.raises(AppError, match="导入清单"):
+                candidate_bytes(db, row.project_id, row.task_id)
     assert {
         t
         for _, p in waves
@@ -2121,7 +2223,7 @@ def test_failed_generation_preserves_historical_plan(env, monkeypatch, protocol)
 
 
 def test_legacy_invalid_mention_replans_without_erasing_checkpoint(env, monkeypatch):
-    client, _, gateway = _legacy_gateway(env)
+    client, settings, gateway = _legacy_gateway(env)
 
     def invalid(**kwargs):
         raise DualModelCallError(stage="generate", code="INVALID_MENTION", message="invalid")
@@ -2136,6 +2238,7 @@ def test_legacy_invalid_mention_replans_without_erasing_checkpoint(env, monkeypa
         anchor = old.batches[0].anchor_json
         calls = db.execute(select(ZoneAMigrationCall.__table__)).all()
         assert calls and digest
+    settings.stage1_verification_protocol = "semantic_v2"
     response = client.post(f"{ZONE}/migration-tasks/{tid}/retry")
     assert response.status_code == 200 and response.json()["data"]["task_id"] != tid
     with Session(client.app.state.engine) as db:
