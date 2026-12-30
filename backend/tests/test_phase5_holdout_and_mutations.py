@@ -1256,7 +1256,14 @@ class Stage2Gateway(WireGateway):
                     [f"l{i}", line, token.start(), token.end(), token[0]]
                     for i, token in enumerate(tokens, 1)
                 ]
-                assert set(raw) == ({"id", "rows", "literals"} if literals else {"id", "rows"})
+                expected_keys = {"id", "rows"}
+                if literals:
+                    expected_keys.add("literals")
+                if "readonly_context" in raw:
+                    expected_keys.add("readonly_context")
+                    assert set(raw["readonly_context"]) <= {"heading_path", "table_header"}
+                    assert raw["readonly_context"].get("heading_path")
+                assert set(raw) == expected_keys
                 assert raw.get("literals", []) == literals
             self.calls.extend((s["text"], "inventory", model) for s in sources)
             return dict(

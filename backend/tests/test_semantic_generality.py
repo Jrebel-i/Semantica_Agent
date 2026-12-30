@@ -252,11 +252,12 @@ def test_stage2_general_prompt_snapshot():
 
     # Changing routing guidance must invalidate prior extraction and audit checkpoints.
     assert semantic_verify.STAGE2_BEHAVIOR_REVISION == "stage2-ossie-v1"
+    assert semantic_verify.PROTOCOL_V3 == "verify-v3"
     assert [sha256(prompt.encode()).hexdigest() for prompt in semantic_verify.PROMPTS] == [
-        "a8f627b4fd710bfe46d9a094dbedcfb32758db93fc69e31e5a9736793844cb9e",
-        "4225d05fa63195ff93b881b593c66ddf232a3222242009c069ca651c6286e5e8",
-        "12ccf1f1254373ac29e63b3dea61006d014e0ae6f88b9552e8018fef30d6b619",
-        "f3d22ddd821536acd0b0a550632f74a9d595a0ee7217bda3467b8bbea4b24a81",
+        "1b247a9fb1146f1b41b42d98657a30c885efab3728f283761b52f21a79a36151",
+        "d9e73b635970523c51c7af481fdbff4ed126003ed2ad08ea1419f1a469df96a8",
+        "e39f25aff6601d73c4b3ca98c06a890cf55938a037c5704e9d774adcd5a10f73",
+        "487d9d896802f1aae7efab61105194a38cb598c65b1b932fb24521da80f1606a",
         "634243c2bf51aba03d7297b1d6b914a5dfbc41a19487428e88ad791723e46f91",
     ]
 

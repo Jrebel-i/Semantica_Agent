@@ -68,6 +68,7 @@ def _pending(engine, settings, run, user_id, pending):
         target=run.target,
         rank=rank,
         semantic_annotations=legacy,
+        include_readonly_context=not legacy,
     )
     for row in pending:
         source = dict(id=row["id"], anchor=row["anchor"], mentions=[])
@@ -83,6 +84,8 @@ def _pending(engine, settings, run, user_id, pending):
                 source["source_kind"] = mention["_source_kind"]
             if mention.get("_table_header"):
                 source["table_header"] = mention["_table_header"]
+            if mention.get("_readonly_context"):
+                source["readonly_context"] = mention["_readonly_context"]
             if mention.get("_section_title"):
                 source["section_title"] = mention["_section_title"]
             if mention.get("_next_line") is not None:

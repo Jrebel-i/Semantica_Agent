@@ -760,7 +760,8 @@ class Gateway(WireGateway):
         if name == "InventoryWireV3":
             assert set(payload) == {"target", "sources"}
             assert all(
-                {"id", "rows"} <= set(s) <= {"id", "rows", "literals"} for s in payload["sources"]
+                {"id", "rows"} <= set(s) <= {"id", "rows", "literals", "readonly_context"}
+                for s in payload["sources"]
             )
             return dict(
                 inventories=[
@@ -5280,6 +5281,52 @@ def test_conflict_quote_http_endpoint_keeps_source_supported_identifier_after_re
         f"按 {term} 汇总口径一",
         f"按 {term} 汇总口径二",
     }
+
+
+def test_readonly_context_reaches_extract_repair_and_both_verifiers(kb):
+    fake = kb[0].app.state.zone_a_migration_client
+    generate = fake.generate_structured_candidates
+    row = "|有效订单|已出票且非测试单|"
+
+    def candidates(**kwargs):
+        data = generate(**kwargs)
+        data["mentions"].append(
+            dict(
+                data["mentions"][0],
+                start_line=5,
+                end_line=5,
+                summary_claim=row,
+                unresolved_terms=[],
+            )
+        )
+        return data
+
+    fake.generate_structured_candidates = candidates
+    engine, settings, run = setup(kb, tails=[f"\n|名称|条件|\n|---|---|\n{row}"])
+    gateway = Gateway(mutation="exception")  # Force a repair and a second audit.
+    semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway)
+    heading = [[1, "# 订单口径"]]
+    expected = {
+        2: dict(heading_path=heading),
+        5: dict(heading_path=heading, table_header=[[3, "|名称|条件|"], [4, "|---|---|"]]),
+    }
+    seen = {line: set() for line in expected}
+    for model, schema, payload in gateway.calls:
+        if schema == "ReduceRelationResponse":
+            continue
+        stage = {
+            "Stage2ExtractWireV3": "repair" if "defects" in payload else "extract",
+            "InventoryWireV3": "inv",
+            "AuditWireV3": "audit",
+        }[schema]
+        if stage in ("inv", "audit"):
+            stage += "_2" if model == "second" else "_1"
+        for source in payload["sources"]:
+            [(line, _)] = source["rows"]
+            assert source["readonly_context"] == expected[line]
+            seen[line].add(stage)
+    for stages in seen.values():
+        assert stages == {"extract", "repair", "inv_1", "inv_2", "audit_1", "audit_2"}
 
 
 @pytest.mark.parametrize("with_unresolved_subterm", [False, True])

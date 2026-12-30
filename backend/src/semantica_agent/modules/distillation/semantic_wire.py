@@ -147,6 +147,8 @@ class Stage2EvidenceIndex(EvidenceIndex):
     def source_payload(self, source, *, blind=False):
         key = source["id"]
         data = self.payload(key)
+        if source.get("readonly_context"):
+            data["readonly_context"] = source["readonly_context"]
         if not blind:
             data["mentions"] = [
                 dict({k: v for k, v in m.items() if v and not k.startswith("_")}, mention_id=alias)

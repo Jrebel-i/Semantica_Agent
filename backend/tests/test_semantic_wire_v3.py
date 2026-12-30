@@ -1,3 +1,4 @@
+import json
 from collections import Counter
 
 import pytest
@@ -274,6 +275,88 @@ def test_merge_collision_preserves_claim_pointer_and_compact_payload(first, coun
         assert anchor.text == quotes[row["id"]]
         assert {"target", "statement_type", "assertion"} <= claim["rule"].keys()
         assert not {"formula", "effective_to", "conditions", "exceptions"} & claim["rule"].keys()
+
+
+def test_stage2_readonly_context_is_outside_evidence_and_blind_inventory():
+    from semantica_agent.modules.distillation.semantic_verify import _check_prediction
+    from semantica_agent.modules.distillation.semantic_wire import Stage2EvidenceIndex
+
+    plain = frozen_source("|甲|乙|")
+    context = dict(heading_path=[[1, "# 范围"]], table_header=[[5, "|x|2026|"], [6, "|---|---|"]])
+    source = dict(plain, readonly_context=context, review_hint="hint", claims=[{}], votes=[{}])
+    key = plain["id"]
+    index = Stage2EvidenceIndex([source])
+    owned = Stage2EvidenceIndex([plain]).payload(key)
+    assert index.payload(key) == owned
+    assert index.source_payload(source, blind=True) == dict(owned, readonly_context=context)
+    assert index.source_payload(source)["readonly_context"] == context
+    for line in (1, 5, 6):
+        with pytest.raises(ValueError, match="INVALID_RANGE"):
+            index.resolve(key, EvidencePointer(lines=[line, line]))
+    prediction = _check_prediction(None, "extract", [source])
+    assert prediction["source_bytes"] == len(plain["text"].encode()) + len(
+        json.dumps(context, ensure_ascii=False).encode()
+    )
+
+
+def test_stage2_readonly_context_omitted_for_plain_text():
+    from test_wave_g_structural_index import parse
+
+    from semantica_agent.modules.distillation.semantic_verify import _check_prediction
+    from semantica_agent.modules.distillation.semantic_wire import Stage2EvidenceIndex
+    from semantica_agent.modules.documents.structural_index import build_structural_index
+
+    doc = parse("普通正文")
+    structure = build_structural_index(doc.lines, doc.sections, doc.file_format)
+    source = frozen_source("普通正文", first=1)
+    source["readonly_context"] = structure.readonly_context(doc.lines, 1, 1)
+    index = Stage2EvidenceIndex([source])
+    for blind in (True, False):
+        assert "readonly_context" not in index.source_payload(source, blind=blind)
+    assert _check_prediction(None, "extract", [source])["source_bytes"] == len("普通正文".encode())
+
+
+def test_stage2_readonly_context_bounds_utf8_and_keeps_table_header_atomic():
+    from test_wave_g_structural_index import parse
+
+    from semantica_agent.modules.documents.structural_index import build_structural_index
+
+    doc = parse("# A\n## B\n|" + "列" * 1400 + "|值|\n|---|---|\n|甲|乙|")
+    structure = build_structural_index(doc.lines, doc.sections, doc.file_format)
+    assert structure.tables
+    assert structure.readonly_context(doc.lines, 5, 5) == {
+        "heading_path": [[1, "# A"], [2, "## B"]]
+    }
+
+    # N1 & B2: exclude owned headings/headers, reject cross-table headers, survive missing level.
+    multi = parse("# H1\n## H2\n|A|B|\n|---|---|\n|1|2|\n\n|C|D|\n|---|---|\n|3|4|")
+    s_multi = build_structural_index(multi.lines, multi.sections, multi.file_format)
+    assert s_multi.readonly_context(multi.lines, 1, 1) == {}
+    assert s_multi.readonly_context(multi.lines, 2, 2) == {"heading_path": [[1, "# H1"]]}
+    assert s_multi.readonly_context(multi.lines, 3, 3) == {
+        "heading_path": [[1, "# H1"], [2, "## H2"]]
+    }
+    assert s_multi.readonly_context(multi.lines, 5, 5) == {
+        "heading_path": [[1, "# H1"], [2, "## H2"]],
+        "table_header": [[3, "|A|B|"], [4, "|---|---|"]],
+    }
+    assert "table_header" not in s_multi.readonly_context(multi.lines, 5, 9)
+
+    legacy_sections = [{"section_id": "s1", "start_line": 1, "end_line": 5}]
+    s_legacy = build_structural_index(multi.lines, legacy_sections, "markdown")
+    assert s_legacy.readonly_context(multi.lines, 5, 5) == {
+        "table_header": [[3, "|A|B|"], [4, "|---|---|"]]
+    }
+
+    siblings = parse(
+        "# Orders\n## Domestic\nNet fare\n## International\nGross fare\n# Refunds\nRefund amount"
+    )
+    s_sib = build_structural_index(siblings.lines, siblings.sections, siblings.file_format)
+    assert s_sib.readonly_context(siblings.lines, 4, 5) == {"heading_path": [[1, "# Orders"]]}
+    assert s_sib.readonly_context(siblings.lines, 6, 7) == {}
+    assert s_sib.readonly_context(siblings.lines, 5, 5) == {
+        "heading_path": [[1, "# Orders"], [4, "## International"]]
+    }
 
 
 def test_stage2_fragment_refs_exclude_context():
