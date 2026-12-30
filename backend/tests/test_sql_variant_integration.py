@@ -99,6 +99,15 @@ def claim(kind="formula", text=FORMULA, doc="a", line=2, target="合计"):
     return Claim(statement, [SimpleNamespace(anchor=anchor)])
 
 
+def freeze_claim(parent, text, first=1):
+    source = parent.sources[0]
+    anchor = dict(source.anchor, section_id="s", parser_version="v1", start_line=first,
+                  end_line=first + len(text.splitlines()) - 1)
+    excerpt = "\n".join(text.splitlines())
+    parent.sources = [Evidence(anchor=anchor, fingerprint=evidence_fingerprint(anchor, excerpt),
+                               rules=source.rules, mentions=[])]
+
+
 def pinned(table=TABLE):
     return PinnedZoneBCatalog.from_tables(
         [
@@ -168,16 +177,19 @@ def test_crv_filter_facts(structured, pending):
                 ],
             )
         ]
+    document = CRV_DOCUMENT + "## 公式\nSUM(Amount)\n"
+    if structured:
+        freeze_claim(parent, document)
     lines = {
         i: SourceSpan(doc_id="a", version_id="v1", start_line=i, end_line=i)
-        for i, _ in enumerate(CRV_DOCUMENT.splitlines(), 1)
+        for i, _ in enumerate(document.splitlines(), 1)
     }
     plan = NativePlan(
         {},
         [parent],
         True,
         zone_b_catalog=pinned("hive.demo.other" if pending else TABLE),
-        document_texts={("a", "v1"): CRV_DOCUMENT + (FIELD_LABELS if pending else "")},
+        document_texts={("a", "v1"): document + (FIELD_LABELS if pending else "")},
         document_lines={("a", "v1"): lines},
     )
     assert plan.build(), plan.review_blockers
@@ -233,6 +245,9 @@ def _filter_plan(rows, *, filters=None, catalog=None, docs=("a",), extra=""):
         text = (
             SINGLE_TABLE + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n" + rows + "\n" + extra
         )
+        if filters is not None:
+            text += "\n## 公式\nSUM(Amount)\n"
+            freeze_claim(parent, text)
         texts[doc, "v1"] = text
         lines[doc, "v1"] = {
             i: SourceSpan(doc_id=doc, version_id="v1", start_line=i, end_line=i)
@@ -377,6 +392,8 @@ def test_two_structured_metrics_keep_separate_explicit_rows():
     rows = ["| Amount > 10 | 必须执行 |", "| Amount > 20 | 必须执行 |"]
     source = "\n".join(rows)
     plan, _ = _filter_plan(source)
+    body = plan.document_texts["a", "v1"].replace("## 粒度\n- EventID", "物理粒度为 EventID")
+    document = "SUM(Amount)\n" + body + "## 公式\nSUM(Amount)\n" + SINGLE_TABLE
     claims = []
     for index, row in enumerate(rows):
         item = claim(target=f"指标{index}", text="SUM(Amount)")
@@ -401,13 +418,15 @@ def test_two_structured_metrics_keep_separate_explicit_rows():
                 ],
             )
         ]
+        first, last = (1, 8) if index == 0 else (9, None)
+        freeze_claim(item, "\n".join(document.splitlines()[first - 1:last]), first)
         claims.append(item)
     combined = NativePlan(
         {},
         claims,
         True,
         zone_b_catalog=pinned(),
-        document_texts=plan.document_texts,
+        document_texts={("a", "v1"): document},
         document_lines=plan.document_lines,
     )
     assert combined.build() and not combined.review_blockers
@@ -694,12 +713,7 @@ def test_partition_collision_casing_and_long_variant_name():
 
 
 def setup_release(warehouse, document=DOCUMENT, formula=FORMULA, *, grain="EventID"):
-    client, gateway, factory, root = warehouse
-    for name, budget in list(client.app.state.settings.platform_model_budgets.items()):
-        if budget.window < 48000:
-            client.app.state.settings.platform_model_budgets[name] = budget.model_copy(
-                update={"window": 48000}
-            )
+    gateway = warehouse[1]
     gateway.tables_rows = [
         dict(
             gateway.tables_rows[0],
@@ -715,6 +729,16 @@ def setup_release(warehouse, document=DOCUMENT, formula=FORMULA, *, grain="Event
         for number, table in enumerate(["events", "other"], 1)
         for i, name in enumerate(["EventID", "Amount", "Category", "DayKey"], 1)
     ]
+    return _publish_release(warehouse, document, formula)
+
+
+def _publish_release(warehouse, document, formula):
+    client, _, factory, root = warehouse
+    for name, budget in list(client.app.state.settings.platform_model_budgets.items()):
+        if budget.window < 48000:
+            client.app.state.settings.platform_model_budgets[name] = budget.model_copy(
+                update={"window": 48000}
+            )
     batch = data(client.post(BASE + "/trigger"))["batch_id"]
     with factory() as db:
         rows = list(db.scalars(select(ZoneBTableSnapshot).filter_by(batch_id=batch)))
@@ -847,6 +871,211 @@ def test_same_formula_fingerprint_remains_scoped_to_its_document(
         stable_variant_metric_ref("统计", "合计", [f"category = '{v}'"]) for v in "AB"
     }
     assert data(decide(client, item))["status"] == "approved"
+
+
+def test_failed_run_still_owns_filter_named_by_object(warehouse, sources):
+    client, _, factory, _ = warehouse
+    context = setup_release(warehouse, document=f"## WHERE 过滤条件\n{FILTER}\n")
+    with factory() as db:
+        run = merged_run(db, context)
+        other = _new_run(db, run.user_id, run.task_id, run.frozen, target="另一指标")
+        other.phase = "failed"
+        for row in db.scalars(select(Evidence).filter_by(run_id=run.run_id)):
+            (link,) = row.rules
+            rule = Rule.model_validate(link["rule"])
+            if rule.statement_type == "filter":
+                rule = rule.model_copy(update={"object": other.target})
+            row.rules = [
+                dict(
+                    link, rule=rule.model_dump(), fingerprint=semantic_fingerprint(rule),
+                    physical_evidence=[],
+                )
+            ]
+        materialize(db, run, settings=client.app.state.settings, user_id=run.user_id)
+        assert run.phase == "blocked" and not run.proposal_id
+        assert "FILTER_EVIDENCE_MISMATCH" in run.blocker_details["codes"]
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_cross_section_receipts_materialize_with_pinned_grain(warehouse, sources, declared):
+    client, gateway, factory, _ = warehouse
+    formula = "SUM(o_price_gap_cny * c2u_bank_rate)"
+    table = "- `dm.dm_air_order_item_metrics_d`"
+    declaration = "物理粒度为 item_num"
+    dimension = "| finished_time | ✅ | GROUP BY |"
+    example = "| finished_time = '<time>' | 时间筛选(值仅示例) |"
+    required = "| order_status = 'PAID' | 必须执行 |"
+    document = f"""## 涉及表
+{table}
+## WHERE 过滤条件
+| 条件 | 说明 |
+| --- | --- |
+{example}
+{required}
+## 维度可拆解性
+{dimension}
+## 物理粒度
+{declaration}
+## 涉及字段
+| 字段 | 业务名称 |
+| --- | --- |
+| finished_time | 完成时间 |
+| order_status | 状态 |
+"""
+    columns = ["item_num", "finished_time", "order_status", "o_price_gap_cny", "c2u_bank_rate"]
+    gateway.tables_rows = [
+        dict(
+            gateway.tables_rows[0], table_id=1, database_name="dm",
+            table_name="dm_air_order_item_metrics_d", column_name=name, seq_no=i,
+            grain="item_num", partition_column_list="finished_time",
+            data_type="DECIMAL(18,2)" if i > 3 else "VARCHAR",
+        )
+        for i, name in enumerate(columns, 1)
+    ]
+    frozen, user, version = _publish_release(warehouse, document, formula)
+    with factory() as db:
+        run = _new_run(db, user, "sections", frozen, target="美元价差")
+        run.phase = "merged"
+        extra = [
+            ("definition", table, "rule"),
+            ("filter", example, "rule"),
+            ("filter", required, "rule"),
+            ("definition", dimension, "rule"),
+        ]
+        if declared:
+            extra.append(("definition", declaration, "rule"))
+        add_document(db, run, version, formula, extra=extra)
+        for row in db.scalars(select(Evidence).filter_by(run_id=run.run_id)):
+            row.rules = [dict(link, physical_evidence=[]) for link in row.rules]
+        materialize(db, run, settings=client.app.state.settings, user_id=user)
+        assert run.proposal_id, run.blocker
+        assert not coverage(db, run.run_id)["blocked"]
+        pid = run.proposal_id
+        proposal = db.get(DistillationProposal, pid)
+        check_routes(db, proposal, [run])
+        sibling = next(row for row in db.scalars(select(Evidence).filter_by(run_id=run.run_id))
+                       if row.rules[0]["rule"]["assertion"] == table)
+        with db.begin_nested() as tampered:
+            sibling.anchor = dict(sibling.anchor, section_id="altered")
+            db.flush()
+            with pytest.raises(AppError) as error:
+                check_routes(db, proposal, [run])
+            assert error.value.code == "SYNTHESIS_UNRESOLVED"
+            tampered.rollback()
+        check_routes(db, proposal, [run])
+        db.commit()
+    item = data(client.get(f"{REVIEW}/items/{pid}"))
+    docs = {f["file_path"]: f["structured_doc"] for f in item["files"]}
+    assert any(path.endswith(".semantic_model.yaml") for path in docs) == declared
+    with factory() as db:
+        assets = analyze(
+            db, db.get(Project, "proj_dw"), docs, frozen["b_snapshot_ref"],
+            current_tree=False, include_yaml=False,
+        )
+        (metric,) = [a for a in assets.values() if a.kind in ("metric", "pending_metric")]
+        assert metric.sql_eligible == declared
+        if declared:
+            assert metric.payload["required_filters"] == ["order_status = 'PAID'"]
+            (model,) = [v for p, v in docs.items() if p.startswith("semantic_models/")]
+            dataset = model["datasets"][0]
+            assert dataset["metrics"][0]["expression"]["sql"] == formula
+            assert {field["name"] for field in dataset["fields"]} == set(columns)
+        else:
+            assert "粒度" in metric.payload["pending_reason"]
+    assert data(decide(client, item))["status"] == "approved"
+
+
+def _structured_links(db, run, **changes):
+    for row in db.scalars(select(Evidence).filter_by(run_id=run.run_id)):
+        (link,) = row.rules
+        rule = Rule.model_validate(link["rule"])
+        rule = rule.model_copy(update=changes.get(rule.statement_type, {}))
+        row.rules = [dict(link, rule=rule.model_dump(), fingerprint=semantic_fingerprint(rule),
+                          physical_evidence=[])]
+
+
+@pytest.mark.parametrize("phase", ["failed", "blocked"])
+def test_reanalysis_keeps_original_task_owner(warehouse, sources, phase):
+    client, _, factory, _ = warehouse
+    context = setup_release(warehouse, document=f"## WHERE 过滤条件\n{FILTER}\n{FIELD_LABELS}")
+    frozen, user, version = context
+    with factory() as db:
+        run = merged_run(db, context)
+        other = _new_run(db, user, run.task_id, frozen, target="另一指标")
+        other.phase = phase
+        add_document(db, other, version, formula_only=True)
+        _structured_links(db, run)
+        materialize(db, run, settings=client.app.state.settings, user_id=user)
+        assert run.proposal_id, run.blocker
+        child = merged_run(db, context, task="new-analysis")
+        child.proposal_id, child.revision = run.proposal_id, run.revision
+        child.previous_id = run.run_id
+        _structured_links(db, child, filter={"object": other.target})
+        materialize(db, child, settings=client.app.state.settings, user_id=user)
+        assert child.phase == "blocked"
+        assert "FILTER_EVIDENCE_MISMATCH" in child.blocker_details["codes"]
+        check_routes(db, db.get(DistillationProposal, run.proposal_id), [run])
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_retry_only_excludes_each_verified_dropped_predicate(warehouse, sources, extra):
+    client, _, factory, _ = warehouse
+    second = "| Amount > 20 | 必须执行 |" if extra else ""
+    context = setup_release(warehouse, document=f"## WHERE 过滤条件\n{FILTER}\n{second}\n")
+    frozen, user, version = context
+    with factory() as db:
+        run = _new_run(db, user, "retry", frozen)
+        run.phase = "merged"
+        add_document(db, run, version, formula_only=True)
+        _structured_links(db, run)
+        other = _new_run(db, user, run.task_id, frozen, target="另一指标")
+        other.phase = "merged"
+        add_document(db, other, version)
+        _structured_links(db, other, formula={"display_label": "hive.bad.ref"})
+        if extra:
+            row = next(row for row in db.scalars(select(Evidence).filter_by(run_id=other.run_id))
+                       if row.rules[0]["rule"]["statement_type"] == "filter")
+            row.anchor = dict(row.anchor, end_line=row.anchor["start_line"] + 1)
+            row.fingerprint = evidence_fingerprint(row.anchor, FILTER + "\n" + second)
+        materialize(db, run, settings=client.app.state.settings, user_id=user)
+        assert other.phase == "blocked", other.blocker
+        if extra:
+            assert run.blocker_code == "FILTER_EVIDENCE_MISMATCH"
+        else:
+            assert run.proposal_id, run.blocker
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_display_label_exception_survives_materialization_and_replay(warehouse, sources, separate):
+    client, _, factory, _ = warehouse
+    note = "排除特殊情况"
+    if separate:
+        task = stage(client, f"## 例外\n{note}\n", "proj_dw", "exception.md")
+        other = confirm(client, client.app.state.settings, task)["version_id"]
+    label = "汇总值"
+    table, grain = f"来源表 {TABLE}", "物理粒度为 EventID"
+    context = setup_release(warehouse, document=f"{table}\n{grain}\n{note}\n")
+    frozen, user, version = context
+    with factory() as db:
+        run = _new_run(db, user, "alias", frozen)
+        run.phase = "merged"
+        add_document(db, run, version, extra=[("definition", table, "rule"),
+                                             ("definition", grain, "rule")])
+        _structured_links(db, run, formula={"display_label": label})
+        peer = _new_run(db, user, run.task_id, frozen, target=label)
+        peer.phase = "merged"
+        add_document(db, peer, other if separate else version, formula="absent",
+                     extra=[("exception", note, "rule")])
+        _structured_links(db, peer)
+        materialize(db, run, settings=client.app.state.settings, user_id=user)
+        assert run.proposal_id and run.proposal_id == peer.proposal_id, (run.blocker, peer.blocker)
+        proposal = db.get(DistillationProposal, run.proposal_id)
+        check_routes(db, proposal, [run, peer])
+        routes = [row.rules[0] for row in db.scalars(select(Evidence))]
+        assert {r["destination"] for r in routes} == {"pending_metrics"}
+        assert len({r["target_ref"] for r in routes}) == 1
+        exception = next(r for r in routes if r["rule"]["statement_type"] == "exception")
+        assert exception["unbound_variant"]["role"] == "exception"
 
 
 def propose(warehouse, context, task="first", formula=FORMULA):
@@ -2131,19 +2360,24 @@ def test_mixed_physical_evidence_separates_omitted_empty_and_conflicting_items()
         dict(fingerprint=semantic_fingerprint(empty.statement), physical_evidence=[])
     ]
     item = dict(candidate_id="c1", formula=FORMULA, formula_span=FORMULA, source_tables=[TABLE])
+    document = DOCUMENT + f"## 公式\n{FORMULA}\n来源表 hive.demo.other"
+    freeze_claim(empty, document)
     for table in (TABLE, "hive.demo.other"):
         other = dict(item, candidate_id="c2", source_tables=[table])
         verified.sources[0].rules = [
             dict(fingerprint=key, physical_evidence=[raw]) for raw in (item, other)
         ]
         for group in ([legacy, empty, verified], [verified, empty, legacy]):
-            candidates, _ = document_variants(group, DOCUMENT, {}, {})
+            freeze_claim(verified, document)
+            candidates, _ = document_variants(group, document, {}, {})
             by_target = {c.claim.statement.target: c for c in candidates}
             assert len(candidates) == 3
             assert by_target["无证据"].evidence.source_tables == []
-            assert by_target["旧版"].evidence.source_tables == [TABLE, "demo.events"]
-            assert by_target["已核验"].ambiguous == (table != TABLE)
-            assert by_target["已核验"].evidence.source_tables == [TABLE]
+            assert by_target["旧版"].evidence.source_tables == []
+            assert all(candidate.ambiguous for candidate in candidates)
+            assert TABLE in by_target["已核验"].evidence.source_tables
+        (standalone,), _ = document_variants([verified], document, {}, {})
+        assert standalone.ambiguous == (table != TABLE)
 
 
 @pytest.mark.parametrize(

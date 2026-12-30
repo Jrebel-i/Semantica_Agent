@@ -686,6 +686,10 @@ class VariantCandidate:
     corroborating: list[Claim] = field(default_factory=list)
     ambiguous: bool = False
     explicit_grain_invalid: bool = False
+    grain_conflict: bool = False
+    unresolved_exclusions: list[str] = field(default_factory=list)
+    period_conflict: bool = False
+    composed_sources: bool = False
     filter_mismatch: bool = False
     unrecoverable_filter: bool = False
 
@@ -828,8 +832,10 @@ def variant_siblings(claims, candidates, targets, rows):
         yield peer, row, owners
 
 
-def structured_evidence(claim):
-    key = items = None
+def structured_sources(claim):
+    """Keep empty receipts distinct from legacy claims and preserve the issuing source."""
+    key = None
+    sources = []
     for row in claim.sources:
         for link in getattr(row, "rules", ()):
             if "physical_evidence" not in link:
@@ -837,12 +843,14 @@ def structured_evidence(claim):
             if key is None:
                 key = semantic_fingerprint(claim.statement)
             if link.get("fingerprint") == key:
-                if items is None:
-                    items = []
-                items.extend(
-                    PhysicalEvidenceItem.model_validate(v) for v in link["physical_evidence"]
-                )
-    return items
+                values = [PhysicalEvidenceItem.model_validate(v) for v in link["physical_evidence"]]
+                sources.append((row, values))
+    return sources or None
+
+
+def structured_evidence(claim):
+    sources = structured_sources(claim)
+    return None if sources is None else [item for _, items in sources for item in items]
 
 
 def public_field_names(text):
@@ -854,102 +862,32 @@ def public_field_names(text):
     return {field: next(iter(labels)) for field, labels in names.items() if len(labels) == 1}
 
 
-def _structured_variants(formulas, text, lines):
-    formulas = list(formulas)
-    multiple = len(_equivalent_formula_groups([c for c, _ in formulas])) > 1
-    locations = defaultdict(list)
-    raw_lines = text.splitlines()
-    # In multi-metric documents a predicate alone is not an ownership proof.
-    # A complete row quote or a line reference can identify one owner.
-    owners = defaultdict(set)
-    if multiple:
-        for claim, items in formulas:
-            for item in items or ():
-                for f in item.filters:
-                    source = f.source_span.strip()
-                    if source != f.expression and f.kind != "EXPLANATORY":
-                        owners[source].add(id(claim))
-    by_owner = defaultdict(lambda: defaultdict(list))
-    missing_rows = []
-    ambiguous = False
-    for row in _document_rows(_sections(text)):
-        if not row.predicate:
-            if row.unrecoverable or (
-                row.notes
-                and make_filter_fact(
-                    "", kind=row.filter_kind, notes=row.notes
-                ).missing_condition_label
-            ):
-                missing_rows.append(row)
-            continue
-        owner = None
-        if multiple:
-            matched = (
-                owners[raw_lines[row.line - 1].strip()]
-                | owners[f"L{row.line}"]
-                | owners[f"L{row.line}-L{row.line}"]
-            )
-            if len(matched) != 1:
-                ambiguous = True
-                continue
-            owner = matched.pop()
-        by_owner[owner][_canonical_filter_list([row.predicate])].append(row)
+def _apply_structured_filters(candidates, filters, lines, by_owner, covered):
+    """Check formula receipts against rows assigned by the document ownership pass."""
     table_predicates = {key for rows in by_owner.values() for key in rows}
-    for number, line in enumerate(raw_lines, 1):
-        if number in lines:
-            locations[line.strip()].append(lines[number])
-    candidates = []
-    for claim, items in formulas:
-        filter_rows = by_owner[id(claim) if multiple else None]
-        rule = claim.statement
-        if not items:
-            _, rhs = split_top_level_assignment(rule.formula or "")
-            if items == [] and is_sql_metric_expression(rhs):
-                evidence = SqlVariantEvidence(
-                    domain=rule.business_domain,
-                    metric_name=rule.target,
-                    formula=rhs,
-                    source_tables=[],
-                )
-                candidate = VariantCandidate(claim, evidence, False)
-                candidate.filter_mismatch = ambiguous or bool(filter_rows) or bool(missing_rows)
-                candidates.append(candidate)
-            continue
-        item = items[0]
-        evidence = SqlVariantEvidence(
-            domain=rule.business_domain,
-            metric_name=rule.target,
-            formula=item.formula,
-            source_tables=item.source_tables,
-            grain_columns=item.grain_columns,
-            dimension_columns=item.dimensions,
-        )
-        candidate = VariantCandidate(
-            claim, evidence, False, filter_mismatch=ambiguous or (multiple and bool(missing_rows))
-        )
-        if not multiple:
-            for row in missing_rows:
-                origins = [lines[row.line]] if row.line in lines else []
-                candidate.add_row(row, origins)
-        if len(items) > 1:
-            first = item.model_dump(exclude={"candidate_id"})
-            candidate.ambiguous = any(
-                other.model_dump(exclude={"candidate_id"}) != first for other in items[1:]
-            )
+    for candidate in candidates:
+        filter_rows = by_owner[id(candidate)]
         represented = set()
-        for f in item.filters:
+        for f, coordinates in filters[id(candidate)]:
             note = f.kind == "EXPLANATORY"
             source = f.source_span.strip()
             cells = _cells(source) or [source]
             notes = (
                 [cell for cell in cells if cell != f.expression] if f.expression in cells else []
             )
-            origins = locations.get(source, [])
+            origins = [lines[n] for n in coordinates if n in lines]
+            if lines and any(
+                n not in lines or lines[n].start_line != n or lines[n].end_line != n
+                or (lines[n].doc_id, lines[n].version_id) not in source_pairs(candidate.claim)
+                for n in coordinates
+            ):
+                candidate.filter_mismatch = True
+                continue
             key = _canonical_filter_list([f.expression]) if not note else ()
-            matches = filter_rows.get(key, [])
+            matches = [r for r in filter_rows.get(key, ()) if r.line in coordinates]
             kind = "note_only" if note else f.kind.lower()
             if matches:
-                represented.add(key)
+                represented.update(r.line for r in matches)
                 labels = {
                     tuple(" ".join(unicodedata.normalize("NFKC", n).split()) for n in r.notes)
                     for r in matches
@@ -970,22 +908,12 @@ def _structured_variants(formulas, text, lines):
                     continue
                 cells, notes, kind = match.cells, match.notes, match.filter_kind
                 origins = [lines[r.line] for r in matches if r.line in lines]
-                if lines and len(origins) != len(matches):
+                if len(matches) > 1 and not lines:
                     candidate.filter_mismatch = True
+                    continue
             elif key in table_predicates:
                 candidate.filter_mismatch = True
-            elif lines and not origins:
-                # Only a verified source line may stand in for a table row.
-                if span := re.fullmatch(r"L(\d+)(?:-L\1)?", source):
-                    number = int(span[1])
-                    if (
-                        number in lines
-                        and 0 < number <= len(raw_lines)
-                        and f.expression in raw_lines[number - 1]
-                    ):
-                        origins = [lines[number]]
-                if not origins:
-                    candidate.filter_mismatch = True
+                continue
             row = VariantRow(
                 0,
                 cells,
@@ -994,10 +922,12 @@ def _structured_variants(formulas, text, lines):
                 filter_kind=filter_role(notes, kind),
             )
             candidate.add_row(row, origins)
-        if filter_rows.keys() - represented:
+        if any(
+            row.line not in covered and row.line not in represented
+            for occurrences in filter_rows.values()
+            for row in occurrences
+        ):
             candidate.filter_mismatch = True
-        candidates.append(candidate)
-    return candidates
 
 
 def document_variants(
@@ -1007,6 +937,9 @@ def document_variants(
     overrides,
     *,
     all_targets=None,
+    frozen_formula_targets=(),
+    owner_aliases=None,
+    rejected=None,
     excluded_spans=None,
     dropped_lines=None,
 ):
@@ -1014,18 +947,28 @@ def document_variants(
     if not formulas:
         return [], []
     # An explicit empty evidence list still opts out of legacy Markdown inference.
-    evidence = {id(c): structured_evidence(c) for c in formulas}
+    evidence = {id(c): structured_sources(c) for c in formulas}
     structured = []
-    if any(items is not None for items in evidence.values()):
-        structured = _structured_variants(((c, evidence[id(c)]) for c in formulas), text, lines)
+    ambiguous_peers = []
+    mixed = any(items is not None for items in evidence.values())
+    if mixed:
+        from .verified_variant_evidence import compose_structured_variants
+
+        structured, ambiguous_peers = compose_structured_variants(
+            claims, evidence, text, lines, all_targets, excluded_spans, dropped_lines,
+            frozen_formula_targets, owner_aliases or {}, rejected,
+        )
+        associated = {id(peer) for c in structured for peer in c.peers}
+        associated.update(id(peer) for peer in ambiguous_peers)
         claims = [
             c
             for c in claims
-            if (evidence[id(c)] if id(c) in evidence else structured_evidence(c)) is None
+            if id(c) not in associated
+            and (evidence[id(c)] if id(c) in evidence else structured_evidence(c)) is None
         ]
         formulas = [c for c in formulas if evidence[id(c)] is None]
         if not formulas:
-            return structured, []
+            return structured, ambiguous_peers
     sections = _sections(text)
     targets = {c.statement.target.casefold() for c in formulas} | set(all_targets or ())
     groups = _equivalent_formula_groups(formulas)
@@ -1035,7 +978,21 @@ def document_variants(
             candidate.corroborating = others
             candidates.append(candidate)
     if not candidates:
-        return structured, []
+        return structured, ambiguous_peers
+    if mixed:
+        # Legacy inference has document-wide scope and cannot establish separate
+        # ownership of physical sections shared with structured formulas.
+        if has_physical_context(text) or ambiguous_peers or any(
+            c.peers or c.evidence.source_tables or c.evidence.grain_columns
+            or c.evidence.dimension_columns or c.filter_mismatch for c in structured
+        ):
+            for candidate in [*structured, *candidates]:
+                candidate.ambiguous = True
+            for candidate in candidates:
+                candidate.evidence.source_tables = []
+                candidate.evidence.source_table = ""
+                candidate.evidence.grain_columns = []
+            return [*structured, *candidates], ambiguous_peers
     primaries = [group[0] for group in groups]
     by_owner = {id(candidate.claim): candidate for candidate in candidates}
     for claim in claims:
@@ -1053,7 +1010,6 @@ def document_variants(
         ):
             candidate.metadata.append(claim)
     rows = list(_document_rows(sections))
-    ambiguous_peers = []
     attributed = set(dropped_lines or ())
     from .synthesis_preview import is_span_excluded
 
