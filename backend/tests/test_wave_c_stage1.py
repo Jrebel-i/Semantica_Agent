@@ -745,7 +745,7 @@ def test_stage1_guidance_frozen_legacy_hashes_and_revision():
         assert "Emit one patch per target" not in prompt
 
     assert STAGE1_BEHAVIORAL_REVISION == {
-        "grounding_binding": "stage1-wave-c-v1",
+        "grounding_binding": "stage1-wave-c-v2",
         "repair_planning_application": "stage1-wave-c-v1",
         "audit_materialization": "stage1-wave-c-v1",
         "public_projection_attribution": "stage1-wave-c-v1",

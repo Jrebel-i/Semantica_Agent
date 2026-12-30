@@ -580,7 +580,7 @@ def _is_ident_char(ch: str) -> bool:
     return ("a" <= ch <= "z") or ("0" <= ch <= "9") or ch == "_"
 
 
-def redaction_tokens(salt: str, values: set[str], *, legacy: bool = False) -> list:
+def redaction_tokens(salt: str, values: set[str], *, legacy: bool = False, predicates=()) -> list:
     entries = set()
     for raw in values:
         folded = _fold(raw).strip()
@@ -592,25 +592,55 @@ def redaction_tokens(salt: str, values: set[str], *, legacy: bool = False) -> li
             if legacy
             else bool(re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?", collapsed))
         )
-        kind = -1 if not numeric and re.fullmatch(r"[a-z0-9_]+", collapsed) else len(collapsed)
+        # A rejected predicate can look like a name. Keep it in the raw-token
+        # class so a dotted identifier cannot authorize a truncated predicate.
+        predicate = raw in predicates and _IDENTIFIER.fullmatch(collapsed)
+        identifier = not numeric and not predicate and re.fullmatch(r"[a-z0-9_]+", collapsed)
+        kind = -1 if identifier else len(collapsed)
         entries.add((kind, len(collapsed), _token_hash(salt, collapsed)))
         if not numeric and "." in collapsed:
             for part in collapsed.split("."):
                 part = part.strip()
                 if len(part) >= 2:
-                    pk = -1 if re.fullmatch(r"[a-z0-9_]+", part) else len(part)
+                    pk = -1 if not predicate and re.fullmatch(r"[a-z0-9_]+", part) else len(part)
                     entries.add((pk, len(part), _token_hash(salt, part)))
     return [salt, sorted([kind, length, digest] for kind, length, digest in entries)]
 
 
+_IDENTIFIER = re.compile(
+    r"(?<![a-z0-9_.])[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*(?![a-z0-9_]|\.[a-z0-9_])"
+)
+
+
+def _supported_occurrence(text, start, end, grounded):
+    # Check the entire dotted name around this hit. A component shared with a
+    # grounded name cannot authorize a different qualifier or a standalone echo.
+    if (
+        not grounded
+        or (start and _is_ident_char(text[start - 1]))
+        or (end < len(text) and _is_ident_char(text[end]))
+        or not _IDENTIFIER.fullmatch(text[start:end])
+    ):
+        return False
+    while start and (_is_ident_char(text[start - 1]) or text[start - 1] == "."):
+        start -= 1
+    match = _IDENTIFIER.match(text, start)
+    return bool(match and match.end() >= end and match.group() in grounded)
+
+
 def _disclosed_by_tokens(
-    folded: str, token_sets, *, grounding: bool = False, legacy: bool = False
+    folded: str,
+    token_sets,
+    *,
+    grounding: bool = False,
+    legacy: bool = False,
+    grounded_identifiers=(),
 ) -> bool:
     if not token_sets:
         return False
     compact = " ".join(folded.split())
     matcher = (lambda v: _grounding_pattern(v, False)) if grounding else _disclosure_pattern
-    texts = (folded,) if grounding else (folded, compact)
+    texts = (folded,) if grounding or compact == folded else (folded, compact)
     for salt, entries in token_sets:
         ident_by_len: dict[int, set[str]] = {}
         raw_by_len: dict[int, set[str]] = {}
@@ -629,23 +659,31 @@ def _disclosed_by_tokens(
                     if (i == 0 or not _is_ident_char(text[i - 1])) and (
                         i + length == n or not _is_ident_char(text[i + length])
                     ):
-                        if _token_hash(salt, text[i : i + length]) in digests:
+                        if _token_hash(salt, text[i : i + length]) in digests and not (
+                            _supported_occurrence(text, i, i + length, grounded_identifiers)
+                        ):
                             return True
             for length, digests in raw_by_len.items():
                 if length > n:
                     continue
                 for i in range(n - length + 1):
                     value = text[i : i + length]
-                    if _token_hash(salt, value) in digests and (
-                        legacy or matcher(value).match(text, i)
+                    if (
+                        _token_hash(salt, value) in digests
+                        and (legacy or matcher(value).match(text, i))
+                        and not (
+                            ("." in value or value in grounded_identifiers)
+                            and _supported_occurrence(text, i, i + length, grounded_identifiers)
+                        )
                     ):
                         return True
     return False
 
 
-def filter_grounded_tokens(folded: str, token_sets) -> list:
-    if not token_sets:
-        return []
+def filter_grounded_tokens(folded: str, token_sets) -> tuple[list, frozenset[str]]:
+    # Keep identifier tokens active for other occurrences in the same output.
+    # A restricted component can occur inside a longer, fully evidenced name.
+    identifiers = frozenset(m.group() for m in _IDENTIFIER.finditer(folded))
     n = len(folded)
     result = []
     for salt, entries in token_sets:
@@ -658,12 +696,14 @@ def filter_grounded_tokens(folded: str, token_sets) -> list:
             for i in range(n - length + 1):
                 value = folded[i : i + length]
                 digest = _token_hash(salt, value)
-                if digest in digests and _grounding_pattern(value, False).match(folded, i):
+                if digest not in digests or not _grounding_pattern(value, False).match(folded, i):
+                    continue
+                if not _IDENTIFIER.fullmatch(value):
                     grounded.add((length, digest))
         kept = [e for e in entries if (e[1], e[2]) not in grounded]
         if kept:
             result.append([salt, kept])
-    return result
+    return result, identifiers
 
 
 def disclosed(text, private, *, tokens=(), legacy=False):

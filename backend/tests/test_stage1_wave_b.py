@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ from semantica_agent.modules.documents.models import (
 from semantica_agent.modules.documents.semantic_extraction import (
     REDACTED_MAPPING,
     _operators,
+    redaction_tokens,
 )
 from semantica_agent.modules.documents.semantic_migration import (
     _KNOWLEDGE_PROMPTS,
@@ -120,6 +122,305 @@ def test_mapping_grounding_and_redaction_across_all_pointer_shapes(pointer):
     row = dict(lines=pointer, summary="echo secret_col_99")
     _redact_row(row, grounded_span, rejected_values, tokens)
     assert row["summary"] == REDACTED_MAPPING
+
+
+_TABLE = "dm.dm_air_order_item_metrics_d"
+_COLUMN = f"{_TABLE}.total_profit_cny"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("echo", [_TABLE, _COLUMN])
+def test_qualified_mapping_redaction_protects_only_grounded_occurrence(echo, legacy):
+    grounded_span = span(text=f"物理映射 {echo} 已确认\n无关锚点")
+    # A restriction can arrive as a complete path or as a separately rejected component.
+    tokens = [redaction_tokens("a" * 16, {echo}, legacy=legacy)]
+    for values in ({echo}, set(echo.split("."))):
+        row = dict(lines=1, proposed_table_ref=echo, summary=f"摘要 {echo} 和 {echo}")
+        _redact_row(row, grounded_span, values, tokens, legacy=legacy)
+        assert row["proposed_table_ref"] == echo
+        assert row["summary"] == f"摘要 {echo} 和 {echo}"
+
+    for value in (
+        "ods.dm_air_order_item_metrics_d",
+        "dm_air_order_item_metrics_d",
+        "dm.dm_air_order_item_metrics_d.total_profit_cny_extra",
+        f"{echo} 和 dm_air_order_item_metrics_d",
+        f"{echo} 和 ods.dm_air_order_item_metrics_d",
+        *echo.split("."),
+    ):
+        rejected = dict(lines=1, summary=value)
+        _redact_row(rejected, grounded_span, (), tokens, legacy=legacy)
+        assert rejected["summary"] == REDACTED_MAPPING
+
+    offset = dict(start_line=1, end_line=1, start_offset=5, end_offset=5 + len(echo))
+    supported = dict(offset, summary=echo)
+    _redact_row(supported, grounded_span, (), tokens, legacy=legacy)
+    assert supported["summary"] == echo
+
+    for anchor in (
+        dict(lines=2),
+        dict(offset, start_offset=0, end_offset=4),
+        dict(offset, end_offset=999),
+    ):
+        unrelated = dict(anchor, proposed_table_ref=echo)
+        _redact_row(unrelated, grounded_span, (), tokens, legacy=legacy)
+        assert unrelated["proposed_table_ref"] == REDACTED_MAPPING
+
+    unsupported = dict(
+        lines=1,
+        proposed_table_ref="ods.dm_air_order_item_metrics_d",
+        proposed_column="dm",
+        proposed_predicate=_TABLE,
+    )
+    _redact_row(unsupported, span(text=_COLUMN), (), tokens, legacy=legacy)
+    for field in ("proposed_table_ref", "proposed_column", "proposed_predicate"):
+        assert unsupported[field] == REDACTED_MAPPING
+
+    for restriction in (_TABLE, *echo.split(".")):
+        tokens = [redaction_tokens("b" * 16, {restriction}, legacy=legacy)]
+        row = dict(lines=1, summary=echo, proposed_table_ref=_TABLE)
+        if echo == _COLUMN:
+            row["proposed_column"] = "total_profit_cny"
+        expected = row.copy()
+        _redact_row(row, grounded_span, (), tokens, legacy=legacy)
+        assert row == expected
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("combined", [False, True])
+def test_qualified_rejection_survives_extract_replay_and_repair(legacy, combined):
+    source = span(text=f"利润 {_COLUMN}\n无关锚点")
+    candidate = dict(
+        term="利润", summary=_COLUMN, proposed_table_ref=_TABLE, proposed_column="total_profit_cny"
+    )
+    row = dict(
+        source_id="s1",
+        claims=[dict(lines=1, term="利润", type="definition", claim=_COLUMN)],
+        candidates=[dict(candidate, lines=i) for i in (1, 2)],
+    )
+    if combined:
+        row["candidates"][1].pop("proposed_table_ref")
+        row["candidates"][1]["proposed_column"] = _COLUMN
+    reply = dict(sources=[row])
+    blocked = set()
+    cleaned = _clean_warehouse_reply(
+        reply,
+        set(),
+        [],
+        patch=False,
+        spans=[source],
+        blocked_sources=blocked,
+        strict_restrictions=not legacy,
+    )
+    assert blocked == {"s1"}
+    assert cleaned["sources"][0]["claims"][0]["claim"] == _COLUMN
+    assert cleaned["sources"][0]["candidates"][0] == dict(candidate, lines=1)
+    tokens = []
+    replay = migration._validate_extract(
+        [source],
+        "v1",
+        "warehouse",
+        json.loads(json.dumps(cleaned)),
+        rejected_tokens=tokens,
+        strict_restrictions=not legacy,
+    )
+    assert tokens == [cleaned["_redaction_tokens"]]
+    index = EvidenceIndex([source])
+    target = repair.RepairTarget(
+        "t1",
+        "s1",
+        ("CONDITION_OMISSION",),
+        (),
+        (),
+        (replay.candidates[0].candidate_id,),
+        (),
+        (index.full_line(1), index.full_line(2)),
+        (),
+        repair.digest(replay.model_dump()),
+    )
+    component = repair.RepairComponent("t1", (target,), target.records, ())
+    _, decode = repair.repair_request([component], replay, index)
+    patch = dict(
+        source_id="s1",
+        target_ids=["t1"],
+        replace_candidates=[dict(candidate_id="c1", value=dict(candidate, lines=1))],
+        add_mentions=[dict(lines=2, term="利润", type="definition", claim=_COLUMN)],
+    )
+    repaired = _clean_warehouse_reply(
+        dict(patches=[patch]),
+        set(),
+        tokens,
+        patch=True,
+        spans=[source],
+        blocked_sources=set(),
+        strict_restrictions=not legacy,
+    )
+    assert repaired["patches"][0]["replace_candidates"] == patch["replace_candidates"]
+    assert repaired["patches"][0]["add_mentions"][0]["claim"] == REDACTED_MAPPING
+    merged, *_ = repair._apply_batch(
+        replay, decode(repaired, False), [source], "v1", tokens=tokens
+    )
+    result = migration._redact_for_spans(merged, [source], "warehouse", (), tokens, legacy=legacy)
+    assert [m.summary_claim for m in result.mentions] == [_COLUMN, REDACTED_MAPPING]
+    candidates, defects, _ = result.sanitize([source], "warehouse", tokens=tokens, legacy=legacy)
+    assert candidates[0]["proposed_table_ref"] == _TABLE
+    assert candidates[0]["proposed_column"] == "total_profit_cny"
+    assert candidates[0]["summary"] == replay.mentions[0].summary_claim == _COLUMN
+    assert candidates[1]["physical_mapping_blocked"] is True
+    assert candidates[1]["summary"] == REDACTED_MAPPING
+    assert [d["code"] for d in defects] == ["FABRICATED_MAPPING_BLOCKED"]
+
+    knowledge = migration._clean_knowledge_reply(
+        reply, set(), [], patch=False, spans=[source], blocked_sources=set()
+    )["sources"][0]
+    assert knowledge["claims"][0]["claim"] == REDACTED_MAPPING
+    assert all(c["summary"] == REDACTED_MAPPING for c in knowledge["candidates"])
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_cross_table_column_combination_is_not_authorized(legacy):
+    source = span(text="dm.orders.qty 与 ods.payments.amount\n无关锚点")
+    fabricated = dict(
+        term="金额",
+        summary="dm.orders.amount",
+        proposed_table_ref="dm.orders",
+        proposed_column="amount",
+    )
+    reply = dict(
+        sources=[
+            dict(
+                source_id="s1",
+                claims=[dict(lines=1, term="金额", type="definition", claim="dm.orders.qty")],
+                candidates=[
+                    dict(fabricated, lines=1),
+                    dict(fabricated, lines=2),
+                ],
+            )
+        ]
+    )
+    cleaned = _clean_warehouse_reply(
+        reply,
+        set(),
+        [],
+        patch=False,
+        spans=[source],
+        blocked_sources=set(),
+        strict_restrictions=not legacy,
+    )
+    cand0 = cleaned["sources"][0]["candidates"][0]
+    assert cand0["proposed_table_ref"] == REDACTED_MAPPING
+    assert cand0["proposed_column"] == REDACTED_MAPPING
+    assert cand0["summary"] == REDACTED_MAPPING
+    assert cleaned["sources"][0]["claims"][0]["claim"] == "dm.orders.qty"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_truncated_predicate_is_not_a_grounded_mapping_component_on_replay(legacy):
+    source = span(text=f"x = {_COLUMN}")
+    row = dict(
+        source_id="s1",
+        claims=[dict(lines=1, term="item", type="definition", claim=source.text)],
+        candidates=[
+            dict(lines=1, term="item", summary="item", proposed_predicate="total_profit_cny")
+        ],
+    )
+    receipt = _clean_warehouse_reply(
+        dict(sources=[row]),
+        set(),
+        [],
+        patch=False,
+        spans=[source],
+        blocked_sources=set(),
+        strict_restrictions=not legacy,
+    )
+    tokens = []
+    migration._validate_extract(
+        [source],
+        "v1",
+        "warehouse",
+        json.loads(json.dumps(receipt)),
+        rejected_tokens=tokens,
+        strict_restrictions=not legacy,
+    )
+    echo = dict(lines=1, summary=source.text)
+    _redact_row(echo, source, (), tokens, legacy=legacy)
+    assert echo["summary"] == REDACTED_MAPPING
+
+
+def test_audit_inventory_uses_only_its_resolved_evidence():
+    source = span(text=f"映射 {_TABLE}\n无关锚点")
+    index = EvidenceIndex([source])
+    own = SourceObligationInventory(
+        source_id="s1",
+        obligations=[
+            dict(
+                id=f"o{i}",
+                kind="FACT",
+                polarity="REQUIRED",
+                source_span=index.full_line(i).text,
+                applies_to=_TABLE,
+            )
+            for i in (1, 2)
+        ],
+    )
+    items = [
+        migration.AuditWorkItem("obligation", f"o{i}", (index.full_line(i),), ())
+        for i in (1, 2)
+    ]
+    claim = dict(lines=1, term="映射", type="definition", claim=_TABLE)
+    result = migration._validate_extract(
+        [source], "v1", "warehouse", dict(sources=[dict(source_id="s1", claims=[claim])])
+    )
+    payload, _ = migration._audit_request(
+        Piece(list(source.lines), []),
+        [source],
+        {"s1": source},
+        {"s1": items},
+        result,
+        {"s1": own},
+        "verifier_1",
+        {},
+        [redaction_tokens("a" * 16, {_TABLE})],
+        {"s1": source},
+    )
+    inventory = payload["sources"][0]["own_inventory"]
+    assert [o["applies_to"] for o in inventory] == [_TABLE, REDACTED_MAPPING]
+
+
+def test_repair_records_use_only_their_own_evidence():
+    source = span(text=f"{_TABLE} 其他\n无关锚点")
+    runner = Runner(
+        None,
+        None,
+        None,
+        "v1",
+        warehouse_spans={"s1": source},
+        rejected_tokens=[redaction_tokens("a" * 16, {_TABLE})],
+    )
+    pointers = [dict(lines=1), dict(lines=2), dict(ref="e1"), dict(ref="e2"), dict(ref="missing")]
+    end = len(_TABLE)
+    payload = runner.repair_payload(
+        dict(
+            sources=[dict(id="s1", refs=[["e1", 1, 0, end], ["e2", 1, end, end + 2]])],
+            targets=[
+                dict(
+                    source_id="s1",
+                    obligations=[dict(evidence=p, applies_to=_TABLE) for p in pointers],
+                    defects=[dict(evidence=dict(lines=2), detail=_TABLE)],
+                )
+            ],
+            current=dict(
+                mentions=[dict(source_id="s1", claim=_TABLE, **p) for p in pointers],
+                candidates=[dict(source_id="s1", start_line=2, end_line=2, summary=_TABLE)],
+            ),
+        )
+    )
+    expected = [_TABLE, REDACTED_MAPPING, _TABLE, REDACTED_MAPPING, REDACTED_MAPPING]
+    target = payload["targets"][0]
+    assert [o["applies_to"] for o in target["obligations"]] == expected
+    assert target["defects"][0]["detail"] == REDACTED_MAPPING
+    assert [m["claim"] for m in payload["current"]["mentions"]] == expected
+    assert payload["current"]["candidates"][0]["summary"] == REDACTED_MAPPING
 
 
 def _literal_inventory(*, lines, **value):

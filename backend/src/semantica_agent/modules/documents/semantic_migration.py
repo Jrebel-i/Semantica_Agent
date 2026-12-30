@@ -80,6 +80,7 @@ from .migrator import (
     serialize_semantic_request,
 )
 from .semantic_extraction import (
+    _IDENTIFIER,
     MAPPING_FIELDS,
     REDACTED_MAPPING,
     Stage1ExtractResponse,
@@ -908,6 +909,7 @@ def _clean_reply(
     cleaned = deepcopy(reply)
     blocked = []
     private = set()
+    predicates = set()
     by_id = {s.source_id: s for s in spans}
     sole = next(iter(by_id.values())) if len(by_id) == 1 else None
     mapping_fields = MAPPING_FIELDS if patch else sorted(MAPPING_FIELDS)
@@ -942,6 +944,8 @@ def _clean_reply(
             blocked_sources.update(by_id)
         for k in fields:
             private.update(_nested_strings(candidate[k]))
+            if not knowledge and k == "proposed_predicate" and isinstance(candidate[k], str):
+                predicates.add(candidate[k].strip())
         if i is not None:
             blocked.append(
                 [index if patch else key, i, [k.removeprefix("proposed_") for k in fields]]
@@ -964,7 +968,9 @@ def _clean_reply(
             if strict_restrictions
             else sha256(canonical_bytes(cleaned)).hexdigest()[:16]
         )
-        redactions = redaction_tokens(salt, private, legacy=not strict_restrictions)
+        redactions = redaction_tokens(
+            salt, private, legacy=not strict_restrictions, predicates=predicates
+        )
         _redact_answer(
             cleaned,
             {} if knowledge else by_id,
@@ -1115,14 +1121,29 @@ def _block_redacted(extraction, spans, blocked, *, skip=(), invalidated=None):
     return found
 
 
-def _redact_mapping_echoes(data, private, *, tokens=(), legacy=False):
+def _redact_mapping_echoes(
+    data, private, *, tokens=(), legacy=False, grounded_identifiers=(), skip=()
+):
     if isinstance(data, dict):
         for key, value in data.items():
-            if key not in _KEEP_RESPONSE_KEYS:
-                data[key] = _redact_mapping_echoes(value, private, tokens=tokens, legacy=legacy)
+            if key not in _KEEP_RESPONSE_KEYS and key not in skip:
+                data[key] = _redact_mapping_echoes(
+                    value,
+                    private,
+                    tokens=tokens,
+                    legacy=legacy,
+                    grounded_identifiers=grounded_identifiers,
+                )
     elif isinstance(data, list):
         return [
-            _redact_mapping_echoes(item, private, tokens=tokens, legacy=legacy) for item in data
+            _redact_mapping_echoes(
+                item,
+                private,
+                tokens=tokens,
+                legacy=legacy,
+                grounded_identifiers=grounded_identifiers,
+            )
+            for item in data
         ]
     elif isinstance(data, str):
         folded = _fold(data)
@@ -1130,13 +1151,30 @@ def _redact_mapping_echoes(data, private, *, tokens=(), legacy=False):
             _matches(v, folded, legacy=legacy)
             or _matches(v, folded, identifier=True, legacy=legacy)
             for v in private
-        ) or _disclosed_by_tokens(folded, tokens, legacy=legacy):
+        ) or _disclosed_by_tokens(
+            folded,
+            tokens,
+            legacy=legacy,
+            grounded_identifiers=grounded_identifiers,
+        ):
             return REDACTED_MAPPING
     return data
 
 
-def _row_text(data, span):
+def _row_text(data, span, refs=None):
     if isinstance(data, dict):
+        if "evidence" in data:
+            data = data["evidence"]
+            if not isinstance(data, dict):
+                return ""
+        if refs is not None and "ref" in data:
+            if "lines" in data or not isinstance(data["ref"], str):
+                return ""
+            anchor = refs.get(data["ref"])
+            if anchor is None or len(anchor) != 3 or any(type(n) is not int for n in anchor):
+                return ""
+            line, start, end = anchor
+            data = dict(start_line=line, end_line=line, start_offset=start, end_offset=end)
         lo, hi = data.get("start_line"), data.get("end_line")
         so, eo = data.get("start_offset"), data.get("end_offset")
         if type(lo) is int and type(hi) is int and span.contains(lo, hi, so, eo):
@@ -1144,37 +1182,94 @@ def _row_text(data, span):
                 base = span.start_offset or 0
                 return span.lines[lo - span.start_line]["text"][so - base : eo - base]
             return "\n".join(r["text"] for r in span.lines if lo <= r["line_no"] <= hi)
-        ref = data.get("ref")
-        lines = data.get("lines")
-        if isinstance(ref, str) and lines is None:
-            try:
-                return EvidenceIndex([span]).resolve(span.source_id, IndexedPointer(ref=ref)).text
-            except ValueError:
-                pass
-        if lines is not None and ref is None:
-            try:
-                pointer = EvidencePointer.model_validate({"lines": lines})
-                lo, hi = pointer.lines
-                if span.contains(lo, hi):
-                    return "\n".join(r["text"] for r in span.lines if lo <= r["line_no"] <= hi)
-            except ValueError:
-                pass
-    return span.text
+        if "ref" in data or "lines" in data:
+            return _grounding_text(data, span)
+    return ""
 
 
-def _redact_row(data, span, private, tokens, *, cache=None, legacy=False):
-    if span is not None:
-        text = _fold(_row_text(data, span))
-        private = {v for v in private if not _matches(v, text, legacy=legacy)}
-        if tokens:
-            if cache is not None and text in cache:
-                tokens = cache[text]
+def _supported_mapping_fields(data, grounded):
+    if not isinstance(data, dict) or not grounded:
+        return set()
+    raw_table = data.get("proposed_table_ref")
+    raw_col = data.get("proposed_column")
+    t = _fold(raw_table).strip() if isinstance(raw_table, str) else ""
+    c = _fold(raw_col).strip() if isinstance(raw_col, str) else ""
+    if t and not _IDENTIFIER.fullmatch(t):
+        t = ""
+    if c and not _IDENTIFIER.fullmatch(c):
+        c = ""
+    if raw_table is not None and raw_col is not None:
+        paired = bool(
+            t and c and (f"{t}.{c}" in grounded or any(g.endswith(f".{t}.{c}") for g in grounded))
+        )
+        supported = set()
+        if t and (t in grounded or paired):
+            supported.add("proposed_table_ref")
+        if c and (c in grounded or paired):
+            supported.add("proposed_column")
+        return supported
+    supported = set()
+    if t and (t in grounded or any(g.startswith(t + ".") for g in grounded)):
+        supported.add("proposed_table_ref")
+    if c and (c in grounded or any(g.endswith("." + c) for g in grounded)):
+        supported.add("proposed_column")
+    return supported
+
+
+def _redact_row(
+    data, span, private, tokens, *, cache=None, legacy=False, refs=None, evidence_text=None
+):
+    # Each child owns its evidence. Never run the parent filter over it again.
+    skip = set()
+    if isinstance(data, dict):
+        for name in ("add_questions", "replace_questions"):
+            if name in data:
+                skip.add(name)
+                data[name] = _redact_mapping_echoes(
+                    data[name], private, tokens=tokens, legacy=legacy
+                )
+        for name in (
+            "claims",
+            "candidates",
+            "add_mentions",
+            "add_candidates",
+            "replace_mentions",
+            "replace_candidates",
+            "obligations",
+            "defects",
+        ):
+            if not isinstance(data.get(name), list):
+                continue
+            skip.add(name)
+            for i, item in enumerate(data[name]):
+                container, key = data[name], i
+                if name.startswith("replace_") and isinstance(item, dict) and "value" in item:
+                    container, key = item, "value"
+                container[key] = _redact_row(
+                    container[key], span, private, tokens, cache=cache, legacy=legacy, refs=refs
+                )
+    grounded = ()
+    if span is not None and not skip:
+        text = _fold(evidence_text if evidence_text is not None else _row_text(data, span, refs))
+        identifiers = {v for v in private if _IDENTIFIER.fullmatch(_fold(v).strip())}
+        private = {
+            v for v in private if v not in identifiers and not _matches(v, text, legacy=legacy)
+        }
+        if identifiers:
+            tokens = [*tokens, redaction_tokens("0" * 16, identifiers, legacy=legacy)]
+        if tokens and text:
+            key = (text, frozenset(identifiers))
+            if cache is not None and key in cache:
+                tokens, grounded = cache[key]
             else:
-                filtered = filter_grounded_tokens(text, tokens)
+                tokens, grounded = filter_grounded_tokens(text, tokens)
                 if cache is not None:
-                    cache[text] = filtered
-                tokens = filtered
-    return _redact_mapping_echoes(data, private, tokens=tokens, legacy=legacy)
+                    cache[key] = tokens, grounded
+    if grounded:
+        skip.update(_supported_mapping_fields(data, grounded))
+    return _redact_mapping_echoes(
+        data, private, tokens=tokens, legacy=legacy, grounded_identifiers=grounded, skip=skip
+    )
 
 
 def _redact_answer(data, by_id, private, tokens, *, cache=None, legacy=False):
@@ -1183,22 +1278,6 @@ def _redact_answer(data, by_id, private, tokens, *, cache=None, legacy=False):
     for key in ("sources", "patches"):
         for row in data.get(key, []):
             span = by_id.get(row.get("source_id"))
-            for field_name in ("add_questions", "replace_questions"):
-                if field_name in row:
-                    row[field_name] = _redact_mapping_echoes(
-                        row[field_name], private, tokens=tokens, legacy=legacy
-                    )
-            for field_name in ("claims", "candidates", "add_mentions", "add_candidates"):
-                if isinstance(row.get(field_name), list):
-                    for item in row[field_name]:
-                        _redact_row(item, span, private, tokens, cache=cache, legacy=legacy)
-            for field_name in ("replace_mentions", "replace_candidates"):
-                if isinstance(row.get(field_name), list):
-                    for item in row[field_name]:
-                        if isinstance(item, dict) and isinstance(item.get("value"), dict):
-                            _redact_row(
-                                item["value"], span, private, tokens, cache=cache, legacy=legacy
-                            )
             _redact_row(row, span, private, tokens, cache=cache, legacy=legacy)
     for key in data.keys() - {"sources", "patches"} - _KEEP_RESPONSE_KEYS:
         data[key] = _redact_mapping_echoes(data[key], private, tokens=tokens, legacy=legacy)
@@ -1521,7 +1600,14 @@ def _audit_request(
                 **o.model_dump(exclude_none=True, exclude={"source_span", "id"}),
             )
             if tokens:
-                _redact_row(entry, warehouse_spans.get(source), (), tokens, cache=cache)
+                _redact_row(
+                    entry,
+                    warehouse_spans.get(source),
+                    (),
+                    tokens,
+                    cache=cache,
+                    evidence_text=ev.text,
+                )
             row["own_inventory"].append(entry)
         questions.extend(q for q in result.business_questions if q.question_id in assigned)
     _question_payload(piece, payload, questions, group)
@@ -1775,7 +1861,9 @@ class Runner:
     leaf_ownership: dict[str, tuple[str, ...]] = field(default_factory=dict)
     extract_calls: int = 0
     incomplete_repair: bool = field(default=False, init=False)
-    _grounding_cache: dict[str, list] = field(default_factory=dict, init=False, repr=False)
+    _grounding_cache: dict[tuple[str, frozenset[str]], tuple[list, frozenset[str]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _grounding_version: int = field(default=0, init=False, repr=False)
 
     file_format: str = ""
@@ -1817,9 +1905,19 @@ class Runner:
         data = deepcopy(payload)
         cache = self._cache()
 
+        refs = {
+            row["id"]: {name: anchor for name, *anchor in row.get("refs", ())}
+            for row in data.get("sources", ())
+        }
+
         def scrub(row, key):
             return _redact_row(
-                row, self.warehouse_spans.get(key), (), self.rejected_tokens, cache=cache
+                row,
+                self.warehouse_spans.get(key),
+                (),
+                self.rejected_tokens,
+                cache=cache,
+                refs=refs.get(key, {}),
             )
 
         if "targets" in data:
@@ -1840,7 +1938,10 @@ class Runner:
                     "repair_hints",
                 ):
                     if name in row:
-                        row[name] = scrub(row[name], row["id"])
+                        if name in ("claims", "candidates", "defects"):
+                            row[name] = [scrub(item, row["id"]) for item in row[name]]
+                        else:
+                            row[name] = scrub(row[name], row["id"])
             if "questions" in data:
                 data["questions"] = scrub(data["questions"], None)
         return data

@@ -48,7 +48,7 @@ STAGE1_PROTOCOL_V3 = "stage1-semantic-v3"
 ROUTE_VERSION = "statement-route-v1"
 
 STAGE1_BEHAVIORAL_REVISION = dict(
-    grounding_binding="stage1-wave-c-v1",
+    grounding_binding="stage1-wave-c-v2",
     repair_planning_application="stage1-wave-c-v1",
     audit_materialization="stage1-wave-c-v1",
     public_projection_attribution="stage1-wave-c-v1",
