@@ -50,6 +50,129 @@ def frozen_source(text, *, first=7, offset=None):
     )
 
 
+def test_substantive_unresolved_subterms_suppresses_only_grounded_formula_operands():
+    from test_evidence_ledger import rule
+
+    from semantica_agent.modules.distillation.semantic_verify import (
+        materialize_stage2_extract_v3,
+        substantive_unresolved_subterms,
+    )
+    from semantica_agent.modules.distillation.semantic_wire import Stage2ExtractWireV3
+
+    formula = "SUM(o.o_price_gap_cny * c2u_bank_rate)"
+    source = frozen_source(formula)
+    other = frozen_source("SUM(other_col)", first=8)
+    terms = [
+        "o_price_gap_cny", "c2u_bank_rate", "o_price_gap_cny, c2u_bank_rate",
+        "o.o_price_gap_cny、c2u_bank_rate", "`o`.`o_price_gap_cny`",
+        "o", "o.c2u_bank_rate", "other_col",
+    ]
+    rows = [dict(source_id=source["id"], term=term) for term in terms]
+    wire = Stage2ExtractWireV3(
+        claims=[
+            dict(
+                source_id=src["id"], lines=[line, line],
+                rule=rule(statement_type="formula", formula=src["text"]),
+            )
+            for src, line in [(source, 7), (other, 8)]
+        ],
+        unresolved_subterms=rows,
+    )
+    batch = materialize_stage2_extract_v3("有效订单", [source, other], wire)
+    assert [r.term for r in substantive_unresolved_subterms(batch)] == terms[-3:]
+    assert batch.subset([source["id"]])["unresolved_subterms"] == rows
+
+    # Full-width SQL punctuation matches grounding normalization.
+    fw_src = frozen_source("SUM（o_price_gap_cny）", first=9)
+    fw_batch = materialize_stage2_extract_v3(
+        "有效订单",
+        [fw_src],
+        Stage2ExtractWireV3(
+            claims=[
+                dict(
+                    source_id=fw_src["id"],
+                    lines=[9, 9],
+                    rule=rule(statement_type="formula", formula="SUM（o_price_gap_cny）"),
+                )
+            ],
+            unresolved_subterms=[dict(source_id=fw_src["id"], term="o_price_gap_cny")],
+        ),
+    )
+    assert substantive_unresolved_subterms(fw_batch) == []
+
+
+@pytest.mark.parametrize(
+    "term, statement_type, formula",
+    [
+        ("o_price_gap_cny 的适用条件未定义", "formula", "SUM(o_price_gap_cny * c2u_bank_rate)"),
+        ("unknown.o_price_gap_cny", "formula", "SUM(o_price_gap_cny * c2u_bank_rate)"),
+        ("o_price_gap_cny, unknown_col", "formula", "SUM(o_price_gap_cny * c2u_bank_rate)"),
+        ("'o_price_gap_cny'", "formula", "SUM(o_price_gap_cny * c2u_bank_rate)"),
+        ("O_PRICE_GAP_CNY", "formula", "SUM(o_price_gap_cny * c2u_bank_rate)"),
+        ("有效订单", "formula", "有效订单 / 总订单"),
+        ("unknown_col", "formula", "SUM(o_price_gap_cny * c2u_bank_rate)"),
+        ("有效订单", "formula", "SUM(o_price_gap_cny * c2u_bank_rate)"),
+        ("o_price_gap_cny", "definition", None),
+        ("GMV", "formula", "GMV + 运费"),
+        ("VAT", "formula", "GMV - VAT"),
+        ("factor", "formula", "SUM(amount * ${factor})"),
+        ("rate", "formula", "SUM(a * {{rate}})"),
+        ("CURRENT_DATE", "formula", "SUM(CASE WHEN dt = CURRENT_DATE THEN amount ELSE 0 END)"),
+        ("Revenue", "formula", "SUM(amount); Revenue"),
+        ("total", "formula", "SELECT SUM(amount) AS total FROM t ORDER BY total"),
+        (
+            "total",
+            "formula",
+            "SELECT SUM(amount) AS total FROM t UNION ALL SELECT SUM(amount) FROM u ORDER BY total",
+        ),
+    ],
+)
+def test_substantive_unresolved_subterms_preserves_business_and_non_formula_gaps(
+    term, statement_type, formula
+):
+    from test_evidence_ledger import rule
+
+    from semantica_agent.modules.distillation.semantic_verify import (
+        materialize_stage2_extract_v3,
+        substantive_unresolved_subterms,
+    )
+    from semantica_agent.modules.distillation.semantic_wire import Stage2ExtractWireV3
+
+    source = frozen_source(formula or "o_price_gap_cny")
+    source_id = source["id"]
+    wire = Stage2ExtractWireV3(
+        claims=[
+            dict(
+                source_id=source_id,
+                lines=[7, 7],
+                rule=rule(
+                    statement_type=statement_type,
+                    formula=formula,
+                    assertion="按价格差额和汇率汇总"
+                    if statement_type == "formula"
+                    else "有效订单定义",
+                ),
+            )
+        ],
+        unresolved_subterms=[dict(source_id=source_id, term=term)],
+    )
+    batch = materialize_stage2_extract_v3("有效订单", [source], wire)
+    assert [row.term for row in substantive_unresolved_subterms(batch)] == [term]
+    if statement_type == "formula" and formula in ("GMV + 运费", "GMV - VAT"):
+        with_phys = materialize_stage2_extract_v3(
+            "有效订单",
+            [source],
+            Stage2ExtractWireV3(
+                claims=wire.claims,
+                physical_evidence=[
+                    dict(claim_index=0, formula=formula, evidence=dict(lines=[7, 7]))
+                ],
+                unresolved_subterms=wire.unresolved_subterms,
+            ),
+        )
+        assert [row.term for row in substantive_unresolved_subterms(with_phys)] == [term]
+
+
 def test_stage2_materializes_grouped_claims_and_local_aliases():
     from test_evidence_ledger import rule
 

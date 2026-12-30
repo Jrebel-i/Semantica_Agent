@@ -166,7 +166,11 @@ exception) must specify its subject in object; narrative claims (process,
 reference, skip, scenario) must omit object, formula, unit, precision,
 grain, conditions, and exceptions.
 Omit unit, precision, and grain when not stated in the source.
-Report unresolved meaning explicitly.
+Report unresolved meaning explicitly. unresolved_subterms is only for a specific
+unresolved business concept whose meaning is necessary to interpret the claim.
+Return only the concept term itself, without explanatory prose. Missing
+descriptive metadata for a verbatim physical SQL column or operand present in
+a validated formula is not by itself an unresolved business subterm.
 For rules, put independently supported qualifications in conditions and
 explicit exclusions or exceptions in exceptions, even when in assertion.
 Preserve supported terminology, identifiers, conditions, and expressions
@@ -221,7 +225,13 @@ Repair each expected_field directly. Restore conditions and exceptions
 in their structured fields, not solely in assertion.
 Preserve supported meaning and evidence associations.
 Return the complete corrected statements for those sources.
-Do not change other sources."""
+Do not change other sources.
+When populating unresolved_subterms, include only a specific unresolved
+business concept whose meaning is necessary to interpret the claim. Return
+only the concept term itself, without explanatory prose. A verbatim physical
+SQL column or operand present in a validated formula is not an unresolved
+business subterm merely because descriptive metadata is missing.
+"""
 _COMPARE = """Independently determine the semantic relationship of each supplied pair.
 Consider meaning, conditions, scope, validity and applicability.
 Equivalent statements must be mutually substitutable.
@@ -749,6 +759,106 @@ def _physical_formula_identifiers(
         ):
             found.update(_grounded_expression(candidate, source_text, parse_identifiers))
     return found
+
+
+_OPERAND_PART = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_OPERAND_PLACEHOLDER = re.compile(
+    _FORMULA_PLACEHOLDER.pattern + r"|#\{[^}\r\n]+\}"
+)
+_SQL_BUILTIN_COLUMNS = frozenset(
+    {
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "current_user",
+        "localtime",
+        "localtimestamp",
+        "session_user",
+        "sysdate",
+        "user",
+        "null",
+        "true",
+        "false",
+        "unknown",
+        "default",
+        "dual",
+        "rownum",
+    }
+)
+
+
+def _formula_operands(formula: str, span: str):
+    for candidate in _formula_candidates(formula):
+        if not looks_like_aggregate(candidate):
+            continue
+        if not _grounded_formula_expression(candidate, span):
+            continue
+        norm = _normalize_sql_parens(unwrap_markdown_sql(candidate) or candidate)
+        cleaned = _strip_sql_comments(norm).strip().rstrip(";").strip()
+        if (
+            not cleaned
+            or _TRAILING_PROJ_COMMA.search(cleaned)
+            or _DANGLING_SQL_TAIL.search(cleaned)
+        ):
+            continue
+        sanitized = _OPERAND_PLACEHOLDER.sub("'__placeholder__'", cleaned)
+        try:
+            statements = [s for s in sqlglot.parse(sanitized, read="doris") if s is not None]
+        except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
+            continue
+        if len(statements) != 1:
+            continue
+        root = statements[0]
+        if isinstance(root, exp.Select):
+            if len(root.expressions) != 1:
+                continue
+            target_expr = _unwrap_single_formula(root.expressions[0], allow_alias=True)
+        elif isinstance(root, exp.Query):
+            continue
+        else:
+            target_expr = _unwrap_single_formula(root, allow_alias=True)
+        if isinstance(target_expr, exp.Query):
+            continue
+        for column in target_expr.find_all(exp.Column):
+            parts = tuple(part.name for part in column.parts)
+            if not parts or not all(_OPERAND_PART.fullmatch(part) for part in parts):
+                continue
+            if (
+                not getattr(column.this, "quoted", False)
+                and parts[-1].casefold() in _SQL_BUILTIN_COLUMNS
+            ):
+                continue
+            yield parts
+            yield (column.name,)
+
+
+def substantive_unresolved_subterms(batch: BatchSemanticExtractV2) -> list[legacy._Unresolved]:
+    """Classify validated claims without changing the extraction kept for replay."""
+    if not batch.unresolved_subterms:
+        return []
+    by_source = defaultdict(set)
+    physical = {item.candidate_id: item for item in batch.physical_evidence}
+    for claim in batch.formulas_and_grains:
+        if claim.rule.statement_type != "formula":
+            continue
+        operands = by_source[claim.source_id]
+        if claim.rule.formula:
+            operands.update(_formula_operands(claim.rule.formula, claim.quote))
+        if item := physical.get(claim.id):
+            operands.update(_formula_operands(item.formula, item.formula_span))
+
+    def is_operand_list(row):
+        operands = by_source.get(row.source_id)
+        if not operands:
+            return False
+        for token in re.split(r"[,，、;；]", row.term.strip()):
+            parts = tuple(part.strip() for part in token.split("."))
+            names = tuple(p[1:-1] if p.startswith("`") and p.endswith("`") else p for p in parts)
+            if names not in operands:
+                return False
+        return True
+
+    return [row for row in batch.unresolved_subterms if not is_operand_list(row)]
 
 
 _FENCED_CODE = re.compile(r"```(?:[A-Za-z0-9_+-]+[ \t]*\r?\n|[ \t]*\r?\n)?(.*?)```", re.S)
@@ -1970,7 +2080,7 @@ def _audit(
                 AuditDefect(code="MISSING_OBLIGATION", severity="SUBSTANTIVE")
             )
             det_refs[row.source_id].append(None)
-    for row in batch.unresolved_subterms:
+    for row in substantive_unresolved_subterms(batch):
         defects[row.source_id].append(
             AuditDefect(code="UNRESOLVED_REFERENCE", severity="SUBSTANTIVE")
         )

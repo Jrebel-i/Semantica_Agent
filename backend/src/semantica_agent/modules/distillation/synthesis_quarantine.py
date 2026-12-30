@@ -14,7 +14,11 @@ from semantica_agent.semantic_audit.quarantine import (
 
 from . import evidence_ledger as ledger
 from . import synthesis_records as records
-from .semantic_verify import PROTOCOL_V3, BatchSemanticExtractV2
+from .semantic_verify import (
+    PROTOCOL_V3,
+    BatchSemanticExtractV2,
+    substantive_unresolved_subterms,
+)
 from .semantic_wire import UNRESOLVED_CONTEXT_REASON
 
 
@@ -106,7 +110,7 @@ def _proof(item, receipts, roles):
         codes = set()
         if coverage.pending_reason or coverage.exclusion_basis or not coverage.rule_ids:
             codes.add("MISSING_OBLIGATION")
-        if any(term.source_id == key for term in candidate.unresolved_subterms):
+        if any(term.source_id == key for term in substantive_unresolved_subterms(candidate)):
             codes.add("UNRESOLVED_REFERENCE")
         verdicts = set()
         for number, role in roles:
