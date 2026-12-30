@@ -4291,8 +4291,15 @@ def strict_revision_paths(
 
 
 def _has_uncommitted_path_overlap(session, *, project_id, exclude_proposal_id, candidate_paths):
-    revisions = session.scalars(
-        select(DistillationRevision)
+    paths = set()
+    for _, pending in _uncommitted_paths(session, project_id, exclude_proposal_id):
+        paths.update(pending)
+    return bool(paths & candidate_paths)
+
+
+def _uncommitted_paths(session, project_id, exclude_proposal_id=None):
+    revisions = session.execute(
+        select(DistillationProposal.proposal_id, DistillationRevision)
         .options(
             load_only(
                 DistillationRevision.files_json,
@@ -4323,9 +4330,8 @@ def _has_uncommitted_path_overlap(session, *, project_id, exclude_proposal_id, c
             ),
         )
     )
-    paths = set()
-    for revision in revisions:
-        paths.update(strict_revision_paths(revision))
+    for pid, revision in revisions:
+        yield pid, strict_revision_paths(revision)
     runs = session.scalars(
         select(ZoneCCommitRun).where(
             ZoneCCommitRun.project_id == project_id,
@@ -4334,8 +4340,7 @@ def _has_uncommitted_path_overlap(session, *, project_id, exclude_proposal_id, c
         )
     )
     for run in runs:
-        paths.update(strict_revision_paths(run.file_paths_json, commit_run=True))
-    return bool(paths & candidate_paths)
+        yield run.proposal_id, strict_revision_paths(run.file_paths_json, commit_run=True)
 
 
 def _maybe_auto_approve_in_session(

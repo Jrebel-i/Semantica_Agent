@@ -19,6 +19,17 @@ from semantica_agent.modules.iam.dependencies import require_actor
 
 from .evidence_ledger import Evidence, Run, coverage
 from .evidence_sources import reauthorize
+from .migration_readability import (
+    AssetProjection,
+    MigrationVerificationSummary,
+    SynthesisFilterFactView,
+    SynthesisMappingLink,
+    SynthesisTopicLink,
+    enrich_rule_link,
+    review_assets,
+    run_verification_summary,
+    verification_summaries,
+)
 from .synthesis_control import (
     MigrationReviewCommand,
     SynthesisCommand,
@@ -118,6 +129,7 @@ class SynthesisUsage(BaseModel):
 
 
 class SynthesisRunDetail(BaseModel):
+    verification_receipt: MigrationVerificationSummary | None = None
     unconfirmed_request_ids: list[str]
     uncertain_batches: int
     usage: SynthesisUsage
@@ -156,7 +168,11 @@ def get_synthesis_run_detail(
     request: Request, response: Response, project_id: str, synthesis_run_id: str
 ) -> ApiEnvelope[SynthesisRunDetail]:
     with _read_run(request, project_id, synthesis_run_id, metadata_only=True) as (db, run, stale):
-        return _reply(request, response, run_detail(db, run, baseline_stale=stale))
+        return _reply(
+            request,
+            response,
+            run_detail(db, run, baseline_stale=stale, settings=request.app.state.settings),
+        )
 
 
 def _planning_run_ids(db, run) -> set[str]:
@@ -227,7 +243,17 @@ def _public_target(db, run, *, restricted=None):
     return run.target
 
 
-def run_detail(db, run, *, restricted=None, proposals=None, histories=None, baseline_stale=False):
+def run_detail(
+    db,
+    run,
+    *,
+    restricted=None,
+    proposals=None,
+    histories=None,
+    baseline_stale=False,
+    settings=None,
+    receipts=None,
+):
     from .budget_ledger import _Scope
     from .synthesis_records import uncertain_summary
 
@@ -250,7 +276,22 @@ def run_detail(db, run, *, restricted=None, proposals=None, histories=None, base
     outcome = "pausing" if phase == "pausing" else migration_outcome(run, proposals)
     if outcome == "merged" and not run.proposal_id and set(stats["destinations"]) == {"reuse"}:
         outcome = "reused"
+    receipt = (
+        receipts.get(run.run_id)
+        if receipts is not None
+        else run_verification_summary(db, run, settings=settings)
+    )
+    if baseline_stale and receipt is not None:
+        receipt = receipt.model_copy(
+            update={
+                "auto_approval_eligible": False,
+                "auto_approval_blockers": list(
+                    dict.fromkeys([*receipt.auto_approval_blockers, "基准快照已过期"])
+                ),
+            }
+        )
     return SynthesisRunDetail(
+        verification_receipt=receipt,
         outcome=outcome,
         usage=usage,
         uncertain_batches=uncertain,
@@ -303,6 +344,16 @@ class SynthesisAlternative(BaseModel):
 
 
 class SynthesisRuleLink(BaseModel):
+    target_display_name: str | None = None
+    mapping_status: (
+        Literal[
+            "bound", "reused", "not_required", "missing_evidence", "candidate_pending", "unknown"
+        ]
+        | None
+    ) = None
+    mapping_details: list[SynthesisMappingLink] = Field(default_factory=list)
+    topic_details: SynthesisTopicLink | None = None
+    filter_facts: list[SynthesisFilterFactView] = Field(default_factory=list)
     fingerprint: str
     status: EvidenceStatus
     reason: str
@@ -441,7 +492,9 @@ def _matches_recorded_rule(link):
         return False
 
 
-def _item(row, project_id, *, restricted=None):
+def _item(
+    row, project_id, *, restricted=None, projection=None, blocker_code=None, blocker_details=None
+):
     from .feedback import digest
     from .native_plan import _ref_contains_restricted
     from .semantic_verify import collect_restricted_from_links
@@ -496,6 +549,15 @@ def _item(row, project_id, *, restricted=None):
             SynthesisRuleLink.model_validate(
                 dict(
                     link,
+                    **enrich_rule_link(
+                        link,
+                        projection or AssetProjection(),
+                        restricted=visible if matches else None,
+                        mentions=row.mentions,
+                        source=row.anchor,
+                        blocker_code=blocker_code,
+                        blocker_details=blocker_details,
+                    ),
                     display_name=label if show_name else None,
                     mapping_refs=_visible_refs(link, "mapping_refs", visible),
                     topic_owners=_visible_refs(link, "topic_owners", visible),
@@ -607,13 +669,35 @@ def review_statements(
         shown = [r for r in runs if r.run_id in page_ids or not total]
         proposals = proposal_outcomes(db, project_id, {proposal_id})
         histories = review_history(db, shown)
+        by_run = {r.run_id: r for r in shown}
+        receipts = verification_summaries(db, shown, settings=request.app.state.settings)
+        projection = review_assets(
+            db, runs[0], entries, user_id=actor.user.user_id, settings=request.app.state.settings
+        )
         result = SynthesisEvidencePage.page_of(
             version=expected_revision,
             runs=[
-                run_detail(db, r, restricted=restricted, proposals=proposals, histories=histories)
+                run_detail(
+                    db,
+                    r,
+                    restricted=restricted,
+                    proposals=proposals,
+                    histories=histories,
+                    receipts=receipts,
+                )
                 for r in shown
             ],
-            items=[_item(row, project_id, restricted=restricted) for row in entries],
+            items=[
+                _item(
+                    row,
+                    project_id,
+                    restricted=restricted,
+                    projection=projection,
+                    blocker_code=by_run[row.run_id].blocker_code,
+                    blocker_details=by_run[row.run_id].blocker_details,
+                )
+                for row in entries
+            ],
             page=page,
             page_size=page_size,
             total=total,
@@ -644,7 +728,24 @@ def list_synthesis_evidence(
             restricted = _run_restricted(db, _planning_run_ids(db, run))
         except (AppError, ValueError, TypeError, KeyError):
             restricted = _RESTRICTED_UNAVAILABLE
-        items = [_item(row, project_id, restricted=restricted) for row in entries]
+        projection = review_assets(
+            db,
+            run,
+            entries,
+            user_id=require_actor(request).user.user_id,
+            settings=request.app.state.settings,
+        )
+        items = [
+            _item(
+                row,
+                project_id,
+                restricted=restricted,
+                projection=projection,
+                blocker_code=run.blocker_code,
+                blocker_details=run.blocker_details,
+            )
+            for row in entries
+        ]
         data = SynthesisEvidencePage.page_of(items, total, page, page_size, version=run.version)
         return _reply(request, response, data)
 

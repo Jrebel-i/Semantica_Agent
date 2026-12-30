@@ -60,7 +60,7 @@ def _contains(row, span):
     return start == end and row["start_offset"] <= left < right <= row["end_offset"]
 
 
-def _stage1_calls_verified(db, task, receipt):
+def _stage1_calls_verified(db, task, receipt, *, calls=None):
     models = dict(zip(_ROLES, [task.generate_model, *receipt["verifier_models"]], strict=True))
     ledgers = {}
     for number, batch in enumerate(task.batches, 1):
@@ -69,9 +69,11 @@ def _stage1_calls_verified(db, task, receipt):
         ledgers[number] = json.loads(batch.verified_json)["_restriction_ledger"]
     stages = defaultdict(set)
     cross = defaultdict(int)
-    for call in db.scalars(
-        select(ZoneAMigrationCall).filter_by(task_id=task.task_id, state="succeeded")
-    ):
+    if calls is None:
+        calls = db.scalars(
+            select(ZoneAMigrationCall).filter_by(task_id=task.task_id, state="succeeded")
+        )
+    for call in calls:
         if call.model_name != models[call.role] or call.error_code:
             return False
         marker = _decode_node(
@@ -157,6 +159,11 @@ def _stage1_verified(db, project_id, doc_id, version_id, checksum, references):
     _validate_staged_receipt(task, receipt)
     if not _stage1_calls_verified(db, task, receipt):
         return False
+    return _stage1_references_verified(snapshot, payload, references)
+
+
+def _stage1_references_verified(snapshot, payload, references):
+    receipt = payload["semantic_audit"]
     coverage = receipt["source_coverage"]
     votes = receipt["verifier_verdicts"]
     if (
@@ -356,14 +363,15 @@ def _complete_reductions(config, rules, origins, reductions):
     return not expected
 
 
-def _match_receipts(db, run, rows, verified, models):
-    dispatched = set(
-        db.execute(
-            select(_Reservation.attempt_id, _Reservation.request_id).filter_by(
-                project_id=run.project_id, task_id=run.task_id, concept_id=run.run_id
+def _match_receipts(db, run, rows, verified, models, *, dispatched=None, counts=None):
+    if dispatched is None:
+        dispatched = set(
+            db.execute(
+                select(_Reservation.attempt_id, _Reservation.request_id).filter_by(
+                    project_id=run.project_id, task_id=run.task_id, concept_id=run.run_id
+                )
             )
         )
-    )
     candidates, inventories, votes = {}, {}, {}
     reductions = defaultdict(set)
     for row in rows:
@@ -434,6 +442,7 @@ def _match_receipts(db, run, rows, verified, models):
             votes[slot] = vote
 
     originals, origins = {}, defaultdict(set)
+    complete = True
     for identity, rules in verified.items():
         turn = int((identity, 1) in candidates)
         _, claims = candidates[identity, turn]
@@ -447,12 +456,18 @@ def _match_receipts(db, run, rows, verified, models):
         if rules != {(key, tuple(sorted(ids))) for key, ids in mentions.items()}:
             return False
         for role in _ROLES[1:]:
-            if (identity, role, 0) not in votes:
-                return False
+            if (identity, role, 0) not in votes or (identity, role, turn) not in votes:
+                complete = False
+                continue
             vote = votes[identity, role, turn]
+            if counts is not None:
+                counts[role, "total"] += 1
             if vote.verdict != "PASS":
-                return False
+                complete = False
+                continue
             validate_dispositions(
                 inventories[identity, role], vote, allowed_claim_ids={c.id for c in claims}
             )
-    return _complete_reductions(run.config, originals, origins, reductions)
+            if counts is not None:
+                counts[role, "passed"] += 1
+    return complete and _complete_reductions(run.config, originals, origins, reductions)
