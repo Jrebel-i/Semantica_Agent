@@ -76,13 +76,16 @@ export function useMigration({projectId,onUnauthorized,onDenied}:Access){
 export function useMigrationPage<T,Result extends Page<T> = Page<T>>(access:Access,path:string){
   const {send,busy,error,conflict}=useMigration(access);
   const [data,setData]=useState<Result>();
+  const [requestedPath,setRequestedPath]=useState(path);
   const [revision,setRevision]=useState(0);
   const refresh=()=>setRevision(v=>v+1);
   useEffect(()=>{
+    setRequestedPath(path);
     setData(undefined);
     let current=true;
     void send<Result>(path).then(result=>{if(current) setData(result);});
     return ()=>{current=false;};
   },[access.projectId,path,revision]);
+  if(requestedPath!==path) return {data:undefined,busy:true,error:'',conflict:false,refresh};
   return {data,busy,error,conflict,refresh};
 }

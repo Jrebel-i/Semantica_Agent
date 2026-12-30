@@ -1,4 +1,5 @@
 const FOCUSABLE_SELECTOR = [
+  'details > summary:first-of-type',
   'a[href]',
   'button:not([disabled])',
   'input:not([disabled]):not([type="hidden"])',
@@ -9,7 +10,7 @@ const FOCUSABLE_SELECTOR = [
 
 export function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => el.tabIndex >= 0 && !el.matches(':disabled') &&
+    (el) => el.tabIndex >= 0 && !el.matches(':disabled, summary:not(details > summary:first-of-type)') &&
       !el.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"]') &&
       !el.closest('details:not([open]) :not(summary)') &&
       getComputedStyle(el).visibility !== 'hidden' && isDisplayed(el, container),

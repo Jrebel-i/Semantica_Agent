@@ -82,6 +82,56 @@ it.each(['uncertain_requests','unconfirmed_request_ids'])('基准过期后卸载
   expect(writes).toEqual([expect.objectContaining({retry_uncertain:true})]);
 });
 
+it('刷新后按冻结回执展示三模型、票数与自动审批阻断，不泄露路由',async()=>{
+  const verification_receipt={protocol:'verify-v3',rules_version:'semantic-v15',primary_model:'reasoner#private',
+    verifier_1_model:'first',verifier_2_model:'second',escalation_model:'expert',stage1_status:'verified_dual',stage2_status:'pending',
+    verifier_1_passed:3,verifier_1_total:4,verifier_2_passed:2,verifier_2_total:5,auto_approval_eligible:false,
+    auto_approval_blockers:['存在人工补证或排除记录','平台当前要求全人工审批']};
+  vi.stubGlobal('fetch',async(url:string)=>reply(url.includes('/evidence?')?page:{...run,verification_receipt}));
+  render(<MigrationRun id="run1" access={access} onChange={vi.fn()}/>);
+  const record=await screen.findByRole('region',{name:'冻结核验回执'});
+  for(const text of ['verify-v3','semantic-v15','reasoner','first','second','expert','双核验通过','待执行','核验 1: 3/4','核验 2: 2/5',...verification_receipt.auto_approval_blockers]) expect(record).toHaveTextContent(text);
+  expect(record).not.toHaveTextContent('private');
+  verification_receipt.stage2_status='incomplete';
+  await userEvent.click(screen.getByText('刷新执行'));
+  expect(await screen.findByText('核验未完成')).toBeVisible();
+  expect(record).toHaveTextContent('存在人工补证或排除记录');
+});
+
+it('历史核验状态未知时不展示通过或零票，保留缺失原因',async()=>{
+  const verification_receipt={stage1_status:'unknown',stage2_status:'unknown',verifier_1_total:0,verifier_1_passed:0,
+    verifier_2_total:0,verifier_2_passed:0,auto_approval_blockers:['历史执行记录缺失，无法核实三模型回执']};
+  vi.stubGlobal('fetch',async(url:string)=>reply(url.includes('/evidence?')?page:{...run,verification_receipt}));
+  render(<MigrationRun id="run1" access={access} onChange={vi.fn()}/>);
+  const record=await screen.findByRole('region',{name:'冻结核验回执'});
+  expect(record).toHaveTextContent('历史记录未知');
+  expect(record).toHaveTextContent('历史执行记录缺失，无法核实三模型回执');
+  expect(record).not.toHaveTextContent(/双核验通过|0\/0/);
+});
+
+it('补证前先确认未核对请求，刷新后重新确认',async()=>{
+  const user=userEvent.setup();
+  const writes:unknown[]=[];
+  vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
+    if(url.endsWith('/review')){
+      writes.push(JSON.parse(String(init.body)));
+      return reply({synthesis_run_id:'run1',version:4});
+    }
+    return reply(url.includes('/evidence?')?page:{...run,unconfirmed_request_ids:['req-9']});
+  });
+  render(<MigrationRun id="run1" workbench access={access} onChange={vi.fn()}/>);
+  await user.type(await screen.findByLabelText('补充依据'),'按退款完成日归属');
+  const submit=screen.getByText('提交补证并重新分析');
+  expect(submit).toBeDisabled();
+  await user.click(screen.getByRole('checkbox'));
+  expect(submit).toBeEnabled();
+  await user.click(screen.getByText('刷新执行'));
+  expect(submit).toBeDisabled();
+  await user.click(screen.getByRole('checkbox'));
+  await user.click(submit);
+  expect(writes).toEqual([expect.objectContaining({decision:'supplement',retry_uncertain:true})]);
+});
+
 it('仅允许沿用时保留失败的理由并关联错误',async()=>{
   const user=userEvent.setup();
   vi.stubGlobal('fetch',async(url:string)=>url.endsWith('/review')?reply(null,500):
@@ -93,6 +143,19 @@ it('仅允许沿用时保留失败的理由并关联错误',async()=>{
   await user.click(screen.getByRole('button',{name:'确认沿用现状'}));
   await waitFor(()=>expect(input).toHaveAccessibleDescription(/请求失败/));
   expect(input).toHaveValue('  继续按支付日  ');
+});
+
+it('提交失败和补证重审以刷新后的执行记录为准',async()=>{
+  const detail={...run,review_kind:null,phase:'merged',outcome:'pending_review',proposal_id:'p',revision:2,
+    available_actions:[],review_history:[{version:2,decision:'supplement',created_at:'2026-01-01',user_id:'审校人',reason:'补入退款日'}]};
+  vi.stubGlobal('fetch',async(url:string)=>reply(url.includes('/evidence?')?page:detail));
+  render(<MigrationRun id="run1" access={access} onChange={vi.fn()}/>);
+  expect(await screen.findByText(/补证后需人工重审/)).toBeVisible();
+  detail.outcome='commit_failed';
+  await userEvent.click(screen.getByText('刷新执行'));
+  expect(await screen.findByText(/先核对提交回执/)).toBeVisible();
+  expect(screen.queryByText(/补证后需人工重审/)).toBeNull();
+  expect(screen.getByRole('link',{name:/核对审校提案/})).toHaveAttribute('href','/p/kb/distillation/all?proposal=p');
 });
 
 it('执行标题按结构化阻断类型显示，忽略旧说明的业务分歧前缀',async()=>{

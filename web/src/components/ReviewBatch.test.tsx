@@ -98,6 +98,28 @@ it.each(['correction','gaps','conversation','coldstart','b_zone_alignment','migr
   expect(screen.getByText(/核实 6.*未读 1/)).toBeVisible();
 });
 
+it('审校迁移条件时可从当前修订段落跳到对应文件差异',async()=>{
+  const path='knowledge/air/crv.md';
+  const base=proposal('linked','migration',2);
+  const row={...base,file_paths:[path],files:[{...base.files[0],layer:'knowledge',file_path:path,yaml_content:'# 差价\n第一段\n\n第二段说明'}]};
+  const {user}=await start(url=>{
+    if(url.startsWith('items?')) return reply({items:[row],total:1});
+    if(url==='items/linked') return reply(row);
+    if(url==='synthesis-reviews/linked?expected_revision=2&page=1') return reply({version:2,page:1,total:1,total_pages:1,
+      items:[{fingerprint:'f',anchor:{doc_id:'流程',version_id:'v1',start_line:1,end_line:2},status:'MERGED',rules:[{
+        fingerprint:'s',destination:'metric',reason:'核对差价',filter_facts:[{fact_id:'amount',purpose_label:'业务筛选',public_text:'金额限制',topic_paragraph:'knowledge:air__crv#p2'}],
+      }]}]});
+    return reply(null);
+  },'review',{canAlign:true});
+  await expandTools(user);
+  await user.click(await screen.findByRole('button',{name:'核对迁移去向与出处'}));
+  const link=await screen.findByRole('link',{name:'knowledge:air__crv#p2'});
+  const preview=document.getElementById(link.getAttribute('href')!.slice(1))!;
+  expect(preview).toHaveTextContent('第二段说明');
+  await user.click(within(preview).getByRole('button',{name:/查看文件差异/}));
+  expect(screen.getByRole('region',{name:path})).toHaveFocus();
+});
+
 it('只变更证据时沿用原提交，排队不等于已生效',async()=>{
   const row={...proposal('evidence'),status:'approved',commit_status:'evidence_only',
     impact_summary:{evidence_only:true,evidence_changes:[{entity_ref:'metric:gmv',previous_revision:1,removed:['旧依据'],added:['新依据']}]},

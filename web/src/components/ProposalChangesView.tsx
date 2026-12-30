@@ -128,7 +128,7 @@ export function ProposalChangesView(view: ProposalChangesViewProps) {
         </div>
       </nav>
       {!isEvidenceOnly && detail.semantic_diff_status === 'unavailable' && <Notice role="alert" tone="warning">业务差异暂不可用，请核对源码差异或完整正文</Notice>}
-      {entries.map(({ file, index, duplicatePath, id, overlay }) => <Panel id={id} aria-label={file.file_path}
+      {entries.map(({ file, index, duplicatePath, id, overlay }) => <Panel id={id} tabIndex={-1} data-file-path={file.file_path} aria-label={file.file_path}
         key={`${detail.project_id}:${detail.proposal_id}:${detail.current_revision}:${index}:${file.file_path}`}
         className="scroll-mt-4 space-y-4 focus-within:border-[var(--control-border)]">
         <FileCard view={view} file={file} overlay={overlay} duplicatePath={duplicatePath} isEvidenceOnly={isEvidenceOnly} />

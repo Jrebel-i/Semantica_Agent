@@ -65,18 +65,18 @@ function rate(value: number | null, denominator: number) {
 export function RunProgress({ run }: { run: Run }) {
   const c = run.coverage;
   const failed = c.by_status.FAILED ?? 0;
-  return <Panel variant="subtle" className="space-y-2 [overflow-wrap:anywhere]">
-    <div className="flex flex-wrap items-center gap-2">
+  return <Panel variant="subtle" className="min-w-0 space-y-2 text-[13px] tabular-nums [overflow-wrap:anywhere]">
+    <div aria-live="polite" className="flex flex-wrap items-center gap-2">
       <StatusBadge tone={c.denominator ? 'info' : 'neutral'}>
         {c.denominator ? `已发现的适用出处 ${c.denominator} 处` : '无适用证据'}
       </StatusBadge>
       <strong>核实率 {rate(c.verification_rate, c.denominator)} · 归并率 {rate(c.merge_rate, c.denominator)}</strong>
     </div>
     <p>核实 {c.verified ?? '未知'} · 归并 {c.merged ?? '未知'} · 未读 {c.by_status.PENDING ?? 0} · 冲突 {c.by_status.CONFLICTED ?? 0}</p>
+    <p className="text-[var(--sub)]">已用 {run.usage.batches ?? '未知'} 批 · 输入 {run.usage.input_tokens ?? '未知'}/{run.usage.input_limit ?? '未知'} · 输出 {run.usage.output_tokens ?? '未知'}/{run.usage.output_limit ?? '未知'} tokens</p>
+    <ModelRecord receipt={run.verification_receipt}/>
     <StatementSummary coverage={c} />
-    <p>已用 {run.usage.batches} 批 · 输入 {run.usage.input_tokens}/{run.usage.input_limit} · 输出 {run.usage.output_tokens}/{run.usage.output_limit} tokens</p>
-    <p className="text-xs text-[var(--sub)]">发布 {run.release_id} · 执行版本 {run.version}</p>
-    <ModelRecord />
+    <p className="text-xs text-[var(--sub)]">发布 {run.release_id} · 执行 {run.synthesis_run_id} · 执行版本 {run.version}</p>
     <p className={failed || run.uncertain_batches ? 'font-medium text-[var(--warning)]' : undefined}>
       失败出处 {failed} · 不确定批次 {run.uncertain_batches ?? '未知'}
     </p>
