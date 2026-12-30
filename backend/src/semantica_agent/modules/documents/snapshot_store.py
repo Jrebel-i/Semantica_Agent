@@ -128,7 +128,7 @@ def main() -> None:
             or task.candidate_manifest_sha256 != args.manifest_sha256
         ):
             parser.error("No matching staged candidate")
-        payload = candidate_bytes(session, args.project_id, args.task_id)
+        payload = candidate_bytes(session, args.project_id, args.task_id, verify_batches=False)
     if hashlib.sha256(payload).hexdigest() != args.manifest_sha256:
         parser.error("Candidate digest mismatch")
     _manifest(payload, args.manifest_sha256, args.project_id)

@@ -1,12 +1,23 @@
 """S04.3 public migration/import and historical reader boundaries."""
 
+import json
+import sys
+from contextlib import contextmanager
+from hashlib import sha256
+
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
+from sqlalchemy.orm import Session
 from test_document_migration import TEST_KEK, _FakeDualModelClient
 from test_zone_c_git_commit import _bootstrap_admin_headers, _seed_user_headers
 
 from semantica_agent.app import create_app
+from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.documents import snapshot_store
+from semantica_agent.modules.documents.models import ZoneAMigrationTask
+from semantica_agent.modules.documents.snapshots import candidate_bytes
 
 ZONE = "/api/v1/knowledge/proj_kb/zone-a"
 
@@ -57,7 +68,6 @@ def stage(client, text="初版", project_id="proj_kb", filename="orders.md"):
 
 def deliver(client, settings, task):
     from semantica_agent.modules.documents.snapshot_store import publish
-    from semantica_agent.modules.documents.snapshots import candidate_bytes
 
     with create_session_factory(client.app.state.engine)() as s:
         data = candidate_bytes(s, task["project_id"], task["task_id"])
@@ -90,6 +100,188 @@ def kb(migrated_settings_factory):
     with TestClient(create_app(settings)) as client:
         seed(client, settings)
         yield client, settings
+
+
+@pytest.fixture
+def semantic_env(migrated_settings_factory):
+    from test_stage1_semantic_v2 import semantic_environment
+
+    settings, _ = migrated_settings_factory()
+    with TestClient(create_app(settings)) as client:
+        _, headers = _bootstrap_admin_headers(client, settings)
+        client.headers.update(headers)
+        yield semantic_environment(client)
+
+
+def stage_semantic(env, kind):
+    from test_stage1_semantic_v2 import run
+    from test_wave_f_stage1_quarantine import _document
+
+    if kind == "partial":
+        task, audit = _document(env)
+        assert audit["partial_quarantine"]
+    elif kind == "multi":
+        env[1].zone_a_max_batch_bytes = 1024
+        task, audit = run(env, "a" * 650 + "\n\n" + "b" * 650)
+    else:
+        task, audit = run(env)
+    assert task["stage"] == "staged_candidate", task
+    receipt = audit["semantic_audit"]
+    assert receipt["protocol"] == "stage1-semantic-v3"
+    votes = receipt["verifier_verdicts"]["verifier_1"]
+    assert any(k.startswith("doc_cross_piece") for k in votes) == (kind == "multi")
+    return task, audit
+
+
+@contextmanager
+def _forbid_batch_queries(engine):
+    def forbid_batches(conn, cursor, statement, parameters, context, executemany):
+        assert "zone_a_migration_batches" not in statement.lower()
+
+    event.listen(engine, "before_cursor_execute", forbid_batches)
+    try:
+        yield
+    finally:
+        event.remove(engine, "before_cursor_execute", forbid_batches)
+
+
+@pytest.mark.parametrize("kind", ["single", "multi", "partial"])
+def test_importer_never_queries_batches(semantic_env, kind, monkeypatch, capsys):
+    client, settings, _ = semantic_env
+    task, _ = stage_semantic(semantic_env, kind)
+    engine = client.app.state.engine
+    project, key, digest = task["project_id"], task["task_id"], task["candidate_manifest_sha256"]
+    monkeypatch.setattr("semantica_agent.config.Settings", lambda: settings)
+    monkeypatch.setattr("semantica_agent.db.engine.create_db_engine", lambda url: engine)
+    monkeypatch.setattr(sys, "argv", ["snapshot_store", project, key, digest])
+
+    with _forbid_batch_queries(engine):
+        capsys.readouterr()
+        snapshot_store.main()
+        assert json.loads(capsys.readouterr().out) == {"task_id": key, "manifest_sha256": digest}
+        with Session(engine) as db:
+            payload = candidate_bytes(db, project, key, verify_batches=False)
+        assert sha256(payload).hexdigest() == digest
+
+
+@pytest.mark.parametrize(
+    "fault", ["models", "quorum", "coverage", "keys", "source", "cross", "type"]
+)
+def test_importer_rejects_invalid_dual_receipt(semantic_env, fault):
+    task, audit = stage_semantic(semantic_env, "multi")
+    receipt = audit["semantic_audit"]
+    votes = receipt["verifier_verdicts"]["verifier_2"]
+    source = receipt["source_coverage"][0]["source_id"]
+    cross = next(key for key in votes if key.startswith("doc_cross_piece"))
+    if fault == "type":
+        audit["semantic_audit"] = "corrupted"
+    elif fault == "models":
+        receipt["verifier_models"][1] = receipt["verifier_models"][0]
+    elif fault == "quorum":
+        receipt["quorum_required"] = 1
+    elif fault == "coverage":
+        receipt["source_coverage"] = []
+    elif fault == "keys":
+        del votes[cross]
+    else:
+        votes[source if fault == "source" else cross]["verdict"] = "FAIL_BLOCKING"
+    engine = semantic_env[0].app.state.engine
+    with _forbid_batch_queries(engine), Session(engine) as db:
+        row = db.get(ZoneAMigrationTask, task["task_id"])
+        row.verification_payload_json = json.dumps(audit)
+        with pytest.raises(AppError) as error:
+            candidate_bytes(db, row.project_id, row.task_id, verify_batches=False)
+        assert error.value.code == "A_SNAPSHOT_MISMATCH"
+
+
+@pytest.mark.parametrize("fault", ["missing", "downgrade", "wrong_arg_digest"])
+def test_importer_cli_blocks_receipt_strip_or_digest_mismatch(semantic_env, fault, monkeypatch):
+    client, settings, _ = semantic_env
+    task, audit = stage_semantic(semantic_env, "multi")
+    engine = client.app.state.engine
+    project, key, digest = task["project_id"], task["task_id"], task["candidate_manifest_sha256"]
+    if fault == "missing":
+        del audit["semantic_audit"]
+    elif fault == "downgrade":
+        audit["semantic_audit"]["protocol"] = "stage1-semantic-v2"
+    if fault != "wrong_arg_digest":
+        with Session(engine) as db:
+            row = db.get(ZoneAMigrationTask, key)
+            row.verification_payload_json = json.dumps(audit)
+            db.commit()
+    arg_digest = "0" * 64 if fault == "wrong_arg_digest" else digest
+    monkeypatch.setattr("semantica_agent.config.Settings", lambda: settings)
+    monkeypatch.setattr("semantica_agent.db.engine.create_db_engine", lambda url: engine)
+    monkeypatch.setattr(sys, "argv", ["snapshot_store", project, key, arg_digest])
+
+    with _forbid_batch_queries(engine), pytest.raises(SystemExit) as exc:
+        snapshot_store.main()
+    assert exc.value.code == 2
+    assert not (settings.resolved_zone_a_snapshot_root / digest).exists()
+    assert not (settings.resolved_zone_a_snapshot_root / arg_digest).exists()
+
+
+@pytest.mark.parametrize("fault", ["protocol", "ledger", "omitted_wave"])
+def test_runtime_requires_frozen_protocol_and_cross_piece_waves(semantic_env, fault):
+    task, audit = stage_semantic(semantic_env, "multi")
+    with Session(semantic_env[0].app.state.engine) as db:
+        row = db.get(ZoneAMigrationTask, task["task_id"])
+        batch = row.batches[0]
+        if fault == "protocol":
+            anchor = json.loads(batch.anchor_json)
+            anchor["_execution"]["protocol"] = "stage1-semantic-v2"
+            batch.anchor_json = json.dumps(anchor)
+        elif fault == "ledger":
+            verified = json.loads(batch.verified_json)
+            verified["_restriction_ledger"] = {}
+            batch.verified_json = json.dumps(verified)
+        else:
+            for votes in audit["semantic_audit"]["verifier_verdicts"].values():
+                del votes[next(key for key in votes if key.startswith("doc_cross_piece"))]
+            row.verification_payload_json = json.dumps(audit)
+        with pytest.raises(AppError) as error:
+            candidate_bytes(db, row.project_id, row.task_id)
+        assert error.value.code == "A_SNAPSHOT_MISMATCH"
+
+
+@pytest.mark.parametrize("case", ["legacy", "historical_v2_dual", "comma_alias"])
+def test_importer_preserves_frozen_pre_v3_candidates(kb, case):
+    client, _ = kb
+    task = stage(client)
+    engine = client.app.state.engine
+    with Session(engine) as db:
+        row = db.get(ZoneAMigrationTask, task["task_id"])
+        if case == "historical_v2_dual":
+            row.verify_model = "verifier-a,verifier-b"
+            payload_obj = json.loads(row.verification_payload_json)
+            payload_obj["semantic_audit"] = {
+                "protocol": "stage1-semantic-v2",
+                "mentions_full": payload_obj["verified_mentions"],
+            }
+            row.verification_payload_json = json.dumps(payload_obj)
+        elif case == "comma_alias":
+            row.verify_model = "provider,v1"
+        expected = candidate_bytes(db, row.project_id, row.task_id, verify_batches=True)
+        db.commit()
+    with _forbid_batch_queries(engine), Session(engine) as db:
+        actual = candidate_bytes(db, task["project_id"], task["task_id"], verify_batches=False)
+    assert actual == expected
+
+
+@pytest.mark.parametrize("fault", ["plan", "span"])
+def test_importer_requires_partial_plan_and_anchored_sources(semantic_env, fault):
+    task, audit = stage_semantic(semantic_env, "partial")
+    engine = semantic_env[0].app.state.engine
+    with _forbid_batch_queries(engine), Session(engine) as db:
+        row = db.get(ZoneAMigrationTask, task["task_id"])
+        if fault == "plan":
+            row.batch_plan_sha256 = None
+        else:
+            audit["quarantined_sources"][0]["section_id"] = "unknown"
+            row.verification_payload_json = json.dumps(audit)
+        with pytest.raises(AppError) as error:
+            candidate_bytes(db, row.project_id, row.task_id, verify_batches=False)
+        assert error.value.code == "A_SNAPSHOT_MISMATCH"
 
 
 def test_import_must_match_and_is_idempotent(kb):

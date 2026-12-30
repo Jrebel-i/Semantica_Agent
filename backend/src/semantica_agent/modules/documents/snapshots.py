@@ -90,12 +90,15 @@ def dual_receipt_models(task, receipt):
     )
 
 
-def _validate_partial(task, audited, mentions, lines):
+def _validate_partial(task, audited, mentions, lines, *, verify_batches: bool = True):
     from .checkpoints import STAGE1_PROTOCOL_V3
 
-    if not task.batch_plan_sha256 or not task.batches:
+    if not task.batch_plan_sha256:
         raise _invalid()
-    for batch in task.batches:
+    batches = task.batches if verify_batches else ()
+    if verify_batches and not batches:
+        raise _invalid()
+    for batch in batches:
         try:
             execution = json.loads(batch.anchor_json)["_execution"]
         except (ValueError, TypeError, KeyError):
@@ -206,19 +209,28 @@ def _validate_partial(task, audited, mentions, lines):
                 raise _invalid()
 
 
-def _validate_staged_receipt(task, receipt):
+def _validate_staged_receipt(task, receipt, *, verify_batches: bool = True):
     from .checkpoints import STAGE1_PROTOCOL_V3
 
     try:
-        protocols = {
-            json.loads(batch.anchor_json).get("_execution", {}).get("protocol")
-            for batch in task.batches
-        }
-        if STAGE1_PROTOCOL_V3 not in protocols and (
-            receipt is None or receipt.get("protocol") != STAGE1_PROTOCOL_V3
-        ):
-            return  # Frozen pre-v3 output remains readable.
-        if protocols != {STAGE1_PROTOCOL_V3} or not dual_receipt_models(task, receipt):
+        if receipt is not None and not isinstance(receipt, dict):
+            raise _invalid()
+        is_v3 = receipt is not None and receipt.get("protocol") == STAGE1_PROTOCOL_V3
+        if verify_batches:
+            protocols = {
+                json.loads(batch.anchor_json).get("_execution", {}).get("protocol")
+                for batch in task.batches
+            }
+            if STAGE1_PROTOCOL_V3 not in protocols and not is_v3:
+                return  # Frozen pre-v3 output remains readable.
+            if protocols != {STAGE1_PROTOCOL_V3}:
+                raise _invalid()
+        elif not is_v3:
+            # Independent importer only holds 3-table SELECT grants; pre-v3 frozen
+            # candidates remain readable while v3 receipt stripping/downgrade is
+            # blocked by snapshot_store manifest SHA-256 and runtime confirmation.
+            return
+        if not dual_receipt_models(task, receipt):
             raise _invalid()
         coverage = receipt["source_coverage"]
         keys = {row["source_id"] for row in coverage}
@@ -228,7 +240,7 @@ def _validate_staged_receipt(task, receipt):
         if votes["verifier_1"].keys() != votes["verifier_2"].keys():
             raise _invalid()
         cross = votes["verifier_1"].keys() - keys
-        if len(task.batches) > 1:
+        if verify_batches and len(task.batches) > 1:
             # Cross-piece calls use batch zero and are journaled in batch one.
             # The two summaries could otherwise omit the same wave.
             ledger = json.loads(task.batches[0].verified_json)["_restriction_ledger"]
@@ -245,7 +257,7 @@ def _validate_staged_receipt(task, receipt):
             )
             if not waves or len(calls) != 2 * waves or cross != expected:
                 raise _invalid()
-        elif cross:
+        elif verify_batches and cross:
             raise _invalid()
         for rows in votes.values():
             # Multi-piece plans also carry document-level cross-piece audit votes.
@@ -274,7 +286,9 @@ def _serialize_mention(row: ZoneAConceptMention) -> dict:
     return item
 
 
-def candidate_bytes(session: Session, project_id: str, task_id: str) -> bytes:
+def candidate_bytes(
+    session: Session, project_id: str, task_id: str, *, verify_batches: bool = True
+) -> bytes:
     task = session.get(ZoneAMigrationTask, task_id)
     if (
         not task
@@ -316,9 +330,9 @@ def candidate_bytes(session: Session, project_id: str, task_id: str) -> bytes:
         raise _invalid()
     lines = json.loads(version.lines_json)
     if partial:
-        _validate_partial(task, audited, mentions, lines)
+        _validate_partial(task, audited, mentions, lines, verify_batches=verify_batches)
     elif task.stage == "staged_candidate":
-        _validate_staged_receipt(task, audited.get("semantic_audit"))
+        _validate_staged_receipt(task, audited.get("semantic_audit"), verify_batches=verify_batches)
     semantic = {}
     if receipt := audited.get("semantic_audit"):
         semantic = dict(
