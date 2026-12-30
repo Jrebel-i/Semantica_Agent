@@ -6938,6 +6938,79 @@ export interface components {
             /** Yaml Content */
             yaml_content: string;
         };
+        /** MigrationAssetSummary */
+        MigrationAssetSummary: {
+            /**
+             * Bindings Created
+             * @default 0
+             */
+            bindings_created: number;
+            /**
+             * Bindings Reused
+             * @default 0
+             */
+            bindings_reused: number;
+            /**
+             * Complete
+             * @default true
+             */
+            complete: boolean;
+            /**
+             * Conflict Blocked Count
+             * @default 0
+             */
+            conflict_blocked_count: number;
+            /**
+             * Evidence Blocked Count
+             * @default 0
+             */
+            evidence_blocked_count: number;
+            /**
+             * Mapping Files Created
+             * @default 0
+             */
+            mapping_files_created: number;
+            /**
+             * Mapping Files Reused
+             * @default 0
+             */
+            mapping_files_reused: number;
+            /**
+             * Ontology Created
+             * @default 0
+             */
+            ontology_created: number;
+            /**
+             * Ontology Reused
+             * @default 0
+             */
+            ontology_reused: number;
+            /**
+             * Pending Metrics Count
+             * @default 0
+             */
+            pending_metrics_count: number;
+            /**
+             * Semantic Models Created
+             * @default 0
+             */
+            semantic_models_created: number;
+            /**
+             * Semantic Models Reused
+             * @default 0
+             */
+            semantic_models_reused: number;
+            /**
+             * Topics Created
+             * @default 0
+             */
+            topics_created: number;
+            /**
+             * Topics Reused
+             * @default 0
+             */
+            topics_reused: number;
+        };
         /** MigrationPreview */
         MigrationPreview: {
             /** Backend */
@@ -7031,6 +7104,7 @@ export interface components {
         };
         /** MigrationTaskSummary */
         MigrationTaskSummary: {
+            asset_summary?: components["schemas"]["MigrationAssetSummary"] | null;
             /** Blocked */
             blocked: number;
             /**
@@ -7052,6 +7126,55 @@ export interface components {
             task_id: string;
             /** Total */
             total: number;
+        };
+        /** MigrationVerificationSummary */
+        MigrationVerificationSummary: {
+            /** Auto Approval Blockers */
+            auto_approval_blockers?: string[];
+            /** Auto Approval Eligible */
+            auto_approval_eligible?: boolean | null;
+            /** Primary Model */
+            primary_model?: string | null;
+            /** Protocol */
+            protocol?: string | null;
+            /** Rules Version */
+            rules_version?: string | null;
+            /**
+             * Stage1 Status
+             * @default unknown
+             * @enum {string}
+             */
+            stage1_status: "verified_dual" | "incomplete" | "unknown";
+            /**
+             * Stage2 Status
+             * @default unknown
+             * @enum {string}
+             */
+            stage2_status: "verified_dual" | "incomplete" | "pending" | "unknown";
+            /** Verifier 1 Model */
+            verifier_1_model?: string | null;
+            /**
+             * Verifier 1 Passed
+             * @default 0
+             */
+            verifier_1_passed: number;
+            /**
+             * Verifier 1 Total
+             * @default 0
+             */
+            verifier_1_total: number;
+            /** Verifier 2 Model */
+            verifier_2_model?: string | null;
+            /**
+             * Verifier 2 Passed
+             * @default 0
+             */
+            verifier_2_passed: number;
+            /**
+             * Verifier 2 Total
+             * @default 0
+             */
+            verifier_2_total: number;
         };
         /**
          * ModelCapabilitiesListData
@@ -10028,6 +10151,46 @@ export interface components {
             /** Version */
             version: number;
         };
+        /** SynthesisFilterFactView */
+        SynthesisFilterFactView: {
+            /** Fact Id */
+            fact_id: string;
+            /** Issues */
+            issues?: string[];
+            /** Kind */
+            kind: string;
+            /** Predicate */
+            predicate?: string | null;
+            /** Public Text */
+            public_text: string;
+            /** Purpose Label */
+            purpose_label: string;
+            /** Source Lines */
+            source_lines?: number[];
+            /** Structured Target */
+            structured_target?: string | null;
+            /** Topic Paragraph */
+            topic_paragraph?: string | null;
+        };
+        /** SynthesisMappingLink */
+        SynthesisMappingLink: {
+            /** Binding Ref */
+            binding_ref: string;
+            /** Concept Display Name */
+            concept_display_name?: string | null;
+            /** Filter Predicate */
+            filter_predicate?: string | null;
+            /** Logical Field */
+            logical_field?: string | null;
+            /** Reused */
+            reused: boolean;
+            /** Role Alias */
+            role_alias?: string | null;
+            /** Semantic Model */
+            semantic_model?: string | null;
+            /** Source Table */
+            source_table?: string | null;
+        };
         /** SynthesisRuleLink */
         SynthesisRuleLink: {
             /**
@@ -10045,10 +10208,16 @@ export interface components {
             effective_from?: string | null;
             /** Effective To */
             effective_to?: string | null;
+            /** Filter Facts */
+            filter_facts?: components["schemas"]["SynthesisFilterFactView"][];
             /** Fingerprint */
             fingerprint: string;
+            /** Mapping Details */
+            mapping_details?: components["schemas"]["SynthesisMappingLink"][];
             /** Mapping Refs */
             mapping_refs?: string[];
+            /** Mapping Status */
+            mapping_status?: ("bound" | "reused" | "not_required" | "missing_evidence" | "candidate_pending" | "unknown") | null;
             /** Paragraph */
             paragraph?: string | null;
             /** Proposal Id */
@@ -10062,8 +10231,11 @@ export interface components {
              * @enum {string}
              */
             status: "PENDING" | "EXTRACTED" | "VERIFIED" | "MERGED" | "QUARANTINED" | "CONFLICTED" | "EXCLUDED" | "FAILED";
+            /** Target Display Name */
+            target_display_name?: string | null;
             /** Target Ref */
             target_ref?: string | null;
+            topic_details?: components["schemas"]["SynthesisTopicLink"] | null;
             /** Topic Owners */
             topic_owners?: string[];
         };
@@ -10119,8 +10291,24 @@ export interface components {
             /** Unconfirmed Request Ids */
             unconfirmed_request_ids: string[];
             usage: components["schemas"]["SynthesisUsage"];
+            verification_receipt?: components["schemas"]["MigrationVerificationSummary"] | null;
             /** Version */
             version: number;
+        };
+        /** SynthesisTopicLink */
+        SynthesisTopicLink: {
+            /** Knowledge Ref */
+            knowledge_ref: string;
+            /** Owner Names */
+            owner_names?: string[];
+            /** Section Anchor */
+            section_anchor?: string | null;
+            /** Standalone */
+            standalone: boolean;
+            /** Title */
+            title?: string | null;
+            /** Write Reason */
+            write_reason?: string | null;
         };
         /** SynthesisUsage */
         SynthesisUsage: {

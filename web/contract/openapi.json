@@ -18070,6 +18070,82 @@
         "title": "MappingPreview",
         "type": "object"
       },
+      "MigrationAssetSummary": {
+        "properties": {
+          "bindings_created": {
+            "default": 0,
+            "title": "Bindings Created",
+            "type": "integer"
+          },
+          "bindings_reused": {
+            "default": 0,
+            "title": "Bindings Reused",
+            "type": "integer"
+          },
+          "complete": {
+            "default": true,
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "conflict_blocked_count": {
+            "default": 0,
+            "title": "Conflict Blocked Count",
+            "type": "integer"
+          },
+          "evidence_blocked_count": {
+            "default": 0,
+            "title": "Evidence Blocked Count",
+            "type": "integer"
+          },
+          "mapping_files_created": {
+            "default": 0,
+            "title": "Mapping Files Created",
+            "type": "integer"
+          },
+          "mapping_files_reused": {
+            "default": 0,
+            "title": "Mapping Files Reused",
+            "type": "integer"
+          },
+          "ontology_created": {
+            "default": 0,
+            "title": "Ontology Created",
+            "type": "integer"
+          },
+          "ontology_reused": {
+            "default": 0,
+            "title": "Ontology Reused",
+            "type": "integer"
+          },
+          "pending_metrics_count": {
+            "default": 0,
+            "title": "Pending Metrics Count",
+            "type": "integer"
+          },
+          "semantic_models_created": {
+            "default": 0,
+            "title": "Semantic Models Created",
+            "type": "integer"
+          },
+          "semantic_models_reused": {
+            "default": 0,
+            "title": "Semantic Models Reused",
+            "type": "integer"
+          },
+          "topics_created": {
+            "default": 0,
+            "title": "Topics Created",
+            "type": "integer"
+          },
+          "topics_reused": {
+            "default": 0,
+            "title": "Topics Reused",
+            "type": "integer"
+          }
+        },
+        "title": "MigrationAssetSummary",
+        "type": "object"
+      },
       "MigrationPreview": {
         "properties": {
           "backend": {
@@ -18323,6 +18399,16 @@
       },
       "MigrationTaskSummary": {
         "properties": {
+          "asset_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MigrationAssetSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "blocked": {
             "title": "Blocked",
             "type": "integer"
@@ -18370,6 +18456,126 @@
           "created_at"
         ],
         "title": "MigrationTaskSummary",
+        "type": "object"
+      },
+      "MigrationVerificationSummary": {
+        "properties": {
+          "auto_approval_blockers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Auto Approval Blockers",
+            "type": "array"
+          },
+          "auto_approval_eligible": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Approval Eligible"
+          },
+          "primary_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Primary Model"
+          },
+          "protocol": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Protocol"
+          },
+          "rules_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rules Version"
+          },
+          "stage1_status": {
+            "default": "unknown",
+            "enum": [
+              "verified_dual",
+              "incomplete",
+              "unknown"
+            ],
+            "title": "Stage1 Status",
+            "type": "string"
+          },
+          "stage2_status": {
+            "default": "unknown",
+            "enum": [
+              "verified_dual",
+              "incomplete",
+              "pending",
+              "unknown"
+            ],
+            "title": "Stage2 Status",
+            "type": "string"
+          },
+          "verifier_1_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verifier 1 Model"
+          },
+          "verifier_1_passed": {
+            "default": 0,
+            "title": "Verifier 1 Passed",
+            "type": "integer"
+          },
+          "verifier_1_total": {
+            "default": 0,
+            "title": "Verifier 1 Total",
+            "type": "integer"
+          },
+          "verifier_2_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verifier 2 Model"
+          },
+          "verifier_2_passed": {
+            "default": 0,
+            "title": "Verifier 2 Passed",
+            "type": "integer"
+          },
+          "verifier_2_total": {
+            "default": 0,
+            "title": "Verifier 2 Total",
+            "type": "integer"
+          }
+        },
+        "title": "MigrationVerificationSummary",
         "type": "object"
       },
       "ModelCapabilitiesListData": {
@@ -26761,6 +26967,165 @@
         "title": "SynthesisEvidencePage",
         "type": "object"
       },
+      "SynthesisFilterFactView": {
+        "properties": {
+          "fact_id": {
+            "title": "Fact Id",
+            "type": "string"
+          },
+          "issues": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Issues",
+            "type": "array"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "predicate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Predicate"
+          },
+          "public_text": {
+            "title": "Public Text",
+            "type": "string"
+          },
+          "purpose_label": {
+            "title": "Purpose Label",
+            "type": "string"
+          },
+          "source_lines": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Source Lines",
+            "type": "array"
+          },
+          "structured_target": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structured Target"
+          },
+          "topic_paragraph": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Topic Paragraph"
+          }
+        },
+        "required": [
+          "fact_id",
+          "kind",
+          "purpose_label",
+          "public_text"
+        ],
+        "title": "SynthesisFilterFactView",
+        "type": "object"
+      },
+      "SynthesisMappingLink": {
+        "properties": {
+          "binding_ref": {
+            "title": "Binding Ref",
+            "type": "string"
+          },
+          "concept_display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Concept Display Name"
+          },
+          "filter_predicate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filter Predicate"
+          },
+          "logical_field": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Logical Field"
+          },
+          "reused": {
+            "title": "Reused",
+            "type": "boolean"
+          },
+          "role_alias": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role Alias"
+          },
+          "semantic_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Semantic Model"
+          },
+          "source_table": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Table"
+          }
+        },
+        "required": [
+          "binding_ref",
+          "reused"
+        ],
+        "title": "SynthesisMappingLink",
+        "type": "object"
+      },
       "SynthesisRuleLink": {
         "properties": {
           "alternatives": {
@@ -26826,9 +27191,23 @@
             ],
             "title": "Effective To"
           },
+          "filter_facts": {
+            "items": {
+              "$ref": "#/components/schemas/SynthesisFilterFactView"
+            },
+            "title": "Filter Facts",
+            "type": "array"
+          },
           "fingerprint": {
             "title": "Fingerprint",
             "type": "string"
+          },
+          "mapping_details": {
+            "items": {
+              "$ref": "#/components/schemas/SynthesisMappingLink"
+            },
+            "title": "Mapping Details",
+            "type": "array"
           },
           "mapping_refs": {
             "items": {
@@ -26836,6 +27215,25 @@
             },
             "title": "Mapping Refs",
             "type": "array"
+          },
+          "mapping_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "bound",
+                  "reused",
+                  "not_required",
+                  "missing_evidence",
+                  "candidate_pending",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mapping Status"
           },
           "paragraph": {
             "anyOf": [
@@ -26888,6 +27286,17 @@
             "title": "Status",
             "type": "string"
           },
+          "target_display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Display Name"
+          },
           "target_ref": {
             "anyOf": [
               {
@@ -26898,6 +27307,16 @@
               }
             ],
             "title": "Target Ref"
+          },
+          "topic_details": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SynthesisTopicLink"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "topic_owners": {
             "items": {
@@ -27101,6 +27520,16 @@
           "usage": {
             "$ref": "#/components/schemas/SynthesisUsage"
           },
+          "verification_receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MigrationVerificationSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "version": {
             "title": "Version",
             "type": "integer"
@@ -27132,6 +27561,64 @@
           "baseline_stale"
         ],
         "title": "SynthesisRunDetail",
+        "type": "object"
+      },
+      "SynthesisTopicLink": {
+        "properties": {
+          "knowledge_ref": {
+            "title": "Knowledge Ref",
+            "type": "string"
+          },
+          "owner_names": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Owner Names",
+            "type": "array"
+          },
+          "section_anchor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Section Anchor"
+          },
+          "standalone": {
+            "title": "Standalone",
+            "type": "boolean"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "write_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Write Reason"
+          }
+        },
+        "required": [
+          "knowledge_ref",
+          "standalone"
+        ],
+        "title": "SynthesisTopicLink",
         "type": "object"
       },
       "SynthesisUsage": {

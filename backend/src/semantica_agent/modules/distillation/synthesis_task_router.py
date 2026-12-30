@@ -14,6 +14,11 @@ from semantica_agent.db.engine import create_session_factory, scalar_page
 
 from .evidence_ledger import Run
 from .evidence_sources import reauthorize
+from .migration_readability import (
+    MigrationAssetSummary,
+    task_asset_summaries,
+    verification_summaries,
+)
 from .synthesis_control import actions
 from .synthesis_records import verify_run_origin
 from .synthesis_review import migration_outcome, proposal_outcomes, review_history
@@ -35,6 +40,7 @@ ROOT = "/api/v1/distillation/{project_id}/synthesis-tasks"
 
 
 class MigrationTaskSummary(BaseModel):
+    asset_summary: MigrationAssetSummary | None = None
     task_id: str
     mode: str
     release_id: str
@@ -104,8 +110,10 @@ def migration_tasks(
             for row in counts:
                 phases[row.task_id][row.phase] += row.amount
                 outcomes[row.task_id][migration_outcome(row, proposals)] += row.amount
+        summaries = task_asset_summaries(db, pid, phases)
         items = [
             MigrationTaskSummary(
+                asset_summary=summaries[task.task_id],
                 task_id=task.task_id,
                 mode=task.mode,
                 release_id=task.frozen["release_id"],
@@ -157,9 +165,12 @@ def migration_runs(
         items = []
         proposals = proposal_outcomes(db, pid, {r.proposal_id for r in runs if r.proposal_id})
         histories = review_history(db, runs)
+        receipts = verification_summaries(db, runs, settings=settings)
         for run in runs:
             verify_run_origin(db, run, user)
-            items.append(run_detail(db, run, proposals=proposals, histories=histories))
+            items.append(
+                run_detail(db, run, proposals=proposals, histories=histories, receipts=receipts)
+            )
         return _reply(request, response, PaginatedData.page_of(items, total, page, page_size))
 
 

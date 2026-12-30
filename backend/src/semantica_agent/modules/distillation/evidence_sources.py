@@ -281,7 +281,16 @@ def _iter_sources(
                 frozen_by_path[fpath] = (fdoc_id, fmeta)
     frozen_texts: dict[str, str] = {}
     originals = {}
-    candidates = CandidateIndex(view.manifest) if frozen["project_type"] == "warehouse" else None
+    candidates = (
+        CandidateIndex(
+            view.manifest,
+            project_id=frozen["project_id"],
+            release_id=frozen["release_id"],
+            manifest_digest=frozen["manifest_digest"],
+        )
+        if frozen["project_type"] == "warehouse"
+        else None
+    )
     section_titles: dict[str, str] = {}
     data = None
     preview_lines: set[int] = set()
