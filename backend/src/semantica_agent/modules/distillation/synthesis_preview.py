@@ -164,6 +164,20 @@ def merged_anchors(db, run, *, merged_rows=None):
         for target in sorted(targets or {""}):
             key = digest(target, span) if target else source.fingerprint
             fresh[key] = EvidenceAnchorInput(evidence_id=key, target_ref=target, **span)
+        for link in included:
+            target = link.get("target_ref") or ""
+            for fact in link.get("delivered_facts") or ():
+                for fact_span in fact.get("spans") or ():
+                    if not all(
+                        fact_span.get(k) is not None
+                        for k in ("doc_id", "version_id", "start_line", "end_line")
+                    ):
+                        continue
+                    fspan = {
+                        k: fact_span[k] for k in ("doc_id", "version_id", "start_line", "end_line")
+                    }
+                    fkey = digest(target, fspan)
+                    fresh[fkey] = EvidenceAnchorInput(evidence_id=fkey, target_ref=target, **fspan)
     return fresh
 
 

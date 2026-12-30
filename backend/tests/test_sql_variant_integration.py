@@ -24,7 +24,7 @@ from semantica_agent.modules.distillation.evidence_identity import (
 from semantica_agent.modules.distillation.evidence_ledger import Evidence, Run, coverage, create
 from semantica_agent.modules.distillation.frozen_sources import freeze_sources
 from semantica_agent.modules.distillation.models import DistillationProposal, DistillationRevision
-from semantica_agent.modules.distillation.native_plan import Claim, NativePlan
+from semantica_agent.modules.distillation.native_plan import Claim, NativePlan, PlanBlocker
 from semantica_agent.modules.distillation.sql_variant_admission import (
     PinnedZoneBCatalog,
     SqlVariantEvidence,
@@ -117,6 +117,503 @@ def _pinned_document_plan(docs, claims, text, *, doc="a"):
     return NativePlan(
         docs, claims, True, zone_b_catalog=pinned(), document_texts={(doc, "v1"): text}
     )
+
+
+FIELD_LABELS = """## 涉及字段
+| 字段 | 业务名称 |
+|---|---|
+| Category | 事件类别 |
+| Amount | 订单金额 |
+| DayKey | 统计日期 |
+"""
+
+CRV_ROWS = [
+    "| Category = 'A' | 业务默认筛选(≥90%固定) |",
+    "| Amount > 10 | 业务筛选(不固定) |",
+    "| Amount > 20 | 业务筛选(不固定) |",
+    "| DayKey = '<time>' | 时间筛选(值仅示例) |",
+]
+CRV_DOCUMENT = DOCUMENT.replace(FILTER + "\n| DayKey = '<time>' | 值仅示例 |", "\n".join(CRV_ROWS))
+
+
+@pytest.mark.parametrize("structured", [False, "row", "predicate"])
+@pytest.mark.parametrize("pending", [False, True])
+def test_crv_filter_facts(structured, pending):
+    from semantica_agent.modules.distillation.topic_evidence import SourceSpan
+
+    parent = claim(text="SUM(Amount)", target="CRV供采差价CNY")
+    if structured:
+        filters = [
+            dict(
+                kind=kind,
+                expression=row.split("|")[1].strip(),
+                source_span=row if structured == "row" else row.split("|")[1].strip(),
+            )
+            for row, kind in zip(
+                CRV_ROWS, ("REQUIRED", "EXPLORATORY", "EXPLORATORY", "EXAMPLE"), strict=True
+            )
+        ]
+        parent.sources[0].rules = [
+            dict(
+                fingerprint=semantic_fingerprint(parent.statement),
+                physical_evidence=[
+                    dict(
+                        candidate_id="crv",
+                        formula="SUM(Amount)",
+                        formula_span="SUM(Amount)",
+                        source_tables=[TABLE],
+                        grain_columns=["EventID"],
+                        filters=filters,
+                    )
+                ],
+            )
+        ]
+    lines = {
+        i: SourceSpan(doc_id="a", version_id="v1", start_line=i, end_line=i)
+        for i, _ in enumerate(CRV_DOCUMENT.splitlines(), 1)
+    }
+    plan = NativePlan(
+        {},
+        [parent],
+        True,
+        zone_b_catalog=pinned("hive.demo.other" if pending else TABLE),
+        document_texts={("a", "v1"): CRV_DOCUMENT + (FIELD_LABELS if pending else "")},
+        document_lines={("a", "v1"): lines},
+    )
+    assert plan.build(), plan.review_blockers
+    assert not list(validate_tree(plan.docs, "warehouse"))
+    metric = plan.assets[parent.ref]
+    assert metric.kind == ("pending_metric" if pending else "metric")
+    assert metric.payload.get("required_filters", []) == ([] if pending else ["category = 'A'"])
+    (link,) = metric.payload["knowledge_refs"]
+    topic = plan.assets[link["ref"]].payload
+    paragraphs = topic["markdown"].strip().split("\n\n")[1:]
+    assert len(paragraphs) == len(plan.bindings) == 4
+    assert "等于「A」" in paragraphs[0] and "业务默认筛选(≥90%固定)" in paragraphs[0]
+    assert ("Category" in paragraphs[0]) != pending
+    if pending:
+        assert "事件类别" in paragraphs[0] and "订单金额" in paragraphs[1]
+        assert "统计日期" in paragraphs[3] and "DayKey" not in topic["markdown"]
+    assert not any(
+        token in topic["markdown"] for token in (TABLE, "初次抽查", "互斥", "同时生效", "不可取消")
+    )
+    for index, threshold in enumerate((10, 20), 1):
+        assert f"严格大于 {threshold}（不包含等于 {threshold}）" in paragraphs[index]
+        assert "可选" in paragraphs[index]
+        assert ("Amount" in paragraphs[index]) != pending
+    assert "示例" in paragraphs[3] and "<time>" not in topic["markdown"]
+    assert [b.source_evidence_refs[0].start_line for b in plan.bindings] == [
+        CRV_DOCUMENT.splitlines().index(row) + 1 for row in CRV_ROWS
+    ]
+
+
+def _filter_plan(rows, *, filters=None, catalog=None, docs=("a",), extra=""):
+    from semantica_agent.modules.distillation.topic_evidence import SourceSpan
+
+    claims, texts, lines = [], {}, {}
+    for doc in docs:
+        parent = claim(text="SUM(Amount)", doc=doc)
+        claims.append(parent)
+        if filters is not None:
+            parent.sources[0].rules = [
+                dict(
+                    fingerprint=semantic_fingerprint(parent.statement),
+                    physical_evidence=[
+                        dict(
+                            candidate_id="metric",
+                            formula="SUM(Amount)",
+                            formula_span="SUM(Amount)",
+                            source_tables=[TABLE],
+                            grain_columns=["EventID"],
+                            filters=[dict(kind=k, expression=p, source_span=p) for k, p in filters],
+                        )
+                    ],
+                )
+            ]
+        text = (
+            SINGLE_TABLE + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n" + rows + "\n" + extra
+        )
+        texts[doc, "v1"] = text
+        lines[doc, "v1"] = {
+            i: SourceSpan(doc_id=doc, version_id="v1", start_line=i, end_line=i)
+            for i, _ in enumerate(text.splitlines(), 1)
+        }
+    plan = NativePlan(
+        {},
+        claims,
+        True,
+        zone_b_catalog=catalog or pinned(),
+        document_texts=texts,
+        document_lines=lines,
+    )
+    plan.build()
+    return plan, claims[0]
+
+
+@pytest.mark.parametrize(
+    "label,kind",
+    [
+        ("必须执行", "required"),
+        ("强制", "required"),
+        ("仅限", "required"),
+        ("可选筛选", "exploratory"),
+        ("可选业务过滤", "exploratory"),
+        ("非固定", "exploratory"),
+        ("optional", "exploratory"),
+        ("业务默认筛选，可取消", "default_adjustable"),
+        ("默认范围允许取消", "default_adjustable"),
+        ("默认可调整", "default_adjustable"),
+        ("默认可切换", "default_adjustable"),
+        ("业务默认筛选(≥90%固定)", "default_freq"),
+        ("default scope >=90% fixed", "default_freq"),
+    ],
+)
+def test_filter_role_and_public_scope(label, kind):
+    plan, parent = _filter_plan(f"| Amount > 10 | {label} |")
+    assert parent.destination == "metric", parent.reason
+    assert parent.delivered_facts[0].kind == kind
+    required = plan.assets[parent.ref].payload.get("required_filters", [])
+    assert required == (["amount > 10"] if kind in ("required", "default_freq") else [])
+    if kind != "required":
+        topic = next(v["markdown"] for p, v in plan.docs.items() if p.endswith(".md"))
+        assert "Amount严格大于 10" in topic
+        if kind == "default_freq":
+            assert "原文标注为默认固定筛选，如特定场景允许取消须另行确认" in topic
+        elif kind == "default_adjustable":
+            assert label in topic
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["历史频次 90%", "约90%查询使用", "频次≥90%（未确认是否必选）", "默认筛选", "默认范围"],
+)
+def test_frequency_needs_confirmation(label):
+    plan, parent = _filter_plan(f"| Amount > 10 | {label} |")
+    assert parent.blocker_code == "FILTER_MANDATORY_UNPROVEN" and not plan.docs
+    assert "原文仅给出历史频次，无法判定是否为强制过滤或可调整默认，请补充确认" in parent.reason
+
+
+def test_structured_filter_blocks_missing_condition_table_row():
+    plan, parent = _filter_plan("| — | 必须筛选 |", filters=[])
+    assert not plan.docs and parent.blocker_code in {
+        "FILTER_CONDITION_MISSING",
+        "FILTER_EVIDENCE_MISMATCH",
+    }
+
+
+def test_merged_anchors_preserve_delivered_fact_spans_for_reanalysis_preview():
+    from types import SimpleNamespace
+
+    from semantica_agent.modules.distillation.synthesis_preview import merged_anchors
+
+    row = "| Amount > 10 | 必须执行 |"
+    plan, parent = _filter_plan(row)
+    assert parent.destination == "metric"
+    evidence_row = SimpleNamespace(
+        fingerprint="fp",
+        anchor=dict(project_id="demo", doc_id="a", version_id="v1", start_line=2, end_line=2),
+        rules=[
+            dict(
+                destination=parent.destination,
+                target_ref=parent.ref,
+                delivered_facts=[f.model_dump(mode="json") for f in parent.delivered_facts],
+            )
+        ],
+    )
+    run = SimpleNamespace(project_id="demo", run_id="r1", source="migration")
+    anchors = merged_anchors(None, run, merged_rows=[evidence_row])
+    assert {a.start_line for a in anchors.values()} == {2, 8}
+
+
+@pytest.mark.parametrize(
+    "predicate,kind",
+    [("Amount > 10", None), ("Category = 'A'", "EXPLORATORY"), ("Amount > 10", "EXAMPLE")],
+)
+def test_structured_filter_cannot_omit_or_reverse_required(predicate, kind):
+    plan, parent = _filter_plan(
+        f"| {predicate} | 必须执行 |", filters=[(kind, predicate)] if kind else []
+    )
+    assert not plan.docs and parent.blocker_code == "FILTER_EVIDENCE_MISMATCH"
+
+
+def test_sibling_filter_role_does_not_become_an_uncompiled_obligation():
+    for label in ("可选筛选", "默认范围允许取消"):
+        row = f"| Amount > 10 | {label} |"
+        text = SINGLE_TABLE + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n" + row
+        parent = claim()
+        plan = _pinned_document_plan({}, [parent, claim("filter", row, line=8)], text)
+        assert plan.build() and parent.destination == "metric", parent.reason
+        assert not plan.assets[parent.ref].payload.get("required_filters")
+
+
+def test_structured_repeat_owns_both_lines_or_blocks_conflict():
+    row = "| Amount > 10 | 业务筛选(不固定)，赠品除外 |"
+    filters = [("EXPLORATORY", "Amount > 10")]
+    plan, parent = _filter_plan(row + "\n" + row, filters=filters)
+    assert parent.destination == "metric"
+    assert [s.start_line for s in plan.bindings[0].source_evidence_refs] == [8, 9]
+    assert "赠品除外" in plan.assets[parent.delivered_facts[0].knowledge_ref].payload["markdown"]
+    plan, parent = _filter_plan(row + "\n" + row.replace("赠品", "正品"), filters=filters)
+    assert not plan.docs and parent.blocker_code == "FILTER_EVIDENCE_MISMATCH"
+
+
+def test_structured_filter_cannot_borrow_another_metrics_row():
+    row = "| Amount > 10 | 业务筛选(不固定)，赠品除外 |"
+    plan, parent = _filter_plan(row, filters=[("EXPLORATORY", "Amount > 10")])
+    other = claim(target="另一指标", text="AVG(Amount)")
+    ambiguous = NativePlan(
+        {},
+        [parent, other],
+        True,
+        zone_b_catalog=pinned(),
+        document_texts=plan.document_texts,
+        document_lines=plan.document_lines,
+    )
+    ambiguous.build()
+    assert parent.blocker_code == "FILTER_EVIDENCE_MISMATCH" and not other.ref
+
+
+def test_two_structured_metrics_keep_separate_explicit_rows():
+    rows = ["| Amount > 10 | 必须执行 |", "| Amount > 20 | 必须执行 |"]
+    source = "\n".join(rows)
+    plan, _ = _filter_plan(source)
+    claims = []
+    for index, row in enumerate(rows):
+        item = claim(target=f"指标{index}", text="SUM(Amount)")
+        item.sources[0].rules = [
+            dict(
+                fingerprint=semantic_fingerprint(item.statement),
+                physical_evidence=[
+                    dict(
+                        candidate_id=f"metric{index}",
+                        formula="SUM(Amount)",
+                        formula_span="SUM(Amount)",
+                        source_tables=[TABLE],
+                        grain_columns=["EventID"],
+                        filters=[
+                            dict(
+                                kind="REQUIRED",
+                                expression=row.split("|")[1].strip(),
+                                source_span=row,
+                            )
+                        ],
+                    )
+                ],
+            )
+        ]
+        claims.append(item)
+    combined = NativePlan(
+        {},
+        claims,
+        True,
+        zone_b_catalog=pinned(),
+        document_texts=plan.document_texts,
+        document_lines=plan.document_lines,
+    )
+    assert combined.build() and not combined.review_blockers
+    assert [c.delivered_facts[0].spans[0].start_line for c in claims] == [8, 9]
+    assert [combined.assets[c.ref].payload["required_filters"] for c in claims] == [
+        ["amount > 10"],
+        ["amount > 20"],
+    ]
+
+
+def test_required_filters_need_facts_even_when_empty():
+    from semantica_agent.modules.distillation.filter_facts import verify_delivered_facts
+
+    assert not verify_delivered_facts({"required_filters": ["amount > 10"]}, [], [])["ok"]
+
+
+@pytest.mark.parametrize(
+    "op,word", [(">", "严格大于"), (">=", "大于等于"), ("<=", "小于等于"), ("=", "等于")]
+)
+def test_example_function_preserves_comparison(op, word):
+    plan, parent = _filter_plan(
+        f"| DayKey {op} STR_TO_TIME('<time>', '%Y-%m-%d %H:%M:%S') | 时间筛选(值仅示例) |"
+    )
+    assert parent.destination == "metric", parent.reason
+    text = plan.assets[parent.delivered_facts[0].knowledge_ref].payload["markdown"]
+    assert word + "示例值" in text and "<time>" not in text
+
+
+def test_non_formula_column_not_in_is_optional():
+    plan, parent = _filter_plan("| Category NOT IN ('A','B') | 可选筛选 |")
+    assert parent.destination == "metric", parent.reason
+    assert not plan.assets[parent.ref].payload.get("required_filters")
+    assert "不属于" in plan.assets[parent.delivered_facts[0].knowledge_ref].payload["markdown"]
+
+
+@pytest.mark.parametrize("tamper", ["remove", "move"])
+def test_required_filter_row_signed_without_topic(warehouse, sources, tamper):
+    client, _, factory, _ = warehouse
+    document = (
+        f"## 涉及表\n- {TABLE}\n## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n"
+        "| Amount > 10 | 必须执行 |\n## 粒度\n- EventID\n"
+    )
+    context = setup_release(warehouse, document)
+    with factory.begin() as db:
+        run = merged_run(db, context)
+        materialize(db, run, settings=client.app.state.settings, user_id=run.user_id)
+        proposal = db.get(DistillationProposal, run.proposal_id)
+        revision = db.scalar(select(DistillationRevision).filter_by(proposal_id=run.proposal_id))
+        items = json.loads(revision.evidence_items_json)
+        assert {s["start_line"] for s in items} == {4, 10}
+        assert not json.loads(revision.impact_summary_json).get("topic_evidence")
+        check_routes(db, proposal, [run])
+        row = next(s for s in items if s["start_line"] == 10)
+        if tamper == "remove":
+            items.remove(row)
+        else:
+            row.update(start_line=9, end_line=9)
+        revision.evidence_items_json = json.dumps(items)
+        # Exercise the route check independently of the revision digest guard.
+        from semantica_agent.modules.distillation.usecases import _revision_digest
+
+        revision.evidence_sha256 = _revision_digest(
+            revision, json.loads(revision.impact_summary_json)
+        )
+        with pytest.raises(AppError) as error:
+            check_routes(db, proposal, [run])
+        assert error.value.code == "SYNTHESIS_UNRESOLVED"
+
+
+def test_all_missing_rows_reach_run_diagnostics(warehouse, sources):
+    document = (
+        SINGLE_TABLE
+        + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n| — | 必须筛选 |\n| — | 必选条件 |"
+    )
+    context = setup_release(warehouse, document)
+    with warehouse[2].begin() as db:
+        run = merged_run(db, context)
+        materialize(db, run, settings=warehouse[0].app.state.settings, user_id=run.user_id)
+        assert run.blocker_code == "FILTER_CONDITION_MISSING"
+        assert "第 12 行" in run.blocker and "第 13 行" in run.blocker
+        assert len(run.blocker_details["missing_conditions"]) == 2
+
+
+def test_all_missing_filter_rows_are_reported():
+    _, parent = _filter_plan("| — | 必须筛选 |\n| — | 必选条件 |")
+    messages = list(parent.diagnostics.values())
+    assert len(messages) == 2 and "第 8 行" in messages[0] and "第 9 行" in messages[1]
+
+
+@pytest.mark.parametrize("bad_column", [False, True])
+def test_same_batch_dimension_binding(bad_column):
+    from test_migration_mappings import definition
+
+    dim = definition(
+        dict(proposed_table_ref=TABLE, proposed_column="missing" if bad_column else "Category"),
+        target="业务分类",
+        text="业务分类指事件类别。",
+        business_domain="统计",
+        object="事件",
+        applicable_scope="全部",
+    )
+    parent = claim()
+    # Fail after one valid mapping to check rollback of already staged bindings.
+    other = definition(
+        dict(proposed_table_ref=TABLE, proposed_column="EventID"),
+        target="事件编号",
+        text="事件编号标识事件。",
+        business_domain="统计",
+        object="事件",
+        applicable_scope="全部",
+    )
+    plan = _pinned_document_plan({}, [parent, other, dim], DOCUMENT)
+    if bad_column:
+        with pytest.raises(PlanBlocker):
+            plan.build()
+        assert not plan.docs and not plan.physical and not plan.bindings and not dim.mapping_refs
+        assert not other.mapping_refs and not parent.ref and not plan.sql_variant_refs
+        return
+    assert plan.build() and not list(validate_tree(plan.docs, "warehouse"))
+    (binding,) = dim.mapping_refs
+    asset = plan.assets[parent.ref]
+    assert plan.assets[binding].dataset == asset.dataset
+    assert asset.payload["supported_dimensions"] == [plan.assets[binding].payload["concept_ref"]]
+    replay = _pinned_document_plan(plan.docs, [parent, other, dim], DOCUMENT)
+    assert replay.build() == [] and parent.destination == "reuse"
+    assert (
+        replay.assets[parent.ref].payload["supported_dimensions"]
+        == asset.payload["supported_dimensions"]
+    )
+
+
+def test_repeated_filter_combines_only_matching_anchors_and_rejects_legacy_topic():
+    from semantica_agent.modules.distillation.topic_evidence import SourceSpan
+    from semantica_agent.modules.semantics.topics import parse_topic
+
+    text = CRV_DOCUMENT.replace(CRV_ROWS[1], CRV_ROWS[1] + "\n" + CRV_ROWS[1])
+    lines = {
+        i: SourceSpan(doc_id="a", version_id="v1", start_line=i, end_line=i)
+        for i, _ in enumerate(text.splitlines(), 1)
+    }
+
+    def build(docs):
+        plan = NativePlan(
+            docs,
+            [claim()],
+            True,
+            zone_b_catalog=pinned(),
+            document_texts={("a", "v1"): text},
+            document_lines={("a", "v1"): lines},
+        )
+        plan.build()
+        return plan
+
+    plan = build({})
+    assert [len(b.source_evidence_refs) for b in plan.bindings] == [1, 2, 1, 1]
+    assert [s.start_line for s in plan.bindings[1].source_evidence_refs] == [11, 12]
+    path = next(p for p in plan.docs if p.endswith(".md"))
+    assert plan.docs[path]["markdown"].count("严格大于 10") == 1
+    legacy = parse_topic(path, "# 合计\n\n业务默认筛选(≥90%固定)；业务筛选(不固定)\n")
+    replay = build({**plan.docs, path: legacy})
+    assert replay.review_blockers[0]["code"] == "TOPIC_CONFLICT"
+    assert not replay.sql_variant_refs and not replay.bindings
+
+
+@pytest.mark.parametrize(
+    "predicate, wording",
+    [
+        ("Amount > 10", "严格大于 10"),
+        ("Amount >= 10", "大于等于 10"),
+        ("Amount < 10", "严格小于 10"),
+        ("Amount <= 10", "小于等于 10"),
+        ("Category = 'A'", "等于「A」"),
+        ("Category != 'A'", "不等于「A」"),
+        ("Category IN ('A','B')", "「A」、「B」"),
+        ("Category IS NULL", "为空"),
+        ("Category IS NOT NULL", "不为空"),
+    ],
+)
+def test_filter_description_checks_exact_relation_without_topic(predicate, wording):
+    from semantica_agent.modules.distillation.filter_facts import verify_delivered_facts
+
+    text = (
+        SINGLE_TABLE
+        + f"## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n| {predicate} | 业务筛选(不固定) |\n"
+    )
+    parent = claim()
+    plan = _pinned_document_plan({}, [parent], text)
+    assert plan.build()
+    payload = plan.assets[parent.ref].payload
+    assert wording in payload["description"] and not payload.get("required_filters")
+    edited = dict(payload, description=payload["description"].replace(wording, "业务筛选"))
+    assert not verify_delivered_facts(edited, [], parent.delivered_facts)["ok"]
+
+
+def test_example_window_and_short_exception_keep_their_meaning():
+    text = CRV_DOCUMENT.replace("时间筛选(值仅示例)", "时间筛选(值仅示例)，窗口不含当天").replace(
+        "<time>", "2025-01-01"
+    )
+    text = text.replace(CRV_ROWS[1], "| Amount > 10 | 业务筛选(不固定)，赠品除外 |")
+    parent = claim()
+    plan = _pinned_document_plan({}, [parent], text)
+    assert plan.build()
+    metric = plan.assets[parent.ref].payload
+    assert metric["required_filters"] == ["category = 'A'"]
+    assert "窗口不含当天" in metric["description"] and "赠品除外" in metric["description"]
+    assert "仅作示例" in metric["description"]
 
 
 def test_distinct_filters_in_two_documents_do_not_merge():
@@ -377,7 +874,7 @@ def test_shorthand_and_equivalent_wrappers_keep_independent_routes(
         f"{wrapper}\n{metadata}\n## 涉及表\n- {table}\n## 粒度\n- EventID\n"
         f"## WHERE 过滤条件\n{FILTER}\n"
     )
-    frozen, user, version = setup_release(warehouse, document, assignment)
+    frozen, user, version = setup_release(warehouse, document + FIELD_LABELS, assignment)
     with factory.begin() as db:
         run = _new_run(db, user, "group", frozen)
         run.phase = "merged"
@@ -430,8 +927,10 @@ def test_shorthand_and_equivalent_wrappers_keep_independent_routes(
     assert not list(validate_tree(docs, "warehouse"))
     assert "SUM(..." not in str(docs) and "SUM(…" not in str(docs)
     if missing:
-        assert not item["impact_summary"].get("topic_evidence")
-        assert all(not r["paragraph"] for r in routes)
+        assert item["impact_summary"].get("topic_evidence")
+        assert "等于「A」" in " ".join(
+            f["structured_doc"]["markdown"] for f in item["files"] if f["file_path"].endswith(".md")
+        )
     else:
         assert not any(path.startswith("ontology/") for path in docs)
         model = next(doc for path, doc in docs.items() if path.startswith("semantic_models/"))
@@ -484,12 +983,13 @@ def test_unbound_supplement_has_its_own_source_and_requires_disclosure(warehouse
     client, _, factory, _ = warehouse
     row = "| Category = 'A' | 仅统计会员订单 |"
     document = SINGLE_TABLE + f"## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n{row}\n"
-    context = setup_release(warehouse, document, "SUM(Amount)")
+    context = setup_release(warehouse, document + FIELD_LABELS, "SUM(Amount)")
     item = propose(warehouse, context, formula="SUM(Amount)")
     (binding,) = item["impact_summary"]["topic_evidence"]
     (span,) = binding["source_evidence_refs"]
     (topic,) = [f["structured_doc"] for f in item["files"] if f["file_path"].endswith(".md")]
-    assert topic["markdown"].strip() == "# 合计\n\n适用条件为仅统计会员订单。"
+    assert "仅统计会员订单" in topic["markdown"]
+    assert "Category" not in topic["markdown"] and "等于「A」" in topic["markdown"]
     with factory() as db:
         lines = db.get(ZoneADocumentVersion, context[2]).normalized_text.splitlines()
         assert span["start_line"] == span["end_line"] == lines.index(row) + 1
@@ -530,8 +1030,11 @@ def test_materialize_native_candidate_and_manual_approval(warehouse, sources):
     assert not list(validate_tree(docs, "warehouse"))
     (model,) = [doc for path, doc in docs.items() if path.startswith("semantic_models/")]
     (topic,) = [doc for path, doc in docs.items() if path.startswith("knowledge/")]
-    assert ">=90% fixed" in topic["markdown"]
-    (binding,) = item["impact_summary"]["topic_evidence"]
+    assert "category等于「A」" in topic["markdown"] and ">=90% fixed" in topic["markdown"]
+    assert "DayKey" in topic["markdown"] and "仅作示例" in topic["markdown"]
+    assert "<time>" not in topic["markdown"]
+    binding, example = item["impact_summary"]["topic_evidence"]
+    assert example["section_anchor"] == "p2"
     assert binding["knowledge_ref"] == topic["ref"]
     (span,) = binding["source_evidence_refs"]
     with warehouse[2]() as db:
@@ -610,8 +1113,8 @@ def blocked_variant(warehouse, context, task="blocked"):
 @pytest.mark.parametrize(
     "document",
     [
-        DOCUMENT.replace("demo.events", "demo.absent"),
-        DOCUMENT.replace("- `", "- demo.other\n- `"),
+        DOCUMENT.replace("demo.events", "demo.absent") + FIELD_LABELS,
+        DOCUMENT.replace("- `", "- demo.other\n- `") + FIELD_LABELS,
     ],
 )
 def test_metadata_missing_physical_binding_creates_pending_metric(warehouse, sources, document):
@@ -620,11 +1123,14 @@ def test_metadata_missing_physical_binding_creates_pending_metric(warehouse, sou
     assert item["files"]
     assert not item["impact_summary"].get("review_only_blocker")
     assert any(file["file_path"].startswith("ontology/") for file in item["files"])
-    assert not any(file["file_path"].startswith("knowledge/") for file in item["files"])
+    assert any(file["file_path"].startswith("knowledge/") for file in item["files"])
 
 
 def test_metadata_missing_formula_column_creates_pending_metric(warehouse, sources):
-    context = setup_release(warehouse, DOCUMENT.replace("category =", "absent ="))
+    context = setup_release(
+        warehouse,
+        DOCUMENT.replace("category =", "absent =") + FIELD_LABELS.replace("Category", "absent"),
+    )
     item = propose(warehouse, context)
     assert item["files"]
     assert not item["impact_summary"].get("review_only_blocker")
@@ -722,6 +1228,91 @@ def test_edited_physical_identity_cannot_be_approved(warehouse, sources, change)
     assert not data(client.get(path.removesuffix("/draft")))["decisions"]
 
 
+@pytest.mark.parametrize(
+    "change",
+    ["threshold", "operator", "delete", "owner", "source", "mandatory", "title", "heading"],
+)
+def test_edited_filter_facts_require_new_verification(warehouse, sources, change):
+    from copy import deepcopy
+
+    from semantica_agent.modules.semantics.topics import parse_topic
+
+    client = warehouse[0]
+    item = propose(warehouse, setup_release(warehouse, CRV_DOCUMENT))
+    files = []
+    bindings = []
+    evidence = item["impact_summary"]["topic_evidence"]
+    assert len(evidence) == 4
+    for file in item["files"]:
+        path = file["file_path"]
+        edit = dict(file_path=path, operation=file["operation"])
+        files.append(edit)
+        if file["layer"] == "semantic":
+            edit["structured_doc"] = file["structured_doc"]
+            metrics = edit["structured_doc"]["datasets"][0]["metrics"]
+            ext = metrics[0]["nonportable_extensions"][0]["data"]
+            if change == "mandatory":
+                ext["required_filters"].append("amount > 10")
+            if change == "owner":
+                other = deepcopy(metrics[0])
+                other.update(name="other", display_name="另一指标")
+                other["nonportable_extensions"][0]["data"]["ref"] = (
+                    ext["ref"].split("__")[0] + "__other"
+                )
+                metrics.append(other)
+                ext["knowledge_refs"][0]["ref"] = (
+                    ext["knowledge_refs"][0]["ref"].split("__")[0] + "__other"
+                )
+            continue
+        body = file["yaml_content"]
+        if change == "title":
+            body = re.sub(r"^# .*", "# 另一指标", body)
+        elif change == "heading":
+            body = body.replace("\n\n", "\n\n## 以下各项必须同时生效\n\n", 1)
+        elif change == "threshold":
+            body = body.replace(" 10", " 15")
+        elif change == "operator":
+            body = body.replace("严格大于 10（不包含等于 10）", "大于等于 10")
+        elif change == "delete":
+            body = "\n\n".join(p for p in body.split("\n\n") if "严格大于 10" not in p)
+        elif change == "owner":
+            path = path.rsplit("/", 1)[0] + "/other.md"
+            body = body.replace("# 合计", "# 另一指标")
+            files.append(dict(file_path=path, operation="create", yaml_content=body))
+        edit["yaml_content"] = file["yaml_content"] if change == "owner" else body
+        doc = parse_topic(path, body)
+        for i, section in enumerate(doc["sections"]):
+            index = (
+                i + 1 if (change == "source" and i == 1) or (change == "delete" and i >= 1) else i
+            )
+            span = evidence[index]["source_evidence_refs"][0]
+            bindings.append(
+                dict(
+                    knowledge_ref=doc["ref"],
+                    section_anchor=section["section_anchor"],
+                    content_sha256=section["content_sha256"],
+                    source_evidence_refs=[
+                        {k: span[k] for k in ("doc_id", "version_id", "start_line", "end_line")}
+                    ],
+                )
+            )
+    url = f"{REVIEW}/items/{item['proposal_id']}"
+    revised = data(
+        client.patch(
+            url + "/draft", json=dict(expected_revision=1, files=files, topic_bindings=bindings)
+        )
+    )
+    assert revised["current_revision"] == 2
+    response = decide(client, revised)
+    assert response.status_code == 409 and response.json()["code"] == "SYNTHESIS_UNRESOLVED", (
+        response.text
+    )
+    assert not data(client.get(url))["decisions"]
+    with warehouse[2]() as db:
+        proposal = db.get(DistillationProposal, item["proposal_id"])
+        assert not proposal.commit_job_id and not proposal.commit_status
+
+
 def test_unchanged_variant_rechecks_pinned_eligibility(warehouse, sources):
     context = setup_release(warehouse)
     item = propose(warehouse, context)
@@ -790,7 +1381,7 @@ def test_invalid_partition_metadata_is_not_an_empty_partition_list():
 def test_uncompiled_restrictions_require_pending_metric(restriction):
     parent = claim()
     parent.statement = parent.statement.model_copy(update=restriction)
-    plan = _pinned_document_plan({}, [parent], DOCUMENT)
+    plan = _pinned_document_plan({}, [parent], DOCUMENT + FIELD_LABELS)
     assert plan.build() and parent.destination == "pending_metrics"
     assert not plan.review_blockers and not plan.physical
     assert bool(plan.assets[parent.ref].payload.get("knowledge_refs")) == bool(
@@ -1343,11 +1934,14 @@ def test_note_only_header_is_respected_for_filter_claims(sibling):
     assert not ev.required_filters and ev.explanatory_notes == ["默认范围 >=90%"]
 
 
-def test_note_only_filter_cell_stays_descriptive():
-    document = DOCUMENT.replace(FILTER, "|| default scope >=90% fixed |")
-    ev, _ = extract_sql_variant_evidence(claim(), [], document)
-    assert ev.required_filters == []
-    assert ev.explanatory_notes == ["default scope >=90% fixed"]
+@pytest.mark.parametrize(
+    "label", ["default scope >=90% fixed", "业务默认筛选(≥90%固定)", "必须筛选"]
+)
+def test_filter_label_without_condition_blocks_execution(label):
+    plan = _pinned_document_plan({}, [claim()], DOCUMENT.replace(FILTER, f"|| {label} |"))
+    assert not plan.build() and not plan.physical and not plan.docs
+    assert label in plan.review_blockers[0]["message"]
+    assert "未找到对应的筛选对象和取值" in plan.claims[0].reason
 
 
 def test_extraction_needs_declared_table_and_strict_grain():
@@ -1645,7 +2239,7 @@ def test_sibling_restrictions_and_cross_doc_target_isolation():
     filter_with_exc.statement = filter_with_exc.statement.model_copy(
         update={"exceptions": ["测试单除外"]}
     )
-    plan = _pinned_document_plan({}, [claim(), filter_with_exc], DOCUMENT)
+    plan = _pinned_document_plan({}, [claim(), filter_with_exc], DOCUMENT + FIELD_LABELS)
     assert plan.build() and not plan.review_blockers
     assert filter_with_exc.destination == "pending_metrics" and not plan.physical
 
@@ -1737,12 +2331,13 @@ def test_cross_batch_business_dependency_and_mixed_scenario_with_blocked_variant
 def test_empty_zone_b_grain_candidates_only_allow_pending_metric(warehouse, sources, declared):
     _, _, factory, _ = warehouse
     document = DOCUMENT if declared else DOCUMENT.split("## 物理粒度")[0]
-    context = setup_release(warehouse, document=document, grain="")
+    context = setup_release(warehouse, document=document + FIELD_LABELS, grain="")
     item = propose(warehouse, context)
     assert item["status"] == "pending_review"
     docs = {f["file_path"]: f["structured_doc"] for f in item["files"]}
     assert not list(validate_tree(docs, "warehouse"))
     assert not any(path.startswith("semantic_models/") for path in docs)
+    assert "DayKey" not in next(d["markdown"] for p, d in docs.items() if p.endswith(".md"))
     assert "尚未取得完整的物理粒度证明" in json.dumps(docs, ensure_ascii=False)
     with factory() as db:
         project = db.get(Project, "proj_dw")
@@ -2621,6 +3216,7 @@ def test_worker_scoped_preload_ignores_unrelated_broken_doc_and_freezes_reused_e
     v_c = confirm(client, client.app.state.settings, task_c)["version_id"]
     doc_note_skip = (
         f"\n统计范围。\n新指标 = SUM(amount)\n## 涉及表\n- {TABLE}\n## 粒度\n- EventID\n"
+        f"{FIELD_LABELS}"
         "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n"
         "| Category = 'A' | 必须执行 |\n| | 展示说明 |\n| | 补充说明 |\n"
     )
@@ -2683,7 +3279,7 @@ def test_worker_scoped_preload_ignores_unrelated_broken_doc_and_freezes_reused_e
         req_line = skip_start - 1
         assert skip_end == skip_start + 1
         created_ns = materialize(db, run_ns, settings=client.app.state.settings, user_id=user)
-        assert created_ns is not None
+        assert created_ns is not None, run_ns.blocker
         assert not created_ns.impact_summary.get("topic_evidence")
         frozen_lines = {s["start_line"] for s in created_ns.evidence_items}
         assert all(s["target_ref"].startswith("metric:") for s in created_ns.evidence_items)
@@ -2710,6 +3306,7 @@ def test_worker_preload_pending_same_name_variant_and_multitarget_manual_ref(war
         "## 涉及表\n- demo.missing_table\n## 粒度\n- EventID\n"
         "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n| Category = 'A' | 必须执行 |\n"
     )
+    doc_unbound += FIELD_LABELS
     frozen, user, v_a = setup_release(warehouse, doc_a)
     with factory.begin() as db:
         r1 = _new_run(db, user, "v1_a", frozen)
@@ -2888,6 +3485,8 @@ def test_first_completion_scope_narrowing_and_reintroduced_manual_ref(warehouse,
         "## 涉及表\n- demo.missing_table\n## 粒度\n- EventID\n"
         "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n| Category = 'A' | 必须执行 |\n"
     )
+
+    doc_unbound += FIELD_LABELS
 
     def _add_scoped(db, run, ver_id, formula, scope):
         ver = db.get(ZoneADocumentVersion, ver_id)
