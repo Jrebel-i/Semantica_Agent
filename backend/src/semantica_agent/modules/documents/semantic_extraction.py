@@ -14,6 +14,7 @@ from semantica_agent.semantic_audit.grounding import (
     extract_calendar_date_list,
     extract_numeric_facts,
     parse_formula_ast,
+    prose_parenthetical_preserved,
     structured_defects,
 )
 
@@ -1045,7 +1046,11 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
         ) and not _negation_preserved(lit_norm or src, linked):
             yield defect("NEGATION_INVERSION", quote=o.source_span)
         if o.kind in {"CONDITION", "FILTER"} and not lit_vals:
-            if literal and not _matches(lit_norm, _fold(local_text), legacy=legacy):
+            if (
+                literal
+                and not _matches(lit_norm, _fold(local_text), legacy=legacy)
+                and (legacy or not prose_parenthetical_preserved(lit_norm, local_text))
+            ):
                 yield defect("CONDITION_OMISSION", quote=o.source_span)
             elif not literal and _condition_omitted(original, local_text, related_text, linked):
                 yield defect("CONDITION_OMISSION", quote=o.source_span)
@@ -1075,11 +1080,21 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
         }
         if legacy:
             if lit_norm and _extract_calls(lit_norm):
-                yield from structured_defects(lit_norm, local_text)
-                yield from structured_defects(original, related_text, intervals=intervals or None)
+                yield from structured_defects(lit_norm, local_text, allow_prose_parenthetical=False)
+                yield from structured_defects(
+                    original,
+                    related_text,
+                    intervals=intervals or None,
+                    allow_prose_parenthetical=False,
+                )
             else:
-                yield from structured_defects(src, text)
-                yield from structured_defects(original, related_text, intervals=intervals or None)
+                yield from structured_defects(src, text, allow_prose_parenthetical=False)
+                yield from structured_defects(
+                    original,
+                    related_text,
+                    intervals=intervals or None,
+                    allow_prose_parenthetical=False,
+                )
             return
         norm_intervals = frozenset(intervals) if intervals else None
         if lit_norm and _extract_calls(lit_norm):

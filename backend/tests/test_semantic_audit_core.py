@@ -159,6 +159,152 @@ def _binding_codes(kind, original, claims, *, literal=None, related=()):
     return [d.code for d in defects]
 
 
+_TIME = "day_num <= STR_TO_TIME('<time>', '%Y-%m-%d %H:%M:%S')"
+_STATUS = "item_status_name IN ('A', 'B')"
+_COUNTRY = "buyer_country IN ('CN', 'HK')"
+_TIME_NOTE = "时间筛选(值仅示例)"
+_DEFAULT_NOTE = "业务默认筛选(≥90%固定)"
+_OPTIONAL_NOTE = "业务筛选(不固定)"
+_TIME_ROW = (_TIME, _TIME_NOTE, "<=", "时间筛选，值仅示例")
+_STATUS_ROW = (_STATUS, _DEFAULT_NOTE, "IN", "业务默认筛选，≥90%固定")
+_COUNTRY_ROW = (_COUNTRY, _OPTIONAL_NOTE, "IN", "业务筛选，不固定")
+_FILTER_ROWS = [
+    _TIME_ROW,
+    (_TIME.replace("<=", ">="), _TIME_NOTE, ">=", "时间筛选：值仅示例"),
+    (_TIME, _TIME_NOTE, _TIME_NOTE, "时间筛选，值仅示例"),
+    _STATUS_ROW,
+    (_STATUS, "业务默认筛选（≥90%固定）", "IN", "业务默认筛选，>= 90%固定"),
+    _COUNTRY_ROW,
+    (_COUNTRY, _OPTIONAL_NOTE, _OPTIONAL_NOTE, "业务筛选，不固定"),
+    ("Amount > 10", _OPTIONAL_NOTE, _OPTIONAL_NOTE, "业务筛选 — 不固定"),
+    ("channel IN ('APP', 'WEB')", "订单筛选（仅线上）", "订单筛选（仅线上）", "订单筛选，仅线上"),
+]
+
+
+@pytest.mark.parametrize("predicate,note,literal,prose", _FILTER_ROWS)
+def test_filter_parenthetical_binding(predicate, note, literal, prose):
+    source = f"| {predicate} | {note} |"
+    candidate = f"{predicate}，{prose}"
+    claim = SemanticClaimView("filter", candidate)
+    assert _binding_codes("FILTER", source, [claim], literal=literal) == []
+    assert structured_defects(source, candidate) == []
+
+
+@pytest.mark.parametrize("predicate,note,literal,prose", _FILTER_ROWS)
+def test_filter_parenthetical_quorum(predicate, note, literal, prose):
+    from test_wave_c_stage1 import _quorum_decision
+
+    sid, decision = _quorum_decision(
+        f"| {predicate} | {note} |", f"{predicate}，{prose}", literal=literal, kind="FILTER"
+    )
+    assert not decision.defects_by_source[sid]
+    assert sid in decision.accepted_source_ids
+
+
+_DRIFT = "FORMULA_OR_UNIT_DRIFT"
+_INVERTED = "NEGATION_INVERSION"
+_MISSING = "MISSING_OBLIGATION"
+
+
+@pytest.mark.parametrize(
+    "row,old,new,binding_code,trace_codes",
+    [
+        (_COUNTRY_ROW, "不固定", "固定", _DRIFT, {_DRIFT}),
+        (_TIME_ROW, "时间筛选", "非时间筛选", _INVERTED, {_DRIFT}),
+        (_TIME_ROW, "值仅示例", "值仅示例外", _DRIFT, {_DRIFT}),
+        (_TIME_ROW, "<=", "<", _DRIFT, {"CONDITION_OMISSION", _MISSING}),
+        (_TIME_ROW, "<=", ">=", _DRIFT, {"CONDITION_OMISSION", _MISSING}),
+        (_TIME_ROW, "STR_TO_TIME", "TO_DATE", _DRIFT, {_DRIFT}),
+        (_STATUS_ROW, "≥90%", "≥80%", _DRIFT, {_DRIFT, _MISSING}),
+        (_STATUS_ROW, "≥90%", "≤90%", _DRIFT, {_DRIFT, _MISSING}),
+        (_STATUS_ROW, "('A', 'B')", "('A')", _DRIFT, {_DRIFT}),
+        (_STATUS_ROW, "IN", "NOT IN", _INVERTED, {_INVERTED}),
+    ],
+)
+def test_mutated_filter_rejected_by_binding_and_quorum(row, old, new, binding_code, trace_codes):
+    from test_wave_c_stage1 import _quorum_decision
+
+    predicate, note, literal, prose = row
+    source = f"| {predicate} | {note} |"
+    candidate = f"{predicate}，{prose}".replace(old, new)
+    claim = SemanticClaimView("filter", candidate)
+    assert _binding_codes("FILTER", source, [claim], literal=literal) == [binding_code]
+    assert {d.code for d in structured_defects(source, candidate)} == trace_codes & {
+        _DRIFT,
+        _INVERTED,
+    }
+    sid, decision = _quorum_decision(source, candidate, literal=literal, kind="FILTER")
+    assert sid not in decision.accepted_source_ids
+    assert {d.code for d in decision.defects_by_source[sid]} == trace_codes
+
+
+@pytest.mark.parametrize("kind", ["FILTER", "FACT"])
+def test_literal_cannot_borrow_another_fields_in_list(kind):
+    source = "status IN ('A','B') AND level IN ('Z')"
+    claim = SemanticClaimView("filter", "status IN ('Z')")
+    assert _binding_codes(kind, source, [claim], literal="status") == [_DRIFT]
+
+
+@pytest.mark.parametrize(
+    "source,candidate",
+    [
+        ("汇总（金额）+SUM(x)", "汇总，金额+SUM(x)"),
+        ("汇总（金额） + SUM(x)", "汇总，金额 + SUM(x)"),
+        ("总额=汇总（金额）", "总额=汇总，金额"),
+        ("汇总（金额）≥10", "汇总，金额 ≥10"),
+        ("汇总（甲-乙）", "汇总，甲-乙"),
+        ("汇总（甲+乙）", "汇总，甲+乙"),
+        ("汇总（F(x)）", "汇总，F(x)"),
+        ("NOT 汇总（金额）", "汇总，金额"),
+        ("汇总（金额）", "a汇总，金额"),
+        ("汇总（金额）", "汇总，金额外"),
+        *[(f"{fn}(x)", f"{fn}，x") for fn in ("SUM", "AVG", "COUNT", "F", "G", "schema.fn", "IN")],
+    ],
+)
+def test_parenthetical_does_not_excuse_formula_drift(source, candidate):
+    defects = structured_defects(f"{source} | H(y)", f"{candidate} | H(y)")
+    assert [d.code for d in defects] == [_DRIFT]
+
+
+@pytest.mark.parametrize(
+    "literal,prose",
+    [
+        (_OPTIONAL_NOTE, "业务筛选，固定"),
+        (_TIME_NOTE, "未时间筛选，值仅示例"),
+        (_TIME_NOTE, "时间筛选，值仅示例外"),
+        ("SUM(x)", "SUM，x"),
+        ("汇总（金额）+F(x)", "汇总，金额 +F(x)"),
+        ("汇总（甲-乙）", "汇总，甲-乙"),
+        ("汇总（金额）", "汇总其他，金额"),
+    ],
+)
+def test_filter_quorum_requires_complete_prose_literal(literal, prose):
+    from test_wave_c_stage1 import _quorum_decision
+
+    sid, decision = _quorum_decision(
+        f"| {_COUNTRY} | {literal} |", f"{_COUNTRY}，{prose}", literal=literal, kind="FILTER"
+    )
+    assert sid not in decision.accepted_source_ids
+    expected = {"CONDITION_OMISSION", _DRIFT}
+    if literal == _OPTIONAL_NOTE:
+        expected.add(_INVERTED)
+    assert {d.code for d in decision.defects_by_source[sid]} == expected
+
+
+def test_legacy_filter_still_requires_exact_literal():
+    from test_wave_c_stage1 import _quorum_decision
+
+    sid, decision = _quorum_decision(
+        f"| {_TIME} | {_TIME_NOTE} |",
+        f"{_TIME}，时间筛选，值仅示例",
+        literal=_TIME_NOTE,
+        kind="FILTER",
+        legacy=True,
+    )
+    assert {d.code for d in decision.defects_by_source[sid]} == {"CONDITION_OMISSION", _DRIFT}
+    assert sum(d.code == _DRIFT for d in decision.defects_by_source[sid]) == 4
+
+
 @pytest.mark.parametrize(
     "kind,original,literal,change",
     [
@@ -181,9 +327,6 @@ def test_semantic_binding_checks_only_the_linked_quantity_on_a_shared_line():
     assert not _binding_codes("CONDITION", "x >= 10% and y < 30", [linked], literal="10")
 
 
-_DRIFT = "FORMULA_OR_UNIT_DRIFT"
-_INVERTED = "NEGATION_INVERSION"
-_MISSING = "MISSING_OBLIGATION"
 _TEMPORAL = "TEMPORAL_DRIFT"
 _FINISHED_BY = "finished_time <= STR_TO_TIME('2025-12-31', '%Y-%m-%d')"
 

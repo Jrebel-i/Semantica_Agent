@@ -198,8 +198,72 @@ def validate_quote(source, quote):
         raise ValueError("引文不属于冻结来源")
 
 
+def _normalize_comparisons(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).replace("≥", ">=").replace("≤", "<=")
+
+
+_PROSE_PARENTHETICAL = re.compile(r"(?<![\w.])((?:[^\W\d_]|_)[\w.]*)\s*\(([^(),+*/÷×]+)\)")
+
+
+def _prose_candidate(candidate: str) -> str:
+    folded = " ".join(_normalize_comparisons(candidate).casefold().split())
+    return re.sub(r"\s*(>=|<=|!=|<>|=|<|>)\s*", r"\1", folded)
+
+
+def _prose_matches(name: str, arg: str, candidate: str) -> bool:
+    return bool(
+        re.search(
+            rf"(?<![不非未无A-Za-z0-9_]){re.escape(name)}(?:\s*[,，:：;；—–\-]\s*|\s+)"
+            rf"{re.escape(arg)}(?=$|[\s,，.。:：;；!！?？)）\]】\"”'’|])",
+            candidate,
+        )
+    )
+
+
+def prose_parenthetical_preserved(source_fragment: str, candidate: str) -> bool:
+    match = _PROSE_PARENTHETICAL.fullmatch(_normalize_comparisons(source_fragment).strip())
+    if not match or match[1].isascii():
+        return False
+    arg = _canonical_arg(match[2])
+    tree = parse_formula_ast(arg)
+    if not arg or (tree and tree[0] != "value"):
+        return False
+    return _prose_matches(match[1].casefold(), arg, _prose_candidate(candidate))
+
+
+def _missing_calls_preserved(text, candidate, calls, missing):
+    required = set()
+    for name, args in missing:
+        if (
+            name.isascii()
+            or (True, name, args) in calls
+            or len(args) != 1
+            or not isinstance(args[0], tuple)
+            or args[0][0] not in ("raw", "value")
+        ):
+            return False
+        arg = args[0][1]
+        if not arg or re.search(r"[()+*/÷×]", arg):
+            return False
+        required.add((name, arg))
+
+    source = _canonical_arg(_normalize_comparisons(text))
+    operators = set("+-*/÷×=<>")
+    found = set()
+    for match in _PROSE_PARENTHETICAL.finditer(source):
+        key = match[1], match[2]
+        if key not in required:
+            continue
+        start, end = match.span()
+        if source[start - 1 : start] in operators or source[end : end + 1] in operators:
+            return False
+        found.add(key)
+    folded = _prose_candidate(candidate)
+    return found == required and all(_prose_matches(name, arg, folded) for name, arg in required)
+
+
 def _facts(text):
-    text = unicodedata.normalize("NFKC", text).replace("≥", ">=").replace("≤", "<=")
+    text = _normalize_comparisons(text)
     comparisons = {
         (op, Decimal(value), unit or "") for op, value, unit in _COMPARISON.findall(text)
     }
@@ -212,11 +276,17 @@ def _facts(text):
     return comparisons, calls
 
 
-def structured_defects(text, candidate, *, intervals=None, allow_subset=False):
-    return _structured_defects(text, candidate, intervals, allow_subset, _facts)
+def structured_defects(
+    text, candidate, *, intervals=None, allow_subset=False, allow_prose_parenthetical=True
+):
+    return _structured_defects(
+        text, candidate, intervals, allow_subset, _facts, allow_prose_parenthetical
+    )
 
 
-def _structured_defects(text, candidate, intervals, allow_subset, facts):
+def _structured_defects(
+    text, candidate, intervals, allow_subset, facts, allow_prose_parenthetical=True
+):
     codes = []
     before, calls = facts(text)
     after, expressions = facts(candidate)
@@ -227,7 +297,12 @@ def _structured_defects(text, candidate, intervals, allow_subset, facts):
             codes.append("NEGATION_INVERSION")
         actual = {(name, args) for _, name, args in expressions}
         expected = {(name, args) for _, name, args in calls}
-        if actual - expected if allow_subset else expected - actual:
+        missing = actual - expected if allow_subset else expected - actual
+        if missing and (
+            allow_subset
+            or not allow_prose_parenthetical
+            or not _missing_calls_preserved(text, candidate, calls, missing)
+        ):
             codes.append("FORMULA_OR_UNIT_DRIFT")
     bounds = set(_INTERVAL.findall(text)) if "-" in text else set()
     if len(bounds) == 1:
