@@ -132,7 +132,7 @@ _CONTEXT_FIELDS = ("business_domain", "applicable_scope")
 
 
 def _context_fragments(source: dict) -> tuple[str, ...]:
-    headings = source.get("readonly_context", {}).get("heading_path", ())
+    headings = (source.get("readonly_context") or {}).get("heading_path") or ()
     return (source["text"], *(text for _, text in headings))
 
 
@@ -185,15 +185,17 @@ _CONTEXT_CLAUSE_SEP = re.compile(r"[\n。；;，,！?？]|!(?!=)")
 _CONTEXT_PREFIX_NEGATION_RE = re.compile(
     r"(?:并非|不是|不适用|不用于|不包括|不包含|不含|不计入|不涉及|不参与|"
     r"禁止|排除|剔除|去除|去掉|过滤掉|除了|除|[不非未无]|!=|<>|≠|"
-    r"(?<![a-z0-9_])(?:not|no|never|without|except\w*|exclude\w*|omit\w*|non)(?![a-z0-9_]))"
+    r"(?<![a-z0-9_])(?:not|no|never|without|except\w*|exclud\w*|omit\w*|non)(?![a-z0-9_]))"
 )
 _CONTEXT_PAREN_EXCLUSION_RE = re.compile(
     r"[(（][^()（）]{0,6}(?:排除|除外|不适用|不计入|不可用|不参与|不纳入|非适用|"
-    r"(?<![a-z0-9_])(?:excluded|not\s+applicable)(?![a-z0-9_]))"
+    r"不支持|不包含|不包括|(?<![a-z0-9_])(?:excluded|unsupported|omitted|deprecated|"
+    r"not\s+(?:included|applicable|supported|covered)|out\s+of\s+scope)(?![a-z0-9_]))"
 )
 _CONTEXT_SUFFIX_NEGATION_RE = re.compile(
     r"(?:不适用|不用于|不计入|不参与|除外|以外|之外|排除|剔除|"
-    r"(?<![a-z0-9_])(?:excluded|not\s+applicable|unsupported)(?![a-z0-9_]))"
+    r"不包含|不包括|不支持|(?<![a-z0-9_])(?:excluded|unsupported|omitted|deprecated|"
+    r"(?:is|are|was|were)?\s*not\s+(?:included|applicable|supported|covered))(?![a-z0-9_]))"
 )
 _CONTEXT_BALANCED_PAREN_RE = re.compile(r"[(（][^()（）]*[)）]")
 
@@ -216,9 +218,47 @@ def _grounded_context_value(value, source_text, *headings):
     return grounded
 
 
+def _visible_context_text(fragment: str) -> str:
+    """Keep labels of complete inline links without changing frozen evidence."""
+    if "](" not in fragment:
+        return fragment
+    visible = []
+    brackets = []
+    pos = 0
+    while pos < len(fragment):
+        char = fragment[pos]
+        if char == "\\":
+            visible.extend(fragment[pos : pos + 2])
+            pos += 2
+            continue
+        if char == "[":
+            brackets.append(len(visible))
+        elif char == "]" and brackets:
+            opening = brackets.pop()
+            if fragment.startswith("](", pos):
+                depth = 1
+                end = pos + 2
+                while depth and end < len(fragment):
+                    if fragment[end] == "\\":
+                        end += 2
+                        continue
+                    if fragment[end] == "(":
+                        depth += 1
+                    elif fragment[end] == ")":
+                        depth -= 1
+                    end += 1
+                if not depth:
+                    visible[opening] = ""
+                    pos = end
+                    continue
+        visible.append(char)
+        pos += 1
+    return "".join(visible)
+
+
 def _context_match(folded_value: str, fragment: str) -> bool | None:
     """Return None for no matching token, False for any exclusion, True for support."""
-    folded_text = unicodedata.normalize("NFKC", fragment).casefold()
+    folded_text = unicodedata.normalize("NFKC", _visible_context_text(fragment)).casefold()
     token_start = _is_ascii_ident(folded_value[0])
     token_end = _is_ascii_ident(folded_value[-1])
     saw_affirmative = None

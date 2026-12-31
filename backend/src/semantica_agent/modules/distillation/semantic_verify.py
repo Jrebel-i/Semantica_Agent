@@ -37,6 +37,7 @@ from semantica_agent.semantic_audit.coverage import (
     validate_dispositions,
 )
 from semantica_agent.semantic_audit.grounding import (
+    _INTERVAL,
     _strings,
     expression_identifiers,
     parse_formula_ast,
@@ -183,11 +184,8 @@ A clearly named peer concept, metric, or component in a self-contained definitio
 or composition relationship is not an unresolved subterm. Reserve unresolved_subterms
 for opaque undefined acronyms, codes, or missing business definitions whose meaning
 is required to interpret the claim itself."""
-_DERIVE = f"""Derive structured semantic statements for the supplied target from
+_DERIVE = """Derive structured semantic statements for the supplied target from
 each source.
-{_TARGET_SCOPE}
-{_HEADING_CONTEXT}
-{_PUBLIC_ASSERTION}
 For each source, return one or more claims or a single pending entry.
 Never list the same source_id in both claims and pending.
 Never route FORMULA, FILTER, CONDITION, EXCEPTION, NEGATION, EXCLUDED,
@@ -260,8 +258,10 @@ otherwise different expression context. Use source_evidence_refs for
 provenance that does not establish a physical formula or filter.
 Do not infer unsupported relationships or bindings."""
 _LIST = (
-    f"""Independently enumerate the semantic obligations of every supplied source.
-{_TARGET_SCOPE}
+    """Independently enumerate the semantic obligations of every supplied source.
+For an internal relative Markdown link such as [Visible Label](./path.md),
+set value_or_operator to the exact visible label text, never the relative file
+path or destination.
 Preserve meaning, polarity, quantities, units, relationships, conditions,
 exceptions, scope and validity.
 Reserve kind='REFERENCE' only for an explicit cross-reference to a separate
@@ -284,10 +284,11 @@ Return each source exactly once."""
     + "\n"
     + INVENTORY_LITERAL_GUIDANCE
 )
-_ASSESS = f"""Independently assess the completeness and semantic equivalence of the
+_ASSESS = """Independently assess the completeness and semantic equivalence of the
 candidate statements against the supplied sources and your own inventory.
-{_TARGET_SCOPE}
-{_HEADING_CONTEXT}
+Accept omission of internal relative Markdown file paths when the visible label
+and reference meaning are preserved. Accept clearly named peer concepts in
+self-contained definitions without requiring unresolved_subterms.
 Check each definition's mapping, role and restrictions against the original
 source. Accept structured definitions for the current target, source table,
 source column, aggregation method, and other descriptive properties when they
@@ -338,10 +339,7 @@ Use a repairable verdict only when the source supports a correction.
 Use a blocking verdict for unresolved contradictions.
 Use an incomplete verdict when verification cannot be completed.
 Return each source exactly once."""
-_CORRECT = f"""Correct the identified substantive defects for the supplied sources.
-{_TARGET_SCOPE}
-{_HEADING_CONTEXT}
-{_PUBLIC_ASSERTION}
+_CORRECT = """Correct the identified substantive defects for the supplied sources.
 Repair each expected_field directly. Restore conditions and exceptions
 in their structured fields, not solely in assertion.
 For CLASSIFICATION_LOSS, follow repair_instruction and any required_obligation_kinds.
@@ -371,11 +369,14 @@ Contradictory statements must be mutually incompatible under the same
 applicable conditions.
 Use insufficient evidence when a reliable determination is impossible.
 Return one relationship for every supplied pair in its original order."""
+_SOURCE_GUIDANCE = "\n".join(
+    (_BASE, _READONLY_CONTEXT_GUIDANCE, _TARGET_SCOPE, _HEADING_CONTEXT, _PUBLIC_ASSERTION)
+)
 _EXTRACT, _INVENTORY, _AUDIT, _REPAIR, _RELATION = PROMPTS = (
-    _BASE + "\n" + _READONLY_CONTEXT_GUIDANCE + "\n" + _DERIVE,
-    _BASE + "\n" + _READONLY_CONTEXT_GUIDANCE + "\n" + _LIST,
-    _BASE + "\n" + _READONLY_CONTEXT_GUIDANCE + "\n" + _ASSESS,
-    _BASE + "\n" + _READONLY_CONTEXT_GUIDANCE + "\n" + _CORRECT + "\n" + _DERIVE,
+    _SOURCE_GUIDANCE + "\n" + _DERIVE,
+    _SOURCE_GUIDANCE + "\n" + _LIST,
+    _SOURCE_GUIDANCE + "\n" + _ASSESS,
+    _SOURCE_GUIDANCE + "\n" + _CORRECT + "\n" + _DERIVE,
     _BASE + "\n" + _COMPARE,
 )
 
@@ -2124,6 +2125,62 @@ def _parallel(journal, sources, candidate=None, inventories=None, repair_round=0
     return execute_verifier_waves(journal, plans, builders, sources, blind)
 
 
+_SENTENCE_BREAK = re.compile(r"[。！？!?\n]+|\.(?=\s|$)")
+_AMBIGUOUS_PERIOD_SUBJECTS = frozenset(
+    "it this that each both all everything everyone either rule period scope definition "
+    "target policy validity exception condition restriction agreement contract".split()
+)
+_PEER_PERIOD = re.compile(
+    r"(?P<subject>[a-z][\w-]*)\s+(?:applies|runs|is valid|is effective)\s+from\s*",
+    re.I,
+)
+
+
+def _only_peer_intervals(source, claims, views, inv_maps):
+    """Require positive attribution to a separate subject before ignoring source drift."""
+    key = source["id"]
+    pairs = _INTERVAL.findall(source["text"])
+    if not pairs or not views or not inv_maps or any(key not in m for m in inv_maps.values()):
+        return False
+    bounds = {date for pair in pairs for date in pair}
+    for inventories in inv_maps.values():
+        for obligation in inventories[key].obligations:
+            fields = (obligation.source_span, obligation.value_or_operator, obligation.applies_to)
+            if obligation.kind == "PERIOD" or any(
+                date in field for field in fields if field for date in bounds
+            ):
+                return False
+    # View text includes the structured effective_from and effective_to fields.
+    candidate = "\n".join(v.text for v in views).casefold()
+    if any(date in candidate for date in bounds):
+        return False
+    sentences = [s.strip().casefold() for s in _SENTENCE_BREAK.split(source["text"]) if s.strip()]
+    other_sentences = [s for s in sentences if not _INTERVAL.search(s)]
+    other_text = "\n".join(other_sentences)
+    if any(date in other_text for date in bounds):
+        return False
+    assertions = [v.assertion.strip(" .。!?！？").casefold() for v in views]
+    if not all(a and any(a in s for s in other_sentences) for a in assertions):
+        return False
+    other_subjects = set(re.findall(r"[\w-]+", other_text))
+    claimed = set(re.findall(r"\w+", candidate))
+    for claim in claims:
+        claimed.update(re.findall(r"\w+", claim.rule.target.casefold()))
+    found = 0
+    for sentence in sentences:
+        for interval in _INTERVAL.finditer(sentence):
+            # Bare dates, pronouns, shared subjects and trailing qualifiers are ambiguous.
+            peer = _PEER_PERIOD.fullmatch(sentence[: interval.start()])
+            if not peer or sentence[interval.end() :].strip():
+                return False
+            if claimed.intersection(re.findall(r"\w+", sentence)):
+                return False
+            if peer["subject"] in other_subjects or peer["subject"] in _AMBIGUOUS_PERIOD_SUBJECTS:
+                return False
+            found += 1
+    return found == len(pairs)
+
+
 def _audit(
     journal, sources, batch, inventories, repair_round, index, *, issues=None, obligation_map=None
 ):
@@ -2194,6 +2251,10 @@ def _audit(
                         by_defect_sig[(key, item.code, item.quote, item.detail)].append(
                             (role, key, oid)
                         )
+    required_roles = [v.role for v in journal.calls.policy.verifiers]
+    inv_maps = {
+        role: {r.source_id: r for r in inventories.get(role, ())} for role in required_roles
+    }
     for source in sources:
         key = source["id"]
         if len(journal.calls.policy.verifiers) < 2:
@@ -2213,6 +2274,10 @@ def _audit(
             intervals=claim_intervals(views),
             allow_subset=True,
         )
+        if any(d.code == "TEMPORAL_DRIFT" for d in structured) and _only_peer_intervals(
+            source, claims[key], views, inv_maps
+        ):
+            structured = [d for d in structured if d.code != "TEMPORAL_DRIFT"]
         defects[key].extend(structured)
         det_refs[key].extend([None] * len(structured))
     for row in batch.source_coverage:
@@ -2226,10 +2291,6 @@ def _audit(
             AuditDefect(code="UNRESOLVED_REFERENCE", severity="SUBSTANTIVE")
         )
         det_refs[row.source_id].append(None)
-    required_roles = [v.role for v in journal.calls.policy.verifiers]
-    inv_maps = {
-        role: {r.source_id: r for r in inventories.get(role, ())} for role in required_roles
-    }
     high_risk = set().union(*(m.keys() for m in inv_maps.values()))
     bindings_by_role_source = defaultdict(list)
     for binding in index.bindings:
