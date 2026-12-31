@@ -157,8 +157,11 @@ evidence pointers into readonly_context, physical bindings based solely on
 readonly_context, or new obligations based solely on readonly_context."""
 _DERIVE = """Derive structured semantic statements for the supplied target from
 each source.
-Prefer typed definitions, formulas, filters and scenarios. Use process only
-for procedural knowledge that cannot be represented in those structures.
+For each source, return one or more claims or a single pending entry.
+Never list the same source_id in both claims and pending.
+Never route FORMULA, FILTER, CONDITION, EXCEPTION, NEGATION, EXCLUDED,
+BOUNDARY, UNIT or PERIOD obligations to narrative (scenario, process,
+reference, skip). Reserve process for otherwise unrepresentable procedures.
 For definitions, preserve the mention carrying the explicit mapping.
 Physical candidates are evidence only. A verified B column proves existence,
 never business meaning. Keep physical names out of public descriptions.
@@ -167,28 +170,30 @@ Associate every statement with its supporting source, evidence and
 relevant mention identifiers.
 Keep the supplied target unchanged. If unsuitable for public display,
 provide a faithful, evidence-supported business name in display_label.
-Every non-narrative rule (definition, formula, enum, filter, boundary,
-exception) must specify its subject in object; narrative claims (process,
-reference, skip, scenario) must omit object, formula, unit, precision,
-grain, conditions, and exceptions.
-Omit unit, precision, and grain when not stated in the source.
+Valid WireRule statement_type values are definition, formula, enum, filter,
+boundary and exception only. Never invent condition, unit, period or negation.
+Every rule requires object. A complete calculation or aggregation expression
+requires statement_type='formula' with object and a nonempty verbatim formula.
+A standalone abbreviated label such as bare SUM(...) is not a complete computation.
+Use filter for predicates, conditions for qualifications, and exception or
+exceptions for exclusions and negations. Use boundary or qualify a substantive
+rule for limits. Preserve stated measurements in unit, precision and grain,
+and validity periods in effective_from and effective_to. Omit unstated fields.
+Narratives must omit object, formula, unit, precision, grain, conditions and exceptions.
 Report unresolved meaning explicitly. unresolved_subterms is only for a specific
 unresolved business concept whose meaning is necessary to interpret the claim.
 Return only the concept term itself, without explanatory prose. Missing
 descriptive metadata for a verbatim physical SQL column or operand present in
 a validated formula is not by itself an unresolved business subterm.
-For rules, put independently supported qualifications in conditions and
-explicit exclusions or exceptions in exceptions, even when in assertion.
+Keep conditions and exceptions structured even when stated in assertion.
 Preserve supported terminology, identifiers, conditions, and expressions
-faithfully from the source. Cite supporting fragments using
-source_evidence_refs for provenance. Reserve physical_evidence for
-formula claims only (at most one per claim). Omit its formula when
-identical to the rule's right-hand side and expression for exact filter
-spans.
+faithfully from the source. Cite supporting fragments using source_evidence_refs.
 claim_index is the zero-based position in the returned claims array.
-Attach physical_evidence only to a formula claim with a nonempty formula.
-Return at most one physical_evidence item for that claim. Its formula
-must be verbatim grounded in formula_span. Omit it when identical to the
+Attach at most one physical_evidence item per formula claim with a nonempty
+formula, and none to other claims. Ground it only in that claim's own source
+excerpt. Never borrow another source's lines. Independently verified sibling
+sources are composed downstream. Its formula must be verbatim grounded in formula_span.
+Omit it when identical to the
 complete right-hand side of the owning rule formula. For physical
 filters, omit expression only when the complete resolved evidence is the
 intended expression. Otherwise supply the exact supported expression
@@ -213,10 +218,11 @@ source. Reject unsupported bindings or structured rules reduced to prose.
 Verify each display_label faithfully names the frozen target from the
 evidence. Reject unsupported or misleading labels with UNSUPPORTED_CLAIM.
 Use only that source's allowed_claim_aliases and allowed_obligation_aliases.
-Account for every obligation exactly once.
-Link every COVERED obligation to at least one supplied claim identifier;
-if no supplied claim covers an obligation, mark it MISSING and do not
-return PASS.
+Account for every obligation exactly once. If own_inventory is empty, return dispositions=[].
+Link each COVERED obligation to a supplied claim. Mark uncovered obligations MISSING.
+When allowed_claim_aliases is empty, mark every obligation in own_inventory
+MISSING with claim_ids=[] and omit claim_id on defects. Never invent a claim alias.
+Never return PASS when any obligation is MISSING.
 Accept equivalent wording and equivalent decomposition.
 Do not report PHYSICAL_LEAK for supported table names, column names, or
 SQL expressions present in the source.
@@ -229,7 +235,12 @@ Return each source exactly once."""
 _CORRECT = """Correct the identified substantive defects for the supplied sources.
 Repair each expected_field directly. Restore conditions and exceptions
 in their structured fields, not solely in assertion.
-Preserve supported meaning and evidence associations.
+For CLASSIFICATION_LOSS, follow repair_instruction and any required_obligation_kinds.
+Replace the narrative statement_type (scenario, process, reference, skip) with
+the matching rule. For FORMULA use statement_type='formula' with object and the
+complete verbatim formula. Otherwise use filter, boundary, exception, definition
+or enum with supported conditions, exceptions, measurements and effective dates.
+Preserve supporting mention_ids and evidence references.
 Return the complete corrected statements for those sources.
 Do not change other sources.
 When populating unresolved_subterms, include only a specific unresolved
@@ -2133,7 +2144,7 @@ def _audit(
                     by_defect_index[key].append((role, key, recent[idx].obligation_id))
                 elif inv and d.quote:
                     span_hits = [o for o in inv.obligations if o.source_span == d.quote]
-                    if len(span_hits) > 1 and d.detail:
+                    if len(span_hits) > 1 and d.detail and d.code != "CLASSIFICATION_LOSS":
                         narrowed = [
                             o
                             for o in span_hits
