@@ -58,6 +58,7 @@ from .synthesis_preview import (
     is_span_excluded,
     prepare_preview,
     publication_closed,
+    quarantine_overlap_run_ids,
     span_tuple,
 )
 from .synthesis_review import BlockerKind, set_run_blocker
@@ -1215,9 +1216,19 @@ def materialize(db, run, *, settings, user_id):
             for r in runs
         ):
             raise invalid()
+    quarantine_runs = list(runs)
     while runs:
         offending = []
-        result = _materialize(db, live, runs, warehouse, offending, settings, user_id)
+        result = _materialize(
+            db,
+            live,
+            runs,
+            warehouse,
+            offending,
+            settings,
+            user_id,
+            quarantine_runs=quarantine_runs,
+        )
         if not offending or not warehouse or live.proposal_id:
             return result
         runs = [r for r in runs if r not in offending]
@@ -1621,7 +1632,7 @@ def _formula_dependencies(
     return (roots - resolved) | {name for name in blocked if isinstance(name, str)}
 
 
-def _materialize(db, live, runs, warehouse, offending, settings, user_id):
+def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, quarantine_runs=None):
     planning_runs = runs
     if warehouse and live.proposal_id and live.previous_id:
         proposal = db.scalar(
@@ -1882,8 +1893,18 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
             return None
         plan, changes = built
         final_excluded = _excluded_by_target(db, planning_run_ids, plan=plan)
+    fresh_binding_refs: list[dict] = []
     if not plan.review_blockers:
         _prune_excluded_fresh_bindings(plan, final_excluded)
+        fresh_binding_refs = [
+            source
+            for binding in plan.bindings
+            for source in (
+                binding["source_evidence_refs"]
+                if isinstance(binding, dict)
+                else binding.model_dump()["source_evidence_refs"]
+            )
+        ]
         reused_refs: list[str] = []
         reused_anchors = _merge_reused_evidence(
             db,
@@ -1912,9 +1933,57 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
             if c.destination not in _EXCLUDED_DESTINATIONS or c.mapping_refs or c.topic_owners
         )
     ]
+    all_binding_refs = [
+        source
+        for binding in plan.bindings
+        for source in (
+            binding["source_evidence_refs"]
+            if isinstance(binding, dict)
+            else binding.model_dump()["source_evidence_refs"]
+        )
+    ]
+    fresh_remaining = list(fresh_binding_refs)
+    reused_binding_refs = []
+    for source in all_binding_refs:
+        try:
+            fresh_remaining.remove(source)
+        except ValueError:
+            reused_binding_refs.append(source)
+    fresh_bindings = [{"source_evidence_refs": fresh_binding_refs}] if fresh_binding_refs else []
+    reused_bindings = [{"source_evidence_refs": reused_binding_refs}] if reused_binding_refs else []
     anchors = [*fresh, *reused_anchors]
-    if not publication_closed(db, planning_runs, anchors, plan.bindings, reused_refs):
-        for peer in runs:
+    closed = publication_closed(db, planning_runs, anchors, plan.bindings, reused_refs)
+    retained_overlap = (
+        quarantine_overlap_run_ids(
+            db,
+            planning_runs,
+            fresh,
+            fresh_bindings,
+            reused_refs,
+            claims=claims,
+            reused_anchors=reused_anchors,
+            reused_bindings=reused_bindings,
+            quarantine_runs=quarantine_runs,
+        )
+        if closed and quarantine_runs and len(quarantine_runs) > len(planning_runs)
+        else set()
+    )
+    if not closed or retained_overlap:
+        blocked_peers = runs
+        if warehouse and not live.proposal_id and len(runs) > 1:
+            overlap_ids = retained_overlap or quarantine_overlap_run_ids(
+                db,
+                planning_runs,
+                fresh,
+                fresh_bindings,
+                reused_refs,
+                claims=claims,
+                reused_anchors=reused_anchors,
+                reused_bindings=reused_bindings,
+                quarantine_runs=quarantine_runs or planning_runs,
+            )
+            blocked_peers = [peer for peer in runs if peer.run_id in overlap_ids] or list(runs)
+        for peer in blocked_peers:
             set_run_blocker(
                 peer,
                 kind="technical",
@@ -1923,6 +1992,9 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
             )
             peer.version += 1
             peer.updated_at = _utc_now()
+        if len(blocked_peers) < len(runs):
+            # No routes or proposals have been written. Rebuild from surviving runs.
+            offending.extend(blocked_peers)
         return None
     if len(runs) > 1:
         with db.begin_nested() as routes:
