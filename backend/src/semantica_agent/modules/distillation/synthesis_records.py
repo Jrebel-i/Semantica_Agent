@@ -62,6 +62,7 @@ class NodeCallSpec:
     node: planning.RequestNode
     plan_digest: str
     harvest: Callable[[object], set[str]] | None = None
+    retry_request: Callable[[object, str], bytes | None] | None = None
 
     def __post_init__(self):
         if (
@@ -120,6 +121,27 @@ def _continues_validation_retry(attempts, index):
     )
 
 
+def _validation_parent(attempts, index):
+    # Protocol rejections and acknowledged unknown sends have no validation result.
+    # Walk through both, even when reconciliation advanced the execution version.
+    while index:
+        previous = attempts[index - 1]
+        if "validation_parent" not in previous or not (
+            previous.get("reconciled") or previous.get("outcome") == "protocol_rejected"
+        ):
+            break
+        index -= 1
+    if index and attempts[index - 1].get("outcome") == "retry_validation":
+        parent = attempts[index - 1]
+        if (
+            not parent.get("budget_error")
+            and not parent.get("reconciled")
+            and parent.get("request")
+        ):
+            return parent
+    return None
+
+
 def _continues_protocol(attempts, index):
     return (
         index > 0
@@ -140,7 +162,18 @@ def _validate_protocol_chain(attempts):
         ):
             parent = None
         checksum = entry.get("escalation_request_sha256" if "tier" in entry else "request_sha256")
-        if parent and checksum != parent["fallback_sha256"]:
+        if "validation_parent" in entry:
+            validation = _validation_parent(attempts, index)
+            if (
+                not validation
+                or entry["validation_parent"] != validation["request"]
+                or "tier" in entry
+                or entry.get("outcome") == "retry_validation"
+                or entry.get("count_map_batch") is not False
+                or not checksum
+            ):
+                raise invalid()
+        elif parent and checksum != parent["fallback_sha256"]:
             raise invalid()
         if parent and attempts[index - 1] is parent:
             if (
@@ -539,6 +572,8 @@ def _validate_record_receipts(
                 run.run_id, token, stage
             ):
                 raise invalid()
+        if "validation_parent" in attempt and stage not in ("inv_1", "inv_2"):
+            raise invalid()
         if pending_parent is not None:
             if not _continues_escalation(attempts, index):
                 raise invalid()
@@ -932,9 +967,10 @@ def configuration(
 
         from . import semantic_verify
 
-        prompt, schema = _protocol_digests(
-            tuple(semantic_verify.PROMPTS), tuple(semantic_verify.SCHEMAS)
-        )
+        prompts = tuple(semantic_verify.PROMPTS)
+        if any(semantic_verify.inventory_prompt(m) != prompts[1] for m in models[1:]):
+            prompts += (semantic_verify.STRICT_INVENTORY,)
+        prompt, schema = _protocol_digests(prompts, tuple(semantic_verify.SCHEMAS))
     else:
         prompt, schema = _protocol_digests(
             (semantic_extract.MAP_SYSTEM, semantic_reduce._SYSTEM),
@@ -976,6 +1012,7 @@ def configuration(
     )
     if modern:
         config.update(
+            inventory_corrections=digest(semantic_verify._INVENTORY_CORRECTIONS),
             behavior_revision=semantic_verify.STAGE2_BEHAVIOR_REVISION,
             planner=planning.PLANNER_VERSION,
             calibration={
@@ -1135,7 +1172,9 @@ class Journal:
                     existing_reducer = existing_config.get("reducer_revision")
                     if existing_config and existing_reducer in (
                         None,
-                        semantic_reduce.LEGACY_TILED_REVISION,
+                        "reduce-tile-v1",
+                        "reduce-tile-v2",
+                        semantic_reduce.REDUCER_REVISION,
                     ):
                         reducer_revision = existing_reducer
                         if not calls.policy or calls.policy.protocol_version != "semantic_v2":
@@ -1165,6 +1204,14 @@ class Journal:
                                 partition_caps=raw_caps,
                                 reducer_revision=reducer_revision,
                             )
+                            if "inventory_corrections" not in existing_config:
+                                self.config.pop("inventory_corrections")
+                            # Keep historical blind request bytes and checkpoint identities.
+                            if existing_config.get("prompt") != self.config[
+                                "prompt"
+                            ] and existing_config.get("prompt") == digest(semantic_verify.PROMPTS):
+                                self.inventory_prompt = semantic_verify.PROMPTS[1]
+                                self.config["prompt"] = existing_config["prompt"]
                             if (
                                 stages
                                 and "map_plan" not in stages
@@ -1809,6 +1856,11 @@ class Journal:
                 and (
                     capacity_reason
                     or row.attempts[-1].get("tier") == "escalation"
+                    or "validation_parent" in row.attempts[-1]
+                    or (
+                        _continues_protocol(row.attempts, len(row.attempts) - 1)
+                        and "validation_parent" in row.attempts[-2]
+                    )
                     or (
                         len(row.attempts) > 1
                         and row.attempts[-2].get("outcome") == "retry_validation"
@@ -2000,35 +2052,61 @@ class Journal:
         prepared_fallbacks = {}
         prediction = prediction_inputs if prediction_inputs is not None else predicted_visible
 
-        def downgrade(info, escalated):
+        retry_request = node_spec.retry_request if node_spec else None
+
+        # Older unconfigured inventory receipts could include an ID without a wire hash.
+        legacy_inventory = retry_request and not synthesis.configured(model_spec)
+
+        def corrected_body(model, previous):
+            if not retry_request or not previous:
+                return None
+            try:
+                return retry_request(model, previous.get("error_reason", ""))
+            except BudgetError:
+                return None
+
+        def downgrade(info, escalated, body):
             from .semantic_verify import escalation_fallback
             from .semantic_verify import fallback_request as prepare_fallback
 
-            key = (info.parameter, escalated)
+            key = (info.parameter, escalated, body)
             if key not in prepared_fallbacks:
                 prepared_fallbacks[key] = (
                     escalation_fallback(
                         model_spec, stage, esc, escalation_packet(), info, prediction
                     )
                     if escalated
-                    else prepare_fallback(model_spec, stage, request_bytes, info, prediction)
+                    else prepare_fallback(model_spec, stage, body, info, prediction)
                 )
             return prepared_fallbacks[key]
 
         def protocol_attempt(attempts):
             nonlocal active_model, active_body, active_esc, active_esc_body
             parent = _validate_protocol_chain(attempts)
-            # Rebuild each version's original and downgraded wire identities. Validation
-            # retries reuse the downgraded body, but only its first send links the rejection.
+            # The original request identifies the node. Each send binds its own wire bytes.
             expected = original_hash
+            replay_model, replay_body = model_spec, request_bytes
             fallback = fields = None
             version = None
             for index, entry in enumerate(attempts):
                 if entry.get("version") != version:
                     version = entry.get("version")
                     expected = original_hash
+                    replay_model, replay_body = model_spec, request_bytes
                 escalated = entry.get("tier") == "escalation"
-                if not escalated and "request" in entry and entry.get("request_sha256") != expected:
+                body = replay_body
+                checksum = expected
+                if "validation_parent" in entry:
+                    body = corrected_body(replay_model, _validation_parent(attempts, index))
+                    if body is None:
+                        raise invalid()
+                    checksum = sha256(body).hexdigest()
+                if (
+                    not escalated
+                    and "request" in entry
+                    and entry.get("request_sha256") != checksum
+                    and not (legacy_inventory and "request_sha256" not in entry)
+                ):
                     raise invalid()
                 if entry.get("outcome") != "protocol_rejected":
                     continue
@@ -2039,7 +2117,7 @@ class Journal:
                 ):
                     raise invalid()
                 fallback = downgrade(
-                    ProtocolErrorInfo("unsupported_parameter", entry["parameter"]), escalated
+                    ProtocolErrorInfo("unsupported_parameter", entry["parameter"]), escalated, body
                 )
                 if not fallback or sha256(fallback[1]).hexdigest() != entry["fallback_sha256"]:
                     raise invalid()
@@ -2058,25 +2136,34 @@ class Journal:
                         raise invalid()
                 else:
                     expected = entry["fallback_sha256"]
+                    replay_model = replace(model_spec, structured_output_profile=fallback[0])
+                    replay_body = fallback[1]
             if attempts and attempts[-1].get("outcome") == "protocol_stop":
                 raise InvalidResponse("Protocol rejected")
             if not parent or parent["version"] != run.version:
                 active_model, active_body = model_spec, request_bytes
                 active_esc, active_esc_body = esc, None
-                return dict(request_sha256=original_hash)
-            if not fallback:
-                raise invalid()
-            if parent.get("tier") == "escalation":
-                if not fields:
+                fields = dict(request_sha256=original_hash)
+            elif parent.get("tier") == "escalation":
+                if not fields or not fallback:
                     raise invalid()
                 active_esc = replace(esc, structured_output_profile=fallback[0])
                 active_esc_body = fallback[1]
                 return fields
-            active_model = replace(model_spec, structured_output_profile=fallback[0])
-            active_body = fallback[1]
-            fields = dict(request_sha256=parent["fallback_sha256"])
-            if attempts[-1] is parent:
-                fields["protocol_parent"] = parent["request"]
+            else:
+                active_model, active_body = replay_model, replay_body
+                fields = dict(request_sha256=parent["fallback_sha256"])
+                if attempts[-1] is parent:
+                    fields["protocol_parent"] = parent["request"]
+            if retry_request:
+                validation = _validation_parent(attempts, len(attempts))
+                correction = corrected_body(active_model, validation)
+                if correction is not None:
+                    active_body = correction
+                    fields.update(
+                        request_sha256=sha256(correction).hexdigest(),
+                        validation_parent=validation["request"],
+                    )
             return fields
 
         retry_error = None
@@ -2119,7 +2206,9 @@ class Journal:
                 node_spec=node_spec,
                 escalation_body=escalation_body if esc else None,
                 protocol_attempt=protocol_attempt
-                if synthesis.configured(model_spec) or (esc and esc.structured_output_profile)
+                if retry_request
+                or synthesis.configured(model_spec)
+                or (esc and esc.structured_output_profile)
                 else None,
                 **metadata,
             )
@@ -2164,11 +2253,11 @@ class Journal:
                 failure = dict(outcome="protocol_stop")
                 try:
                     if (dispatch and esc.structured_output_profile and active_esc is esc) or (
-                        not dispatch and profile and active_body is request_bytes
+                        not dispatch and profile and active_model is model_spec
                     ):
-                        fallback = downgrade(exc.info, dispatch)
+                        fallback = downgrade(exc.info, dispatch, active_body)
                         if fallback and fallback[1] != (
-                            active_esc_body if dispatch else request_bytes
+                            active_esc_body if dispatch else active_body
                         ):
                             self.calls.preflight_request(
                                 model_spec

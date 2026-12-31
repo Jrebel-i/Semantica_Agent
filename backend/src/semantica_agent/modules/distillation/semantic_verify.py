@@ -1897,7 +1897,7 @@ def _validate_prediction(model, stage, inputs):
     return estimate.visible_tokens
 
 
-def _spec(journal, group, call, *, parent=None, path="", harvest=None):
+def _spec(journal, group, call, *, parent=None, path="", harvest=None, retry_request=None):
     request_hash = sha256(call["request_bytes"]).hexdigest()
     root = parent.node.root_id if parent else digest([call["inputs"], request_hash])
     owned = tuple(
@@ -1921,7 +1921,11 @@ def _spec(journal, group, call, *, parent=None, path="", harvest=None):
         len(path),
     )
     return NodeCallSpec(
-        call, node, digest(_execution_config(getattr(journal, "config", {}))), harvest
+        call,
+        node,
+        digest(_execution_config(getattr(journal, "config", {}))),
+        harvest,
+        retry_request,
     )
 
 
@@ -1962,7 +1966,78 @@ def plan(target, sources, models, *, caps=None):
     return _partition(sources, build, max_extract)
 
 
-def _verifier_request(model, target, sources, candidate, inventory, *, caps=None, rows=None):
+# Strict schemas require keys even for absent values. Keep the optional-field
+# wording in the frozen base prompt for other profiles and historical checkpoints.
+STRICT_INVENTORY = (
+    _INVENTORY.replace(
+        "omit value_or_operator unless it is an exact verbatim\n"
+        "substring of the cited lines or ref.",
+        "set value_or_operator to null unless it is an exact verbatim "
+        "substring of the cited lines or ref.",
+    )
+    .replace(
+        "Omit optional fields when absent.",
+        "For required nullable fields, set absent values to null.",
+    )
+    .replace(" (omit only when the schema permits omission)", "")
+    .replace(
+        "set both to null when required by schema or "
+        "omit both optional value fields when permitted,",
+        "set both value_ref and value_or_operator to null",
+    )
+    .replace("omit both optional value fields", "set both value_ref and value_or_operator to null")
+    + "\nSet each unused value field to null."
+)
+
+
+def inventory_prompt(model):
+    profile = getattr(model, "structured_output_profile", None)
+    if profile and profile.preferred_mode in ("json_schema", "forced_tool"):
+        return STRICT_INVENTORY
+    return _INVENTORY
+
+
+_INVENTORY_CORRECTIONS = {
+    "duplicate_value_source": (
+        "value_ref and value_or_operator are mutually exclusive. Populate at most one and "
+        "set the other to null (set both to null if no exact literal applies). "
+        "Preserve every obligation."
+    ),
+    "ungrounded_literal": (
+        "Use an in-evidence registered literal alias in value_ref (with value_or_operator=null) "
+        "or an exact contiguous substring of the cited evidence in value_or_operator "
+        "(with value_ref=null). Preserve every obligation."
+    ),
+}
+
+
+def _inventory_retry(target, group, prompt, model, reason):
+    if reason == "schema:value_error:inventories.obligations":
+        reason = "duplicate_value_source"
+    instruction = _INVENTORY_CORRECTIONS.get(reason)
+    if not instruction:
+        return None
+    payload = dict(
+        target=target,
+        sources=_wire(group, blind=True),
+        correction=dict(failure_code=reason, instruction=instruction),
+    )
+    packet = request(model, prompt, payload, InventoryWireV3, audit=True, stage="inventory")
+    model.window.check_audit(packet)
+    return packet
+
+
+def _verifier_request(
+    model,
+    target,
+    sources,
+    candidate,
+    inventory,
+    *,
+    caps=None,
+    rows=None,
+    prompt=None,
+):
     blind = candidate is None
     limits = caps or DEFAULT_PARTITION_CAPS
     if len(sources) > (limits["inventory"] if blind else limits["audit"]):
@@ -1979,10 +2054,11 @@ def _verifier_request(model, target, sources, candidate, inventory, *, caps=None
     )
     packet = request(
         model,
-        _INVENTORY if blind else _AUDIT,
+        (prompt or inventory_prompt(model)) if blind else _AUDIT,
         payload,
         InventoryWireV3 if blind else AuditWireV3,
         audit=True,
+        stage="inventory" if blind else "audit",
     )
     model.window.check_audit(packet)
     return packet
@@ -2091,8 +2167,16 @@ def _parallel(journal, sources, candidate=None, inventories=None, repair_round=0
                     expected_source_ids=keys,
                 )
                 cached = partial(_cached_audit, keys=keys, own=own, aliases=aliases, sources=group)
+            prompt = getattr(journal, "inventory_prompt", inventory_prompt(model))
             packet = _verifier_request(
-                model, target, group, part, [own[k] for k in keys if k in own], caps=caps, rows=rows
+                model,
+                target,
+                group,
+                part,
+                [own[k] for k in keys if k in own],
+                caps=caps,
+                rows=rows,
+                prompt=prompt,
             )
             call = dict(
                 stage=f"inv_{number}" if blind else f"audit_{number}",
@@ -2116,7 +2200,14 @@ def _parallel(journal, sources, candidate=None, inventories=None, repair_round=0
                     candidate=part,
                     inventory=[own[k] for k in keys if k in own],
                 )
-            return _spec(journal, group, call, parent=parent, path=path)
+            return _spec(
+                journal,
+                group,
+                call,
+                parent=parent,
+                path=path,
+                retry_request=partial(_inventory_retry, target, group, prompt) if blind else None,
+            )
 
         builders[role] = build
         eligible = sources if blind else [s for s in sources if s["id"] in own]

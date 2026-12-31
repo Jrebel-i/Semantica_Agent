@@ -2764,7 +2764,7 @@ def test_v2_plan_and_verifier_partition_caps_and_cross_batch_isolation(kb):
         user_id = records.authorize(db, db.get(Run, run.run_id), settings, None)
     sources = list(semantic_pipeline._inputs(engine, settings, run, user_id))
     batches = list(semantic_verify.plan(run.target, sources, models))
-    assert [len(b.sources) for b in batches] == [12, 2]
+    assert [len(b.sources) for b in batches] == [6, 6, 2]
     ver_groups = list(
         semantic_verify._partition(
             sources[:10],
@@ -2774,7 +2774,7 @@ def test_v2_plan_and_verifier_partition_caps_and_cross_batch_isolation(kb):
             ),
         )
     )
-    assert [size for size, _ in ver_groups] == [8, 2]
+    assert [size for size, _ in ver_groups] == [3, 3, 3, 1]
     audit_groups = list(
         semantic_verify._partition(
             sources[:10],
@@ -2784,7 +2784,7 @@ def test_v2_plan_and_verifier_partition_caps_and_cross_batch_isolation(kb):
             ),
         )
     )
-    assert [size for size, _ in audit_groups] == [6, 4]
+    assert [size for size, _ in audit_groups] == [3, 3, 3, 1]
 
     leaked_rule = Rule.model_validate(
         dict(

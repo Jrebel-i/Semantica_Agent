@@ -631,6 +631,8 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             except BudgetError:
                 raise
             except _FAILURES:
+                # Wave nodes commit separately for replay. Only a completed extract can
+                # supply the matching candidate and both roles' receipts for publication.
                 incomplete_batch = True
                 for k in needed:
                     issues.setdefault(k, "提取或独立核验不完整，请回读原文")
@@ -644,6 +646,10 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                 for key, values in rules.items()
             }
             if v2 and structured:
+                if sources:
+                    journal.source_texts = {
+                        key: text for key, text in all_source_texts.items() if isinstance(text, str)
+                    }
                 representatives, review = semantic_reduce.reduce_rules_v2(
                     structured,
                     journal=journal,
