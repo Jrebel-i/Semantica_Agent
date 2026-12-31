@@ -109,13 +109,15 @@ def _continues_escalation(attempts, index):
 def _continues_validation_retry(attempts, index):
     if index == 0:
         return False
-    parent, attempt = attempts[index - 1 : index + 1]
+    attempt = attempts[index]
+    parent = _validation_parent(attempts, index)
+    if parent is None:
+        return False
+    if "validation_parent" in attempt and attempt["validation_parent"] != parent["request"]:
+        return False
     return (
         attempt.get("tier") is None
         and attempt.get("outcome") != "retry_validation"
-        and parent.get("outcome") == "retry_validation"
-        and not parent.get("budget_error")
-        and not parent.get("reconciled")
         and isinstance(parent.get("request"), str)
         and bool(parent["request"].strip())
     )
@@ -148,6 +150,13 @@ def _continues_protocol(attempts, index):
         and attempts[index - 1].get("version") == attempts[index].get("version")
         and attempts[index - 1].get("outcome") == "protocol_rejected"
         and attempts[index].get("protocol_parent") == attempts[index - 1].get("request")
+    )
+
+
+def _extract_validation_digest(parent, checksum):
+    # Reconciliation and proof checks have receipts but no model or serialized request.
+    return digest(
+        [parent["request"], parent.get("request_sha256"), parent.get("error_reason"), checksum]
     )
 
 
@@ -572,8 +581,21 @@ def _validate_record_receipts(
                 run.run_id, token, stage
             ):
                 raise invalid()
-        if "validation_parent" in attempt and stage not in ("inv_1", "inv_2"):
+        if "validation_parent" in attempt and stage not in ("inv_1", "inv_2", "extract"):
             raise invalid()
+        if stage == "extract" and (
+            "validation_parent" in attempt or "validation_digest" in attempt
+        ):
+            parent = _validation_parent(attempts, index)
+            if (
+                not (run.config or {}).get("extract_corrections")
+                or not parent
+                or not token
+                or attempt.get("validation_parent") != parent["request"]
+                or attempt.get("validation_digest")
+                != _extract_validation_digest(parent, attempt.get("request_sha256"))
+            ):
+                raise invalid()
         if pending_parent is not None:
             if not _continues_escalation(attempts, index):
                 raise invalid()
@@ -1029,6 +1051,9 @@ def configuration(
         corrections = getattr(semantic_verify, "_EXTRACT_CORRECTIONS", None)
         if corrections is not None:
             config["extract_corrections"] = digest(corrections)
+            config["target_guidance"] = digest(
+                [semantic_verify._TARGET_GUIDANCE, semantic_verify._MENTION_GUIDANCE]
+            )
         if policy.escalation:
             config["escalation"] = policy.escalation.config_fingerprint
             if policy.escalation.structured_output_profile:
@@ -1205,6 +1230,8 @@ class Journal:
                                 partition_caps=raw_caps,
                                 reducer_revision=reducer_revision,
                             )
+                            if "target_guidance" not in existing_config:
+                                self.config.pop("target_guidance", None)
                             if "extract_corrections" not in existing_config:
                                 self.config.pop("extract_corrections", None)
                             if "inventory_corrections" not in existing_config:
@@ -1562,6 +1589,9 @@ class Journal:
                     raise invalid()
                 if protocol_attempt:
                     wire_fields = protocol_attempt(row.attempts)
+                    if "validation_parent" in wire_fields:
+                        # Reconciled corrections still belong to the original map batch.
+                        count_map_batch = False
                     if (
                         "protocol_parent" in wire_fields
                         and row.attempts[-1].get("outcome") == "protocol_rejected"
@@ -2058,7 +2088,7 @@ class Journal:
         retry_request = node_spec.retry_request if node_spec else None
 
         # Older unconfigured inventory receipts could include an ID without a wire hash.
-        legacy_inventory = retry_request and not synthesis.configured(model_spec)
+        legacy_inventory = stage in ("inv_1", "inv_2") and not synthesis.configured(model_spec)
 
         def corrected_body(model, previous):
             if not retry_request or not previous:
@@ -2167,6 +2197,10 @@ class Journal:
                         request_sha256=sha256(correction).hexdigest(),
                         validation_parent=validation["request"],
                     )
+                    if stage == "extract":
+                        fields["validation_digest"] = _extract_validation_digest(
+                            validation, fields["request_sha256"]
+                        )
             return fields
 
         retry_error = None

@@ -59,8 +59,7 @@ def extract_calendar_dates(text: str) -> set[tuple[int, int, int]]:
 
 def _plain_calendar_dates(text: str) -> set[tuple[int, int, int]]:
     return {
-        (int(year), int(month), int(day))
-        for year, _, month, day in _CALENDAR_PARTS.findall(text)
+        (int(year), int(month), int(day)) for year, _, month, day in _CALENDAR_PARTS.findall(text)
     }
 
 
@@ -191,7 +190,7 @@ def _canonical_arg(value):
 _CALL_START = re.compile(r"[\w.]\s*\(")
 
 
-def _extract_calls(text):
+def _extract_calls(text, *, include_annotations=False):
     text = unicodedata.normalize("NFKC", text)
     if "(" not in text or not _CALL_START.search(text):
         return set()
@@ -211,7 +210,19 @@ def _extract_calls(text):
                 if argument or args:
                     args.append(argument)
                 calls.add((bool(start[1]), start[2].casefold(), tuple(args)))
+    if not include_annotations and len(calls) > 1 and any(name.isascii() for _, name, _ in calls):
+        calls.difference_update(_sql_annotations(text))
     return calls
+
+
+def _sql_annotations(text):
+    # Require a prose qualification, not just a non-ASCII identifier. Exclude
+    # expression operands and nested or qualified calls via _prose_regions.
+    for name, parts in _prose_regions(text):
+        if len(parts) == 1 and re.fullmatch(
+            r"[\u4e00-\u9fff]+(?:仅|只是)[\u4e00-\u9fff]+", parts[0]
+        ):
+            yield False, name, parts
 
 
 def validate_quote(source, quote):
@@ -223,14 +234,27 @@ def _normalize_comparisons(text: str) -> str:
     return unicodedata.normalize("NFKC", text).replace("≥", ">=").replace("≤", "<=")
 
 
-_PROSE_PARENTHETICAL = re.compile(
-    r"(?<![\w.])((?:[^\W\d_]|_)[\w.]*)\s*\(([^(),+*/÷×]+)\)"
-)
-_PROSE_REGION = re.compile(
-    r"(?<![\w.])((?:[^\W\d_]|_)[\w.]*)\s*[（(]([^()（）]*)[）)]"
-)
+_PROSE_PARENTHETICAL = re.compile(r"(?<![\w.])((?:[^\W\d_]|_)[\w.]*)\s*\(([^(),+*/÷×]+)\)")
+_PROSE_REGION = re.compile(r"(?<![\w.])((?:[^\W\d_]|_)[\w.]*)\s*[（(]([^()（）]*)[）)]")
 _PROSE_CLAUSE_SEP = re.compile(r"[;；。\n]")
-_PROSE_OPERATORS = frozenset("+-*/÷×=<>")
+_PROSE_OPERATORS = frozenset("+-*/÷×=<>!")
+_SQL_BEFORE = re.compile(r"\b(?:AND|OR|XOR|NOT|WHERE|HAVING|ON|WHEN|QUALIFY)\s*$", re.I)
+_SQL_AFTER = re.compile(r"\s*(?:AND|OR|XOR|IS|IN|LIKE|BETWEEN)\b", re.I)
+
+
+def _expression_operand(text, match):
+    before = text[: match.start()].rstrip()
+    after = text[match.end() :].lstrip()
+    return (
+        before[-1:] in _PROSE_OPERATORS
+        or after[:1] in _PROSE_OPERATORS
+        or before.endswith(("&&", "||"))
+        or after.startswith(("&&", "||"))
+        or _SQL_BEFORE.search(before.rstrip("( "))
+        or _SQL_AFTER.match(after)
+    )
+
+
 _CLAUSE_NEGATION = re.compile(
     r"(?:并非|不是|禁止|排除|剔除|除外|以外|[不非未无]|!=|<>|≠|"
     r"(?<![a-z0-9_])(?:no|not|never|exclude\w*|except\w*|unless|without|omit\w*|forbidden|prohibited)(?![a-z0-9_]))"
@@ -259,10 +283,7 @@ def _prose_regions(text: str):
         if len(name) <= 2 and all(re.fullmatch(r"[\u4e00-\u9fff]{1,2}", part) for part in parts):
             continue
         key = (name.casefold(), parts)
-        before = normalized[: match.start()].rstrip()[-1:]
-        after = normalized[match.end() :].lstrip()[:1]
-        in_expr = before in _PROSE_OPERATORS or after in _PROSE_OPERATORS
-        if in_expr:
+        if _expression_operand(normalized, match):
             candidates[key] = False
         else:
             candidates.setdefault(key, True)
@@ -358,8 +379,7 @@ def claim_local_prose_annotations(source: str, claims) -> frozenset:
             if len(parts) == 1:
                 part = _prose_candidate(parts[0])
                 if any(
-                    _prose_matches(name, part, assertion_clauses[index])
-                    for index in name_clauses
+                    _prose_matches(name, part, assertion_clauses[index]) for index in name_clauses
                 ):
                     preserved.update(matching)
                     break
@@ -419,20 +439,21 @@ def _missing_calls_preserved(
     text, candidate, calls, missing, preserved_annotations=None, claims=None
 ):
     required = set()
+    # Only an omitted note can be independent of the SQL obligation. A claim
+    # repeating either part still has to preserve the complete annotation.
+    notes = set(_sql_annotations(text)) if any(n.isascii() for _, n, _ in calls) else set()
     for name, args in missing:
         if name.isascii() or (True, name, args) in calls:
             return False
         if preserved_annotations and (False, name, args) in preserved_annotations:
             continue
-        if (
-            len(args) != 1
-            or not isinstance(args[0], tuple)
-            or args[0][0] not in ("raw", "value")
-        ):
+        if len(args) != 1 or not isinstance(args[0], tuple) or args[0][0] not in ("raw", "value"):
             return False
         arg = args[0][1]
         if not arg or re.search(r"[()+*/÷×]", arg):
             return False
+        if (False, name, (arg,)) in notes and name not in candidate and arg not in candidate:
+            continue
         required.add((name, arg))
 
     if not required:
@@ -444,18 +465,14 @@ def _missing_calls_preserved(
         key = match[1], match[2]
         if key not in required:
             continue
-        before = source[: match.start()].rstrip()[-1:]
-        after = source[match.end() :].lstrip()[:1]
-        if before in _PROSE_OPERATORS or after in _PROSE_OPERATORS:
+        if _expression_operand(source, match):
             return False
         found.add(key)
     if found != required:
         return False
     if claims:
         claim_texts = [
-            _prose_candidate(
-                getattr(claim, "text", None) or getattr(claim, "summary_claim", "")
-            )
+            _prose_candidate(getattr(claim, "text", None) or getattr(claim, "summary_claim", ""))
             for claim in claims
         ]
         return all(
@@ -478,7 +495,7 @@ def _facts_plain(text):
         return comparisons, set()
     calls = {
         (neg, name, tuple(parse_formula_ast(arg) or ("raw", arg) for arg in args))
-        for neg, name, args in _extract_calls(text)
+        for neg, name, args in _extract_calls(text, include_annotations=True)
     }
     return comparisons, calls
 

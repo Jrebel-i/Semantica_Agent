@@ -18,13 +18,7 @@ from sqlglot import exp
 
 from semantica_agent.request_budget import BudgetError
 from semantica_agent.semantic_audit import planning
-from semantica_agent.semantic_audit.binding import (
-    SemanticClaimView,
-    claim_intervals,
-    validate_semantic_binding,
-)
 from semantica_agent.semantic_audit.contracts import (
-    AuditDefect,
     InventoryResponse,
     Key,
     PhysicalEvidenceItem,
@@ -37,19 +31,15 @@ from semantica_agent.semantic_audit.coverage import (
     validate_dispositions,
 )
 from semantica_agent.semantic_audit.grounding import (
-    _INTERVAL,
     _strings,
     expression_identifiers,
-    extract_calendar_dates,
     parse_formula_ast,
     physical_identifiers,
-    structured_defects,
     unwrap_markdown_sql,
     validate_public_content,
     validate_quote,
 )
 from semantica_agent.semantic_audit.grounding import _tree_identifiers as _tree_names
-from semantica_agent.semantic_audit.policy import evaluate_quorum
 from semantica_agent.semantic_audit.public_text import (
     unsafe_business_formula,
     unsafe_public_text,
@@ -79,6 +69,7 @@ from .formula_syntax import (
     split_top_level_assignment,
 )
 from .semantic_batches import Batch
+from .semantic_decision import evaluate_sources
 from .semantic_wire import (
     UNRESOLVED_CONTEXT_REASON,
     Stage2EvidenceIndex,
@@ -900,9 +891,7 @@ def _physical_formula_identifiers(
 
 
 _OPERAND_PART = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_OPERAND_PLACEHOLDER = re.compile(
-    _FORMULA_PLACEHOLDER.pattern + r"|#\{[^}\r\n]+\}"
-)
+_OPERAND_PLACEHOLDER = re.compile(_FORMULA_PLACEHOLDER.pattern + r"|#\{[^}\r\n]+\}")
 _SQL_BUILTIN_COLUMNS = frozenset(
     {
         "current_date",
@@ -1715,6 +1704,24 @@ def _schema_text(schema):
     return canonical_bytes(schema.model_json_schema()).decode()
 
 
+_TARGET_GUIDANCE = """
+Check whether interpreting the assertion actually requires missing semantic knowledge.
+An opaque proper noun or acronym alone does not belong in unresolved_subterms.
+Keep genuinely necessary unresolved concepts. Use reference only for an external
+semantic dependency, never for navigation or a self-contained descriptive relation.
+For physical-looking targets verify display_label and business_domain against the
+target itself using the supplied evidence and eligible heading context. Keep this
+identity consistent across rows. Never substitute a row category for display_label
+or a raw table FQN for business_domain unless explicitly stated for the target.
+Leave the source pending if no public identity can be grounded. Reject misleading labels.
+"""
+_MENTION_GUIDANCE = (
+    "For each source with claims, link each claim to its supported mention_ids. "
+    "Their union must cover every supplied mention alias for that source. "
+    "Use separate claims for distinct meanings. Never invent or borrow aliases."
+)
+
+
 def request(model, prompt, payload, schema, *, audit=False, stage=None):
     system = prompt + "\n" + _schema_text(schema)
     options = dict(disable_thinking=model.disable_thinking)
@@ -1933,8 +1940,30 @@ LEGACY_PARTITION_CAPS = {"extract": 6, "inventory": 3, "audit": 2}
 DEFAULT_PARTITION_CAPS = planning.STAGE2_INITIAL_CEILINGS
 
 
-def extract_batch(target, group, primary, *, review_hint=None):
+_EXTRACT_CORRECTIONS = {
+    "incomplete_mention_coverage": _MENTION_GUIDANCE,
+    "invalid_mention_link": _MENTION_GUIDANCE,
+    "invalid_mention_ref": _MENTION_GUIDANCE,
+    "unknown_alias": _MENTION_GUIDANCE,
+}
+
+
+def _extract_retry(target, group, review_hint, model, reason, *, guidance=False):
+    instruction = _EXTRACT_CORRECTIONS.get(reason)
+    if not instruction:
+        return None
+    correction = dict(failure_code=reason, instruction=instruction)
+    return extract_batch(
+        target, group, model, review_hint=review_hint, correction=correction, guidance=guidance
+    ).generate
+
+
+def extract_batch(target, group, primary, *, review_hint=None, correction=None, guidance=False):
     payload = dict(target=target, sources=_wire(group))
+    if guidance:
+        payload["guidance"] = _TARGET_GUIDANCE + _MENTION_GUIDANCE
+    if correction:
+        payload["correction"] = correction
     prompt = _EXTRACT
     if review_hint:
         payload["review_hint"] = review_hint
@@ -1951,7 +1980,7 @@ def root_manifest(batch):
     return dict(root_id=digest([keys, checksum]), inputs=keys, request_sha256=checksum)
 
 
-def plan(target, sources, models, *, caps=None):
+def plan(target, sources, models, *, caps=None, guidance=False):
     primary, *verifiers = models
     limits = caps or DEFAULT_PARTITION_CAPS
     max_extract = limits["extract"]
@@ -1960,8 +1989,8 @@ def plan(target, sources, models, *, caps=None):
         _check_prediction(primary, "extract", group)
         for verifier in verifiers:
             _verifier_request(verifier, target, [group[-1]], None, [], caps=limits)
-            _verifier_request(verifier, target, [group[-1]], {}, [], caps=limits)
-        return extract_batch(target, group, primary)
+            _verifier_request(verifier, target, [group[-1]], {}, [], caps=limits, guidance=guidance)
+        return extract_batch(target, group, primary, guidance=guidance)
 
     return _partition(sources, build, max_extract)
 
@@ -2037,6 +2066,7 @@ def _verifier_request(
     caps=None,
     rows=None,
     prompt=None,
+    guidance=False,
 ):
     blind = candidate is None
     limits = caps or DEFAULT_PARTITION_CAPS
@@ -2049,6 +2079,9 @@ def _verifier_request(
         if blind
         else (rows if rows is not None else _wire(sources)),
     )
+    if guidance and not blind:
+        # Preserve the audit envelope and keep instructions outside frozen evidence.
+        payload["sources"] = [dict(row, guidance=_TARGET_GUIDANCE) for row in payload["sources"]]
     _check_prediction(
         model, "inventory" if blind else "audit", sources, candidate=candidate, inventory=inventory
     )
@@ -2087,16 +2120,18 @@ def _cached_audit(answer, *, keys, own, aliases, sources):
     rows = index_sources(SemanticAuditResponse.model_validate(answer).verdicts, keys)
     for source in sources:
         key = source["id"]
-        row = rows[key]
-        allowed = set(aliases[key].values())
-        validate_dispositions(own[key], row, allowed_claim_ids=allowed)
-        for d in row.defects:
-            if d.claim_id and d.claim_id not in allowed:
-                raise ValueError("UNKNOWN_ALIAS")
-            if d.quote:
-                validate_quote(source, d.quote)
-            elif d.severity == "SUBSTANTIVE":
-                raise ValueError("MISSING_EVIDENCE")
+        _validate_audit_vote(source, own[key], rows[key], set(aliases[key].values()))
+
+
+def _validate_audit_vote(source, inventory, row, allowed):
+    validate_dispositions(inventory, row, allowed_claim_ids=allowed)
+    for defect in row.defects:
+        if defect.claim_id and defect.claim_id not in allowed:
+            raise ValueError("UNKNOWN_ALIAS")
+        if defect.quote:
+            validate_quote(source, defect.quote)
+        elif defect.severity == "SUBSTANTIVE":
+            raise ValueError("MISSING_EVIDENCE")
 
 
 def _interleave(groups):
@@ -2177,6 +2212,7 @@ def _parallel(journal, sources, candidate=None, inventories=None, repair_round=0
                 caps=caps,
                 rows=rows,
                 prompt=prompt,
+                guidance=bool(getattr(journal, "config", {}).get("target_guidance")),
             )
             call = dict(
                 stage=f"inv_{number}" if blind else f"audit_{number}",
@@ -2217,74 +2253,6 @@ def _parallel(journal, sources, candidate=None, inventories=None, repair_round=0
     return execute_verifier_waves(journal, plans, builders, sources, blind)
 
 
-_SENTENCE_BREAK = re.compile(r"[。！？!?\n]+|\.(?=\s|$)")
-_AMBIGUOUS_PERIOD_SUBJECTS = frozenset(
-    "it this that each both all everything everyone either rule period scope definition "
-    "target policy validity exception condition restriction agreement contract".split()
-)
-_PEER_PERIOD = re.compile(
-    r"(?P<subject>[a-z][\w-]*)\s+(?:applies|runs|is valid|is effective)\s+from\s*",
-    re.I,
-)
-
-
-def _only_peer_intervals(source, claims, views, inv_maps):
-    """Require positive attribution to a separate subject before ignoring source drift."""
-    key = source["id"]
-    pairs = _INTERVAL.findall(source["text"])
-    if not pairs or not views or not inv_maps or any(key not in m for m in inv_maps.values()):
-        return False
-    bounds = {date for pair in pairs for date in pair}
-    for inventories in inv_maps.values():
-        for obligation in inventories[key].obligations:
-            fields = (
-                (obligation.value_or_operator, obligation.applies_to)
-                if obligation.source_span == source["text"]
-                else (obligation.source_span, obligation.value_or_operator, obligation.applies_to)
-            )
-            if obligation.kind == "PERIOD" or any(
-                date in field for field in fields if field for date in bounds
-            ):
-                return False
-    # View text includes the structured effective_from and effective_to fields.
-    # Any candidate date (source-grounded or fabricated) disables the peer-interval exemption.
-    candidate = "\n".join(v.text for v in views).casefold()
-    if (
-        any(
-            getattr(c.rule, "effective_from", None) or getattr(c.rule, "effective_to", None)
-            for c in claims
-        )
-        or extract_calendar_dates(candidate)
-        or any(date in candidate for date in bounds)
-    ):
-        return False
-    sentences = [s.strip().casefold() for s in _SENTENCE_BREAK.split(source["text"]) if s.strip()]
-    other_sentences = [s for s in sentences if not _INTERVAL.search(s)]
-    other_text = "\n".join(other_sentences)
-    if any(date in other_text for date in bounds):
-        return False
-    assertions = [v.assertion.strip(" .。!?！？").casefold() for v in views]
-    if not all(a and any(a in s for s in other_sentences) for a in assertions):
-        return False
-    other_subjects = set(re.findall(r"[\w-]+", other_text))
-    claimed = set(re.findall(r"\w+", candidate))
-    for claim in claims:
-        claimed.update(re.findall(r"\w+", claim.rule.target.casefold()))
-    found = 0
-    for sentence in sentences:
-        for interval in _INTERVAL.finditer(sentence):
-            # Bare dates, pronouns, shared subjects and trailing qualifiers are ambiguous.
-            peer = _PEER_PERIOD.fullmatch(sentence[: interval.start()])
-            if not peer or sentence[interval.end() :].strip():
-                return False
-            if claimed.intersection(re.findall(r"\w+", sentence)):
-                return False
-            if peer["subject"] in other_subjects or peer["subject"] in _AMBIGUOUS_PERIOD_SUBJECTS:
-                return False
-            found += 1
-    return found == len(pairs)
-
-
 def _audit(
     journal, sources, batch, inventories, repair_round, index, *, issues=None, obligation_map=None
 ):
@@ -2296,181 +2264,17 @@ def _audit(
             missing = claims.keys() - {row.source_id for row in rows}
             incomplete = {row.source_id for row in rows if row.verdict == "INCOMPLETE"}
             issues.update(dict.fromkeys(missing | incomplete, "核验未通过 · INCOMPLETE"))
-    physical = {item.candidate_id: item for item in batch.physical_evidence}
-    defects = defaultdict(list)
-    det_refs = defaultdict(list)
-    by_defect_sig = defaultdict(list)
-    unmet_by_source = defaultdict(lambda: defaultdict(list))
-    for binding in index.bindings:
-        if binding.obligation_id:
-            sig = (
-                binding.source_id,
-                binding.code,
-                binding.evidence.text if binding.evidence else None,
-                binding.detail,
-            )
-            by_defect_sig[sig].append((binding.role, binding.source_id, binding.obligation_id))
-    required_roles = [v.role for v in journal.calls.policy.verifiers]
-    inv_maps = {
-        role: {r.source_id: r for r in inventories.get(role, ())} for role in required_roles
-    }
-    source_by_id = {source["id"]: source for source in sources}
-    for role, rows in votes.items():
-        inv_by_source = {r.source_id: r for r in inventories[role]}
-        obligations = {
-            key: {o.id: o for o in inv.obligations} for key, inv in inv_by_source.items()
-        }
-        for row in rows:
-            key = row.source_id
-            views = {
-                c.id: SemanticClaimView.from_rule(
-                    c.rule, physical.get(c.id), defaulted_fields=c.defaulted_fields
-                )
-                for c in claims[key]
-            }
-            peer_only = None
-            related = defaultdict(dict)
-            disp_by_oid = {}
-            for d in row.dispositions:
-                disp_by_oid[d.obligation_id] = d.disposition
-                if d.disposition == "COVERED":
-                    anchor = index.obligation_evidence[role, key, d.obligation_id]
-                    related[obligations[key][d.obligation_id].kind == "FORMULA", anchor].update(
-                        {cid: views[cid] for cid in d.claim_ids}
-                    )
-            for obl in inv_by_source[key].obligations if key in inv_by_source else ():
-                disp = disp_by_oid.get(obl.id)
-                if disp != "COVERED":
-                    unmet_by_source[key][disp or "MISSING"].append((role, key, obl.id))
-            for disposition in row.dispositions:
-                if disposition.disposition == "COVERED":
-                    oid = disposition.obligation_id
-                    anchor = index.obligation_evidence[role, key, oid]
-                    obl = obligations[key][oid]
-                    bound = validate_semantic_binding(
-                        obl,
-                        [views[c] for c in disposition.claim_ids],
-                        anchor,
-                        related_claims=tuple(related[obl.kind == "FORMULA", anchor].values()),
-                    )
-                    if any(item.code == "TEMPORAL_DRIFT" for item in bound):
-                        if peer_only is None:
-                            peer_only = _only_peer_intervals(
-                                source_by_id[key], claims[key], list(views.values()), inv_maps
-                            )
-                        if peer_only:
-                            bound = [item for item in bound if item.code != "TEMPORAL_DRIFT"]
-                    solo_claim = (
-                        disposition.claim_ids[0] if len(disposition.claim_ids) == 1 else None
-                    )
-                    for item in bound:
-                        if item.claim_id is None and solo_claim is not None:
-                            item = item.model_copy(update={"claim_id": solo_claim})
-                        defects[key].append(item)
-                        det_refs[key].append((role, key, oid))
-                        by_defect_sig[(key, item.code, item.quote, item.detail)].append(
-                            (role, key, oid)
-                        )
-    for source in sources:
-        key = source["id"]
-        if len(journal.calls.policy.verifiers) < 2:
-            for claim in claims[key]:
-                label = claim.rule.display_label
-                if label and label.strip() != claim.rule.target.strip():
-                    defects[key].append(
-                        AuditDefect(
-                            code="UNSUPPORTED_CLAIM", severity="SUBSTANTIVE", claim_id=claim.id
-                        )
-                    )
-                    det_refs[key].append(None)
-        views = [
-            SemanticClaimView.from_rule(
-                c.rule, physical.get(c.id), defaulted_fields=c.defaulted_fields
-            )
-            for c in claims[key]
-        ]
-        structured = structured_defects(
-            source["text"],
-            "\n".join(v.text for v in views),
-            intervals=claim_intervals(views),
-            allow_subset=True,
-        )
-        if any(d.code == "TEMPORAL_DRIFT" for d in structured) and _only_peer_intervals(
-            source, claims[key], views, inv_maps
-        ):
-            structured = [d for d in structured if d.code != "TEMPORAL_DRIFT"]
-        defects[key].extend(structured)
-        det_refs[key].extend([None] * len(structured))
-    for row in batch.source_coverage:
-        if row.pending_reason or row.exclusion_basis or not row.rule_ids:
-            defects[row.source_id].append(
-                AuditDefect(code="MISSING_OBLIGATION", severity="SUBSTANTIVE")
-            )
-            det_refs[row.source_id].append(None)
-    for row in substantive_unresolved_subterms(batch):
-        defects[row.source_id].append(
-            AuditDefect(code="UNRESOLVED_REFERENCE", severity="SUBSTANTIVE")
-        )
-        det_refs[row.source_id].append(None)
-    high_risk = set().union(*(m.keys() for m in inv_maps.values()))
-    bindings_by_role_source = defaultdict(list)
-    for binding in index.bindings:
-        bindings_by_role_source[binding.role, binding.source_id].append(binding)
-    by_defect_index = {key: list(det_refs[key]) for key in claims}
-    for role in required_roles:
-        vote_map = {r.source_id: r for r in votes.get(role, ())}
-        for key in claims:
-            vote = vote_map.get(key)
-            inv = inv_maps[role].get(key)
-            if not vote or (key in high_risk and not inv):
-                continue
-            role_bindings = bindings_by_role_source.get((role, key), ())
-            recent = (
-                role_bindings[-len(vote.defects) :]
-                if vote.defects and len(role_bindings) >= len(vote.defects)
-                else ()
-            )
-            use_recent = len(recent) == len(vote.defects) and all(
-                b.code == d.code
-                and (b.evidence.text if b.evidence else None) == d.quote
-                and b.detail == d.detail
-                for b, d in zip(recent, vote.defects, strict=True)
-            )
-            for idx, d in enumerate(vote.defects):
-                if use_recent and recent[idx].obligation_id:
-                    by_defect_index[key].append((role, key, recent[idx].obligation_id))
-                elif inv and d.quote:
-                    span_hits = [o for o in inv.obligations if o.source_span == d.quote]
-                    if len(span_hits) > 1 and d.detail and d.code != "CLASSIFICATION_LOSS":
-                        narrowed = [
-                            o
-                            for o in span_hits
-                            if o.value_or_operator and o.value_or_operator in d.detail
-                        ]
-                        if len(narrowed) == 1:
-                            span_hits = narrowed
-                    by_defect_index[key].append(
-                        (role, key, span_hits[0].id) if len(span_hits) == 1 else None
-                    )
-                else:
-                    by_defect_index[key].append(None)
-            actual_disp = {d.obligation_id: d.disposition for d in vote.dispositions}
-            for obl in inv.obligations if inv else ():
-                if actual_disp.get(obl.id) != "COVERED":
-                    by_defect_index[key].append((role, key, obl.id))
-    decision = evaluate_quorum(
-        claims,
-        {role: SemanticAuditResponse(verdicts=rows) for role, rows in votes.items()},
-        required_verifiers=required_roles,
-        inventories_by_verifier=inventories,
-        deterministic_defects_by_source=defects,
+    decision, attribution = evaluate_sources(
+        sources,
+        batch,
+        inventories,
+        votes,
+        [v.role for v in journal.calls.policy.verifiers],
+        index,
+        substantive_unresolved_subterms(batch),
     )
     if obligation_map is not None:
-        obligation_map.update(
-            by_defect_sig=dict(by_defect_sig),
-            unmet_by_source=dict(unmet_by_source),
-            by_defect_index=by_defect_index,
-        )
+        obligation_map.update(attribution)
     return decision
 
 
@@ -2615,6 +2419,8 @@ def _primary_tree(
 ):
     target = journal.calls.run.target
     primary = journal.calls.models[0]
+    config = getattr(journal, "config", {})
+    guidance = bool(config.get("target_guidance"))
     repair = candidate is not None
     stage = "repair" if repair else "extract"
     failure = "修复未通过 · UNSUPPORTED_CLAIM" if repair else "提取未通过 · INCOMPLETE"
@@ -2641,6 +2447,8 @@ def _primary_tree(
                     obligation_map=obligation_map,
                 ),
             )
+            if guidance:
+                payload["guidance"] = _TARGET_GUIDANCE + _MENTION_GUIDANCE
             packet = request(primary, _REPAIR, payload, Stage2ExtractWireV3)
         else:
             # Preserve the frozen partition. The new packet digest fences cached extraction.
@@ -2648,7 +2456,9 @@ def _primary_tree(
             packet = (
                 packed.generate
                 if parent is None and not hint
-                else extract_batch(target, group, primary, review_hint=hint).generate
+                else extract_batch(
+                    target, group, primary, review_hint=hint, guidance=guidance
+                ).generate
             )
 
         def validate(answer, grounded):
@@ -2694,6 +2504,9 @@ def _primary_tree(
             parent=parent,
             path=path,
             harvest=partial(harvest_wire_physical, sources=Stage2EvidenceIndex(group)),
+            retry_request=partial(_extract_retry, target, group, hint, guidance=guidance)
+            if not repair and config.get("extract_corrections")
+            else None,
         )
 
     caps = getattr(journal, "partition_caps", DEFAULT_PARTITION_CAPS)
@@ -2882,9 +2695,7 @@ def extract(
         for key in pending_only & terminal:
             if issues.get(key, "").endswith((" · INCOMPLETE", " · PHYSICAL_LEAK")):
                 continue
-            codes = {
-                d.code for d in decision.defects_by_source[key] if d.severity == "SUBSTANTIVE"
-            }
+            codes = {d.code for d in decision.defects_by_source[key] if d.severity == "SUBSTANTIVE"}
             extra = sorted(codes - {"MISSING_OBLIGATION"})
             issues[key] = (
                 f"{UNRESOLVED_CONTEXT_REASON} · {', '.join(extra)}"

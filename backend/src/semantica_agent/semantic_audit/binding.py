@@ -7,6 +7,9 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 from functools import cache
 
+import sqlglot
+from sqlglot import exp
+
 from .contracts import AuditDefect, ObligationItem
 from .grounding import (
     _CALENDAR_PARTS,
@@ -1099,7 +1102,88 @@ def _affirmed_positive_clause(original, literal, linked_claims, pos_clauses) -> 
     return affirmed
 
 
+_FALLBACK = re.compile(
+    r"(?:当|若|如果)?(?:上述|以上)?条件(?:不成立|未满足|不满足|未命中)时?[,，\s]*"
+    r"(?:取值为|取值|取|为|返回)\s*(.+?)\s*[。.]?"
+    r"|(?:if|when) (?:the )?condition (?:fails|is false|is not met),? "
+    r"(?:return|use|take) (.+?)[.]?",
+    re.I,
+)
+_CONDITIONAL = re.compile(
+    r"(?:(?:如果|若|当|在)(.+?)(?:则|时|情况下|[,，])|(.+?)时(?=[,，\s]|则)"
+    r"|(?:if|when) (.+?)(?:,| then ))"
+    r"[,，\s]*(.+)",
+    re.I,
+)
+
+
+def _sql_expression(value):
+    try:
+        (tree,) = sqlglot.parse(value, read="doris")
+        return tree
+    except (sqlglot.errors.SqlglotError, ValueError, RecursionError):
+        return None
+
+
+def _case_repetitions(original, claim):
+    if not claim.formula or not re.search(r"\bcase\b", original, re.I):
+        return set()
+    tree = _sql_expression(original)
+    if tree is None or tree != _sql_expression(claim.formula):
+        return set()
+    cases = list(tree.find_all(exp.Case))
+    if len(cases) != 1 or not cases[0].args.get("default"):
+        return set()
+    if re.search(r"\bcase\b", claim.assertion, re.I):
+        assertion = _sql_expression(claim.assertion)
+        if assertion is None or list(assertion.find_all(exp.Case)) != cases:
+            return set()
+    return {
+        text
+        for text in set(claim.conditions).intersection(claim.exceptions)
+        if (match := _FALLBACK.fullmatch(text.strip()))
+        and _sql_expression(match[1] or match[2]) == cases[0].args["default"]
+    }
+
+
+def _alternatives(text):
+    for sentence in _split_top_level_clauses(text, sentences=True, split_commas=False):
+        if _NEGATIVE.search(sentence):
+            continue
+        # Retain any leading applicability qualifier when matching the assertion.
+        for part in re.split(r"(?<=[,，])\s*(?=(?:如果|若|当|if |when ))", sentence, flags=re.I):
+            clause = part.strip(" ,，")
+            if match := _CONDITIONAL.fullmatch(clause):
+                yield clause, sentence, (match[1] or match[2] or match[3]).strip(), match[4].strip()
+
+
+def _polarity_view(original, claim):
+    if not claim.exceptions or claim.statement_type == "exception":
+        return claim
+    repeated = _case_repetitions(original, claim)
+    # Exact whole-clause agreement keeps both sides of the conditional and any
+    # scope qualifier. A predicate alone is never a redundant alternative.
+    alternatives = {
+        clause
+        for clause, *_ in set(_alternatives(original)).intersection(
+            _alternatives(_normalize(claim.assertion))
+        )
+    }
+    return replace(
+        claim,
+        conditions=tuple(c for c in claim.conditions if c not in repeated),
+        exceptions=tuple(
+            e
+            for e in claim.exceptions
+            if e not in repeated and _normalize(e).strip(" 。.") not in alternatives
+        ),
+    )
+
+
 def _positive_clause_inverted(original, literal, statements, linked_claims):
+    if any(c.exceptions for c in linked_claims):
+        linked_claims = [_polarity_view(original, c) for c in linked_claims]
+        statements = _normalize(_claims_affirmative(linked_claims))
     positive_only = not _NEGATIVE.search(original)
     if positive_only:
         if statements != original and _NEGATIVE.search(statements):
@@ -1168,6 +1252,13 @@ def _positive_clause_inverted(original, literal, statements, linked_claims):
             continue
         if not claim.exceptions:
             return False
+        if positive_only and any(
+            predicate == other_predicate or result == other_result or clause in exc
+            for clause, _, predicate, result in _alternatives(original)
+            for exc in claim.exceptions
+            for _, _, other_predicate, other_result in _alternatives(_NEGATIVE.sub("", exc))
+        ):
+            continue
         if positive_only and _exception_steals_phrase(claim, original, phrases, symbols, dates):
             continue
         if any(_matches_positive_condition(c, claim.conditions) for c in pos_clauses):
@@ -1197,7 +1288,47 @@ def _matches_positive_condition(original, conditions):
     return False
 
 
+def _filter_call_preserved(original, linked):
+    calls = _extract_calls(original)
+    if not calls:
+        return False
+    # Locate the complete predicate even if the evidence also contains a
+    # separate table cell or sentence describing the filter.
+    spans = [
+        part
+        for part in _split_top_level_clauses(original, sentences=True)
+        if calls <= _extract_calls(part)
+    ]
+    if len(spans) != 1:
+        return False
+    expected = _sql_expression(spans[0])
+    preserved = False
+    for claim in linked:
+        if claim.statement_type not in {"filter", "condition", "boundary"} or claim.formula:
+            continue
+        for field in (*claim.filters, *claim.conditions, claim.assertion):
+            for part in _split_top_level_clauses(field, sentences=True):
+                if not _extract_calls(part):
+                    continue
+                if part != spans[0]:
+                    actual = _sql_expression(part)
+                    if expected is None or not (
+                        expected == actual
+                        or (
+                            isinstance(expected, exp.Func)
+                            and isinstance(actual, exp.Predicate)
+                            and actual.this == expected
+                            and _extract_calls(part) == calls
+                        )
+                    ):
+                        return False
+                preserved = True
+    return preserved
+
+
 def _formula_preserved(original, literal, linked, related, tree, facts):
+    if not any(c.formula for c in linked) and _filter_call_preserved(original, linked):
+        return True
     if tree and tree[0] != "value":
         local = [parse_formula_ast(c.formula, allow_assignment=True) for c in linked if c.formula]
         if not local:
@@ -1305,8 +1436,7 @@ def _measurement_owners(original, subject, claims, unit):
     return [
         c
         for c in claims
-        if not (c.object_name or c.target)
-        or _contains_term(c.object_name or c.target, original)
+        if not (c.object_name or c.target) or _contains_term(c.object_name or c.target, original)
     ] or claims
 
 
@@ -1400,6 +1530,43 @@ def _visible_claim(claim: SemanticClaimView, source: str, visible: str) -> Seman
     )
 
 
+def _descriptive_count(original, literal, claims, subject):
+    if not re.fullmatch(r"(?:\d+\s*)?[项个条种组类次份件位]", literal):
+        return False
+    number = literal[:-1].strip() or r"\d+"
+    counts = [
+        clause
+        for clause in _split_top_level_clauses(original, sentences=True)
+        if re.search(rf"(?<![A-Za-z0-9_.<>=]){number}\s*{literal[-1]}", clause)
+    ]
+    if len(counts) != 1:
+        return False
+    local = counts[0]
+    # With no independent unit field, insist on the complete local statement,
+    # including its owner. A bare number/classifier cannot establish ownership.
+    compact = re.sub(r"\s+", "", original).strip("。")
+    if re.fullmatch(r"\d+.", compact) or _MEASUREMENT.search(original):
+        return False
+    return any(
+        compact == re.sub(r"\s+", "", _normalize(c.assertion)).strip("。")
+        and (not c.unit or c.unit in {"不适用", literal[-1], literal})
+        and (not c.target or _contains_term(c.target, local))
+        and (not c.object_name or _contains_term(c.object_name, local))
+        and (not subject or subject not in original or _owner_matches(c, subject, claims, original))
+        for c in claims
+    )
+
+
+def _identifier_fragments(original, literal):
+    if not literal.isdecimal():
+        return set()
+    return {
+        m[0]
+        for m in _CODE_TOKEN.finditer(original)
+        if literal in _DIGITS.findall(m[0]) and _alphanumeric_code_literal(m[0])
+    }
+
+
 def validate_semantic_binding(
     obligation: ObligationItem,
     linked_claims: Sequence[SemanticClaimView],
@@ -1452,8 +1619,12 @@ def validate_semantic_binding(
     raw_claims = "\n".join(c.text for c in linked_claims)
     text = claim_text = _normalize(raw_claims)
     measurement_literal = False
+    classifier = kind == "UNIT" and _descriptive_count(
+        original, literal, linked_claims, obligation.applies_to
+    )
     check_measurements = (
-        not excluded
+        not classifier
+        and not excluded
         and kind in {"UNIT", "FACT", "DEFINITION", "SCOPE"}
         and (
             kind == "UNIT"
@@ -1489,6 +1660,23 @@ def validate_semantic_binding(
         ]
         raw_claims = "\n".join(c.text for c in linked_claims)
         text = claim_text = _normalize(raw_claims)
+    fragments = _identifier_fragments(original, literal)
+    if fragments and not excluded:
+        affirmed = _claims_affirmative(linked_claims)
+        asserted = "\n".join(c.assertion for c in linked_claims)
+        if not all(_contains_code_literal(code, asserted) for code in fragments):
+            return defect("FORMULA_OR_UNIT_DRIFT")
+
+        def outside_codes(value):
+            return _CODE_TOKEN.sub(lambda m: " " if m[0] in fragments else m[0], value)
+
+        independent = extract_numeric_facts(literal) & extract_numeric_facts(
+            outside_codes(original)
+        )
+        if independent and not independent <= extract_numeric_facts(outside_codes(affirmed)):
+            return defect("FORMULA_OR_UNIT_DRIFT")
+        if not independent:
+            literal = ""
     literal_numbers = extract_numeric_facts(literal)
     literal_dates = extract_calendar_dates(literal)
     literal_code = None if literal_numbers or literal_dates else _alphanumeric_code_literal(literal)
@@ -1536,7 +1724,7 @@ def validate_semantic_binding(
         and not cand_calendar_dates <= original_calendar_dates
     ):
         return defect("TEMPORAL_DRIFT" if kind == "PERIOD" else "FORMULA_OR_UNIT_DRIFT")
-    if kind == "UNIT" and literal and not _NUMBER.fullmatch(literal):
+    if kind == "UNIT" and not classifier and literal and not _NUMBER.fullmatch(literal):
         unit_literal = any(c.unit == literal for c in linked_claims)
         if not unit_literal and not (not any(ch.isalnum() for ch in literal) and literal in text):
             return defect("FORMULA_OR_UNIT_DRIFT")
@@ -1623,8 +1811,7 @@ def validate_semantic_binding(
             or extract_numeric_facts(claim_text)
             or not (local := _obligation_clause(original, literal))
             or not any(
-                _obligation_clause(_normalize(c.assertion), literal) == local
-                for c in linked_claims
+                _obligation_clause(_normalize(c.assertion), literal) == local for c in linked_claims
             )
             or not _sibling_preserves_numeric_fact(
                 next(iter(numbers)),
