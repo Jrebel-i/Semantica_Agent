@@ -161,12 +161,27 @@ def _matches_term(binding, term):
 def _requests_binding(text):
     stripped = re.sub(r"《[^》\n]+》", "", text)
     for clause in re.split(r"[。！？；，,;\n]|但|然而", stripped):
-        keyword = re.search(r"查询|取数|绑定|逻辑字段|维度|枚举", clause)
-        if keyword and not re.search(
-            r"无需|无须|禁止|严禁|不得|不必|不用|不能|不可|不应|不需|不再|不允许|不支持|不涉及|不\s*$",
-            clause[: keyword.start()],
-        ):
-            return True
+        for keyword in re.finditer(r"查询(次数|频次|频率)?|取数|绑定|逻辑字段|维度|枚举", clause):
+            before = clause[: keyword.start()]
+            after = clause[keyword.end() :]
+            if (
+                keyword[1]
+                and not re.search(
+                    r"请|列出|找出|查找|获取|需要|用于|按|支持|通过|根据|筛选|过滤|条件",
+                    before,
+                )
+                and (
+                    (re.search(r"\|\s*$", before) and re.match(r"^\s*\|", after))
+                    or re.match(r"^(?:累计|统计|排序|分布|来源)(?![=<>])", after)
+                )
+            ):
+                continue
+            if not re.search(
+                r"无需|无须|禁止|严禁|不得|不必|不用|不能|不可|不应|不需|不再|不允许|不支持|不涉及|不\s*$",
+                before,
+            ):
+                return True
+            break
     return False
 
 
@@ -372,9 +387,7 @@ class CandidateIndex:
                     excerpt = _candidate_text(mention, item, text, full_lines)
                     if excerpt is None:
                         continue
-                    prefix = (
-                        _candidate_prefix(mention, item, text) if anchor != span else ""
-                    )
+                    prefix = _candidate_prefix(mention, item, text) if anchor != span else ""
                     evidence = self._project(item, excerpt, text, prefix_text=prefix)
                     if owner is None and anchor != span and evidence.get("b_column_verified"):
                         continue

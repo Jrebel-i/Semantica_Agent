@@ -226,8 +226,14 @@ def _shorthand_identity(row, link):
 
 
 def _variant_source_identity(row, link):
-    return digest(row.anchor, row.fingerprint, link["fingerprint"], link.get("physical_evidence"),
-                  link.get("mention_ids"), row.mentions)
+    return digest(
+        row.anchor,
+        row.fingerprint,
+        link["fingerprint"],
+        link.get("physical_evidence"),
+        link.get("mention_ids"),
+        row.mentions,
+    )
 
 
 def _check_process_paragraphs(link, asset, topics, changed_topics, anchor):
@@ -990,6 +996,9 @@ def _block_target(run, plan):
         )
     )
     details = {"codes": list(diagnostics)}
+    causes = sorted({c.dependency_cause for c in candidates if c.dependency_cause})
+    if causes:
+        details["dependency_causes"] = causes
     if missing:
         details["missing_conditions"] = missing
     set_run_blocker(
@@ -1004,7 +1013,8 @@ def _block_target(run, plan):
 def _record_routes(db, runs, claims, user_id, plan):
     has_conflict = any(c.destination == "conflict" for c in plan.claims)
     structured_refs = {
-        c.ref for c in plan.claims
+        c.ref
+        for c in plan.claims
         if c.statement.statement_type == "formula" and structured_evidence(c) is not None
     }
     assets = build_assets(plan.docs, include_yaml=False)
@@ -1069,7 +1079,8 @@ def _record_routes(db, runs, claims, user_id, plan):
                         or sum(
                             s["content_sha256"] == c.paragraph_sha256
                             for s in assets[c.ref].payload["sections"]
-                        ) > 1
+                        )
+                        > 1
                     ):
                         route["process_paragraphs"] = children
                         route["process_identity"] = digest(c.ref, children, row.anchor)
@@ -1229,8 +1240,11 @@ def _record_dropped_filter_lines(dropped, source, target, text):
             rule = parse_statement(link.get("rule"))
         except ValueError:
             continue
-        if (rule.target == target and rule.statement_type in ("filter", "exception", "boundary")
-                and semantic_fingerprint(rule) == link.get("fingerprint")):
+        if (
+            rule.target == target
+            and rule.statement_type in ("filter", "exception", "boundary")
+            and semantic_fingerprint(rule) == link.get("fingerprint")
+        ):
             dropped.update(verified_filter_lines(Claim(rule, [source]), text))
 
 
@@ -1263,9 +1277,14 @@ def _dropped_owners(db, live, planning_runs, texts):
     targets = {pair: set() for pair in texts}
     dropped = defaultdict(set)
     siblings = db.execute(
-        select(Run, Evidence).outerjoin(Evidence, Evidence.run_id == Run.run_id).where(
-            Run.project_id == live.project_id, Run.task_id.in_(task_ids), Run.source == "migration",
-            Run.run_id.not_in(visited), Run.phase.in_(_TERMINAL_PHASES),
+        select(Run, Evidence)
+        .outerjoin(Evidence, Evidence.run_id == Run.run_id)
+        .where(
+            Run.project_id == live.project_id,
+            Run.task_id.in_(task_ids),
+            Run.source == "migration",
+            Run.run_id.not_in(visited),
+            Run.phase.in_(_TERMINAL_PHASES),
         )
     )
     rows_list = list(siblings)
@@ -1407,6 +1426,7 @@ def _formula_dependencies(
     rules, task_targets, docs, *, reviewed_assets=None, routed_refs=None, db=None, project_id=None
 ):
     """Resolve merged originals only. Failed task targets reserve their names on retries."""
+
     @cache
     def target_index():
         # Process-only and physical SQL approvals need no task ancestry query.
@@ -1644,7 +1664,8 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
             (c.statement for c in claims.values()),
             targets,
             docs if published == live.frozen["base_c_commit"] else {},
-            db=db, project_id=live.project_id,
+            db=db,
+            project_id=live.project_id,
         )
         if blocked:
             # A preview may inspect other approved runs but must never mutate them.

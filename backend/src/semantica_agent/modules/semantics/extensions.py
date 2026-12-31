@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from datetime import date
 
 from semantica_agent.semantic_audit.public_text import contains_sql_clause_or_operator
 
@@ -23,10 +24,63 @@ _RULE_SQL = re.compile(
 _CALENDAR_DATE = re.compile(r"(?<!\d)\d{4}([/-])(?:0?[1-9]|1[0-2])\1(?:0?[1-9]|[12]\d|3[01])(?!\d)")
 
 
+_TITLE_SQL = re.compile(
+    r"\b(?:AS|SELECT|FROM|WHERE|JOIN|ON|GROUP|ORDER|BY|HAVING|LIMIT|UNION|CASE|WHEN|THEN|"
+    r"ELSE|END|AND|OR|NOT|IS|IN|NULL|DISTINCT|OVER|BETWEEN|LIKE)\b",
+    re.I | re.ASCII,
+)
+
+
+def mask_title_separators(text: str) -> str:
+    """Ignore title separators only in a dated, counted, bordered metadata row."""
+    if " - " not in text:
+        return text
+
+    def mask(match: re.Match) -> str:
+        row = match[0]
+        cells = row.split("|")
+        title = None
+        dated = False
+        counted = False
+        for index, raw in enumerate(cells):
+            cell = raw.strip()
+            if cell in ("", "—", "-"):
+                continue
+            if cell.isdecimal():
+                counted = True
+                continue
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", cell):
+                try:
+                    date.fromisoformat(cell)
+                except ValueError:
+                    return row
+                dated = True
+            elif title is None:
+                title = index
+            else:
+                return row
+        if not (dated and counted) or title is None or _TITLE_SQL.search(cells[title]):
+            return row
+        groups = [segment.split() for segment in cells[title].split(" - ")]
+        if len(groups) < 2 or not all(groups) or not any(len(group) >= 2 for group in groups):
+            return row
+        if any(
+            len(word) < 2 or not re.fullmatch(r"[A-Z](?:[a-z]+|[A-Z]*[0-9]*)", word)
+            for group in groups
+            for word in group
+        ):
+            return row
+        cells[title] = cells[title].replace(" - ", "   ")
+        return "|".join(cells)
+
+    return re.sub(r"^[ \t]*\|[^\r\n]*\|[ \t]*(?=\r?$)", mask, text, flags=re.M)
+
+
 def rule_has_expression(value: str) -> bool:
     text = unicodedata.normalize("NFKC", value)
     if contains_sql_clause_or_operator(text):
         return True
+    text = mask_title_separators(text)
     text = _CALENDAR_DATE.sub(" ", _RULE_CODE.sub("CODE", text))
     if len(text.split()) > 1:
         text = _PROSE_HYPHEN.sub("WORD", text)
