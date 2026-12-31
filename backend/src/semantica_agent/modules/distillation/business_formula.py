@@ -4,7 +4,7 @@ import ast
 import math
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import StrEnum
 from fractions import Fraction
@@ -32,6 +32,12 @@ class FormulaClass(StrEnum):
 class FormulaAnalysis:
     kind: FormulaClass
     references: tuple[str, ...]
+    # Preserve the original name-only equality contract for historical analyses.
+    dotted_indices: frozenset[int] = field(default_factory=frozenset, compare=False)
+
+    def occurrences(self):
+        for index, name in enumerate(self.references):
+            yield name, "dotted" if index in self.dotted_indices else "explicit"
 
 
 _INVALID = FormulaAnalysis(FormulaClass.INVALID, ())
@@ -527,17 +533,15 @@ def analyze_business_formula(rule: Rule) -> FormulaAnalysis:
 
     # Only columns inside a verified physical RHS are exempt from resolution.
     start = len(normalized.rstrip()) - len(physical) if physical else len(normalized)
-    names = tuple(
-        (match[1] or match[2]).strip()
-        for match in refs
-        if match[1] is not None or match.start() < start
-    )
+    visible = [m for m in refs if m[1] is not None or m.start() < start]
+    names = tuple((m[1] or m[2]).strip() for m in visible)
+    dotted = frozenset(i for i, m in enumerate(visible) if m[2] is not None)
     if physical:
-        return FormulaAnalysis(FormulaClass.PHYSICAL_SQL, names)
+        return FormulaAnalysis(FormulaClass.PHYSICAL_SQL, names, dotted)
     if any(match[2] and match[2].count(".") > 1 for match in refs):
         return _INVALID
     if _arithmetic(rhs):
-        return FormulaAnalysis(FormulaClass.ARITHMETIC, names)
+        return FormulaAnalysis(FormulaClass.ARITHMETIC, names, dotted)
     if _grounded_prose(rule, text, normalized):
         return FormulaAnalysis(FormulaClass.BUSINESS_COMPOSITION, ())
     return _INVALID

@@ -3,6 +3,8 @@
 import json
 from collections import defaultdict
 from dataclasses import asdict
+from functools import cache
+from graphlib import CycleError, TopologicalSorter
 
 from sqlalchemy import select, tuple_
 
@@ -18,14 +20,25 @@ from semantica_agent.modules.warehouse.publication import lock_project
 from semantica_agent.semantic_audit.grounding import validate_public_content
 
 from . import approved_evidence
-from .evidence_identity import _public_name, parse_statement, semantic_fingerprint
+from .business_formula import FormulaClass, analyze_business_formula
+from .evidence_identity import Rule, _public_name, parse_statement, semantic_fingerprint
 from .evidence_ledger import Evidence, Run, _record, coverage, invalid
 from .evidence_sources import reauthorize
 from .feedback import digest
 from .filter_facts import FilterFact, verify_delivered_facts
 from .mapping_evidence import receipts_for
 from .models import DistillationProposal, DistillationRevision
-from .native_plan import Claim, NativePlan, PlanBlocker
+from .native_plan import (
+    Claim,
+    NativePlan,
+    PlanBlocker,
+    _aliases,
+    _norm_operand,
+    _operands,
+    _parse_scope,
+    _scope,
+)
+from .semantic_reduce import _context, covers_reference
 from .sql_variant_admission import PinnedZoneBCatalog
 from .sql_variant_plan import (
     aggregate_shorthand,
@@ -288,6 +301,7 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
         json.loads(revision.evidence_refs_json),
     ):
         raise invalid()
+    baseline_docs = docs.copy()
     changed_topics = set()
     for file in reviewed_files(revision)[0]:
         path = file["file_path"]
@@ -305,6 +319,8 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
         and all(item.get(k) is not None for k in SourceSpan.model_fields)
     }
     physical_refs = set()
+    routed_rules = {}
+    routed_refs = defaultdict(set)
     for row in db.scalars(
         select(Evidence).where(
             Evidence.run_id.in_([r.run_id for r in runs]), Evidence.status == "MERGED"
@@ -343,6 +359,11 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                 rule = parse_statement(link["rule"])
             except (KeyError, ValueError):
                 raise invalid() from None
+            if isinstance(rule, Rule) and destination != "skip":
+                key = semantic_fingerprint(rule)
+                routed_rules[key] = rule
+                if asset:
+                    routed_refs[key].add(asset.ref)
             if "variant_source_identity" in link and (
                 semantic_fingerprint(rule) != link.get("fingerprint")
                 or _variant_source_identity(row, link) != link["variant_source_identity"]
@@ -440,6 +461,16 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                         raise invalid()
                 elif link.get("topic_binding_required"):
                     raise invalid()
+    if _formula_dependencies(
+        routed_rules.values(),
+        _task_targets(db, proposal.project_id, runs),
+        baseline_docs,
+        reviewed_assets=assets,
+        routed_refs=routed_refs,
+        db=db,
+        project_id=proposal.project_id,
+    ):
+        raise invalid()
     if physical_refs and not revision.b_snapshot_ref:
         raise invalid()
     if physical_refs:
@@ -1202,15 +1233,31 @@ def _record_dropped_filter_lines(dropped, source, target, text):
             dropped.update(verified_filter_lines(Claim(rule, [source]), text))
 
 
-def _dropped_owners(db, live, planning_runs, texts):
+def _task_lineage(db, project_id, planning_runs):
     # Reanalysis creates a new task. Walk the previous revisions back to the
     # original migration so a failed run with no proposal still reserves its name.
     task_ids, visited = set(), set()
     for peer in planning_runs:
-        while peer and peer.project_id == live.project_id and peer.run_id not in visited:
+        while peer and peer.project_id == project_id and peer.run_id not in visited:
             visited.add(peer.run_id)
             task_ids.add(peer.task_id)
             peer = db.get(Run, peer.previous_id) if peer.previous_id else None
+    return task_ids, visited
+
+
+def _task_targets(db, project_id, runs):
+    yield from (run.target for run in runs)
+    task_ids, _ = _task_lineage(db, project_id, runs)
+    for (name,) in db.execute(
+        select(Run.target).where(
+            Run.project_id == project_id, Run.task_id.in_(task_ids), Run.source == "migration"
+        )
+    ):
+        yield name
+
+
+def _dropped_owners(db, live, planning_runs, texts):
+    task_ids, visited = _task_lineage(db, live.project_id, planning_runs)
     active = {r.target.casefold() for r in planning_runs}
     targets = {pair: set() for pair in texts}
     dropped = defaultdict(set)
@@ -1249,6 +1296,310 @@ def _dropped_owners(db, live, planning_runs, texts):
     return targets, dropped
 
 
+def _approved_rules(db, project_id, assets):
+    """Recover only approved routes that still identify this frozen projection."""
+    verified = defaultdict(dict)
+    if db is None:
+        return verified
+    rows = db.execute(
+        select(Evidence.rules)
+        .join(Run, Evidence.run_id == Run.run_id)
+        .join(DistillationProposal, Run.proposal_id == DistillationProposal.proposal_id)
+        .where(
+            Run.project_id == project_id,
+            DistillationProposal.project_id == project_id,
+            Run.revision == DistillationProposal.approved_revision,
+            DistillationProposal.status == "approved",
+            Evidence.status == "MERGED",
+        )
+    )
+    for (links,) in rows:
+        for link in links:
+            asset = assets.get(link.get("target_ref"))
+            if not asset or link.get("status") != "MERGED":
+                continue
+            try:
+                rule = parse_statement(link["rule"])
+            except (KeyError, ValueError):
+                continue
+            if (
+                isinstance(rule, Rule)
+                and rule.statement_type in ("definition", "formula")
+                and semantic_fingerprint(rule) == link.get("fingerprint")
+                and link.get("asset_identity") == asset_identity(asset)
+                and _public_name(rule) == asset.name
+            ):
+                verified[asset.ref][link["fingerprint"]] = rule
+    return verified
+
+
+def _asset_scope(asset):
+    data = asset.payload
+    if asset.kind == "metric":
+        return (data.get("description") or "").split("\n")[-1]
+    return data.get("scope") or ""
+
+
+def _published_context(asset, verified):
+    data = asset.payload
+    raw = _asset_scope(asset)
+    scope = _parse_scope(raw)
+    if not scope:
+        return None
+    domain, subject, applicable, start, stop = scope
+    if asset.kind == "rule" and (data.get("effective_from"), data.get("effective_to")) != (
+        start,
+        stop,
+    ):
+        return None
+    if verified:
+        if len(verified) != 1:
+            return None
+        rule = next(iter(verified.values()))
+        if _scope(rule) != raw or any(
+            key in data and data[key] != getattr(rule, key)
+            for key in ("statement_type", "conditions", "exceptions")
+        ):
+            return None
+    else:
+        # Native projections can omit these fields. Absence never proves an empty list.
+        if data.get("statement_type") not in ("definition", "formula"):
+            return None
+        try:
+            rule = Rule(
+                target=asset.name,
+                business_domain=domain,
+                object=subject,
+                applicable_scope=applicable,
+                effective_from=start,
+                effective_to=stop,
+                grain=raw.split(" · ")[-4],
+                precision=raw.split(" · ")[-3],
+                unit=data.get("unit") or "不适用",
+                statement_type=data["statement_type"],
+                assertion=data.get("business_formula") or data.get("description"),
+                formula=data.get("business_formula"),
+                conditions=data["conditions"],
+                exceptions=data["exceptions"],
+            )
+        except (KeyError, ValueError):
+            return None
+    return rule.model_copy(
+        update={"conditions": [*rule.conditions, *data.get("required_filters", [])]}
+    )
+
+
+def _dependency_index(assets):
+    index = defaultdict(list)
+    for asset in assets.values():
+        if asset.kind in ("rule", "metric", "pending_metric"):
+            for alias in _aliases(asset):
+                index[_norm_operand(alias)].append(asset)
+    return index
+
+
+def _compatible(rule, dep):
+    return _context(rule)[1:] == _context(dep)[1:] and covers_reference(rule, dep)
+
+
+def _formula_dependencies(
+    rules, task_targets, docs, *, reviewed_assets=None, routed_refs=None, db=None, project_id=None
+):
+    """Resolve merged originals only. Failed task targets reserve their names on retries."""
+    @cache
+    def target_index():
+        # Process-only and physical SQL approvals need no task ancestry query.
+        index = defaultdict(set)
+        for target in task_targets:
+            index[_norm_operand(target)].add(target)
+        return index
+
+    def reference_names(rule):
+        analysis = analyze_business_formula(rule)
+        if analysis.kind == FormulaClass.INVALID and "${" in _norm_operand(rule.formula or ""):
+            return None
+        names = {_norm_operand(n) for n, kind in analysis.occurrences() if kind == "explicit"}
+        # Bare arithmetic inputs are dependencies only for known task targets.
+        if rule.formula and analysis.kind == FormulaClass.ARITHMETIC:
+            names.update(_operands(rule.formula, isolating=True) & target_index().keys())
+        return names
+
+    definitions = defaultdict(list)
+    requests = []
+    blocked = set()
+    routed_refs = routed_refs or {}
+    routed = defaultdict(list)
+    for rule in rules:
+        if not isinstance(rule, Rule):
+            continue
+        if rule.statement_type in ("definition", "formula"):
+            definitions[rule.target].append(rule)
+        if routed_refs:
+            for ref in routed_refs.get(semantic_fingerprint(rule), ()):
+                routed[ref].append(rule)
+        if rule.formula:
+            names = reference_names(rule)
+            if names is None:
+                blocked.add(rule.target)
+            elif names:
+                requests.append((rule.target, rule, names))
+
+    if not requests and reviewed_assets is None:
+        return blocked
+    baseline = build_assets(docs, include_yaml=False) if docs else {}
+    reviewed = _dependency_index(reviewed_assets or {})
+    for ref, asset in (reviewed_assets or {}).items():
+        text = asset.payload.get("business_formula") or ""
+        if not text or (ref in baseline and baseline[ref].payload == asset.payload):
+            continue
+        # An added formula needs its own verified context, even in a draft whose
+        # original evidence only contained bare operands.
+        owners = [r for r in routed.get(ref, ()) if r.statement_type == "formula"]
+        if not owners:
+            if "${" not in _norm_operand(text) and not (
+                _operands(text, isolating=True) & target_index().keys()
+            ):
+                continue
+            owner = _published_context(asset, {})
+            if not owner:
+                blocked.add(asset.name)
+                continue
+            owners = [owner]
+        for owner in owners:
+            if owner.formula == text and owner in routed.get(ref, ()):
+                continue
+            names = reference_names(owner.model_copy(update={"formula": text}))
+            if names is None:
+                blocked.add(owner.target)
+            elif names:
+                requests.append((owner.target, owner, names))
+    if not requests:
+        return blocked
+
+    targets = target_index()
+    published = _dependency_index(baseline)
+    verified = {}
+    if any(name in published and name not in targets for _, _, names in requests for name in names):
+        verified = _approved_rules(db, project_id, baseline)
+    contexts = {}
+
+    def candidates(index, name, rule):
+        for asset in index[name]:
+            scope = _parse_scope(_asset_scope(asset))
+            if scope and scope[:3] != _context(rule)[1:]:
+                continue
+            if index is reviewed and routed.get(asset.ref):
+                for dep in routed[asset.ref]:
+                    if dep.statement_type in ("definition", "formula") and _compatible(rule, dep):
+                        yield asset, dep
+                continue
+            if asset.ref not in contexts:
+                contexts[asset.ref] = _published_context(asset, verified.get(asset.ref))
+            dep = contexts[asset.ref]
+            # Unknown provenance cannot disambiguate two otherwise matching names.
+            if not dep or _compatible(rule, dep):
+                yield asset, dep
+
+    def queue_published(child, original, dep):
+        # Inspect both approved evidence, public expression, and recorded metric edges.
+        for text in {dep.formula if dep else None, original.payload.get("business_formula")}:
+            if not text:
+                continue
+            has_explicit = "${" in _norm_operand(text)
+            if dep is None:
+                if has_explicit or (_operands(text, isolating=True) & targets.keys()):
+                    blocked.add(child)
+                continue
+            nested = reference_names(dep.model_copy(update={"formula": text}))
+            if has_explicit and not nested:
+                blocked.add(child)
+            elif nested:
+                requests.append((child, dep, nested))
+        for dep_ref in original.payload.get("depends_on_metrics") or ():
+            dep_asset = baseline.get(dep_ref)
+            if dep_asset is None:
+                blocked.add(child)
+                continue
+            dep_node = (dep_ref,)
+            graph.add(child, dep_node)
+            if dep_node not in visited:
+                visited.add(dep_node)
+                if dep_ref not in contexts:
+                    contexts[dep_ref] = _published_context(dep_asset, verified.get(dep_ref))
+                queue_published(dep_node, dep_asset, contexts[dep_ref])
+
+    graph = TopologicalSorter()
+    roots = {node for node, _, _ in requests}
+    visited = set()
+    while requests:
+        node, rule, names = requests.pop()
+        graph.add(node)
+        recorded = (
+            baseline[node[0]].payload.get("depends_on_metrics") if isinstance(node, tuple) else None
+        )
+        for name in names:
+            if name in targets:
+                matches = [
+                    dep
+                    for target in targets[name]
+                    for dep in definitions[target]
+                    if _compatible(rule, dep)
+                ]
+                if len(targets[name]) != 1 or len(matches) != 1:
+                    blocked.add(node)
+                    continue
+                dep = matches[0]
+                graph.add(node, dep.target)
+                if recorded and dep.statement_type == "formula":
+                    if not any(a.ref in recorded for a in published[name]):
+                        blocked.add(node)
+                if reviewed_assets is None:
+                    continue
+                expected = routed_refs.get(semantic_fingerprint(dep), set())
+                if (
+                    recorded
+                    and dep.statement_type == "formula"
+                    and not expected.intersection(recorded)
+                ):
+                    blocked.add(node)
+            else:
+                matches = list(candidates(published, name, rule))
+                if len(matches) != 1 or matches[0][1] is None:
+                    blocked.add(node)
+                    continue
+                original, dep = matches[0]
+                expected = {original.ref}
+                if recorded and original.kind != "rule" and original.ref not in recorded:
+                    blocked.add(node)
+                child = (original.ref,)
+                graph.add(node, child)
+                if child not in visited:
+                    visited.add(child)
+                    queue_published(child, original, dep)
+            if reviewed_assets is not None:
+                current = [asset for asset, _ in candidates(reviewed, name, rule)]
+                if (
+                    len(current) != 1
+                    or expected != {current[0].ref}
+                    or (name not in targets and current[0].payload != original.payload)
+                ):
+                    blocked.add(node)
+
+    # Drain independent components even in the presence of cycles. A failed
+    # vertex is never marked done, so its transitive consumers remain blocked.
+    try:
+        graph.prepare()
+    except CycleError:
+        pass
+    resolved = set()
+    while ready := graph.get_ready():
+        for name in ready:
+            if name not in blocked:
+                graph.done(name)
+                resolved.add(name)
+    return (roots - resolved) | {name for name in blocked if isinstance(name, str)}
+
+
 def _materialize(db, live, runs, warehouse, offending, settings, user_id):
     planning_runs = runs
     if warehouse and live.proposal_id and live.previous_id:
@@ -1285,6 +1636,29 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
     claims = _claims(db, planning_runs)
     baseline = _load_baseline_file_records(db, live.project_id)
     docs = {path: row.structured_doc for path, row in baseline.items()}
+    if warehouse and live.source == "migration":
+        targets = _task_targets(db, live.project_id, planning_runs)
+        published = live.frozen.get("published_c_commit", live.frozen["base_c_commit"])
+        blocked = _formula_dependencies(
+            (c.statement for c in claims.values()),
+            targets,
+            docs if published == live.frozen["base_c_commit"] else {},
+            db=db, project_id=live.project_id,
+        )
+        if blocked:
+            # A preview may inspect other approved runs but must never mutate them.
+            for peer in runs:
+                if peer.target in blocked or live.proposal_id:
+                    set_run_blocker(
+                        peer,
+                        kind="dependency",
+                        code="UNRESOLVED_REFERENCE",
+                        message="公式依赖缺失、存在歧义或循环，请核对已核实的适用口径",
+                    )
+                    peer.version += 1
+                    peer.updated_at = _utc_now()
+                    offending.append(peer)
+            return None
     catalog = None
     texts, lines = {}, {}
     if warehouse and live.frozen.get("b_snapshot_ref") is not None:
