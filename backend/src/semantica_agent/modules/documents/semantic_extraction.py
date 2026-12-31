@@ -22,7 +22,13 @@ from semantica_agent.semantic_audit.markdown_projection import project_markdown
 
 from .migrator import _migration_digest, _normalize_anchor
 from .review import _PHYSICAL_CHECK
-from .statements import NARRATIVE_TYPES, STATEMENT_ROLES, TRIAGE_BY_ROLE, validate_statement_route
+from .statements import (
+    NARRATIVE_TYPES,
+    STATEMENT_ROLES,
+    TRIAGE_BY_ROLE,
+    table_cells,
+    validate_statement_route,
+)
 
 Term = Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]
 REDACTED_MAPPING = "[redacted mapping]"
@@ -373,7 +379,7 @@ class Stage1ExtractResponse(Record):
             span = _owner(c, spans)
             text = _fold(_anchored(c, span))
             data = c.model_dump(exclude_none=True)
-            rejected = list(c._blocked_fields) or [
+            ungrounded = [
                 k
                 for k in MAPPING_FIELDS
                 if k in data
@@ -385,11 +391,12 @@ class Stage1ExtractResponse(Record):
                     )
                 )
             ]
+            rejected = list(dict.fromkeys((*c._blocked_fields, *ungrounded)))
             if rejected:
                 c._blocked_fields = tuple(rejected)
                 for k in MAPPING_FIELDS:
                     value = data.pop(k, None)
-                    if value and value.strip():
+                    if value and value.strip() and (legacy or k in ungrounded):
                         private.add(value)
                     setattr(c, k, None)
                 data["physical_mapping_blocked"] = True
@@ -522,16 +529,19 @@ _TRAILING_EXP = re.compile(r"(?:^|[^a-z0-9_])(?:\d+(?:\.\d*)?|\.\d+)[eE]$")
 
 
 _QUOTED_IDENTIFIER = re.compile(r"(?<![a-zA-Z0-9_`])`([a-zA-Z_][a-zA-Z0-9_]*)`(?![a-zA-Z0-9_`])")
+_QUOTED_PATH = re.compile(
+    r"(?<![a-zA-Z0-9_`.])`([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)+)`(?![a-zA-Z0-9_`.])"
+)
 
 
 def _unquote_identifier(value):
-    return _QUOTED_IDENTIFIER.sub(r"\1", value)
+    return _QUOTED_IDENTIFIER.sub(r"\1", _QUOTED_PATH.sub(r"\1", value))
 
 
 def _matches_mapping(value, text, *, identifier, legacy=False):
-    # Only normalize complete SQL segments. Predicates and disclosure checks need raw text.
+    # Normalize complete Markdown paths and SQL segments only for identifier grounding.
     if identifier and not legacy:
-        value = _unquote_identifier(value)
+        value = _unquote_identifier(_fold(value))
         text = _unquote_identifier(text)
     return _matches(value, text, identifier=identifier, legacy=legacy)
 
@@ -546,7 +556,11 @@ def _matches(value, text, *, identifier=False, legacy=False):
 def _grounding_pattern(v, identifier, *, legacy=False):
     prefix = suffix = ""
     if identifier:
-        prefix, suffix = r"(?<![a-z0-9_])", r"(?![a-z0-9_])"
+        prefix, suffix = (
+            (r"(?<![a-z0-9_])", r"(?![a-z0-9_])")
+            if legacy
+            else (r"(?<![a-z0-9_`])", r"(?![a-z0-9_`])")
+        )
     else:
         if v[0] in "=<>!":
             prefix = r"(?<![=<>!])"
@@ -640,9 +654,27 @@ _IDENTIFIER = re.compile(
 def _supported_occurrence(text, start, end, grounded):
     # Check the entire dotted name around this hit. A component shared with a
     # grounded name cannot authorize a different qualifier or a standalone echo.
+    if not grounded:
+        return False
+    if "`" in text:
+        left, right = start, end
+        while left and (_is_ident_char(text[left - 1]) or text[left - 1] in ".`"):
+            left -= 1
+        while right < len(text) and (_is_ident_char(text[right]) or text[right] in ".`"):
+            right += 1
+        name = text[left:right]
+        if "`" in name:
+            # Reject fabricated qualifiers separated by whitespace around a dot.
+            if re.search(r"[a-z0-9_`]\s*\.\s*$", text[:left]) or re.match(
+                r"^\s*\.\s*[a-z0-9_`]", text[right:]
+            ):
+                return False
+            trimmed = name.removesuffix(".")
+            if trimmed != name and re.match(r"^\s*[a-z0-9_`]", text[right:]):
+                return False
+            return _unquote_identifier(trimmed) in grounded
     if (
-        not grounded
-        or (start and _is_ident_char(text[start - 1]))
+        (start and _is_ident_char(text[start - 1]))
         or (end < len(text) and _is_ident_char(text[end]))
         or not _IDENTIFIER.fullmatch(text[start:end])
     ):
@@ -697,7 +729,7 @@ def _disclosed_by_tokens(
                         _token_hash(salt, value) in digests
                         and (legacy or matcher(value).match(text, i))
                         and not (
-                            ("." in value or value in grounded_identifiers)
+                            ("." in value or "`" in value or value in grounded_identifiers)
                             and _supported_occurrence(text, i, i + length, grounded_identifiers)
                         )
                     ):
@@ -708,7 +740,11 @@ def _disclosed_by_tokens(
 def filter_grounded_tokens(folded: str, token_sets) -> tuple[list, frozenset[str]]:
     # Keep identifier tokens active for other occurrences in the same output.
     # A restricted component can occur inside a longer, fully evidenced name.
-    identifiers = frozenset(m.group() for m in _IDENTIFIER.finditer(folded))
+    identifiers = frozenset(
+        m.group()
+        for m in _IDENTIFIER.finditer(folded)
+        if not folded.startswith("`", m.end()) and not (m.start() and folded[m.start() - 1] == "`")
+    )
     n = len(folded)
     result = []
     for salt, entries in token_sets:
@@ -997,64 +1033,234 @@ def _negation_preserved(src, linked):
 
 # Keep quoted arguments byte-sensitive. The general formula matcher folds case,
 # which can change the meaning of a quoted format or placeholder.
-_QUOTED_PREDICATE = re.compile(
-    r"(?<![\w.])[\w.]+\s*(?:<=|>=|!=|<>|[=<>])\s*[\w.]+\s*\("
-    r"\s*'(?:''|[^'\n])*'(?:\s*,\s*'(?:''|[^'\n])*')*\s*\)"
+_COMPARISON = re.compile(
+    r"(?<![\w.])([\w.]+)\s*(?:[=<>!≠≤≥]|\b(?:NOT\s+)?(?:LIKE|IN|IS|BETWEEN)\b)", re.I
 )
+
+
+def _predicate_references(text):
+    outside = _QUOTED_LITERAL.sub(" ", _fold(text)).replace("`", "")
+    names = set(_COMPARISON.findall(outside))
+    names.update(re.findall(r"([\w.]+)\s*\(", outside))
+    names.update(re.findall(r"[=<>!≠≤≥]\s*([\w.]+)", outside))
+    return names
+
+
 _PREDICATE_TOKEN = re.compile(r"'(?:''|[^'])*'|[\w.]+|<=|>=|!=|<>|\S")
 _ANNOTATION = re.compile(r"([\w.]+(?:[ \t]+[\w.]+)*)[ \t]*\(([^()\n]+)\)")
 
 
+_PLACEHOLDERS = {"", "-", "—", "N/A"}
+
+
 def _prose_note(label, note):
-    if re.fullmatch(r"[\w.]+", label, re.ASCII):
+    # A bare SQL identifier can name a call or an operand. Keep such calls intact.
+    if any(_IDENTIFIER.fullmatch(_fold(part)) for part in (label, note)):
         return False
-    if not re.fullmatch(r"[\w \t]+", note) or (note.isascii() and len(note.split()) < 2):
-        return False
-    return not re.search(r"\b(?:AND|OR|NOT|IS|IN|LIKE|BETWEEN|AS)\b", note, re.I)
+    return all(word.isalpha() for word in note.split()) and not re.search(
+        r"\b(?:AND|OR|NOT|IS|IN|LIKE|BETWEEN|AS)\b", note, re.I
+    )
 
 
-def _predicate_annotations(source, original, linked, *, excluded):
-    """Separate prose from calls only after checking both in one linked claim."""
+_CODE_PREFIX = re.compile(r"(`+)([^`]+)\1(?!`)")
+_QUOTED_LITERAL = re.compile(r"'(?:''|[^'\n])*'")
+
+
+def _predicate_view(raw, visible):
+    # The Markdown projection preserves offsets but may mask punctuation inside a literal.
+    if raw == visible:
+        return visible
+    return _QUOTED_LITERAL.sub(lambda m: raw[m.start() : m.end()], visible)
+
+
+def _cell_content(cell):
+    code = _CODE_PREFIX.fullmatch(cell)
+    return code[2].strip() if code else cell
+
+
+def _without_placeholders(source):
+    if "|" not in source and source.strip() not in _PLACEHOLDERS:
+        return None
+    rows = []
+    found = False
+    for line in source.splitlines():
+        cells = table_cells(line, strict=True)
+        if not cells:
+            return None
+        values = [_cell_content(c) for c in cells if _cell_content(c) not in _PLACEHOLDERS]
+        found |= len(values) != len(cells)
+        rows.append(values)
+    return rows if found else None
+
+
+def _neutral_placeholder_claims(rows, linked, *, anchor=None):
+    # Require complete source cells per owned row; never pool values across rows.
+    start = getattr(anchor, "start_line", None)
+    end_line = getattr(anchor, "end_line", None)
+    seen = set()
+    for claim in linked:
+        if claim.exceptions or claim.statement_type == "exception":
+            return False
+        owned_rows = [
+            row
+            for idx, row in enumerate(rows)
+            if start is None
+            or (claim.start_line <= start + idx <= claim.end_line and start + idx <= end_line)
+        ]
+        if not owned_rows:
+            return False
+        cells = {value for row in owned_rows for value in row}
+        supported = {" ".join(row) for row in owned_rows} | cells
+        for field in (
+            claim.summary_claim,
+            *claim.conditions,
+            claim.applicable_scope,
+            claim.effective_from,
+            claim.effective_to,
+        ):
+            if not field:
+                continue
+            for line in project_markdown(field).splitlines():
+                parts = table_cells(line, strict=True)
+                if not parts:
+                    return False
+                for part in parts:
+                    value = _cell_content(part)
+                    if value in _PLACEHOLDERS:
+                        continue
+                    if value not in supported:
+                        return False
+                    seen.add(value)
+    return all(" ".join(row) in seen or set(row) <= seen for row in rows)
+
+
+def _annotation_forms(cell):
+    """Return accepted prose spellings and a comparison view without a spurious call."""
+    if cell in _PLACEHOLDERS:
+        return set(), cell
+    match = _ANNOTATION.fullmatch(normalize("NFKC", cell))
+    if match and match[2].strip() and _prose_note(match[1], match[2].strip()):
+        label, note = match[1], match[2].strip()
+        return {f"{label}{sep}{note}" for sep in (":", ",", ";", "—", " ")} | {
+            f"{label}({note})"
+        }, f"{label}: {note}"
+    return {cell}, cell
+
+
+def _annotation_matches(value, forms):
+    if value.strip() in forms:
+        return True
+    value = value.strip().removesuffix("。").removesuffix(".").strip()
+    if len(forms) > 1:
+        value = re.sub(r"\s*([:;,—()])\s*", r"\1", normalize("NFKC", value))
+    return value in forms or any(
+        _PREDICATE_TOKEN.findall(value) == _PREDICATE_TOKEN.findall(form) for form in forms
+    )
+
+
+def _predicate_field(field, expected, forms, fields):
+    if (not expected or expected[0] != "`") and (code := _CODE_PREFIX.match(field)):
+        field = code[2].strip() + field[code.end() :]
+    tokens = _PREDICATE_TOKEN.finditer(field)
+    for token in expected:
+        match = next(tokens, None)
+        if not match or match[0] != token:
+            return False, False
+    tail = field[match.end() :]
+    if not tail:
+        return True, not forms or any(_annotation_matches(t, forms) for t in fields)
+    if tail[0] not in ";；,，(（" and not tail[0].isspace():
+        return False, False
+    note = tail.strip()
+    if note.startswith(("(", "（")):
+        note = note.rstrip("。.").strip()
+        if not note.endswith((")", "）")):
+            return False, False
+        note = note[1:-1]
+    elif note.startswith((";", "；", ",", "，")):
+        note = note[1:]
+    accepted = _annotation_matches(note, forms)
+    return accepted, accepted
+
+
+def _predicate_annotations(source, original, linked, *, excluded, raw, anchor):
+    """Check raw predicate tokens before normalizing the structured comparison view."""
     if "'" not in source or "|" not in source:
         return original, False
-    cells = source.split("|")
-    for index, cell in enumerate(cells[:-1]):
-        predicate = cell.strip()
-        if not _QUOTED_PREDICATE.fullmatch(predicate):
-            continue
-        suffix = _normalize_bounds(cells[index + 1]).strip()
-        annotation = _ANNOTATION.fullmatch(suffix)
-        if not annotation:
-            continue
-        label, note = annotation.groups()
-        note = note.strip()
-        expected = _PREDICATE_TOKEN.findall(predicate)
-        is_prose = _prose_note(label, note)
-        pattern = (
-            rf"{re.escape(label)}(?:\s*[:;,—(]\s*|\s+){re.escape(note)}"
-            if is_prose
-            else r"\s*".join(map(re.escape, _PREDICATE_TOKEN.findall(suffix)))
+    visible = []
+    references = {}
+    opposite_names = set()
+    for claim in linked:
+        qualifiers = claim.exceptions if excluded else claim.conditions
+        opposite = claim.conditions if excluded else claim.exceptions
+        fields = (
+            claim.summary_claim,
+            *qualifiers,
+            claim.applicable_scope,
+            claim.effective_from,
+            claim.effective_to,
         )
-        preserved = re.compile(rf"(?<!\w){pattern}(?!\w)")
-        for claim in linked:
-            qualifiers = claim.exceptions if excluded else claim.conditions
-            fields = (claim.summary_claim, *qualifiers, claim.applicable_scope)
-            visible = [project_markdown(t).strip() for t in fields if t]
-            if source.strip() in visible:
-                break
-            if not any(_PREDICATE_TOKEN.findall(t) == expected for t in visible):
-                continue
-            text = _normalize_bounds("\n".join(visible))
-            if any(
-                not _NEGATION.search(text[:match.start()].split("\n")[-1])
-                for match in preserved.finditer(text)
-            ):
-                if is_prose:
-                    cells[index + 1] = f" {label}: {note} "
-                break
-        else:
+        values = [_predicate_view(t, project_markdown(t)).strip() for t in fields if t]
+        visible.append((claim, values))
+        for field in values:
+            references[field] = _predicate_references(field)
+        for field in opposite:
+            opposite_names.update(_predicate_references(project_markdown(field)))
+    rows = source.splitlines()
+    exact = _predicate_view(raw, source)
+    start = getattr(anchor, "start_line", None)
+    accepted, suspect = set(), set()
+    for n, row in enumerate(exact.splitlines()):
+        if "|" not in row or "'" not in row or not _COMPARISON.search(row.replace("`", "")):
+            continue
+        cells = table_cells(row, strict=True)
+        if not cells:
             return original, True
-    return _normalize_bounds("|".join(cells)), False
+        projected = table_cells(rows[n], strict=True)
+        if len(projected) != len(cells):
+            return original, True
+        for i, cell in enumerate(cells):
+            predicate = _cell_content(cell)
+            outside = _QUOTED_LITERAL.sub(" ", predicate).replace("`", "")
+            if "'" not in predicate or not _COMPARISON.search(outside):
+                continue
+            if "'" in outside:
+                return original, True
+            suffix = _cell_content(cells[i + 1]) if i + 1 < len(cells) else ""
+            forms, comparison = _annotation_forms(suffix)
+            expected = _PREDICATE_TOKEN.findall(predicate)
+            names = _predicate_references(predicate)
+            if names & opposite_names:
+                return original, True
+            # Different rows may legitimately share an operand. Reject a related field
+            # unless it matches a predicate on a row owned by that same claim.
+            covered = False
+            for claim, fields in visible:
+                owns_row = start is None or (
+                    claim.start_line <= start + n <= claim.end_line and start + n <= anchor.end_line
+                )
+                for field in fields:
+                    item_key = (id(claim), field)
+                    if field in (row.strip(), exact.strip()):
+                        valid = complete = True
+                    else:
+                        valid, complete = _predicate_field(field, expected, forms, fields)
+                    if valid and owns_row:
+                        accepted.add(item_key)
+                    elif names & references[field]:
+                        suspect.add(item_key)
+                    if complete and owns_row:
+                        covered = True
+            if not covered:
+                return original, True
+            if comparison != suffix:
+                projected[i + 1] = comparison
+                rows[n] = " | ".join(projected)
+    return _normalize_bounds("\n".join(rows)), bool(suspect - accepted)
+
+
+# Keep the Stage 1 comparison entry point while avoiding a second Markdown projection.
+structured_defects = plain_structured_defects
 
 
 def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, legacy=False):
@@ -1106,16 +1312,25 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
                 detail="Qualified statements require a substantive route",
             )
         visible_source = project_markdown(o.source_span, line_start=starts_line(o))
-        text = _normalize_bounds(
-            claims_text(linked, source=o.source_span, visible=visible_source)
-        )
+        text = _normalize_bounds(claims_text(linked, source=o.source_span, visible=visible_source))
         original = _normalize_bounds(visible_source)
         lit_norm = projected_literal(o)
+        placeholder_rows = None if legacy else _without_placeholders(visible_source)
+        content = None
+        if placeholder_rows is not None:
+            content = _normalize_bounds(" | ".join(c for row in placeholder_rows for c in row))
+            if lit_norm in _PLACEHOLDERS:
+                lit_norm = ""
         structured_source = original
         drift = False
         if not legacy and o.kind in {"FILTER", "CONDITION", "FORMULA"}:
             structured_source, drift = _predicate_annotations(
-                visible_source, original, linked, excluded=o.polarity == "EXCLUDED"
+                visible_source,
+                original,
+                linked,
+                excluded=o.polarity == "EXCLUDED",
+                raw=o.source_span,
+                anchor=anchor(o.id),
             )
             if drift:
                 yield defect("FORMULA_OR_UNIT_DRIFT", quote=o.source_span)
@@ -1194,11 +1409,22 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
             )
         ):
             yield defect("FORMULA_OR_UNIT_DRIFT", quote=o.source_span)
+        # A placeholder cannot establish polarity or hide an explicit negative in another cell.
+        negative_source = content if content is not None else lit_norm or src
         if (
+            placeholder_rows is not None
+            and (o.kind in {"NEGATION", "EXCEPTION"} or o.polarity == "EXCLUDED")
+            and not _NEGATION.search(negative_source)
+        ):
+            if _NEGATION.search(local_text) or not _neutral_placeholder_claims(
+                placeholder_rows, linked, anchor=anchor(o.id)
+            ):
+                yield defect("NEGATION_INVERSION", quote=o.source_span)
+        elif (
             o.kind in {"NEGATION", "EXCEPTION"}
             or o.polarity == "EXCLUDED"
-            or (o.kind == "FILTER" and _NEGATION.search(lit_norm or src))
-        ) and not _negation_preserved(lit_norm or src, linked):
+            or ((content is not None or o.kind == "FILTER") and _NEGATION.search(negative_source))
+        ) and not _negation_preserved(negative_source, linked):
             yield defect("NEGATION_INVERSION", quote=o.source_span)
         if o.kind in {"CONDITION", "FILTER"} and not lit_vals:
             if (
@@ -1218,7 +1444,9 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
                 )
             ):
                 yield defect("CONDITION_OMISSION", quote=o.source_span)
-            elif not lit_norm and _condition_omitted(original, local_text, related_text, linked):
+            elif not lit_norm and _condition_omitted(
+                content if content is not None else original, local_text, related_text, linked
+            ):
                 yield defect("CONDITION_OMISSION", quote=o.source_span)
         # A placeholder cannot satisfy an obligation even if the model voted COVERED.
         redacted_only = (
@@ -1281,9 +1509,7 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
         for expected, actual, call_intervals, claim_scope in calls:
             if expected == original:
                 expected = structured_source
-            scope_key = tuple(
-                getattr(c, "mention_id", None) or id(c) for c in claim_scope
-            )
+            scope_key = tuple(getattr(c, "mention_id", None) or id(c) for c in claim_scope)
             key = (
                 role,
                 vote_source_id,
@@ -1297,7 +1523,7 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
             results = structured_cache.get(key)
             if results is None:
                 results = tuple(
-                    plain_structured_defects(
+                    structured_defects(
                         expected,
                         actual,
                         intervals=call_intervals,

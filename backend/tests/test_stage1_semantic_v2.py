@@ -1055,7 +1055,11 @@ def test_table_mapping_requires_the_exact_candidate_rows():
     response.candidates[0].end_line = 1
     candidates, blocked, rejected = response.sanitize(spans, "warehouse")
     assert blocked and candidates[0]["physical_mapping_blocked"]
-    assert COLUMN not in str(blocked) and rejected == {TABLE, COLUMN}
+    from semantica_agent.modules.documents.semantic_extraction import MAPPING_FIELDS
+
+    assert rejected == {COLUMN}
+    assert not any(k in candidates[0] for k in MAPPING_FIELDS)
+    assert TABLE not in str(blocked) and COLUMN not in str(blocked)
 
 
 def extraction(text):
