@@ -1,7 +1,10 @@
 """Fence S16 checkpoints and completion with S01 worker leases."""
 
+import logging
+import traceback
 from datetime import timedelta
 from hashlib import sha256
+from pathlib import Path
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
@@ -23,6 +26,9 @@ from .evidence_ledger import Run
 from .synthesis_locks import lock_run
 from .synthesis_review import set_run_blocker
 
+logger = logging.getLogger(__name__)
+
+_BARRIER_FAILURE = ("SYNTHESIS_BARRIER_FAILED", "聚合出稿失败，请核对后重试")
 KIND = "synthesis"
 LEASE_LOST = "SYNTHESIS_LEASE_LOST"
 
@@ -311,9 +317,7 @@ def exhausted(db, row, now, settings=None):
         if _barrier_bound(row, payload, run):
             return None
         if _bound(row, payload, run):
-            _block(
-                run, "MAX_ATTEMPTS_EXCEEDED", "任务重试次数已用尽，请核对检查点后续扫", now
-            )
+            _block(run, "MAX_ATTEMPTS_EXCEEDED", "任务重试次数已用尽，请核对检查点后续扫", now)
             return run
 
 
@@ -404,8 +408,33 @@ def execute(engine, settings, job: ClaimedJob) -> JobExecutionOutcome:
                 return _execute_barrier(engine, settings, job)
             except AppError as exc:
                 code, reason = _classify_app_error(exc)
-            except Exception:
-                code, reason = "SYNTHESIS_BARRIER_FAILED", "聚合出稿失败，请核对后重试"
+                logger.warning(
+                    "synthesis barrier failed job_id=%s project_id=%s task_id=%s "
+                    "error_code=%s source_code=%s",
+                    job.job_id,
+                    job.project_id,
+                    job.payload.get("barrier_task_id"),
+                    code,
+                    exc.code,
+                )
+            except Exception as exc:
+                tb = traceback.extract_tb(exc.__traceback__)
+                frame = (
+                    f"{Path(tb[-1].filename).name}:{tb[-1].lineno}:{tb[-1].name}"
+                    if tb
+                    else "unknown"
+                )
+                logger.error(
+                    "synthesis barrier failed job_id=%s project_id=%s task_id=%s "
+                    "error_code=%s exc_type=%s location=%s",
+                    job.job_id,
+                    job.project_id,
+                    job.payload.get("barrier_task_id"),
+                    _BARRIER_FAILURE[0],
+                    type(exc).__name__,
+                    frame,
+                )
+                code, reason = _BARRIER_FAILURE
             with create_session_factory(engine).begin() as db:
                 return _failed(db, job, code, reason, settings)
         return _run(engine, settings, job, create_session_factory(engine))

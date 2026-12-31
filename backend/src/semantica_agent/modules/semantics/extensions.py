@@ -3,15 +3,18 @@
 import re
 import unicodedata
 
+from semantica_agent.semantic_audit.public_text import contains_sql_clause_or_operator
+
 _RULE_CODE = re.compile(
     r"(?<![A-Za-z0-9_])(?:[A-Z]{2,}(?:-[A-Z0-9]{2,})+-\d{2,}|(?:UTF|ISO)-\d+)(?![A-Za-z0-9_])",
     re.ASCII,
 )
 
+# An embedded hyphen between words is punctuation, unlike a standalone subtraction
+# or a SQL alias expression such as `gross-net AS margin`.
+_PROSE_HYPHEN = re.compile(r"\b[a-z]{2,}-[a-z]{2,}\b(?!\s+as\s+[a-z_]\w*\b)", re.I)
 _RULE_SQL = re.compile(
-    r"\b(?:select|from|where|join|insert|update|delete|drop|union|alter|create)\b"
-    r"|\b(?:sum|count|avg|min|max|agg|round|cast|coalesce)\s*\("
-    r"|[a-zA-Z_]\w*\.[a-zA-Z_]\w*|[=<>]|[\w)]\s*[-−+*/×÷^]\s*[\w(]",
+    r"[a-zA-Z_]\w*\.[a-zA-Z_]\w*|[=<>]|[\w)]\s*[-−+*/×÷^]\s*[\w(]",
     re.I,
 )
 
@@ -21,8 +24,13 @@ _CALENDAR_DATE = re.compile(r"(?<!\d)\d{4}([/-])(?:0?[1-9]|1[0-2])\1(?:0?[1-9]|[
 
 
 def rule_has_expression(value: str) -> bool:
-    text = _RULE_CODE.sub("CODE", unicodedata.normalize("NFKC", value))
-    return bool(_RULE_SQL.search(_CALENDAR_DATE.sub(" ", text)))
+    text = unicodedata.normalize("NFKC", value)
+    if contains_sql_clause_or_operator(text):
+        return True
+    text = _CALENDAR_DATE.sub(" ", _RULE_CODE.sub("CODE", text))
+    if len(text.split()) > 1:
+        text = _PROSE_HYPHEN.sub("WORD", text)
+    return bool(_RULE_SQL.search(text))
 
 
 class DimensionPaths:

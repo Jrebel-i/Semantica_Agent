@@ -18,6 +18,7 @@ from referencing import Registry, Resource
 from sqlglot import exp
 
 from semantica_agent._vendor.ossie.validation.validate import BUILT_IN_CONCEPTS
+from semantica_agent.semantic_audit.public_text import contains_sql_predicate_or_expression
 
 from .extensions import rule_has_expression
 from .topics import PART, parse_topic
@@ -453,7 +454,7 @@ def unique(keys, key, path):
 _IDENT = r"[a-z_][a-z0-9_]*"
 _PHYSICAL_OR_FORMULA = re.compile(
     rf"(?<![a-z0-9_])(?:{_IDENT}\.{_IDENT}\.{_IDENT}|"
-    r"(?:SUM|COUNT|AVG|MIN|MAX|AGG)(?u:\s*)\(|SELECT(?![a-z0-9_]))",
+    r"(?:SUM|COUNT|AVG|MIN|MAX|AGG)(?u:\s*)\()",
     re.I | re.ASCII,
 )
 # Additional SQL type names reserved by the warehouse subset.
@@ -461,8 +462,22 @@ _RESERVED = BUILT_IN_CONCEPTS | {"Timestamp", "Double", "Binary", "Time"}
 
 
 def _check_business_text(path, value):
-    if _PHYSICAL_OR_FORMULA.search(value):
+    if _PHYSICAL_OR_FORMULA.search(value) or (
+        re.search(r"\bselect\b", value, re.I | re.ASCII)
+        and contains_sql_predicate_or_expression(value)
+    ):
         raise Invalid(path, "本体禁止物理表或公式")
+
+
+def _check_business_value(path, value):
+    if isinstance(value, str):
+        _check_business_text(path, value)
+    elif isinstance(value, list):
+        for item in value:
+            _check_business_value(path, item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _check_business_value(path, item)
 
 
 def index_document(doc, refs):
@@ -474,9 +489,7 @@ def index_document(doc, refs):
                     prefix = f"annotations.semantica.{key}[{i}]"
                     unique(refs, entry.ref, prefix + ".ref")
                     for field, value in entry.model_dump(exclude_none=True).items():
-                        _check_business_text(
-                            prefix + "." + field, json.dumps(value, ensure_ascii=False)
-                        )
+                        _check_business_value(prefix + "." + field, value)
         names = set()
         for i, concept in enumerate(doc.ontology):
             prefix = f"ontology[{i}]"
