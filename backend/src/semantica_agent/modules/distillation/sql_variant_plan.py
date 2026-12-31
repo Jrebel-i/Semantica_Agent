@@ -232,6 +232,50 @@ def _aggregate_metadata_owner(claim: Claim, candidates: list[Claim]) -> Claim | 
     return matches[0] if len(matches) == 1 else None
 
 
+def _attach_aggregate_metadata(claims, formula_groups, candidates, rejected_ids=()):
+    """Attach shorthand only to one validated, unambiguous, non-rejected formula group."""
+    rejected = set(rejected_ids)
+    group_by_primary = {id(group[0]): group for group in formula_groups}
+    formula_primaries = [group[0] for group in formula_groups]
+    by_owner = {
+        id(owner_claim): candidate
+        for candidate in candidates
+        for owner_claim in (candidate.claim, *candidate.corroborating)
+    }
+    associated = {
+        id(peer)
+        for candidate in candidates
+        for peer in (*candidate.peers, *candidate.metadata)
+    }
+    for claim in claims:
+        if id(claim) in associated or not aggregate_shorthand(claim.statement):
+            continue
+        owner = _aggregate_metadata_owner(claim, formula_primaries)
+        if owner is None:
+            continue
+        group = group_by_primary[id(owner)]
+        if any(id(member) in rejected for member in group):
+            continue
+        matched = {
+            id(by_owner[id(member)]): by_owner[id(member)]
+            for member in group
+            if id(member) in by_owner
+        }
+        if len(matched) != 1:
+            continue
+        candidate = next(iter(matched.values()))
+        if candidate.ambiguous or claim in candidate.metadata:
+            continue
+        evidence = candidate.evidence
+        if (
+            evidence.domain == owner.statement.business_domain
+            and evidence.metric_name == owner.statement.target
+            and evidence.formula == verified_aggregate_expression(owner.statement)
+        ):
+            candidate.metadata.append(claim)
+            associated.add(id(claim))
+
+
 def source_pairs(claim):
     return {(row.anchor["doc_id"], row.anchor["version_id"]) for row in claim.sources}
 
@@ -951,33 +995,40 @@ def document_variants(
     structured = []
     ambiguous_peers = []
     mixed = any(items is not None for items in evidence.values())
+    formula_groups = _equivalent_formula_groups(formulas)
+    local_rejected = []
     if mixed:
         from .verified_variant_evidence import compose_structured_variants
 
         structured, ambiguous_peers = compose_structured_variants(
             claims, evidence, text, lines, all_targets, excluded_spans, dropped_lines,
-            frozen_formula_targets, owner_aliases or {}, rejected,
+            frozen_formula_targets, owner_aliases or {}, local_rejected,
         )
+        if rejected is not None:
+            rejected.extend(local_rejected)
         associated = {id(peer) for c in structured for peer in c.peers}
         associated.update(id(peer) for peer in ambiguous_peers)
-        claims = [
+        remaining_claims = [
             c
             for c in claims
             if id(c) not in associated
             and (evidence[id(c)] if id(c) in evidence else structured_evidence(c)) is None
         ]
-        formulas = [c for c in formulas if evidence[id(c)] is None]
-        if not formulas:
-            return structured, ambiguous_peers
+        legacy_formulas = [c for c in remaining_claims if c.statement.statement_type == "formula"]
+    else:
+        remaining_claims = list(claims)
+        legacy_formulas = formulas
+    rejected_ids = {id(c) for c in local_rejected}
     sections = _sections(text)
-    targets = {c.statement.target.casefold() for c in formulas} | set(all_targets or ())
-    groups = _equivalent_formula_groups(formulas)
+    targets = {c.statement.target.casefold() for c in legacy_formulas} | set(all_targets or ())
+    legacy_groups = _equivalent_formula_groups(legacy_formulas)
     candidates = []
-    for primary, *others in groups:
+    for primary, *others in legacy_groups:
         if candidate := _candidate(primary, sections, overrides):
             candidate.corroborating = others
             candidates.append(candidate)
     if not candidates:
+        _attach_aggregate_metadata(claims, formula_groups, structured, rejected_ids)
         return structured, ambiguous_peers
     if mixed:
         # Legacy inference has document-wide scope and cannot establish separate
@@ -993,27 +1044,11 @@ def document_variants(
                 candidate.evidence.source_table = ""
                 candidate.evidence.grain_columns = []
             return [*structured, *candidates], ambiguous_peers
-    primaries = [group[0] for group in groups]
-    by_owner = {id(candidate.claim): candidate for candidate in candidates}
-    for claim in claims:
-        if not aggregate_shorthand(claim.statement):
-            continue
-        owner = _aggregate_metadata_owner(claim, primaries)
-        if owner is None or id(owner) not in by_owner:
-            continue
-        candidate = by_owner[id(owner)]
-        evidence = candidate.evidence
-        if (
-            evidence.domain == owner.statement.business_domain
-            and evidence.metric_name == owner.statement.target
-            and evidence.formula == verified_aggregate_expression(owner.statement)
-        ):
-            candidate.metadata.append(claim)
     rows = list(_document_rows(sections))
     attributed = set(dropped_lines or ())
     from .synthesis_preview import is_span_excluded
 
-    for peer, row, owners in variant_siblings(claims, candidates, targets, rows):
+    for peer, row, owners in variant_siblings(remaining_claims, candidates, targets, rows):
         attributed.add(row.line)
         if not owners:
             continue
@@ -1058,6 +1093,9 @@ def document_variants(
             ):
                 continue
             candidates[0].add_row(row, [span] if span is not None else [])
+    _attach_aggregate_metadata(
+        claims, formula_groups, [*structured, *candidates], rejected_ids
+    )
     return [*structured, *candidates], ambiguous_peers
 
 

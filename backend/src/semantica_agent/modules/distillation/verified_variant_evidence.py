@@ -24,17 +24,21 @@ from .sql_variant_admission import (
 )
 from .sql_variant_plan import (
     _BULLET,
+    _FIELDS,
     _IDENTIFIER,
+    _TABLES,
     VariantCandidate,
     VariantRow,
     _apply_structured_filters,
     _cells,
+    _column,
     _dimension_row,
     _document,
     _document_rows,
     _equivalent_formula_groups,
     _filter_row,
     _grain,
+    _rows,
     _sections,
     _unwrap_cell,
 )
@@ -91,23 +95,67 @@ def _contains(text, name):
     return re.search(rf"(?<![\w.]){re.escape(name)}(?![\w.])", text, re.ASCII) is not None
 
 
-def _linked_tables(source, rule):
-    linked, blocked = set(), set()
+@dataclass(frozen=True)
+class _LinkedEvidence:
+    tables: set[str]
+    blocked: set[str]
+    has_blocked: bool
+    pairs: set[tuple[str, str]]
+    explicit_mapping: bool
+
+
+def _linked_evidence(source, rule) -> _LinkedEvidence:
+    linked, blocked, pairs = set(), set(), set()
     has_blocked = False
+    explicit_mapping = False
     key = semantic_fingerprint(rule)
-    ids = {mid for link in getattr(source, "rules", ()) if link.get("fingerprint") == key
-           for mid in link.get("mention_ids", ())}
+    ids = {
+        mid
+        for link in getattr(source, "rules", ())
+        if link.get("fingerprint") == key
+        for mid in link.get("mention_ids", ())
+    }
     for mention in getattr(source, "mentions", None) or ():
         if mention.get("mention_id") not in ids:
             continue
         for item in mention.get("physical_candidates", ()):
             is_blocked = bool(item.get("physical_mapping_blocked"))
             has_blocked |= is_blocked
-            bucket = blocked if is_blocked else linked
-            for name in ("proposed_table_ref", "verified_b_table_fqn"):
-                if table := item.get(name):
-                    bucket.add(table.casefold())
-    return linked - blocked, blocked, has_blocked
+            item_tables = {
+                table.casefold()
+                for name in ("proposed_table_ref", "verified_b_table_fqn")
+                if isinstance(table := item.get(name), str) and table.strip()
+            }
+            if is_blocked:
+                blocked.update(item_tables)
+                continue
+            linked.update(item_tables)
+            item_fields = set()
+            for name in ("proposed_column", "verified_b_column_name", "physical_column", "column"):
+                value = item.get(name)
+                if isinstance(value, str) and value.strip():
+                    item_fields.add(value.split(".")[-1].strip().casefold())
+            proposed_cols = item.get("proposed_columns")
+            if isinstance(proposed_cols, (list, tuple)):
+                for value in proposed_cols:
+                    if isinstance(value, str) and value.strip():
+                        item_fields.add(value.split(".")[-1].strip().casefold())
+            for field_name in item_fields:
+                for table_name in item_tables:
+                    pairs.add((field_name, table_name))
+            explicit_mapping |= bool(
+                item.get("proposed_column")
+                or item.get("verified_b_column_name")
+                or (isinstance(proposed_cols, (list, tuple)) and any(proposed_cols))
+            )
+    allowed_tables = linked - blocked
+    allowed_pairs = {(f, t) for f, t in pairs if t in allowed_tables}
+    return _LinkedEvidence(allowed_tables, blocked, has_blocked, allowed_pairs, explicit_mapping)
+
+
+def _linked_tables(source, rule):
+    info = _linked_evidence(source, rule)
+    return info.tables, info.blocked, info.has_blocked
 
 
 def _tables(text, statements, linked, blocked, *, section=False, has_blocked=False):
@@ -181,6 +229,71 @@ def _statement_matches_row(row, value):
     )
 
 
+def _field_table_rows(text):
+    """Return only rows in 涉及字段 with one explicit field and one explicit source-table column."""
+    result = {}
+    for number, header, cells in _rows(_sections(text).get("涉及字段", ())):
+        field_indices = [i for i, name in enumerate(header) if name in _FIELDS]
+        table_indices = [i for i, name in enumerate(header) if name in _TABLES]
+        if len(field_indices) != 1 or len(table_indices) != 1:
+            continue
+        field = _column(header, cells, _FIELDS, None)
+        table = _column(header, cells, _TABLES, None)
+        if (
+            re.fullmatch(_IDENTIFIER, field or "")
+            and re.fullmatch(rf"{_IDENTIFIER}(?:\.{_IDENTIFIER}){{1,2}}", table or "")
+        ):
+            result[number] = (field, table)
+    return result
+
+
+def _is_field_table_line(number, text, sections, raw_lines):
+    if sections.get(number) != "涉及字段":
+        return False
+    return "|" in text or (1 <= number <= len(raw_lines) and "|" in raw_lines[number - 1])
+
+
+def _relationship_row(
+    number,
+    text,
+    relation,
+    raw_lines,
+    sliced,
+    statements,
+    linked_info: _LinkedEvidence,
+    *,
+    formula_columns: set[str] | None = None,
+):
+    if relation is None or _NEGATIVE.search(text):
+        return None
+    if formula_columns is None and any(_NEGATIVE.search(s) for s in statements):
+        return None
+    if sliced and (
+        not 1 <= number <= len(raw_lines) or _cells(raw_lines[number - 1]) != _cells(text)
+    ):
+        return None
+    field, table = relation
+    table_key = table.casefold()
+    if (
+        table_key in linked_info.blocked
+        or f"'{table}'" in text
+        or f'"{table}"' in text
+        or (linked_info.has_blocked and table_key not in linked_info.tables)
+    ):
+        return None
+    pair_supported = (field.casefold(), table_key) in linked_info.pairs
+    if formula_columns is not None:
+        text_supported = field.casefold() in formula_columns
+    else:
+        text_supported = any(
+            _contains(statement, field) and _contains(statement, table)
+            for statement in statements
+        )
+    if not (text_supported or pair_supported):
+        return None
+    return table
+
+
 def _filter(number, text, statements, document_row):
     cells = _cells(text)
     if document_row and document_row.predicate:
@@ -197,7 +310,11 @@ def _filter(number, text, statements, document_row):
         value = _unwrap_cell(_BULLET.sub("", text.strip()))
         if predicate := _plain_predicate(value):
             row = _filter_row(number, [], [predicate])
-        elif value and value in statements and not (document_row and document_row.unrecoverable):
+        elif (
+            value
+            and any(value == _unwrap_cell(_BULLET.sub("", s.strip())) for s in statements)
+            and not (document_row and document_row.unrecoverable)
+        ):
             return VariantRow(number, [value], notes=[value])
         else:
             return None
@@ -279,17 +396,22 @@ def _line_span(source, number):
                       start_line=number, end_line=number)
 
 
-def _contribution(claim, raw_lines, rows, dropped, sections):
+def _contribution(claim, raw_lines, rows, dropped, sections, relationship_rows=None):
     rule = claim.statement
     statements = [rule.assertion]
     if isinstance(rule, Rule):
         statements.extend(rule.conditions)
     result = _Contribution()
+    relationship_rows = relationship_rows or {}
     expected = _grain({}, getattr(rule, "grain", ""))[0]
     asserted = _grain_clause(rule.assertion)
-    for source in claim.sources:
+    linked_by_source = [_linked_evidence(source, rule) for source in claim.sources]
+    claim_explicit_mapping = any(info.explicit_mapping for info in linked_by_source)
+    for source, linked_info in zip(claim.sources, linked_by_source, strict=True):
         original = _original(source, raw_lines)
-        linked, blocked, has_blocked = _linked_tables(source, rule)
+        linked = linked_info.tables
+        blocked = linked_info.blocked
+        has_blocked = linked_info.has_blocked
         sliced = (
             source.anchor.get("start_offset") is not None
             or source.anchor.get("end_offset") is not None
@@ -310,14 +432,37 @@ def _contribution(claim, raw_lines, rows, dropped, sections):
             if _NEGATIVE.search(rule.assertion):
                 continue
             formula = rule.statement_type == "formula"
-            tables = _tables(
-                text,
-                [] if formula else statements,
-                linked,
-                blocked,
-                section=sections.get(number) == "涉及表",
-                has_blocked=has_blocked,
-            )
+            in_field_table = _is_field_table_line(number, text, sections, raw_lines)
+            if in_field_table:
+                relation_table = (
+                    None
+                    if (formula or claim_explicit_mapping)
+                    else _relationship_row(
+                        number,
+                        text,
+                        relationship_rows.get(number),
+                        raw_lines,
+                        sliced,
+                        statements,
+                        linked_info,
+                    )
+                )
+                if relation_table:
+                    result.tables.append((relation_table, span))
+                tables = ()
+            else:
+                tables = (
+                    ()
+                    if (not formula and claim_explicit_mapping)
+                    else _tables(
+                        text,
+                        [] if formula else statements,
+                        linked,
+                        blocked,
+                        section=sections.get(number) == "涉及表",
+                        has_blocked=has_blocked,
+                    )
+                )
             result.tables.extend((table, span) for table in tables)
             cell = bool(expected and sections.get(number) in ("物理粒度", "粒度"))
             names = _grain_clause(text, cell)
@@ -401,29 +546,56 @@ def _formula_grounded(expression, excerpt):
     return False
 
 
-def _receipt_part(source, item, excerpt, raw_lines, sections, rule):
+def _receipt_part(source, item, excerpt, raw_lines, sections, rule, relationship_rows=None):
     if (
         item.formula_span not in excerpt
         or not _grounded_formula_expression(item.formula, item.formula_span)
         or not _formula_grounded(item.formula, excerpt)
     ):
         return None
-    linked, blocked, has_blocked = _linked_tables(source, rule)
+    linked_info = _linked_evidence(source, rule)
+    linked, blocked, has_blocked = linked_info.tables, linked_info.blocked, linked_info.has_blocked
     sliced = (
         source.anchor.get("start_offset") is not None
         or source.anchor.get("end_offset") is not None
     )
     part = _Contribution()
+    relationship_rows = relationship_rows or {}
+    parsed_formula = _parse_doris(item.formula)
+    formula_cols = (
+        {col.name.casefold() for col in parsed_formula.find_all(exp.Column)}
+        if parsed_formula is not None
+        else set()
+    )
+    operand_tables = defaultdict(set)
     for number, text in enumerate(excerpt.splitlines(), source.anchor["start_line"]):
         span = _line_span(source, number)
-        tables = _tables(
-            text,
-            [text],
-            linked,
-            blocked,
-            section=sections.get(number) == "涉及表",
-            has_blocked=has_blocked,
-        )
+        if _is_field_table_line(number, text, sections, raw_lines):
+            relation = relationship_rows.get(number)
+            relation_table = _relationship_row(
+                number,
+                text,
+                relation,
+                raw_lines,
+                sliced,
+                (),
+                linked_info,
+                formula_columns=formula_cols,
+            )
+            if relation_table and relation is not None:
+                operand_tables[relation[0].casefold()].add(relation_table.casefold())
+                if relation_table in item.source_tables:
+                    part.tables.append((relation_table, span))
+            tables = ()
+        else:
+            tables = _tables(
+                text,
+                [text],
+                linked,
+                blocked,
+                section=sections.get(number) == "涉及表",
+                has_blocked=has_blocked,
+            )
         part.tables.extend((t, span) for t in tables if t in item.source_tables)
         cell = sections.get(number) in ("物理粒度", "粒度")
         names = _grain_clause(text, cell)
@@ -436,6 +608,21 @@ def _receipt_part(source, item, excerpt, raw_lines, sections, rule):
         row = _dimension(number, text, text)
         if row and row.dimension in item.dimensions:
             part.rows.append((row, span))
+    def _same_table(left: str, right: str) -> bool:
+        left, right = left.casefold(), right.casefold()
+        return left == right or left.endswith("." + right) or right.endswith("." + left)
+
+    for tables in operand_tables.values():
+        table_list = list(tables)
+        if any(
+            not _same_table(a, b)
+            for idx, a in enumerate(table_list)
+            for b in table_list[idx + 1 :]
+        ) or any(
+            not any(_same_table(t, decl) for decl in item.source_tables)
+            for t in table_list
+        ):
+            return None
     if (set(item.source_tables) != {t for t, _ in part.tables}
             or (item.grain_columns and not part.grains)
             or set(item.dimensions) != {row.dimension for row, _ in part.rows}):
@@ -443,7 +630,9 @@ def _receipt_part(source, item, excerpt, raw_lines, sections, rule):
     return part
 
 
-def _candidate(group, evidence, filters, raw_lines, sections, cited, rejected):
+def _candidate(
+    group, evidence, filters, raw_lines, sections, cited, rejected, relationship_rows=None
+):
     primary, *others = group
     rule = primary.statement
     rhs = split_top_level_assignment(rule.formula or "")[1]
@@ -459,7 +648,9 @@ def _candidate(group, evidence, filters, raw_lines, sections, cited, rejected):
             rejected.extend(group)
             return None
         for item in values:
-            part = _receipt_part(source, item, excerpt, raw_lines, sections, issuer)
+            part = _receipt_part(
+                source, item, excerpt, raw_lines, sections, issuer, relationship_rows
+            )
             if part is None or (
                 is_sql_metric_expression(rhs)
                 and not _grounded_formula_expression(rhs, item.formula)
@@ -501,7 +692,7 @@ def _excluded_note(row, span, ignored):
 
 
 def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, rows, sections,
-                  dropped, excluded, cited, project_targets):
+                  dropped, excluded, cited, project_targets, relationship_rows=None):
     proposed = []
     ownership = defaultdict(set, {n: set(ids) for n, ids in cited.items()})
     ambiguous, covered = [], set()
@@ -509,7 +700,7 @@ def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, ro
         rule = peer.statement
         if rule.statement_type in ("formula", "skip", "reference", "scenario"):
             continue
-        part = _contribution(peer, raw_lines, rows, dropped, sections)
+        part = _contribution(peer, raw_lines, rows, dropped, sections, relationship_rows)
         if not part:
             continue
         target, obj = rule.target.casefold(), getattr(rule, "object", "").casefold()
@@ -605,6 +796,7 @@ def compose_structured_variants(
     raw_lines = text.splitlines()
     dropped = set(dropped_lines or ())
     rows, sections = _physical_rows(text)
+    relationship_rows = _field_table_rows(text)
     for number in dropped:
         rows.pop(number, None)
     formulas = [c for c in claims if id(c) in evidence]
@@ -617,7 +809,9 @@ def compose_structured_variants(
     cited = defaultdict(set)
     rejected = rejected if rejected is not None else []
     for group in _equivalent_formula_groups([c for c in formulas if evidence[id(c)] is not None]):
-        candidate = _candidate(group, evidence, filters, raw_lines, sections, cited, rejected)
+        candidate = _candidate(
+            group, evidence, filters, raw_lines, sections, cited, rejected, relationship_rows
+        )
         if not candidate:
             continue
         candidates.append(candidate)
@@ -629,7 +823,7 @@ def compose_structured_variants(
         aliases[id(candidate)] = names
         reserved.update(names)
         for claim in group:
-            part = _contribution(claim, raw_lines, rows, dropped, sections)
+            part = _contribution(claim, raw_lines, rows, dropped, sections, relationship_rows)
             for number in part.coordinates():
                 cited[number].add(id(candidate))
             candidate.composed_sources |= any(
@@ -644,7 +838,7 @@ def compose_structured_variants(
                     cited[n].add(id(candidate))
     ambiguous, ownership, covered = _assign_peers(
         claims, candidates, aliases, reserved, multiple, raw_lines, rows, sections, dropped,
-        excluded_spans or {}, cited, {t.casefold() for t in all_targets or ()},
+        excluded_spans or {}, cited, {t.casefold() for t in all_targets or ()}, relationship_rows,
     )
     by_owner = defaultdict(lambda: defaultdict(list))
     for number, row in rows.items():
