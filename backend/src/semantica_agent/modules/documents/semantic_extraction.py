@@ -995,6 +995,68 @@ def _negation_preserved(src, linked):
     )
 
 
+# Keep quoted arguments byte-sensitive. The general formula matcher folds case,
+# which can change the meaning of a quoted format or placeholder.
+_QUOTED_PREDICATE = re.compile(
+    r"(?<![\w.])[\w.]+\s*(?:<=|>=|!=|<>|[=<>])\s*[\w.]+\s*\("
+    r"\s*'(?:''|[^'\n])*'(?:\s*,\s*'(?:''|[^'\n])*')*\s*\)"
+)
+_PREDICATE_TOKEN = re.compile(r"'(?:''|[^'])*'|[\w.]+|<=|>=|!=|<>|\S")
+_ANNOTATION = re.compile(r"([\w.]+(?:[ \t]+[\w.]+)*)[ \t]*\(([^()\n]+)\)")
+
+
+def _prose_note(label, note):
+    if re.fullmatch(r"[\w.]+", label, re.ASCII):
+        return False
+    if not re.fullmatch(r"[\w \t]+", note) or (note.isascii() and len(note.split()) < 2):
+        return False
+    return not re.search(r"\b(?:AND|OR|NOT|IS|IN|LIKE|BETWEEN|AS)\b", note, re.I)
+
+
+def _predicate_annotations(source, original, linked, *, excluded):
+    """Separate prose from calls only after checking both in one linked claim."""
+    if "'" not in source or "|" not in source:
+        return original, False
+    cells = source.split("|")
+    for index, cell in enumerate(cells[:-1]):
+        predicate = cell.strip()
+        if not _QUOTED_PREDICATE.fullmatch(predicate):
+            continue
+        suffix = _normalize_bounds(cells[index + 1]).strip()
+        annotation = _ANNOTATION.fullmatch(suffix)
+        if not annotation:
+            continue
+        label, note = annotation.groups()
+        note = note.strip()
+        expected = _PREDICATE_TOKEN.findall(predicate)
+        is_prose = _prose_note(label, note)
+        pattern = (
+            rf"{re.escape(label)}(?:\s*[:;,—(]\s*|\s+){re.escape(note)}"
+            if is_prose
+            else r"\s*".join(map(re.escape, _PREDICATE_TOKEN.findall(suffix)))
+        )
+        preserved = re.compile(rf"(?<!\w){pattern}(?!\w)")
+        for claim in linked:
+            qualifiers = claim.exceptions if excluded else claim.conditions
+            fields = (claim.summary_claim, *qualifiers, claim.applicable_scope)
+            visible = [project_markdown(t).strip() for t in fields if t]
+            if source.strip() in visible:
+                break
+            if not any(_PREDICATE_TOKEN.findall(t) == expected for t in visible):
+                continue
+            text = _normalize_bounds("\n".join(visible))
+            if any(
+                not _NEGATION.search(text[:match.start()].split("\n")[-1])
+                for match in preserved.finditer(text)
+            ):
+                if is_prose:
+                    cells[index + 1] = f" {label}: {note} "
+                break
+        else:
+            return original, True
+    return _normalize_bounds("|".join(cells)), False
+
+
 def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, legacy=False):
     obligations = {o.id: o for o in inventory.obligations}
     vote_source_id = getattr(vote, "source_id", None)
@@ -1049,6 +1111,14 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
         )
         original = _normalize_bounds(visible_source)
         lit_norm = projected_literal(o)
+        structured_source = original
+        drift = False
+        if not legacy and o.kind in {"FILTER", "CONDITION", "FORMULA"}:
+            structured_source, drift = _predicate_annotations(
+                visible_source, original, linked, excluded=o.polarity == "EXCLUDED"
+            )
+            if drift:
+                yield defect("FORMULA_OR_UNIT_DRIFT", quote=o.source_span)
         lit_vals = _literals(lit_norm, legacy=legacy) if lit_norm else set()
         src = lit_norm if lit_vals else original
         if re.fullmatch(r"[+-]?\d+(?:\.\d+)?%?", lit_norm):
@@ -1209,6 +1279,8 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
         rel_key = tuple(sorted(related_ids or d.claim_ids))
         emitted = set()
         for expected, actual, call_intervals, claim_scope in calls:
+            if expected == original:
+                expected = structured_source
             scope_key = tuple(
                 getattr(c, "mention_id", None) or id(c) for c in claim_scope
             )
@@ -1234,6 +1306,8 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
                 )
                 structured_cache[key] = results
             for item in results:
+                if drift and item.code == "FORMULA_OR_UNIT_DRIFT":
+                    continue
                 sig = (item.code, item.quote, item.detail, item.claim_id)
                 if sig in emitted:
                     continue
