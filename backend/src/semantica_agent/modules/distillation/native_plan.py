@@ -128,9 +128,12 @@ class ReferenceResolution(StrEnum):
 
 
 class PlanBlocker(ValueError):
-    def __init__(self, code: str, message: str):
+    def __init__(
+        self, code: str, message: str, *, reference_resolution: ReferenceResolution | None = None
+    ):
         super().__init__(message)
         self.code = code
+        self.reference_resolution = reference_resolution
 
 
 @dataclass
@@ -2694,7 +2697,11 @@ class NativePlan:
                 self._review_variant(group, evidence, [_AMBIGUOUS_OWNER])
                 continue
             routed.update(id(c) for c in group)
-            if candidate.filter_mismatch:
+            if (
+                candidate.filter_mismatch
+                or candidate.has_unsettled_evidence()
+                or (not candidate.ambiguous and candidate.has_conflicting_filter_roles())
+            ):
                 self._review_variant(
                     group,
                     evidence,
@@ -3254,8 +3261,10 @@ class NativePlan:
             if not any(
                 c.destination == "review_blocker" or c.destination == "conflict" for c in active
             ):
-                if (staged.sql_variant_refs or staged.unbound_variant_refs) and next(
-                    validate_tree(staged.docs, "warehouse"), None
+                if (
+                    staged.warehouse
+                    and (staged.physical or staged.bindings or staged.unbound_variant_refs)
+                    and next(validate_tree(staged.docs, "warehouse"), None)
                 ):
                     raise PlanBlocker("VARIANT_CONFLICT", "指标与映射未通过整树校验")
                 changes = staged._changes()
@@ -3425,36 +3434,90 @@ class NativePlan:
                     )
 
     def _resolve_reference(self, claim) -> tuple[ReferenceResolution, str | None, str]:
+        # An explicit link may name its destination separately from the frozen target.
+        # Every explicit metric_names entry must resolve; never silently drop an absent target.
+        explicit = [
+            n.strip() for n in claim.statement.metric_names if isinstance(n, str) and n.strip()
+        ]
+        target = claim.statement.target.strip()
+        if explicit:
+            hits = {}
+            for name in dict.fromkeys(explicit):
+                outcome, ref, reason = self._resolve_reference_name(claim, name)
+                if outcome != ReferenceResolution.RESOLVED or not ref:
+                    return outcome, None, reason
+                hits[ref] = reason
+            if target and target.casefold() not in {n.casefold() for n in explicit}:
+                t_outcome, t_ref, t_reason = self._resolve_reference_name(claim, target)
+                if t_outcome == ReferenceResolution.AMBIGUOUS:
+                    return t_outcome, None, t_reason
+                if t_ref:
+                    hits[t_ref] = t_reason
+            if len(hits) == 1:
+                ref, reason = next(iter(hits.items()))
+                return ReferenceResolution.RESOLVED, ref, reason
+            return ReferenceResolution.AMBIGUOUS, None, "引用专题不存在或不唯一"
+        return self._resolve_reference_name(claim, target)
+
+    def _resolve_reference_name(self, claim, name):
         s = claim.statement
-        topic_suffix = "__" + topic_key(s)
+        topic_suffix = "__" + topic_key(s, target=name)
         prefixes = self._domain_prefixes(s.business_domain)
+        claim_anchors = [source.anchor for source in claim.sources]
 
         def topic_domain_ok(asset):
             if not s.business_domain:
                 return True
+            allowed = {p.casefold() for p in prefixes} | {s.business_domain.strip().casefold()}
             parts = (asset.file_path or "").split("/")
-            if (
-                len(parts) >= 3 and parts[0] == "knowledge"
-                and re.fullmatch(r"d[0-9a-f]{16}", parts[1])
-            ):
-                return parts[1] in prefixes
-            if re.fullmatch(r"knowledge:[^:]+__t[0-9a-f]{16,20}", asset.ref):
-                return asset.ref.split(":")[1].split("__")[0] in prefixes
-            return True
+            if len(parts) >= 3 and parts[0] == "knowledge":
+                return parts[1].casefold() in allowed
+            if asset.ref.startswith("knowledge:") and "__" in asset.ref:
+                return asset.ref.split(":", 1)[1].split("__", 1)[0].casefold() in allowed
+            return False
 
+        def topic_scope_anchors_ok(asset):
+            creators = [
+                other
+                for other in self.claims
+                if other is not claim and other.destination == "topic" and other.ref == asset.ref
+            ]
+            if not creators:
+                return True
+            for other in creators:
+                for outer in other.sources:
+                    if any(
+                        outer.anchor.get(k) and inner.get(k) and outer.anchor[k] != inner[k]
+                        for inner in claim_anchors
+                        for k in ("project_id", "release_id")
+                    ):
+                        continue
+                    return True
+            return False
+
+        ref_scope = _norm_scope(s.applicable_scope)
         hits = {
-            a.ref for a in self.names.get(s.target.casefold(), [])
-            if a.kind == "knowledge" and topic_domain_ok(a) and (
+            a.ref
+            for a in self.names.get(name.casefold(), [])
+            if a.kind == "knowledge"
+            and topic_domain_ok(a)
+            and topic_scope_anchors_ok(a)
+            and (
                 a.ref.endswith(topic_suffix)
-                or not re.fullmatch(r"knowledge:[^:]+__t[0-9a-f]{16,20}", a.ref)
+                or (
+                    ref_scope in (None, "全部", "不适用")
+                    and not re.fullmatch(r"knowledge:[^:]+__t[0-9a-f]{16,20}", a.ref)
+                )
             )
         }
-        ref_scope = _norm_scope(s.applicable_scope)
-        metric_matches = self._metric_matcher(s.target, s.business_domain)
+        metric_matches = self._metric_matcher(name, s.business_domain)
+        matched_metrics = set()
         for asset in self.assets.values():
             if (
-                asset.kind == "knowledge" and asset.ref.endswith(topic_suffix)
+                asset.kind == "knowledge"
+                and asset.ref.endswith(topic_suffix)
                 and topic_domain_ok(asset)
+                and topic_scope_anchors_ok(asset)
             ):
                 hits.add(asset.ref)
             if metric_matches(asset):
@@ -3466,8 +3529,16 @@ class NativePlan:
                     continue
                 for link in asset.payload.get("knowledge_refs", ()):
                     topic = self.assets.get(link.get("ref")) if isinstance(link, dict) else None
-                    if topic and topic.kind == "knowledge" and topic_domain_ok(topic):
+                    if (
+                        topic
+                        and topic.kind == "knowledge"
+                        and topic_domain_ok(topic)
+                        and topic_scope_anchors_ok(topic)
+                    ):
+                        matched_metrics.add(asset.ref)
                         hits.add(topic.ref)
+        if len(matched_metrics) > 1:
+            return ReferenceResolution.AMBIGUOUS, None, "引用专题不存在或不唯一"
         if len(hits) == 1:
             return ReferenceResolution.RESOLVED, next(iter(hits)), "仅引用已审专题，保留原文依据"
         if hits:
@@ -3475,7 +3546,12 @@ class NativePlan:
 
         def covers(outer, inner):
             if (
-                outer.get("doc_id") != inner.get("doc_id")
+                not outer.get("doc_id") or not outer.get("version_id")
+                or any(
+                    outer.get(key) and inner.get(key) and outer[key] != inner[key]
+                    for key in ("project_id", "release_id")
+                )
+                or outer.get("doc_id") != inner.get("doc_id")
                 or outer.get("version_id") != inner.get("version_id")
                 or outer.get("start_line") != inner.get("start_line")
                 or outer.get("end_line") != inner.get("end_line")
@@ -3503,7 +3579,7 @@ class NativePlan:
             and other.destination in settled
             and other.ref in self.assets
             and other.statement.business_domain == s.business_domain
-            and other.statement.target.strip().casefold() == s.target.strip().casefold()
+            and other.statement.target.strip().casefold() == name.casefold()
             and _norm_scope(other.statement.applicable_scope) == ref_scope
             and required
             and all(any(covers(src.anchor, anchor) for src in other.sources) for anchor in required)
@@ -3565,7 +3641,7 @@ class NativePlan:
             for claim in references:
                 outcome, ref, reason = self._resolve_reference(claim)
                 if outcome != ReferenceResolution.RESOLVED:
-                    raise PlanBlocker("DEPENDENCY_AMBIGUOUS", reason)
+                    raise PlanBlocker("DEPENDENCY_AMBIGUOUS", reason, reference_resolution=outcome)
                 claim.route("reference", ref, reason)
 
     def _changes(self):

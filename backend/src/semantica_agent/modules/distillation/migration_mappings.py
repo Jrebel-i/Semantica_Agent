@@ -152,6 +152,7 @@ def _evidence(claim, source_lines, owner, concept):
         condition = item.get("proposed_predicate")
         if (
             item.get("physical_mapping_blocked")
+            or ("b_column_verified" in item and item.get("b_column_verified") is not True)
             or not isinstance(columns, list)
             or not columns
             or not all(isinstance(v, str) and v.strip() for v in (table, *columns))
@@ -445,6 +446,8 @@ def assess_definition_binding(
 
 
 def bind_definition(docs, catalog, source_lines, claim, owner, concept_ref):
+    if claim.statement.statement_type != "definition":
+        raise MappingUnproven("请核实定义与字段的对应关系")
     concept = next(
         (
             c

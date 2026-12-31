@@ -14,8 +14,9 @@ def _scope(statement):
     return (statement.applicable_scope or "").strip().casefold()
 
 
-def topic_key(statement):
-    return "t" + digest(statement.target.strip().casefold(), _scope(statement))[:16]
+def topic_key(statement, *, target=None):
+    name = statement.target if target is None else target
+    return "t" + digest(name.strip().casefold(), _scope(statement))[:16]
 
 
 def _source_order(claim):

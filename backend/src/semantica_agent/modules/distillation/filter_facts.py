@@ -28,7 +28,9 @@ FilterKind = Literal[
     "note_only",
 ]
 _OPTIONAL = re.compile(r"可选(?:业务)?(?:筛选|过滤|条件)?|非固定|不固定|\boptional\b", re.I)
-_MANDATORY = re.compile(r"必须|必选|强制|仅限|固定|\b(?:fixed|required|mandatory)\b", re.I)
+_MANDATORY = re.compile(
+    r"必须|必选|必填|必需|强制|仅限|固定|\b(?:fixed|required|mandatory)\b", re.I
+)
 
 
 def filter_role(notes, fallback: FilterKind = "required") -> FilterKind:
@@ -42,7 +44,7 @@ def filter_role(notes, fallback: FilterKind = "required") -> FilterKind:
     if "值仅示例" in text or text in ("示例", "example"):
         return "example"
     mandatory = _MANDATORY.search(
-        re.sub(r"(?:是否|未确认|不确定)(?:为)?(?:固定|必须|必选|强制)", "", text)
+        re.sub(r"(?:是否|未确认|不确定)(?:为)?(?:固定|必须|必选|必填|必需|强制)", "", text)
     )
     frequency = re.search(r"频次|频率|\d\s*%|frequency", text)
     default_hint = re.search(r"默认|default", text) and "见示例说明" not in text
@@ -54,9 +56,27 @@ def filter_role(notes, fallback: FilterKind = "required") -> FilterKind:
 
 
 _ROLE = re.compile(
+    r"(?i:example|mandatory|required|fixed|optional)|"
     r"(?:业务)?(?:必须|必选|强制|固定|默认|可选)(?:筛选|条件|过滤|执行|范围)?|"
-    r"仅限|非固定|可选业务(?:筛选|过滤|条件)|optional|业务筛选\(不固定\)|不固定|(?:时间|日期)?筛选\(值仅示例\)|值仅示例|示例|参考|必需|必填"
+    r"仅限|非固定|可选业务(?:筛选|过滤|条件)|业务筛选\(不固定\)|不固定|(?:时间|日期)?筛选\(值仅示例\)|值仅为?示例|示例|参考|必需|必填"
 )
+
+
+def conflicting_filter_labels(notes):
+    """A mandatory qualification cannot be erased by an illustrative label."""
+    text = unicodedata.normalize("NFKC", ",".join(notes)).casefold()
+    if not _MANDATORY.search(_OPTIONAL.sub("", text)):
+        return False
+    return bool(
+        _OPTIONAL.search(text)
+        or re.search(r"(?:^|[,;。])\s*(?:example|示例)(?:$|[,;。])|(?<!并非)值仅为?示例", text)
+    )
+
+
+def is_filter_role_label(value):
+    return bool(_ROLE.fullmatch(unicodedata.normalize("NFKC", value.strip())))
+
+
 _OPS = {exp.GT: ">", exp.GTE: ">=", exp.LT: "<", exp.LTE: "<=", exp.EQ: "=", exp.NEQ: "!="}
 
 
