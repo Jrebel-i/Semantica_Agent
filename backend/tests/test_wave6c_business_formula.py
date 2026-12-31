@@ -25,6 +25,16 @@ def formula_rule(text, *, target="T", assertion=None):
     [
         ("Total Profit", "Total Profit\n= Order Profit\n+ Partner Margin\n+ API Fee"),
         ("总体指标", "总体指标\n= 分项一\n+ 分项二\n+ Alpha 分项\n+ Beta 费用"),
+        ("T", "Net Profit\n^ 2"),
+        ("T", "Total Hours\n% Daily Hours"),
+        ("T", "Group Revenue + Group Expenses"),
+        ("T", "Gross sales by region * 15%"),
+        ("T", "Gross sales with tax / Active Users"),
+        ("T", "a/b/c"),
+        ("T", "Revenue / Cost / Factor"),
+        ("T", "Net Cost / ABS(ROUND(-2, 1))"),
+        ("T", "Net Cost / SQRT(2)"),
+        ("T", "Net Cost / COALESCE(NULLIF(1, 1), 2)"),
         ("T", "Ｔ\t＝ (Alpha Beta − Gamma Delta) × .25 / 2"),
     ],
 )
@@ -43,6 +53,8 @@ def test_multiline_arithmetic_preserves_evidence(target, text):
         "甲、乙、丙三组观测值",
         "Revenue minus direct fulfillment costs across active cohorts",
         "Net energy across monitored sites",
+        "Gross sales by region",
+        "Gross sales with tax",
     ],
 )
 def test_grounded_prose_is_non_executable(text):
@@ -101,6 +113,42 @@ def test_prose_requires_grounding_and_formula_statement():
         "a . b",
         "db.tbl.col + 1",
         "a.b Alpha + C",
+        "SHOW TABLES",
+        "USE analytics",
+        "GRANT ALL ON t TO u",
+        "REVOKE ALL ON t FROM u",
+        "EXPLAIN orders",
+        "BEGIN TRANSACTION",
+        "A PARTITION BY B",
+        "Group Revenue + Group By Dept",
+        "private report /home/private/path",
+        "See details /workspace/results/report",
+        "Net Cost + MOD(3, 0)",
+        "Net Cost + MOD(amount, ABS(0))",
+        "Net Cost + SQRT(-1)",
+        "Net Cost + POW(0, -1)",
+        "A / ABS(0)",
+        "A / ROUND(0, 2)",
+        "A + SQRT(-1)",
+        "Net Cost / NULLIF(0, 0)",
+        "Net Cost / ROUND(1, -50000)",
+        "Net Cost / ABS(0)",
+        "Net Cost / ROUND(0, 2)",
+        "Net Cost / ABS(ROUND(0, 1))",
+        "Net Cost / FLOOR(.9)",
+        "Net Cost / CEIL(-.5)",
+        "Net Cost / CEILING(-.5)",
+        "Net Cost / POWER(0, 2)",
+        "Net Cost / SQRT(0)",
+        "Net Cost / MOD(4, 2)",
+        "Net Cost / TRUNC(.09, 1)",
+        "Net Cost / TRUNCATE(.9, 0)",
+        "Net Cost / LEAST(0, 2)",
+        "Net Cost / GREATEST(0, -2)",
+        "Net Cost / COALESCE(NULLIF(1, 1), 0)",
+        "Net Cost / NULLIF(0, 1)",
+        "Net Cost / IFNULL(0, 1)",
+        "Net Cost / NVL(0, 1)",
         "SELECT a FROM b",
         "CASE WHEN x > 0 THEN 1 END",
         "A WHERE B",
@@ -148,6 +196,8 @@ def test_explicit_dependency_requires_definition(text, name):
     ("text", "target", "names"),
     [
         ("SUM(a.x)", "T", ()),
+        ("SUM(a.x + -1)", "T", ()),
+        ("SUM(CASE WHEN a.x = '{x}' THEN a.y ELSE 0 END)", "T", ()),
         ("T = SUM(CASE WHEN a.x = 'Ａ..Ｂ' THEN a.y ELSE 0 END)", "T", ()),
         ("a.b = SUM(c.d)", "a.b", ("a.b",)),
         ("a.b = ROUND(c.d, 2)", "a.b", ("a.b",)),
@@ -160,3 +210,36 @@ def test_only_physical_rhs_columns_are_exempt(text, target, names):
     rule = formula_rule(text, target=target)
     assert analyze_business_formula(rule) == FormulaAnalysis(FormulaClass.PHYSICAL_SQL, names)
     assert _unresolved(rule, {}) == bool(names)
+
+
+@pytest.mark.parametrize(
+    ("text", "assertion"),
+    [("paid orders", "unpaid orders"), ("net cost", "Internet costs"), ("net cost", "net costs")],
+)
+def test_prose_requires_whole_words(text, assertion):
+    rule = formula_rule(text, assertion=assertion)
+    assert analyze_business_formula(rule).kind == FormulaClass.INVALID
+    assert _unresolved(rule, {})
+
+
+@pytest.mark.parametrize("name", ["a.b.c", "a..b", ".a", "a."])
+@pytest.mark.parametrize("template", ["{}", "SUM(CASE WHEN a.x = '{}' THEN a.y ELSE 0 END)"])
+def test_invalid_reference_even_with_matching_definition(name, template):
+    rule = formula_rule(template.format("${" + name + "}"))
+    context = (name, rule.business_domain, rule.object, rule.applicable_scope)
+    assert _unresolved(rule, {context: [claim(target=name)]})
+    assert analyze_business_formula(rule).kind == FormulaClass.INVALID
+
+
+@pytest.mark.parametrize("field", ["object", "display_label"])
+def test_aggregate_with_label_preserves_explicit_dependencies(field):
+    text = "Gross Sales = SUM(CASE WHEN a.x = '${dep}' THEN a.y ELSE 0 END)"
+    rule = formula_rule(text).model_copy(update={field: "Ｇross  Sales"})
+    assert analyze_business_formula(rule) == FormulaAnalysis(FormulaClass.PHYSICAL_SQL, ("dep",))
+
+
+@pytest.mark.parametrize("field", ["object", "display_label"])
+@pytest.mark.parametrize("rhs", ["Net Cost + Tax", "SUM(a.x)", "ROUND(a.x, 2)"])
+def test_assignment_accepts_normalized_rule_labels(field, rhs):
+    rule = formula_rule(f"Gross Sales = {rhs}").model_copy(update={field: "Ｇross  Sales"})
+    assert not _unresolved(rule, {})

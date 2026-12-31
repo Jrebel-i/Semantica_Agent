@@ -9,6 +9,8 @@ from decimal import Decimal
 from enum import StrEnum
 from fractions import Fraction
 
+import sqlglot
+from sqlglot import exp
 from sqlglot.dialects.doris import Doris
 
 from semantica_agent.semantic_audit.grounding import validate_public_content
@@ -167,6 +169,7 @@ _VALID_VAR_NAME = re.compile(
     r"^(?:[A-Za-z_][A-Za-z0-9_]*|[\u4e00-\u9fffA-Za-z0-9_]*[\u4e00-\u9fff][\u4e00-\u9fffA-Za-z0-9_]*)$"
 )
 _CONST_ERR = object()
+_CONST_NULL = object()
 
 
 def _bounded_fraction(val: Fraction) -> Fraction | object:
@@ -194,7 +197,69 @@ def _formula_nodes(tree: ast.AST) -> list[ast.AST]:
     return nodes
 
 
-def _const_number(node: ast.AST, source: bytes, values: dict[ast.AST, Fraction]):
+def _constant_power(base: Fraction, exponent: Fraction):
+    if exponent.denominator != 1 or abs(exponent) > 32 or (base == 0 and exponent < 0):
+        return _CONST_ERR
+    return _bounded_fraction(base**exponent.numerator)
+
+
+def _constant_call(name: str, args: list):
+    """Fold exact numeric results only. None denotes an unknown operand, not SQL NULL."""
+    if name in {"SUM", "AVG", "MIN", "MAX", "COUNT", "AGG"}:
+        return None
+    if name in {"IFNULL", "NVL", "NULLIF", "MOD", "POW", "POWER"} and len(args) != 2:
+        return _CONST_ERR
+    if name in {"ABS", "SQRT", "CEIL", "CEILING", "FLOOR"} and len(args) != 1:
+        return _CONST_ERR
+    if name in {"ROUND", "TRUNC", "TRUNCATE"} and len(args) > 2:
+        return _CONST_ERR
+    if name in {"COALESCE", "IFNULL", "NVL"}:
+        return next((arg for arg in args if arg is not _CONST_NULL), _CONST_NULL)
+    if name == "MOD" and args[1] == 0:
+        return _CONST_ERR
+    if name == "NULLIF":
+        if None in args:
+            return None
+        return _CONST_NULL if args[0] == args[1] else args[0]
+    if _CONST_NULL in args:
+        return _CONST_NULL
+    if None in args:
+        return None
+
+    value = args[0]
+    if name == "ABS":
+        return abs(value)
+    if name == "FLOOR":
+        return Fraction(math.floor(value))
+    if name in {"CEIL", "CEILING"}:
+        return Fraction(math.ceil(value))
+    if name in {"POWER", "POW"}:
+        return _constant_power(value, args[1])
+    if name == "SQRT":
+        if value < 0:
+            return _CONST_ERR
+        root = Fraction(math.isqrt(value.numerator), math.isqrt(value.denominator))
+        return root if root * root == value else None
+    if name == "MOD":
+        return _bounded_fraction(value - math.trunc(value / args[1]) * args[1])
+    if name == "LEAST":
+        return min(args)
+    if name == "GREATEST":
+        return max(args)
+    if name in {"ROUND", "TRUNC", "TRUNCATE"}:
+        digits = args[1] if len(args) == 2 else Fraction(0)
+        if digits.denominator != 1 or abs(digits) > _MAX_CONST_BITS // 4:
+            return _CONST_ERR
+        scale = Fraction(10) ** digits.numerator
+        magnitude = abs(value) * scale
+        if name == "ROUND":
+            magnitude += Fraction(1, 2)  # Decimal ties round away from zero.
+        result = math.trunc(magnitude) / scale
+        return _bounded_fraction(-result if value < 0 else result)
+    return None
+
+
+def _const_number(node: ast.AST, source: bytes, values: dict[ast.AST, object]):
     if isinstance(node, ast.Constant):
         if type(node.value) is int:
             return _CONST_ERR if abs(node.value) > _MAX_INT_LITERAL else Fraction(node.value)
@@ -212,11 +277,15 @@ def _const_number(node: ast.AST, source: bytes, values: dict[ast.AST, Fraction])
         return _bounded_fraction(Fraction(val))
     if isinstance(node, ast.UnaryOp):
         inner = values.get(node.operand)
+        if inner is _CONST_NULL:
+            return _CONST_NULL
         return -inner if inner is not None and isinstance(node.op, ast.USub) else inner
     if isinstance(node, ast.BinOp):
         left, right = values.get(node.left), values.get(node.right)
-        if isinstance(node.op, (ast.Div, ast.Mod)) and right == 0:
+        if isinstance(node.op, (ast.Div, ast.Mod)) and right in (0, _CONST_NULL):
             return _CONST_ERR
+        if _CONST_NULL in (left, right):
+            return _CONST_NULL
         if left is None or right is None:
             return None
         try:
@@ -231,15 +300,63 @@ def _const_number(node: ast.AST, source: bytes, values: dict[ast.AST, Fraction])
             if isinstance(node.op, ast.Mod):
                 return _bounded_fraction(left % right)
             if isinstance(node.op, ast.Pow):
-                if right.denominator == 1 and abs(right.numerator) <= 32:
-                    exp_int = right.numerator
-                    if left == 0 and exp_int < 0:
-                        return _CONST_ERR
-                    return _bounded_fraction(left**exp_int)
-                return _CONST_ERR
+                return _constant_power(left, right)
         except (ArithmeticError, ValueError, OverflowError):
             return _CONST_ERR
     return None
+
+
+def _arithmetic_nodes(expr: str) -> list[ast.AST]:
+    """Return an empty list for syntax outside the shared numeric expression grammar."""
+    if len(expr) > _MAX_FORMULA_LEN or "\n" in expr or "\r" in expr:
+        return []
+    try:
+        nodes = _formula_nodes(ast.parse(expr, mode="eval"))
+    except (SyntaxError, RecursionError, ValueError):
+        return []
+    call_funcs = {node.func for node in nodes if isinstance(node, ast.Call)}
+    for node in nodes:
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or not node.args:
+                return []
+            fname = node.func.id
+            if fname.isascii():
+                if fname.upper() not in _ALLOWED_FORMULA_FUNCS:
+                    return []
+            elif not _VALID_VAR_NAME.fullmatch(fname) or not all(
+                isinstance(arg, ast.Name) and _CJK_QUALIFIER.fullmatch(arg.id) for arg in node.args
+            ):
+                return []
+        elif isinstance(node, ast.Attribute):
+            if (
+                not isinstance(node.value, (ast.Name, ast.Attribute))
+                or not node.attr.isascii()
+                or node.attr.startswith("_")
+            ):
+                return []
+        elif isinstance(node, ast.Name):
+            if not _VALID_VAR_NAME.fullmatch(node.id):
+                return []
+            if node not in call_funcs and node.id.upper() in _SQL_VALUE_KEYWORDS:
+                return []
+        elif isinstance(node, ast.Constant) and type(node.value) not in (int, float):
+            return []
+    return nodes
+
+
+def _valid_constants(expr: str, nodes: list[ast.AST]) -> bool:
+    source = expr.encode("utf-8")
+    values = {}
+    for node in reversed(nodes):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            number = _constant_call(node.func.id.upper(), [values.get(arg) for arg in node.args])
+        else:
+            number = _const_number(node, source, values)
+        if number is _CONST_ERR:
+            return False
+        if number is not None:
+            values[node] = number
+    return True
 
 
 def _valid_arithmetic_rhs(rhs: str) -> bool:
@@ -258,62 +375,26 @@ def _valid_arithmetic_rhs(rhs: str) -> bool:
         return False
     expr = re.sub(r"(?<=\d)%(?=\s*(?:$|[+\-*/),]))", "/100", expr)
     expr = expr.replace("^", "**")
-    try:
-        nodes = _formula_nodes(ast.parse(expr, mode="eval"))
-    except (SyntaxError, RecursionError, ValueError):
-        return False
-    if not nodes:
-        return False
-    source = expr.encode("utf-8")
-    values = {}
-    call_funcs = {node.func for node in nodes if isinstance(node, ast.Call)}
-    for node in reversed(nodes):
-        if isinstance(node, ast.Call):
-            if not isinstance(node.func, ast.Name) or not node.args:
-                return False
-            fname = node.func.id
-            if fname.isascii():
-                if fname.upper() not in _ALLOWED_FORMULA_FUNCS:
-                    return False
-            elif not _VALID_VAR_NAME.fullmatch(fname) or not all(
-                isinstance(arg, ast.Name) and _CJK_QUALIFIER.fullmatch(arg.id) for arg in node.args
-            ):
-                return False
-        elif isinstance(node, ast.Attribute):
-            if (
-                not isinstance(node.value, (ast.Name, ast.Attribute))
-                or not node.attr.isascii()
-                or node.attr.startswith("_")
-            ):
-                return False
-        elif isinstance(node, ast.Name):
-            if not _VALID_VAR_NAME.fullmatch(node.id):
-                return False
-            if node not in call_funcs and node.id.upper() in _SQL_VALUE_KEYWORDS:
-                return False
-        elif isinstance(node, (ast.Constant, ast.UnaryOp, ast.BinOp)):
-            number = _const_number(node, source, values)
-            if number is _CONST_ERR:
-                return False
-            if number is not None:
-                values[node] = number
-    return True
+    nodes = _arithmetic_nodes(expr)
+    return bool(nodes) and _valid_constants(expr, nodes)
 
 
 # Match an entire operand. Never hide adjacent numbers, references or attributes
 # from the AST by replacing only a suffix of an invalid expression.
 _MULTIWORD = re.compile(
-    r"(?:^|(?<=[(,+*/-])) *([A-Za-z_\u4e00-\u9fff]\w*(?: +[A-Za-z_\u4e00-\u9fff]\w*)+)"
-    r"(?= *(?:$|[),+*/-]))"
+    r"(?:^|(?<=[(,+*/^%-])) *([A-Za-z_\u4e00-\u9fff]\w*(?: +[A-Za-z_\u4e00-\u9fff]\w*)+)"
+    r"(?= *(?:$|[),+*/^%-]))"
 )
 
 
 def _operand(match: re.Match[str]) -> str:
     words = match[1].split()
-    # ORDER introduces a clause only with BY, which remains reserved.
-    if any(
+    if _SQL_CLAUSE.search(match[1]) or any(
         not _VALID_VAR_NAME.fullmatch(word)
-        or (word.upper() in _SQL_VALUE_KEYWORDS and word.upper() != "ORDER")
+        or (
+            word.upper() in _SQL_VALUE_KEYWORDS
+            and word.upper() not in {"ORDER", "GROUP", "BY", "WITH"}
+        )
         for word in words
     ):
         return match[0]
@@ -332,7 +413,9 @@ def _arithmetic(rhs: str) -> bool:
                 return False
         elif char == ")":
             depth -= 1
-    if re.search(r"[+*/-]", expr):
+    if re.search(r"[+\-]\s*[+\-]|[*/]\s*\+", expr):
+        return False
+    if re.search(r"[+*/^%-]", expr):
         expr = _MULTIWORD.sub(_operand, expr)
     return _valid_arithmetic_rhs(expr)
 
@@ -342,8 +425,10 @@ def _arithmetic(rhs: str) -> bool:
 _PROSE_WORD = r"[^\W\d_][^\W_]*"
 _PROSE = re.compile(rf"{_PROSE_WORD}(?:(?:\s*[,、]\s*|\s+){_PROSE_WORD})+")
 _SQL_CLAUSE = re.compile(
-    r"\b(?:by|having|limit|offset|distinct|then|else|end|into|as|with|except|intersect|"
-    r"returning|values|qualify|partition|window|table|alter|create|truncate|exec)\b",
+    r"^\s*(?:show|use|grant|revoke|explain|describe|desc|set|begin|commit|rollback|drop|"
+    r"delete|insert|update|merge|call|select|with|create|alter|truncate|exec|execute)\b"
+    r"|\b(?:(?:group|order|partition)\s+by|case\s+when|having|limit|offset|distinct|then|"
+    r"else|end|into|as|except|intersect|returning|values|qualify|window|table)\b",
     re.IGNORECASE,
 )
 
@@ -353,7 +438,19 @@ def _grounded_prose(rule: Rule, text: str, normalized: str) -> bool:
         return False
     if _SQL_CLAUSE.search(normalized) or unsafe_business_formula(text):
         return False
-    return re.sub(r"[\s|]+", "", text) in re.sub(r"[\s|]+", "", rule.assertion)
+    if normalized.isascii():
+        try:
+            statement = sqlglot.parse_one(normalized, read="doris")
+        except (sqlglot.errors.SqlglotError, RecursionError):
+            pass  # Ordinary prose need not parse as SQL.
+        else:
+            if isinstance(statement, (exp.Command, exp.Query, exp.DML, exp.DDL)):
+                return False
+    phrase = re.sub(r"[\s|]+", " ", text).strip()
+    evidence = re.sub(r"[\s|]+", " ", rule.assertion)
+    left = r"(?<![A-Za-z0-9_])" if phrase[0].isascii() else ""
+    right = r"(?![A-Za-z0-9_])" if phrase[-1].isascii() else ""
+    return bool(re.search(left + re.escape(phrase) + right, evidence))
 
 
 def analyze_business_formula(rule: Rule) -> FormulaAnalysis:
@@ -372,32 +469,48 @@ def analyze_business_formula(rule: Rule) -> FormulaAnalysis:
         ):
             return _INVALID
 
-    if re.search(r"[+\-]\s*[+\-]|[*/]\s*\+", unquoted.translate(_FORMULA_UNICODE_OPS)):
+    if re.search(r"(?:^|\s)/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+", normalized):
         return _INVALID
     refs = list(_REF.finditer(normalized))
+    for match in refs:
+        if match[1] is None:
+            continue
+        name = match[1].strip()
+        if not name or (
+            "." in name and (name.count(".") != 1 or not _DOTTED_IDENT_TOKEN.fullmatch(name))
+        ):
+            return _INVALID
     remainder = _REF.sub("", normalized)
-    if "{" in remainder or "}" in remainder:
-        return _INVALID
-    if any(match[1] is not None and not match[1].strip() for match in refs):
+    if "${" in remainder or re.search(r"[{}]", _QUOTED_SQL_LITERAL.sub("", remainder)):
         return _INVALID
 
     lhs, rhs = split_top_level_assignment(normalized)
-    if lhs is not None and " ".join(lhs.split()) != " ".join(
-        _normalize_formula_outside_quotes(rule.target).split()
-    ):
+    if lhs is not None and " ".join(lhs.split()) not in {
+        " ".join(_normalize_formula_outside_quotes(label).split())
+        for label in (rule.target, rule.object, rule.display_label)
+        if label
+    }:
         return _INVALID
-    aggregate = verified_aggregate_expression(rule)
+    # The aggregate verifier accepts only the exact target as an assignment label.
+    # After validating aliases above, verify the unchanged RHS independently.
+    aggregate = verified_aggregate_expression(
+        rule if lhs is None else rule.model_copy(update={"formula": rhs})
+    )
     if aggregate and text.rstrip().endswith(aggregate) and normalized.rstrip().endswith(aggregate):
         physical = aggregate
     elif (
-        lhs in (None, rule.target)
-        and text in rule.assertion
+        text in rule.assertion
         and normalized == text
         and "${" not in normalized
         # SQLGlot treats a variable followed by a parenthesized number as a UDF.
         and not re.fullmatch(r"[A-Za-z]\s+\(\s*[.\d]+\s*\)", rhs)
         and is_sql_metric_expression(rhs)
     ):
+        # Single-word arithmetic can also parse as SQL. Check its constants without
+        # imposing business operator or percentage syntax on SQL expressions.
+        numeric = " ".join(rhs.split()) if "'" not in rhs else rhs
+        if not _valid_constants(numeric, _arithmetic_nodes(numeric)):
+            return _INVALID
         physical = rhs
     else:
         physical = None
