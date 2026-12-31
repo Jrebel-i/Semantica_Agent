@@ -164,8 +164,30 @@ the same frozen document and is read-only context for interpreting inherited
 subject, scope, and table column labels. Never emit context-only claims,
 evidence pointers into readonly_context, physical bindings based solely on
 readonly_context, or new obligations based solely on readonly_context."""
-_DERIVE = """Derive structured semantic statements for the supplied target from
+_TARGET_SCOPE = """Evaluate each source for the supplied frozen target. Include every statement
+that defines, calculates, constrains, qualifies, excludes, relates to, or changes
+the interpretation of that target. Include shared obligations and relationships
+to other entities whenever they affect the target. Do not require independent
+facts exclusively about unrelated peers with no effect on the target.
+When attribution is uncertain, preserve the obligation and report the uncertainty."""
+_HEADING_CONTEXT = """Interpret headings in the source or readonly_context.heading_path by meaning,
+regardless of heading names. A grounded top-level heading or document subject
+may establish business_domain. An inherited section heading or the top heading
+may establish applicable_scope. Never require pending solely for lack of an
+explicit domain label when both subject and scope are grounded. Never copy
+ungrounded Stage 1 mention metadata. A table_header cannot establish either field."""
+_PUBLIC_ASSERTION = """For an internal relative Markdown link such as [Visible Label](./path.md),
+keep the visible label and reference meaning in assertion. Omit relative file
+paths and internal Zone A links even when otherwise preserving verbatim text.
+A clearly named peer concept, metric, or component in a self-contained definition
+or composition relationship is not an unresolved subterm. Reserve unresolved_subterms
+for opaque undefined acronyms, codes, or missing business definitions whose meaning
+is required to interpret the claim itself."""
+_DERIVE = f"""Derive structured semantic statements for the supplied target from
 each source.
+{_TARGET_SCOPE}
+{_HEADING_CONTEXT}
+{_PUBLIC_ASSERTION}
 For each source, return one or more claims or a single pending entry.
 Never list the same source_id in both claims and pending.
 Never route FORMULA, FILTER, CONDITION, EXCEPTION, NEGATION, EXCLUDED,
@@ -238,7 +260,8 @@ otherwise different expression context. Use source_evidence_refs for
 provenance that does not establish a physical formula or filter.
 Do not infer unsupported relationships or bindings."""
 _LIST = (
-    """Independently enumerate the semantic obligations of every supplied source.
+    f"""Independently enumerate the semantic obligations of every supplied source.
+{_TARGET_SCOPE}
 Preserve meaning, polarity, quantities, units, relationships, conditions,
 exceptions, scope and validity.
 Reserve kind='REFERENCE' only for an explicit cross-reference to a separate
@@ -256,13 +279,15 @@ field dependency, aggregation method, identifier, usage count, or observation
 date is not a condition unless the source states a qualification that constrains
 applicability, inclusion, calculation, or use.
 Give each obligation the narrowest available supporting evidence pointer.
-An empty inventory is allowed only when no semantic obligation exists.
+An empty inventory is allowed only when no obligation applies to the target.
 Return each source exactly once."""
     + "\n"
     + INVENTORY_LITERAL_GUIDANCE
 )
-_ASSESS = """Independently assess the completeness and semantic equivalence of the
+_ASSESS = f"""Independently assess the completeness and semantic equivalence of the
 candidate statements against the supplied sources and your own inventory.
+{_TARGET_SCOPE}
+{_HEADING_CONTEXT}
 Check each definition's mapping, role and restrictions against the original
 source. Accept structured definitions for the current target, source table,
 source column, aggregation method, and other descriptive properties when they
@@ -280,7 +305,13 @@ Verify each display_label faithfully names the frozen target from the
 evidence. Reject unsupported or misleading labels with UNSUPPORTED_CLAIM.
 Use only that source's allowed_claim_aliases and allowed_obligation_aliases.
 Account for every obligation exactly once. If own_inventory is empty, return dispositions=[].
-Link each COVERED obligation to a supplied claim. Mark uncovered obligations MISSING.
+Assess the complete set of candidate claims for each source. Multiple claims may
+jointly cover one obligation. For each COVERED disposition include every necessary
+supporting claim_id in claim_ids. Mark uncovered obligations MISSING.
+Do not report EXCEPTION_OMISSION or CONDITION_OMISSION merely because a claim
+does not repeat a qualification recorded in a sibling claim's structured conditions
+or exceptions for the same source and applicable scope. Reject coverage by
+prose alone or by an unrelated claim or scope.
 When allowed_claim_aliases is empty, mark every obligation in own_inventory
 MISSING with claim_ids=[] and omit claim_id on defects. Never invent a claim alias.
 Never return PASS when any obligation is MISSING.
@@ -307,7 +338,10 @@ Use a repairable verdict only when the source supports a correction.
 Use a blocking verdict for unresolved contradictions.
 Use an incomplete verdict when verification cannot be completed.
 Return each source exactly once."""
-_CORRECT = """Correct the identified substantive defects for the supplied sources.
+_CORRECT = f"""Correct the identified substantive defects for the supplied sources.
+{_TARGET_SCOPE}
+{_HEADING_CONTEXT}
+{_PUBLIC_ASSERTION}
 Repair each expected_field directly. Restore conditions and exceptions
 in their structured fields, not solely in assertion.
 For CLASSIFICATION_LOSS, follow repair_instruction and any required_obligation_kinds.
