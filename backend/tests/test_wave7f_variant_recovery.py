@@ -488,3 +488,51 @@ def test_partial_consistent_metadata_does_not_reject_other_operand(confirmed_col
     plan = build([parent], text)
     assert not plan.review_blockers
     assert plan.assets[parent.ref].kind == "metric"
+
+
+@pytest.mark.parametrize(
+    "pins",
+    [
+        (PAID, PAID),
+        (PAID, f"| {PAID} | 必须执行 |"),
+        (PAID, "L8"),
+    ],
+)
+def test_contested_where_table_row_blocks_as_ambiguous_not_mismatch(pins):
+    row = f"| {PAID} | 必须执行 |"
+    text = (
+        f"{FIRST}\n{SECOND}\nTable: {TABLE}\nGrain: item_num\n"
+        f"## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n{row}"
+    )
+    claims = [
+        physical(
+            formula,
+            text,
+            name,
+            filters=[dict(kind="REQUIRED", expression=PAID, source_span=pin)],
+        )
+        for (formula, name), pin in zip([(FIRST, "第一"), (SECOND, "第二")], pins, strict=True)
+    ]
+    assert_blocked(claims, text, "AMBIGUOUS_SIBLING_OWNER")
+
+
+def test_bare_filter_claim_competing_with_named_peer_on_where_row_is_ambiguous():
+    row = f"| {PAID} | 必须执行 |"
+    text = (
+        f"{FIRST}\n{SECOND}\nTable: {TABLE}\nGrain: item_num\n"
+        f"## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n{row}"
+    )
+    first = physical(
+        FIRST,
+        text,
+        "第一",
+        filters=[dict(kind="REQUIRED", expression=PAID, source_span=PAID)],
+    )
+    second = physical(
+        SECOND,
+        text,
+        "第二",
+        filters=[dict(kind="REQUIRED", expression=PAID, source_span=PAID)],
+    )
+    peer = verified("filter", row, 8, target="第二")
+    assert_blocked([first, second, peer], text, "AMBIGUOUS_SIBLING_OWNER")

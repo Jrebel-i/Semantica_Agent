@@ -919,8 +919,9 @@ def public_field_names(text):
     return {field: next(iter(labels)) for field, labels in names.items() if len(labels) == 1}
 
 
-def _apply_structured_filters(candidates, filters, lines, by_owner, covered):
+def _apply_structured_filters(candidates, filters, lines, by_owner, covered, conflicts=()):
     """Check formula receipts against rows assigned by the document ownership pass."""
+    conflict_lines = set(conflicts)
     table_predicates = {key for rows in by_owner.values() for key in rows}
     for candidate in candidates:
         filter_rows = by_owner[id(candidate)]
@@ -968,7 +969,7 @@ def _apply_structured_filters(candidates, filters, lines, by_owner, covered):
                 if len(matches) > 1 and not lines:
                     candidate.filter_mismatch = True
                     continue
-            elif key in table_predicates:
+            elif key in table_predicates and not conflict_lines.intersection(coordinates):
                 candidate.filter_mismatch = True
                 continue
             row = VariantRow(

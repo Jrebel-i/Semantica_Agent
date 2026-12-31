@@ -1145,6 +1145,7 @@ def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, ro
                   restricted_identifiers, filters=None):
     proposed = []
     ownership = defaultdict(set, {n: set(ids) for n, ids in cited.items()})
+    filter_claims = defaultdict(set)
     ambiguous, covered = [], set()
     operands = {}
     exclusive = set(rows)
@@ -1155,7 +1156,7 @@ def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, ro
         for predicate, coordinates in (filters or {}).get(id(candidate), ()):
             exclusive.update(coordinates)
             for number in coordinates:
-                ownership[number].add(id(candidate))
+                filter_claims[number].add(id(candidate))
             if predicate.kind != "EXPLANATORY":
                 columns.update(_expression_columns(predicate.expression))
         operands[id(candidate)] = columns
@@ -1263,14 +1264,17 @@ def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, ro
             if record.kind not in (ContributionKind.SOURCE_TABLE, ContributionKind.GRAIN)
             for span in record.spans
         )
+    contested = {
+        n: ownership[n] | filter_claims[n] for n in ownership.keys() | filter_claims.keys()
+    }
     conflicts = {
-        n for n, ids in ownership.items() if len(ids) > 1 and (
+        n for n, ids in contested.items() if len(ids) > 1 and (
             n in exclusive or not 1 <= n <= len(raw_lines)
             or not _shared_declaration(raw_lines[n - 1], ids, sources, grains)
         )
     }
     for candidate in candidates:
-        candidate.ambiguous |= any(id(candidate) in ownership[n] for n in conflicts)
+        candidate.ambiguous |= any(id(candidate) in contested[n] for n in conflicts)
         rules = [candidate.claim.statement]
         rules.extend(p.statement for p, _, c in proposed if c is candidate)
         starts = [r.effective_from for r in rules if getattr(r, "effective_from", None)]
@@ -1284,7 +1288,7 @@ def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, ro
         else:
             owner.composed_sources |= bool(part.tables)
             part.attach(owner, peer)
-    return ambiguous, ownership, covered
+    return ambiguous, ownership, covered, conflicts
 
 
 def attach_verified_metadata(claims, candidates, text, lines, dropped, targets,
@@ -1302,7 +1306,7 @@ def attach_verified_metadata(claims, candidates, text, lines, dropped, targets,
     active = set().union(*aliases.values())
     reserved = active | {name.casefold() for name in frozen_targets}
     rows, sections = _physical_rows(text)
-    ambiguous, _, _ = _assign_peers(
+    ambiguous, _, _, _ = _assign_peers(
         peers, candidates, aliases, reserved, len(candidates) > 1 or bool(reserved - active),
         text.splitlines(), rows, sections, dropped, excluded, {}, targets,
         _field_table_rows(text), lines, restricted_identifiers,
@@ -1413,7 +1417,7 @@ def compose_structured_variants(
             if f.source_span.strip() != f.expression and f.kind != "EXPLANATORY":
                 for n in coordinates:
                     cited[n].add(id(candidate))
-    ambiguous, ownership, covered = _assign_peers(
+    ambiguous, ownership, covered, conflicts = _assign_peers(
         claims, candidates, aliases, reserved, multiple, raw_lines, rows, sections, dropped,
         excluded_spans or {}, cited, {t.casefold() for t in all_targets or ()},
         relationship_rows, lines, restricted_identifiers, filters,
@@ -1432,7 +1436,7 @@ def compose_structured_variants(
             if number in lines and _excluded_note(row, lines[number], ignored):
                 continue
             ownership[number].add(id(candidates[0]))
-        if len(ownership[number]) > 1:
+        if number in conflicts or len(ownership[number]) > 1:
             # All competing owners already carry the ambiguity diagnostic.
             continue
         if not ownership[number] or not row.predicate:
@@ -1442,6 +1446,6 @@ def compose_structured_variants(
             continue
         key = next(iter(ownership[number]))
         by_owner[key][_canonical_filter_list([row.predicate])].append(row)
-    _apply_structured_filters(candidates, filters, lines, by_owner, covered)
+    _apply_structured_filters(candidates, filters, lines, by_owner, covered, conflicts)
     _check_candidate_labels(candidates, restricted_identifiers)
     return candidates, ambiguous
