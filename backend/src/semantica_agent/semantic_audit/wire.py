@@ -222,6 +222,18 @@ INVENTORY_LITERAL_GUIDANCE = (
 )
 
 
+def inventory_literal_guidance(*, strict: bool = False) -> str:
+    if not strict:
+        return INVENTORY_LITERAL_GUIDANCE
+    return INVENTORY_LITERAL_GUIDANCE.replace(
+        " (omit only when the schema permits omission)", ""
+    ).replace(
+        "set both to null when required by schema or "
+        "omit both optional value fields when permitted,",
+        "set both to null",
+    )
+
+
 _NUMBER = re.compile(r"[+-]?\d+(?:\.\d+)?%?")
 
 

@@ -2,6 +2,8 @@
 
 import json
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
@@ -75,6 +77,19 @@ def _prepare_with_retry_reason(prepare_request, retry_reason=None):
     return prepare_request(retry_reason=retry_reason)
 
 
+# Preflight, packing, retries and receipt validation must all serialize the same format.
+_PRE_WAVE9A = ContextVar("stage1_pre_wave9a", default=False)
+
+
+@contextmanager
+def patch_request_format(*, pre_wave9a):
+    token = _PRE_WAVE9A.set(pre_wave9a)
+    try:
+        yield
+    finally:
+        _PRE_WAVE9A.reset(token)
+
+
 def _repair_retry_reason(
     stage: str, error_code: str | None, data: dict, *, legacy: bool = False
 ) -> str | None:
@@ -84,6 +99,13 @@ def _repair_retry_reason(
     reason = diagnostic.get("reason") if isinstance(diagnostic, dict) else None
     if stage.startswith("repair"):
         return reason if is_repair_correction_code(reason) else None
+    if (
+        not legacy
+        and not _PRE_WAVE9A.get()
+        and stage.startswith("extract")
+        and reason in ("incomplete_temporal_route", "invalid_temporal_route")
+    ):
+        return reason
     if (
         not legacy
         and stage.startswith("inventory")
@@ -587,14 +609,32 @@ def latest_migration_call(session: Session, task_id: str) -> ZoneAMigrationCall 
     )
 
 
-def is_replacement_task(task: ZoneAMigrationTask | None) -> bool:
+class FrozenPatchPieces(list):
+    """A partition matched against the complete saved obligation-patch-v1 digest."""
+
+    def __init__(self, pieces, *, pre_wave9a):
+        super().__init__(pieces)
+        self.pre_wave9a = pre_wave9a
+
+
+def _frozen_repair_protocol(task: ZoneAMigrationTask | None) -> str | None:
     if not task or not task.batch_plan_sha256 or not task.batches:
-        return False
+        return None
     try:
         execution = json.loads(task.batches[0].anchor_json)["_execution"]
     except (KeyError, ValueError, TypeError):
-        return False
-    return execution == dict(EXECUTION_V3, repair="replacement-v1")
+        return None
+    if execution == dict(EXECUTION_V3, repair="replacement-v1"):
+        return "replacement-v1"
+    if execution in (EXECUTION_V3, dict(EXECUTION_V3, partial_quarantine_enabled=True)):
+        return EXECUTION_V3["repair"]
+    return None
+
+
+def is_replacement_task(task: ZoneAMigrationTask | None) -> bool:
+    # Both usecases pass the saved digest through the original replacement lookup hook.
+    # The matching plan, not this routing flag, determines the actual repair protocol.
+    return _frozen_repair_protocol(task) is not None
 
 
 def is_frozen_replacement(factory: sessionmaker, task_id: str) -> bool:
@@ -617,6 +657,8 @@ def _batch_anchor(piece, execution):
 
 
 def frozen_batches_match(task, pieces, generate_model, verify_model, *, semantic, execution):
+    if semantic and isinstance(pieces, FrozenPatchPieces):
+        execution = dict(execution, repair=EXECUTION_V3["repair"])
     if semantic and (task.generate_model, task.verify_model) != (generate_model, verify_model):
         return False
     try:
@@ -967,7 +1009,7 @@ class Checkpoints:
     def select_frozen_repair(self, legacy_digest):
         with self.factory() as session:
             task = session.get(ZoneAMigrationTask, self.task_id)
-            if is_replacement_task(task):
+            if _frozen_repair_protocol(task) == "replacement-v1":
                 version = session.get(ZoneADocumentVersion, task.version_id)
                 self.digest = legacy_digest(version.parser_version, version.content_sha256)
                 self.repair_protocol = "replacement-v1"

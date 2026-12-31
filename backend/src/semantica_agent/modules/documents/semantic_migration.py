@@ -42,7 +42,6 @@ from semantica_agent.semantic_audit.quarantine import (
     valid_span,
 )
 from semantica_agent.semantic_audit.wire import (
-    INVENTORY_LITERAL_GUIDANCE,
     AuditWireV3,
     CrossAuditWireV3,
     DefectBinding,
@@ -53,6 +52,7 @@ from semantica_agent.semantic_audit.wire import (
     ResolvedEvidence,
     _obligation_identity,
     canonical_bytes,
+    inventory_literal_guidance,
     materialize_audit_v3,
     materialize_cross_audit_v3,
     materialize_inventory_v3,
@@ -60,13 +60,16 @@ from semantica_agent.semantic_audit.wire import (
 
 from . import semantic_repair as patches
 from .checkpoints import (
+    _PRE_WAVE9A,
     EXECUTION_V3,
     STAGE1_BEHAVIORAL_REVISION,
     STAGE1_PROTOCOL_V3,
     Checkpoints,
+    FrozenPatchPieces,
     NodeCall,
     SplitNode,
     local_repair_failure,
+    patch_request_format,
     rejection_salt,
     stage1_limits,
     valid_redaction_tokens,
@@ -168,8 +171,10 @@ _INVENTORY_GUIDANCE = (
 )
 _INVENTORY_CORRECTIONS = {
     "ungrounded_literal": (
-        "Use an in-evidence registered literal reference or an exact contiguous "
-        "source substring. Preserve every obligation."
+        "Use a registered value_ref from the same source wholly inside the cited evidence "
+        "(value_or_operator=null), or an exact contiguous substring of that evidence in "
+        "value_or_operator (value_ref=null). Never use a numeric token fragment. If no exact "
+        "literal applies, set both to null. Preserve every obligation."
     ),
     "duplicate_value_source": (
         "value_ref and value_or_operator are mutually exclusive. Populate at most one "
@@ -203,7 +208,31 @@ exceptions, scope and validity.
 Give each obligation the narrowest available supporting evidence pointer.
 An empty inventory is allowed only when no semantic obligation exists.
 Return each source exactly once."""
+_TEMPORAL_GUIDANCE = (
+    "Set temporal_change=true only for a genuine rule validity transition with both a "
+    "non-empty scope and an explicit effective_from supported by the evidence. Never set it "
+    "for process, scenario, reference, or skip. Use temporal_change=false for observation "
+    "periods, time filters, and historical descriptions without an explicit effective start. "
+    "Preserve those constraints. If a genuine change lacks scope or an explicit start date, "
+    "report unresolved_reason (in a patch use UNRESOLVED with reason when authorized). "
+    "Never invent dates or silently discard a change."
+)
+_EXTRACT_CORRECTIONS = {
+    "incomplete_temporal_route": "Missing scope or effective_from. " + _TEMPORAL_GUIDANCE,
+    "invalid_temporal_route": "Incompatible statement type. " + _TEMPORAL_GUIDANCE,
+}
+_PRE_WAVE9A_CORRECTIONS = {
+    "inventory": dict(
+        _INVENTORY_CORRECTIONS,
+        ungrounded_literal=(
+            "Use an in-evidence registered literal reference or an exact contiguous "
+            "source substring. Preserve every obligation."
+        ),
+    )
+}
+_STAGE_CORRECTIONS = {"extract": _EXTRACT_CORRECTIONS, "inventory": _INVENTORY_CORRECTIONS}
 _ROUTE_GUIDANCE = (
+    _TEMPORAL_GUIDANCE + "\n"
     "Use process, scenario, reference, and skip only when a statement has no independent "
     "substantive qualification. Represent conditions, exceptions, boundaries, formulas, "
     "and validity constraints through supported substantive statements. When narrative "
@@ -372,7 +401,7 @@ def _prompts(schemas):
         + _stage_guidance(k, knowledge=knowledge)
         + ("\n" + _ROUTE_GUIDANCE if k in ("extract", "repair") else "")
         + (
-            "\n" + _INVENTORY_THRESHOLD_GUIDANCE + "\n" + INVENTORY_LITERAL_GUIDANCE
+            "\n" + _INVENTORY_THRESHOLD_GUIDANCE + "\n" + inventory_literal_guidance()
             if k == "inventory"
             else ""
         )
@@ -381,6 +410,22 @@ def _prompts(schemas):
 
 
 PROMPTS = _prompts(_SCHEMAS)
+_STRICT_INVENTORY = (
+    _COMMON.replace("omit value_or_operator", "set value_or_operator to null")
+    .replace("Omit optional fields when absent.", "Set absent nullable fields to null.")
+    + "\n"
+    + _INVENTORY
+    + "\n"
+    + _wire_schema(InventoryWireV3, False)[0]
+    + "\n"
+    + _SINGLE_LINE_GUIDANCE
+    + ' For evidence provide only {"lines": [start, end]} or {"ref": "..."}, never both keys. '
+    "For required nullable value_ref and value_or_operator, always set the unused field "
+    "to null. Never make both non-null.\n"
+    + _INVENTORY_THRESHOLD_GUIDANCE
+    + "\n"
+    + inventory_literal_guidance(strict=True)
+)
 _KNOWLEDGE_SCHEMAS = dict(_SCHEMAS, extract=KnowledgeExtractWireV3, repair=KnowledgeExtractWireV3)
 _KNOWLEDGE_PROMPTS = _prompts(_KNOWLEDGE_SCHEMAS)
 
@@ -457,6 +502,12 @@ def _thinking(model, kind, profile=None):
     return stage_thinking_policy(
         model, "cross_piece" if kind == "cross_piece_audit" else kind, stage2=False, profile=profile
     )
+
+
+def _plan_prompt(prompt):
+    if _PRE_WAVE9A.get():
+        return prompt.replace(_TEMPORAL_GUIDANCE + "\n", "")
+    return prompt
 
 
 def plan_digest_v3(
@@ -544,7 +595,7 @@ def plan_digest_v3(
         policy_digest=policy.policy_digest,
         base_url=policy.base_url,
         models=models,
-        prompts={k: _prompt_digest(v) for k, v in prompts.items()},
+        prompts={k: _prompt_digest(_plan_prompt(v)) for k, v in prompts.items()},
         schemas={k: _wire_schema(v, legacy_replacement)[1] for k, v in schemas.items()},
         parser_version=parser_version,
         content_sha256=content_sha256,
@@ -567,6 +618,9 @@ def plan_digest_v3(
         if structural_index and (fingerprint := structural_index.fingerprint()):
             identity["structural_index"] = fingerprint
         identity["behavior"] = STAGE1_BEHAVIORAL_REVISION
+        if not _PRE_WAVE9A.get():
+            identity["strict_inventory"] = _prompt_digest(_STRICT_INVENTORY)
+            identity["corrections"] = _STAGE_CORRECTIONS
         escalation = getattr(policy, "escalation", None)
         if escalation and escalation.stage1_task_cap:
             identity["escalation"] = escalation.config_fingerprint
@@ -603,7 +657,7 @@ def _request(
         budget=model.window,
         disable_thinking=model.disable_thinking,
         audit=audit,
-        system_prompt=system_prompt,
+        system_prompt=_plan_prompt(system_prompt),
         payload=payload,
     )
     if legacy and not patch_schema and not wire.json_object:
@@ -645,6 +699,15 @@ def _prepare_stage(
     options = {}
     if _configured(model):
         policy = _thinking(model, kind, profile)
+        output = policy.structured_output_profile
+        if not _PRE_WAVE9A.get() and kind == "inventory" and params["system_prompt"] in (
+            PROMPTS["inventory"], _STRICT_INVENTORY
+        ):
+            params["system_prompt"] = (
+                _STRICT_INVENTORY
+                if output and output.preferred_mode in ("json_schema", "forced_tool")
+                else PROMPTS["inventory"]
+            )
         payload = params["payload"]
         schemas = (
             _KNOWLEDGE_SCHEMAS if payload.get("project_type") == "knowledge_only" else _SCHEMAS
@@ -818,6 +881,16 @@ def prepare_task_plan(*args, frozen_replacement_digest=None, file_format=""):
 
     # Different instructions change both the preflight byte count and the partition.
     # Match a complete plan before using any receipt. Never retry with a weaker check.
+    for historical in (False, True):
+        try:
+            with patch_request_format(pre_wave9a=historical):
+                pieces, digest = prepare_plan(*args, file_format=file_format)
+        except DualModelCallError as exc:
+            if exc.code != "MODEL_WINDOW_EXCEEDED":
+                raise
+            continue
+        if digest == frozen_replacement_digest:
+            return FrozenPatchPieces(pieces, pre_wave9a=historical), digest, _WAVE_C_WIRE
     for wire in (_WAVE_C_WIRE, _ORIGINAL_WIRE, _WAVE_E_WIRE):
         try:
             pieces, digest = prepare_plan(*args, legacy_replacement=True, replacement_wire=wire)
@@ -2169,6 +2242,8 @@ class Runner:
             current, request_digest, verify = (
                 rebuild() if len(self.rejected_tokens) != before_tokens else request
             )
+            stages = _PRE_WAVE9A_CORRECTIONS if _PRE_WAVE9A.get() else _STAGE_CORRECTIONS
+            corrections = stages.get(kind, {})
             if patch_schema and is_repair_correction_code(retry_reason):
                 payload = current["payload"].copy()
                 instructions = {
@@ -2222,19 +2297,15 @@ class Runner:
                     patch_schema=patch_schema,
                     structural_index=self.structural_index,
                 )
-            elif (
-                not self.is_legacy_replacement
-                and stage.startswith("inventory")
-                and retry_reason in _INVENTORY_CORRECTIONS
-            ):
+            elif not self.is_legacy_replacement and retry_reason in corrections:
                 payload = current["payload"].copy()
                 payload["correction"] = {
                     "failure_code": retry_reason,
-                    "instruction": _INVENTORY_CORRECTIONS[retry_reason],
+                    "instruction": corrections[retry_reason],
                 }
                 current, request_digest, verify = _request(
                     model,
-                    "inventory",
+                    kind,
                     payload,
                     stage=stage,
                     execution=current.get("execution"),
@@ -3289,7 +3360,7 @@ class Runner:
                                 budget=model.window,
                                 disable_thinking=model.disable_thinking,
                                 audit=model.role != "primary",
-                                system_prompt=_PATCH_PROMPTS[schema],
+                                system_prompt=_plan_prompt(_PATCH_PROMPTS[schema]),
                                 payload=dict(
                                     self.repair_payload(payload),
                                     execution=node.execution_meta(frozen_digest),
@@ -4420,25 +4491,27 @@ def run_stage1_semantic_v3(
     checkpoints.freeze_semantic_v3(
         pieces, policy.primary.model, ",".join(v.model for v in policy.verifiers)[:128]
     )
-    return finish_semantic(
-        runner,
-        pieces,
-        project_type,
-        lines,
-        [
-            w
-            for w in parser_warnings
-            if partial_quarantine_enabled
-            or w.get("severity") in ("error", "fatal")
-            or w.get("text_loss")
-            or w.get("unreadable")
-        ],
-        STAGE1_PROTOCOL_V3,
-        group_spans,
-        _cross_piece,
-        defer_final_scrub=defer_final_scrub,
-        partial_quarantine_enabled=partial_quarantine_enabled,
-    )
+    historical = isinstance(pieces, FrozenPatchPieces) and pieces.pre_wave9a
+    with patch_request_format(pre_wave9a=historical):
+        return finish_semantic(
+            runner,
+            pieces,
+            project_type,
+            lines,
+            [
+                w
+                for w in parser_warnings
+                if partial_quarantine_enabled
+                or w.get("severity") in ("error", "fatal")
+                or w.get("text_loss")
+                or w.get("unreadable")
+            ],
+            STAGE1_PROTOCOL_V3,
+            group_spans,
+            _cross_piece,
+            defer_final_scrub=defer_final_scrub,
+            partial_quarantine_enabled=partial_quarantine_enabled,
+        )
 
 
 def _apply_quarantine(audited, generated, pieces, owners, verified, warnings):
@@ -4581,6 +4654,7 @@ def finish_semantic(
     generated_owners = []
     questions = {}
     generated_questions = []
+    rejected_question_owners = set()
     blocking_sources = set()
     warnings = set()
     generated = {k: [] for k in Stage1ExtractResponse.model_fields}
@@ -4944,6 +5018,8 @@ def finish_semantic(
                 owners = frozenset(s.source_id for s in spans if _question_touches(s, q))
                 generated_questions.append((owners, q.model_dump()))
                 if owners & rejected or not owners <= decision.accepted_source_ids:
+                    rejected_question_owners.update(owners & rejected)
+                    rejected_question_owners.update(owners - decision.accepted_source_ids)
                     continue
                 item_pub = q.public()
                 q_key = tuple(
@@ -5106,6 +5182,16 @@ def finish_semantic(
         q for owners, q in generated_questions if safe_internal_question(owners, q)
     ]
     questions = {k: q for k, (owners, q) in questions.items() if accepted_question(owners, q)}
+    rejected_question_owners.update(blocking_sources)
+    blocked_owner = sum(
+        bool(owners & rejected_question_owners) for owners, _ in generated_questions
+    )
+    receipt["question_diagnostics"] = dict(
+        generated=len(generated_questions),
+        accepted=len(questions),
+        blocked_owner=blocked_owner,
+        withheld=len(generated_questions) - blocked_owner - len(questions),
+    )
     pending.extend(
         dict(reason=q["impact"], start_line=q["start_line"], end_line=q["end_line"])
         for q in questions.values()
