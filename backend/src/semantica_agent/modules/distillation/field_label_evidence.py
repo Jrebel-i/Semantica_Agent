@@ -43,7 +43,7 @@ def compatible_tables(tables):
     return all(_same_table(a, b) for a, b in combinations(set(tables), 2))
 
 
-def candidate_identifiers(evidence):
+def candidate_identifiers(evidence, contributions=()):
     names = set(getattr(evidence, "grain_columns", ()))
     names.update(getattr(evidence, "dimension_columns", ()))
     names.update(getattr(evidence, "logical_field_map", {}).values())
@@ -58,6 +58,11 @@ def candidate_identifiers(evidence):
     for fact in getattr(evidence, "filter_facts", ()):
         names.update(expression_identifiers(fact.predicate))
         names.update(part.strip('"`') for part in fact.field_name.split("."))
+    for record in contributions:
+        if field := getattr(record, "field", None):
+            names.update(part.strip('"`') for part in field.split("."))
+        if table := getattr(record, "table", None):
+            names.update(part.strip('"`') for part in table.split("."))
     return names
 
 
@@ -302,7 +307,9 @@ def resolve_public_field(
     normalized = {
         " ".join(unicodedata.normalize("NFKC", item.label).casefold().split()) for item in matches
     }
-    restricted = candidate_identifiers(candidate.evidence).union(restricted_identifiers)
+    restricted = candidate_identifiers(
+        candidate.evidence, getattr(candidate, "contributions", ())
+    ).union(restricted_identifiers)
     if len(normalized) != 1 or not all(
         _safe_label(m.label, field, "", restricted) for m in matches
     ):

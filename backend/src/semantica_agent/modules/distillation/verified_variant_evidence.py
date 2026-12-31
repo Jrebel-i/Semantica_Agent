@@ -11,6 +11,7 @@ from sqlglot import exp
 
 from .evidence_identity import Rule, overlaps, semantic_fingerprint
 from .field_label_evidence import (
+    _TOKEN,
     FieldLabelEvidence,
     _claim_labels,
     _field_declaration,
@@ -81,6 +82,27 @@ _QUALIFICATION = re.compile(
     r"\b(?:only|if|unless|must|except|when|required|restricted|limited|where|filter)\b",
     re.I | re.ASCII,
 )
+_DECL_ASSIGN = re.compile(
+    r"((?:粒度|主键|表名?|\b(?:grain|primary\s+key|from|join|table)\b)\s*)=(?!=)",
+    re.I,
+)
+_RESTRICTION_FIELD_TAG = re.compile(rf"(.+?)\s*[:：]\s*({_TOKEN})[。.]?")
+
+
+def _has_qualification(text: str) -> bool:
+    return bool(_QUALIFICATION.search(_DECL_ASSIGN.sub(r"\1：", text)))
+
+
+def _is_dated_field_declaration(text: str) -> bool:
+    declaration = _field_declaration(text)
+    if not declaration:
+        return False
+    _, table, _ = declaration
+    return not (
+        table and (table + ".") in text and _TABLE_PREFIX.search(text.split(table + ".")[0])
+    )
+
+
 _PIN = re.compile(r"L(\d+)(?:-L\1)?")
 _EXCLUSION_CUE = re.compile(
     r"排除|除外|剔除|不计入|不纳入|不算|不含|不包括|不包含|去除|去掉|过滤掉|忽略|"
@@ -533,12 +555,29 @@ def _typed_part(claim, raw_lines, rows, dropped, sections, relationships, lines,
         part.tables.clear()
         part.grains.clear()
         verified_spans = [span for _, span in verified]
+        restricted_folded = {r.casefold() for r in restricted if r}
         for row, span in part.rows:
             if row.predicate or row.notes != [rule.assertion] or span not in verified_spans:
                 continue
-            if declaration := _field_declaration(rule.assertion):
-                column, _, name = declaration
-                if name and "|" not in rule.assertion and _QUALIFICATION.search(name):
+            if project_public_prose(
+                rule.assertion, source_text=rule.assertion, restricted_identifiers=restricted
+            ):
+                continue
+            if match := _RESTRICTION_FIELD_TAG.fullmatch(rule.assertion.strip()):
+                name, raw_token = match[1].strip(), match[2]
+                token = raw_token.strip("`")
+                column = token.rpartition(".")[2].casefold()
+                if (
+                    name
+                    and "|" not in rule.assertion
+                    and _QUALIFICATION.search(name)
+                    and (
+                        "`" in raw_token
+                        or "." in token
+                        or "_" in token
+                        or column in restricted_folded
+                    )
+                ):
                     prose = project_public_prose(
                         name, source_text=rule.assertion,
                         restricted_identifiers=(*restricted, column),
@@ -548,14 +587,14 @@ def _typed_part(claim, raw_lines, rows, dropped, sections, relationships, lines,
         _record_roles(part, verified, key, restricted)
         return part
     if rule.conditions or rule.exceptions or any(
-        _QUALIFICATION.search(value) or _NEGATIVE.search(value)
+        _has_qualification(value) or _NEGATIVE.search(value)
         for value in (rule.assertion, *(text for text, _ in verified))
     ):
         return _Contribution()
     if rule.effective_from or rule.effective_to:
         # Dated source/grain declarations participate in the owner's interval check.
         # Never turn a dated field declaration into private binding evidence.
-        if not part.grains and any(_field_declaration(text) for text, _ in verified):
+        if not part.grains and any(_is_dated_field_declaration(text) for text, _ in verified):
             return _Contribution()
         _record_roles(part, verified, key, restricted, table_delivery=DeliveryKind.STRUCTURED_ASSET)
         return part
@@ -1116,9 +1155,13 @@ def attach_verified_metadata(claims, candidates, text, lines, dropped, targets,
 def _check_candidate_labels(candidates, restricted_identifiers):
     # Check after all peers and receipts have contributed their physical identifiers.
     for candidate in candidates:
-        if not candidate.field_labels:
+        if not candidate.field_labels and not any(
+            record.kind == ContributionKind.FIELD_LABEL for record in candidate.contributions
+        ):
             continue
-        restricted = candidate_identifiers(candidate.evidence).union(restricted_identifiers)
+        restricted = candidate_identifiers(
+            candidate.evidence, candidate.contributions
+        ).union(restricted_identifiers)
         candidate.field_labels = tuple(
             item for item in candidate.field_labels
             if _safe_label(item.label, item.field, "", restricted)

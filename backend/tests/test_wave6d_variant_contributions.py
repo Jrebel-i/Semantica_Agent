@@ -413,3 +413,67 @@ def test_projected_description_is_not_absorbed_as_binding():
     assert record.kind == ContributionKind.DESCRIPTIVE
     assert record.delivery == DeliveryKind.TOPIC_PARAGRAPH and record.public_text == "参见附注。"
     assert peer not in variants(peer).claims
+
+
+def test_sibling_source_column_blocks_matching_field_label():
+    col = verified("definition", "- `private`", 2)
+    label = verified("definition", "| sample_value | private name |", 3)
+    doc = f"{FORMULA}\n- `private`\n| sample_value | private name |"
+    labels = verified_field_labels([label], document_text=doc)
+    assert labels
+    (candidate,), _ = document_variants([verified("formula", FORMULA), col, label], doc, {}, {})
+    assert not candidate.field_labels
+    assert all(r.kind != ContributionKind.FIELD_LABEL for r in candidate.contributions)
+    assert (
+        resolve_public_field(
+            make_filter_fact("sample_value = 3"), candidate=candidate, labels=labels
+        )
+        is None
+    )
+
+
+def test_filter_preserves_public_value_after_copula():
+    line = "币种必须为USD"
+    peer = verified("filter", line, len(TEXT.splitlines()) + 1)
+    claims = sections() + [peer]
+    plan = build(claims, TEXT + line)
+    assert "适用条件为币种必须为USD。" in str(plan.docs)
+    assert peer.destination == claims[0].destination == "pending_metrics"
+
+
+@pytest.mark.parametrize(
+    "source_line, grain_line, effective_to, expected_dest",
+    [
+        ("来源表 dm.dm_air_order_item_metrics_d", "物理粒度=item_num", None, "metric"),
+        ("来源表=dm.dm_air_order_item_metrics_d", "物理粒度为 item_num", None, "metric"),
+        ("来源表：dm.dm_air_order_item_metrics_d", "物理粒度为 item_num", None, "metric"),
+        (
+            "来源表：dm.dm_air_order_item_metrics_d",
+            "物理粒度为 item_num",
+            "2026-12-31",
+            "pending_metrics",
+        ),
+    ],
+)
+def test_physical_declarations_with_assignment_and_dated_colon_survive(
+    source_line, grain_line, effective_to, expected_dest
+):
+    from test_verified_variant_evidence import FORMULA as VFORMULA
+
+    source_kwargs = dict(effective_to=effective_to) if effective_to else {}
+    claims = [
+        verified("formula", VFORMULA, 1),
+        verified("definition", source_line, 2, target="来源", **source_kwargs),
+        verified("definition", grain_line, 3, target="粒度"),
+    ]
+    text = f"{VFORMULA}\n{source_line}\n{grain_line}"
+    plan = build(claims, text)
+    assert claims[0].destination == expected_dest
+    assert claims[1].destination == expected_dest
+    assert claims[2].destination == expected_dest
+    assert not plan.review_blockers
+
+
+def test_field_declaration_with_inline_predicate_equals_is_not_absorbed():
+    peer = verified("definition", "| o_price_gap_cny（status = 1） | 价差 |", 2)
+    assert peer not in variants(peer).claims
