@@ -26,9 +26,9 @@ STAGE1_INITIAL_CEILINGS = {
 }
 
 STAGE2_INITIAL_CEILINGS = {
-    "extract": 12,
-    "inventory": 8,
-    "audit": 6,
+    "extract": 6,
+    "inventory": 3,
+    "audit": 3,
 }
 
 

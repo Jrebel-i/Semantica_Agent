@@ -76,8 +76,15 @@ def analyze(case, gateway, **kwargs):
     return semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, **kwargs)
 
 
+@pytest.fixture
+def historical_caps(monkeypatch):
+    monkeypatch.setattr(
+        semantic_verify, "DEFAULT_PARTITION_CAPS", {"extract": 12, "inventory": 8, "audit": 6}
+    )
+
+
 @pytest.mark.parametrize("count", [2, 4, 8])
-def test_validation_retry_then_local_split(kb, count):
+def test_validation_retry_then_local_split(kb, count, historical_caps):
     case = scenario(kb, count)
 
     class Invalid(Adaptive):
@@ -101,7 +108,7 @@ def test_validation_retry_then_local_split(kb, count):
         assert len(list(db.scalars(select(budget_ledger._Reservation)))) == done.usage["requests"]
 
 
-def test_twelve_source_extract_recovers_as_two_sixes(kb):
+def test_twelve_source_extract_recovers_as_two_sixes(kb, historical_caps):
     gateway = Adaptive(size=12)
     done = analyze(scenario(kb, 12), gateway)
     assert gateway.sizes("extract") == [12, 6, 6]
@@ -109,7 +116,7 @@ def test_twelve_source_extract_recovers_as_two_sixes(kb):
     assert done.phase == "merged" and done.usage["batches"] == 3
 
 
-def test_six_source_audit_one_recovers_as_two_threes(kb):
+def test_six_source_audit_one_recovers_as_two_threes(kb, historical_caps):
     gateway = Adaptive("audit_1", 6)
     case = scenario(kb, 6)
     assert analyze(case, gateway).phase == "merged"
@@ -121,7 +128,7 @@ def test_six_source_audit_one_recovers_as_two_threes(kb):
         assert all(r.role == "verifier_1" and r.repair_round == 0 for r in rows)
 
 
-def test_inventory_split_is_role_local(kb):
+def test_inventory_split_is_role_local(kb, historical_caps):
     gateway = Adaptive("inv_2", 4)
     assert analyze(scenario(kb, 4), gateway).phase == "merged"
     assert gateway.sizes("inv_2") == [4, 2, 2]
@@ -160,7 +167,7 @@ def test_repair_split_keeps_one_round(kb):
         assert all(r.repair_round == 1 and r.role == "primary" for r in rows)
 
 
-def test_four_way_wave_survives_one_split(kb):
+def test_four_way_wave_survives_one_split(kb, historical_caps):
     barrier = Barrier(4, timeout=15)
 
     class Four(Adaptive):
@@ -175,7 +182,7 @@ def test_four_way_wave_survives_one_split(kb):
     assert sorted(gateway.sizes("inv_2")) == [2, 8]
 
 
-def test_failed_wave_retains_three_successful_siblings(kb):
+def test_failed_wave_retains_three_successful_siblings(kb, historical_caps):
     from test_phase2_checkpoints import Crash
 
     class Interrupted(Adaptive):
