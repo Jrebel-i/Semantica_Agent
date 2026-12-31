@@ -69,8 +69,32 @@ _FILTER_ARITH_SQL = re.compile(
     rf"|{_DIVISION_MARKER}",
     re.I | re.ASCII,
 )
+_SQL_OBJECT = r"(?:table|view|database|schema|index|function)"
+_JOIN_KIND = r"(?:left|right|inner|outer|full|cross|semi|anti)"
+_SNAKE_IDENT = r"[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]*"
 _SQL_CLAUSE_OR_OP = re.compile(
-    r"\b(?:select|from|where|join|insert|update|delete|drop|union|alter|create|collate)\b"
+    # A single projection, SQL keyword/literal, or physical snake_case identifier is SQL.
+    # Two ordinary words after SELECT/FROM can be prose.
+    rf"\bselect\b\s*(?:[*('`\"\[]|\d|(?:distinct|all|case|null|true|false|exists)\b|"
+    rf"{_SNAKE_IDENT}\b|"
+    rf"{_IDENTIFIER}\b(?:\s*[(,.;)`\"|]|\s*$|\s+(?:as|from|where|limit|union)\b|"
+    rf"\s+{_IDENTIFIER}\s+from\b))"
+    rf"|\bfrom\b\s*(?:[`\"\[(]|{_SNAKE_IDENT}\b|{_IDENTIFIER}\s*\.\s*{_ANYPART})"
+    rf"|\bwhere\b\s*(?:[`\"\[(]|not\b|exists\b|(?:true|false|null)\b|\d|"
+    rf"{_SNAKE_IDENT}\b|{_IDENTIFIER}\s*\.\s*{_ANYPART})"
+    rf"|\bjoin\b\s*(?:[`\"\[(]|{_IDENTIFIER}\s*\.\s*{_ANYPART})"
+    rf"|\bfrom\s+{_IDENTIFIER}\s+(?:as|where|join|group\s+by|order\s+by|limit)\b"
+    rf"|\bwhere\s+{_IDENTIFIER}\s+(?:and\b|or\b|(?:not\s+)?(?:in\s*\(|like\b|ilike\b|rlike\b|regexp\b|between\b)"
+    rf"|is\s+(?:not\s+)?(?:null|true|false|unknown)\b)"
+    rf"|\bselect\s+(?:[a-z]\s+{_IDENTIFIER}|{_IDENTIFIER}\s+[a-z])\s*$"
+    rf"|\b{_JOIN_KIND}\s+join\b"
+    rf"|\bjoin\s+{_IDENTIFIER}\s+(?:(?:as\s+)?{_IDENTIFIER}\s+)?(?:on|using)\b"
+    rf"|\b(?:insert\s+into|update\s+\S+\s+set|delete\s+from|(?:drop|alter)\s+{_SQL_OBJECT}"
+    rf"|create\s+(?:or\s+replace\s+)?(?:temp(?:orary)?\s+)?{_SQL_OBJECT}"
+    rf"|union(?:\s+all)?\s+select)\b"
+    rf"|\bcollate\s+(?:{_ANYPART}|'(?:''|[^'])*')"
+    r"|\bcase\s+when\b|\bnot\s*\("
+    r"|\b(?:select|from|where|join|insert|update|delete|drop|union|alter|create|collate)\s*(?:/\*|--)"
     r"|\b(?:sum|count|avg|min|max|agg|round|cast|coalesce)\s*\("
     r"|[a-zA-Z_]\w*\.[a-zA-Z_]\w*|[=<>]",
     re.I | re.ASCII,
@@ -175,6 +199,34 @@ def contains_sql_qualified_ref(text: str, *, allow_md_links: bool = False) -> bo
     return bool(_QUALIFIED_SQL_REF.search(normalized))
 
 
+def _is_plain_select_or_from_prose(tree, stripped: str) -> bool:
+    if not isinstance(tree, exp.Select):
+        return False
+    if contains_sql_clause_or_operator(stripped):
+        return False
+    if not tree.expressions and re.fullmatch(r"select", stripped, re.I | re.ASCII):
+        return True
+    if not re.fullmatch(r"(?:select|from)\s+[a-z]{2,}\s+[a-z]{2,}", stripped, re.I | re.ASCII):
+        return False
+    if stripped[:4].lower() == "from":
+        return True
+    # Only exempt SELECT <plain_word> <plain_word> parsed as an unquoted Column alias
+    # with no FROM/WHERE/other clauses (rejects literals like SELECT NULL result).
+    if any(k != "expressions" and v for k, v in tree.args.items()):
+        return False
+    if len(tree.expressions) != 1 or not isinstance(tree.expressions[0], exp.Alias):
+        return False
+    alias = tree.expressions[0]
+    return (
+        isinstance(alias.this, exp.Column)
+        and not alias.this.table
+        and isinstance(alias.this.this, exp.Identifier)
+        and not alias.this.this.quoted
+        and isinstance(alias.args.get("alias"), exp.Identifier)
+        and not alias.args["alias"].quoted
+    )
+
+
 def _parses_as_physical_sql(normalized: str) -> bool:
     stripped = normalized.strip()
     if not stripped or stripped.startswith("|") or stripped.count("|") > 1:
@@ -187,6 +239,8 @@ def _parses_as_physical_sql(normalized: str) -> bool:
         return False
     if isinstance(tree, exp.Column):
         return bool(tree.table)
+    if _is_plain_select_or_from_prose(tree, stripped):
+        return False
 
     operators = set()
     physical = quoted = numeric = False
@@ -215,7 +269,15 @@ def _parses_as_physical_sql(normalized: str) -> bool:
         return True
     if contains(exp.Div):
         return not _ABBREV_SLASH.fullmatch(stripped)
-    return contains(exp.Sub) and (quoted or numeric or bool(re.search(r"[ \t]-[ \t]", stripped)))
+    return contains(exp.Sub) and (
+        quoted
+        or numeric
+        or bool(re.search(r"[ \t]-[ \t]", stripped))
+        or (
+            contains(exp.Alias)
+            and bool(re.search(rf"\bas\s+{_IDENTIFIER}\b", stripped, re.I | re.ASCII))
+        )
+    )
 
 
 def _inline_code_spans(text: str):
@@ -386,10 +448,14 @@ def _contains_binary_arithmetic(normalized: str, *, arithmetic_only: bool = Fals
     return False if arithmetic_only else bool(_UNARY_EXPRESSION.search(scanned))
 
 
+def contains_sql_clause_or_operator(normalized: str) -> bool:
+    return bool(_SQL_CLAUSE_OR_OP.search(normalized))
+
+
 def contains_sql_predicate_or_expression(text: str) -> bool:
     normalized = _normalize_public_prose(text)
     if (
-        bool(_SQL_CLAUSE_OR_OP.search(normalized))
+        contains_sql_clause_or_operator(normalized)
         or bool(_SQL_MARKERS.search(normalized))
         or _contains_binary_arithmetic(normalized)
         or contains_sql_qualified_ref(text)
