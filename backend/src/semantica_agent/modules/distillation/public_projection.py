@@ -6,7 +6,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from urllib.parse import unquote
 
-from semantica_agent.modules.semantics.extensions import rule_has_expression
+from semantica_agent.modules.semantics.extensions import mask_title_separators, rule_has_expression
 from semantica_agent.semantic_audit.grounding import validate_public_content
 from semantica_agent.semantic_audit.public_text import unsafe_public_text
 
@@ -98,7 +98,7 @@ def project_public_prose(
         or (removed and projected.count("(") != projected.count(")"))
         or _restricted(normalized, restricted_identifiers)
         or validate_public_content(projected, restricted_identifiers=restricted_identifiers)
-        or (strict_sql and unsafe_public_text(projected))
+        or (strict_sql and unsafe_public_text(mask_title_separators(normalized)))
         or (not allow_expression and rule_has_expression(projected))
     ):
         return None

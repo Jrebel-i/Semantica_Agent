@@ -153,11 +153,13 @@ class Claim:
 
     blocker_code: str | None = None
     diagnostics: dict[str, str] = field(default_factory=dict)
+    dependency_cause: str | None = None
     delivered_facts: list[FilterFact] = field(default_factory=list)
 
     def route(self, destination, ref, reason, *, code=None):
         self.destination, self.ref, self.reason = destination, ref, reason
         self.blocker_code = code
+        self.dependency_cause = None
         if destination not in ("review_blocker", "conflict"):
             self.diagnostics.clear()
         elif code:
@@ -250,7 +252,7 @@ def _public_rule(rule, source_text, restricted):
             description = f"{row[3].strip()}（{row[2]}）"
     projected = []
     for value in (description, *rule.conditions, *rule.exceptions):
-        text = _project(value, source_text, (), strict_sql=False) if value else value
+        text = _project(value, source_text, restricted, strict_sql=False) if value else value
         if text is None:
             return None
         projected.append(text)
@@ -268,13 +270,10 @@ def _metric_description(rule, excerpts, restricted):
     text = _project(rule.assertion, excerpts, restricted)
     if text is None:
         formula_rhs = split_top_level_assignment(rule.formula)[1] if rule.formula else ""
-        if (
-            (rule.formula and (rule.formula in rule.assertion or formula_rhs in rule.assertion))
-            or (
-                rule.display_label
-                and _restricted(rule.target, restricted)
-                and rule.assertion.startswith(rule.target)
-            )
+        if (rule.formula and (rule.formula in rule.assertion or formula_rhs in rule.assertion)) or (
+            rule.display_label
+            and _restricted(rule.target, restricted)
+            and rule.assertion.startswith(rule.target)
         ):
             # A private formula (including Markdown wrappers) or labeled physical target
             # stays evidence; only the generic aggregate description may be published.
@@ -303,7 +302,9 @@ def _business_rule_compatible(rule: Rule, *, restricted=(), source_text="") -> b
     if public is None:
         return False
     entry = _projected_entry(rule, public, "concept:domain__subject")
-    if not _public_label_ok(entry["display_name"], restricted):
+    if not _public_label_ok(entry["display_name"], restricted, enforce_restricted=True):
+        return False
+    if _restricted(entry["scope"], restricted):
         return False
     if _BAD_PUBLIC_SYNTAX.search(unquote(unicodedata.normalize("NFKC", entry["scope"]))):
         return False
@@ -1026,7 +1027,9 @@ class NativePlan:
         pending_tables = set()
         if self.zone_b_catalog and self.unbound_variant_refs:
             sources = {
-                src for other in self.claims if other.ref in self.unbound_variant_refs
+                src
+                for other in self.claims
+                if other.ref in self.unbound_variant_refs
                 for src in other.unbound_evidence.get("definition", {}).get("sources", ())
             }
             for src in sources:
@@ -1034,7 +1037,12 @@ class NativePlan:
                 if not isinstance(table, AdmissionBlocker):
                     pending_tables.add(table.table_fqn)
         decision = assess_definition_binding(
-            self.docs, self.zone_b_catalog, self._mapping_lines, claim, owner, concept_ref,
+            self.docs,
+            self.zone_b_catalog,
+            self._mapping_lines,
+            claim,
+            owner,
+            concept_ref,
             pending_tables=pending_tables,
         )
         if decision.outcome == BindingOutcome.REVIEW_REQUIRED:
@@ -2029,30 +2037,29 @@ class NativePlan:
 
         def supplement(label, value, origins, claim=None):
             raw = value.strip().strip("`").rstrip("。")
-            if (
-                not origins
-                or (
-                    "](" not in raw
-                    and not _BAD_PUBLIC_SYNTAX.search(unquote(unicodedata.normalize("NFKC", raw)))
-                    and (
-                        not any(ch.isalnum() for ch in raw)
-                        or not is_substantive_note_condition(raw)
-                        or raw
-                        in {
-                            "补充",
-                            "固定",
-                            "待绑定",
-                            rule.applicable_scope,
-                            rule.precision,
-                            rule.grain,
-                        }
-                        or raw == entry["business_formula"].rstrip("。")
-                    )
+            if not origins or (
+                "](" not in raw
+                and not _BAD_PUBLIC_SYNTAX.search(unquote(unicodedata.normalize("NFKC", raw)))
+                and (
+                    not any(ch.isalnum() for ch in raw)
+                    or not is_substantive_note_condition(raw)
+                    or raw
+                    in {
+                        "补充",
+                        "固定",
+                        "待绑定",
+                        rule.applicable_scope,
+                        rule.precision,
+                        rule.grain,
+                    }
+                    or raw == entry["business_formula"].rstrip("。")
                 )
             ):
                 return
-            excerpts = self._source_excerpts(claim) if claim is not None else tuple(
-                self._source_excerpt(span.model_dump()) for span in origins
+            excerpts = (
+                self._source_excerpts(claim)
+                if claim is not None
+                else tuple(self._source_excerpt(span.model_dump()) for span in origins)
             )
             value = project_detail(value, excerpts)
             text = value.strip().strip("`").rstrip("。")
@@ -2559,9 +2566,8 @@ class NativePlan:
             effective_to=end,
             precision=next(iter(precision), None) if len(precision) <= 1 else "多项精度约束",
             unrecoverable_filter=candidate.unrecoverable_filter,
-            business_conflict=candidate.period_conflict or bool(
-                structured and start and end and start > end
-            ),
+            business_conflict=candidate.period_conflict
+            or bool(structured and start and end and start > end),
             sibling_ambiguous=candidate.ambiguous,
             explicit_grain_invalid=candidate.explicit_grain_invalid,
             public_text_unsafe=unsafe,
@@ -2609,10 +2615,17 @@ class NativePlan:
             )
             candidates.extend(variants)
             for formula in rejected:
-                self._block_claims([formula], "", [AdmissionBlocker(
-                    code="EVIDENCE_MISSING", location="formula",
-                    message="公式或物理回执与冻结原文不符",
-                )])
+                self._block_claims(
+                    [formula],
+                    "",
+                    [
+                        AdmissionBlocker(
+                            code="EVIDENCE_MISSING",
+                            location="formula",
+                            message="公式或物理回执与冻结原文不符",
+                        )
+                    ],
+                )
                 routed.add(id(formula))
             for peer in ambiguous:
                 peer.route(
@@ -2656,8 +2669,10 @@ class NativePlan:
                 if (
                     rule_scope == _norm_scope(c.claim.statement.applicable_scope)
                     or rule_scope in ("全部", "不适用")
-                    or (structured_evidence(c.claim) is None and
-                        _norm_scope(c.claim.statement.applicable_scope) in ("全部", "不适用"))
+                    or (
+                        structured_evidence(c.claim) is None
+                        and _norm_scope(c.claim.statement.applicable_scope) in ("全部", "不适用")
+                    )
                 )
                 and overlaps(
                     rule.effective_from,
@@ -2750,9 +2765,11 @@ class NativePlan:
             if decision.outcome in (AdmissionOutcome.CONFLICT, AdmissionOutcome.REVIEW_REQUIRED):
                 blockers = [b for b in proof.blockers if b.code in decision.blocking_codes]
                 if "BUSINESS_CONFLICT" in decision.blocking_codes:
-                    blockers.append(AdmissionBlocker(
-                        code="BUSINESS_CONFLICT", location="period", message="证据生效期无交集"
-                    ))
+                    blockers.append(
+                        AdmissionBlocker(
+                            code="BUSINESS_CONFLICT", location="period", message="证据生效期无交集"
+                        )
+                    )
                 if candidate.ambiguous:
                     blockers.append(_AMBIGUOUS_OWNER)
                 if candidate.explicit_grain_invalid:
@@ -3306,6 +3323,7 @@ class NativePlan:
         if not blocked:
             return
 
+        direct_targets = set(blocked)
         dependents = defaultdict(set)
         proven_executable = {
             id(c)
@@ -3366,6 +3384,7 @@ class NativePlan:
                 dependents[rule.business_domain, _norm_operand(name)].add(target)
                 for ref in self._resolve_metric_refs(name, rule, {}):
                     dependents[("ref", ref)].add(target)
+        aliases_by_key = defaultdict(set)
         # Expand names before computing the transitive closure. A retry drops
         # conflicting runs, so it must also drop every consumer of their aliases.
         for claim in self.claims:
@@ -3402,16 +3421,17 @@ class NativePlan:
                 for asset in matched_assets:
                     aliases.update((rule.business_domain, name) for name in _aliases(asset))
                     ref_key = ("ref", asset.ref)
-                    dependents[target].add(ref_key)
-                    dependents[ref_key].add(target)
+                    aliases_by_key[target].add(ref_key)
+                    aliases_by_key[ref_key].add(target)
             for alias in aliases - {target}:
-                dependents[target].add(alias)
-                dependents[alias].add(target)
+                aliases_by_key[target].add(alias)
+                aliases_by_key[alias].add(target)
+        siblings = defaultdict(set)
         for candidate, _, _ in verified:
             owner = key(candidate.claim)
             for sibling in candidate.claims:
-                dependents[key(sibling)].add(owner)
-                dependents[owner].add(key(sibling))
+                siblings[key(sibling)].add(owner)
+                siblings[owner].add(key(sibling))
         for claim in self.claims:
             # Process topics include the evidence of their constituent statements.
             if (
@@ -3419,12 +3439,23 @@ class NativePlan:
                 and any(tuple(s.model_dump().values()) in unsafe_spans for s in claim.spans())
             ) or any((pair, key(claim)[1]) in shorthand for pair in source_pairs(claim)):
                 blocked.setdefault(key(claim), "原文依据存在阻断项")
+        external = set(blocked) - direct_targets
+        sibling_targets = set()
         queue = list(blocked)
         while queue:
-            for dependent in dependents[queue.pop()]:
+            source = queue.pop()
+            # A real dependency takes precedence even if a sibling reached it first.
+            external.update(dependents[source] - {source})
+            sibling_targets.update(siblings[source] - {source})
+            for dependent in dependents[source] | siblings[source] | aliases_by_key[source]:
                 if dependent not in blocked:
                     blocked[dependent] = "依赖指标存在阻断项"
                     queue.append(dependent)
+        sibling_claim_ids = set()
+        for candidate, _, _ in verified:
+            members = {key(candidate.claim)} | {key(sibling) for sibling in candidate.claims}
+            if members & set(blocked):
+                sibling_claim_ids.update(id(sibling) for sibling in candidate.claims)
         for claim in self.claims:
             if key(claim) in blocked:
                 self.blocked_targets.add(claim.statement.target)
@@ -3432,6 +3463,12 @@ class NativePlan:
                     claim.route(
                         "review_blocker", "", blocked[key(claim)], code="DEPENDENCY_BLOCKED"
                     )
+                    if key(claim) in direct_targets:
+                        claim.dependency_cause = "same_target_collateral"
+                    elif id(claim) in sibling_claim_ids:
+                        claim.dependency_cause = "verified_sibling"
+                    else:
+                        claim.dependency_cause = "external_dependency"
 
     def _resolve_reference(self, claim) -> tuple[ReferenceResolution, str | None, str]:
         # An explicit link may name its destination separately from the frozen target.
@@ -3546,7 +3583,8 @@ class NativePlan:
 
         def covers(outer, inner):
             if (
-                not outer.get("doc_id") or not outer.get("version_id")
+                not outer.get("doc_id")
+                or not outer.get("version_id")
                 or any(
                     outer.get(key) and inner.get(key) and outer[key] != inner[key]
                     for key in ("project_id", "release_id")
@@ -3586,7 +3624,8 @@ class NativePlan:
         }
         if len(companions) == 1:
             return (
-                ReferenceResolution.RESOLVED, next(iter(companions)),
+                ReferenceResolution.RESOLVED,
+                next(iter(companions)),
                 "同原文已沉淀为结构化资产，保留外部引用依据",
             )
         if companions:
