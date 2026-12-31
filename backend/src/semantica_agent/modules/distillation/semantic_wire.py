@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 
+from semantica_agent.modules.documents.statements import _MD_TABLE_SEP_RE, table_cells
 from semantica_agent.semantic_audit.contracts import Key, Record, Text
 from semantica_agent.semantic_audit.wire import (
     EvidenceIndex,
@@ -145,6 +146,9 @@ class Stage2EvidenceIndex(EvidenceIndex):
             for s in sources
         }
         self.context_fragments = {s["id"]: _context_fragments(s) for s in sources}
+        self.table_context = {
+            s["id"]: bool((s.get("readonly_context") or {}).get("table_header")) for s in sources
+        }
         self.mention_context = {
             (s["id"], m["mention_id"]): {field: m.get(field) for field in _CONTEXT_FIELDS}
             for s in sources
@@ -169,7 +173,9 @@ class Stage2EvidenceIndex(EvidenceIndex):
 
     def grounds_context(self, source_id, value):
         return _specific(value) and _grounded_context_value(
-            value, *self.context_fragments[source_id]
+            value,
+            *self.context_fragments[source_id],
+            source_in_table=self.table_context.get(source_id, False),
         )
 
     def claim_evidence(self, claim):
@@ -181,7 +187,7 @@ class Stage2EvidenceIndex(EvidenceIndex):
 
 
 UNRESOLVED_CONTEXT_REASON = "业务域或适用范围缺少可核实依据"
-_CONTEXT_CLAUSE_SEP = re.compile(r"[\n。；;，,！?？]|!(?!=)")
+_CONTEXT_CLAUSE_SEP = re.compile(r"[\n。；;，,！?？]|!(?!=)|\.(?=\s|$)")
 _CONTEXT_PREFIX_NEGATION_RE = re.compile(
     r"(?:并非|不是|不适用|不用于|不包括|不包含|不含|不计入|不涉及|不参与|"
     r"禁止|排除|剔除|去除|去掉|过滤掉|除了|除|[不非未无]|!=|<>|≠|"
@@ -194,23 +200,57 @@ _CONTEXT_PAREN_EXCLUSION_RE = re.compile(
 )
 _CONTEXT_SUFFIX_NEGATION_RE = re.compile(
     r"(?:不适用|不用于|不计入|不参与|除外|以外|之外|排除|剔除|"
-    r"不包含|不包括|不支持|(?<![a-z0-9_])(?:excluded|unsupported|omitted|deprecated|"
-    r"(?:is|are|was|were)?\s*not\s+(?:included|applicable|supported|covered))(?![a-z0-9_]))"
+    r"不包含|不包括|不含|不支持|(?<![a-z0-9_])(?:exclud(?:e|es|ing|ed)|unsupported|omitted|deprecated|"
+    r"(?:(?:is|are|was|were)\s+)?not\s+(?:included|applicable|supported|covered)|"
+    r"(?:does|do|did)\s+not\s+(?:include|cover|apply|support))(?![a-z0-9_]))"
 )
 _CONTEXT_BALANCED_PAREN_RE = re.compile(r"[(（][^()（）]*[)）]")
+
+
+def _context_units(fragment: str, *, in_table: bool = False) -> list[str]:
+    """Split verified Markdown table rows into cells before NFKC normalization."""
+    lines = fragment.splitlines()
+    if not lines:
+        return [fragment]
+    table_rows: set[int] = set()
+    for idx, line in enumerate(lines):
+        if not _MD_TABLE_SEP_RE.match(line):
+            continue
+        if idx > 0 and "|" in lines[idx - 1] and lines[idx - 1].strip():
+            table_rows.add(idx - 1)
+        cursor = idx + 1
+        while cursor < len(lines) and lines[cursor].strip() and "|" in lines[cursor]:
+            table_rows.add(cursor)
+            cursor += 1
+    units: list[str] = []
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if "|" in stripped:
+            if stripped.startswith("|") and stripped.endswith("|"):
+                cells = table_cells(stripped, strict=True)
+                if len(cells) >= 2:
+                    units.extend(cells)
+                    continue
+            if (idx in table_rows or in_table) and not _MD_TABLE_SEP_RE.match(stripped):
+                cells = table_cells(stripped, strict=False)
+                if len(cells) >= 2:
+                    units.extend(cells)
+                    continue
+        units.append(line)
+    return units
 
 
 def _is_ascii_ident(ch: str) -> bool:
     return bool(ch) and ch.isascii() and (ch.isalnum() or ch == "_")
 
 
-def _grounded_context_value(value, source_text, *headings):
+def _grounded_context_value(value, source_text, *headings, source_in_table: bool = False):
     folded_value = unicodedata.normalize("NFKC", value).casefold().strip()
     if not folded_value:
         return False
     grounded = False
-    for fragment in (source_text, *headings):
-        match = _context_match(folded_value, fragment)
+    for idx, fragment in enumerate((source_text, *headings)):
+        match = _context_match(folded_value, fragment, in_table=(source_in_table and idx == 0))
         if match is False:
             return False
         if match is True:
@@ -256,34 +296,35 @@ def _visible_context_text(fragment: str) -> str:
     return "".join(visible)
 
 
-def _context_match(folded_value: str, fragment: str) -> bool | None:
+def _context_match(folded_value: str, fragment: str, *, in_table: bool = False) -> bool | None:
     """Return None for no matching token, False for any exclusion, True for support."""
-    folded_text = unicodedata.normalize("NFKC", _visible_context_text(fragment)).casefold()
     token_start = _is_ascii_ident(folded_value[0])
     token_end = _is_ascii_ident(folded_value[-1])
     saw_affirmative = None
-    for match in re.finditer(re.escape(folded_value), folded_text):
-        before = folded_text[match.start() - 1] if match.start() else ""
-        after = folded_text[match.end()] if match.end() < len(folded_text) else ""
-        if token_start and _is_ascii_ident(before):
-            continue
-        if token_end and _is_ascii_ident(after):
-            continue
-        clause_start = 0
-        for sep in _CONTEXT_CLAUSE_SEP.finditer(folded_text, 0, match.start()):
-            clause_start = sep.end()
-        next_sep = _CONTEXT_CLAUSE_SEP.search(folded_text, match.end())
-        clause_end = next_sep.start() if next_sep else len(folded_text)
-        prefix = folded_text[clause_start : match.start()]
-        suffix = folded_text[match.end() : clause_end]
-        outer_suffix = _CONTEXT_BALANCED_PAREN_RE.sub("", suffix)
-        if (
-            _CONTEXT_PREFIX_NEGATION_RE.search(prefix)
-            or _CONTEXT_PAREN_EXCLUSION_RE.search(suffix)
-            or _CONTEXT_SUFFIX_NEGATION_RE.search(outer_suffix)
-        ):
-            return False
-        saw_affirmative = True
+    for unit in _context_units(fragment, in_table=in_table):
+        folded_text = unicodedata.normalize("NFKC", _visible_context_text(unit)).casefold()
+        for match in re.finditer(re.escape(folded_value), folded_text):
+            before = folded_text[match.start() - 1] if match.start() else ""
+            after = folded_text[match.end()] if match.end() < len(folded_text) else ""
+            if token_start and _is_ascii_ident(before):
+                continue
+            if token_end and _is_ascii_ident(after):
+                continue
+            clause_start = 0
+            for sep in _CONTEXT_CLAUSE_SEP.finditer(folded_text, 0, match.start()):
+                clause_start = sep.end()
+            next_sep = _CONTEXT_CLAUSE_SEP.search(folded_text, match.end())
+            clause_end = next_sep.start() if next_sep else len(folded_text)
+            prefix = folded_text[clause_start : match.start()]
+            suffix = folded_text[match.end() : clause_end]
+            outer_suffix = _CONTEXT_BALANCED_PAREN_RE.sub("", suffix)
+            if (
+                _CONTEXT_PREFIX_NEGATION_RE.search(prefix)
+                or _CONTEXT_PAREN_EXCLUSION_RE.search(suffix)
+                or _CONTEXT_SUFFIX_NEGATION_RE.search(outer_suffix)
+            ):
+                return False
+            saw_affirmative = True
     return saw_affirmative
 
 
@@ -305,15 +346,12 @@ def _resolve_rule_context(data, source_id, mention_ids, index):
     return resolved
 
 
-def _materialize_payload(
-    wire, index, entries, pending_context, sources_with_claims, *, drop_unresolved
-):
+def _materialize_payload(wire, index, entries, pending_context, sources_with_claims):
     groups = {group: [] for group in legacy._GROUPS}
     routes = {kind: group for group, types in legacy._GROUPS.items() for kind in types}
     coverage = {key: dict(source_id=key, rule_ids=[]) for key in index.mentions}
-    kept = [entry for entry in entries if not drop_unresolved or entry[1] not in pending_context]
-    cid_by_index = {claim_index: cid for claim_index, _, cid, *_ in kept}
-    for _claim_index, key, cid, item, ev, rule, mentions, ref_spans, defaulted_fields in kept:
+    cid_by_index = {claim_index: cid for claim_index, _, cid, *_ in entries}
+    for _claim_index, key, cid, item, ev, rule, mentions, ref_spans, defaulted_fields in entries:
         coverage[key]["rule_ids"].append(cid)
         groups[routes[item.rule.statement_type]].append(
             dict(
@@ -327,9 +365,8 @@ def _materialize_payload(
                 source_evidence_refs=[ref.model_dump() for ref in item.source_evidence_refs],
             )
         )
-    if drop_unresolved:
-        for key in pending_context:
-            coverage[key]["pending_reason"] = UNRESOLVED_CONTEXT_REASON
+    for key in pending_context:
+        coverage[key]["pending_reason"] = UNRESOLVED_CONTEXT_REASON
     for row in wire.pending:
         entry = coverage.get(row.source_id)
         if (
@@ -384,7 +421,7 @@ def _materialize_payload(
 def normalize_extract_with_validation(wire: Stage2ExtractWireV3, index: Stage2EvidenceIndex):
     prepared = []
     counts = Counter()
-    pending_context = set()
+    unresolved = {}
     sources_with_claims = set()
     for claim_index, item in enumerate(wire.claims):
         key = item.source_id
@@ -415,7 +452,7 @@ def normalize_extract_with_validation(wire: Stage2ExtractWireV3, index: Stage2Ev
                 if missing_scope:
                     sentinel["applicable_scope"] = "__unresolved_context__"
                 rule = statement_data(Rule.model_validate(sentinel))
-                pending_context.add(key)
+                unresolved[claim_index] = key
             else:
                 rule = statement_data(Rule.model_validate(data))
         else:
@@ -440,16 +477,26 @@ def normalize_extract_with_validation(wire: Stage2ExtractWireV3, index: Stage2Ev
         for f in item.filters:
             index.resolve(key, f.evidence)
 
-    normalized = _materialize_payload(
-        wire, index, prepared, pending_context, sources_with_claims, drop_unresolved=True
-    )
-    validation_candidate = (
-        _materialize_payload(
-            wire, index, prepared, pending_context, sources_with_claims, drop_unresolved=False
+    pending_context = set(unresolved.values())
+    validation_candidate = None
+    if unresolved:
+        # Validate all claims before dropping sentinels, including their original bindings.
+        validation_candidate = _materialize_payload(wire, index, prepared, (), sources_with_claims)
+        kept = [entry for entry in prepared if entry[0] not in unresolved]
+        # Nonempty sources must still cover every mention. Keep source-level pending
+        # atomic when an unresolved formula owns a physical binding.
+        uncovered = {key: set(index.mentions[key].values()) for key in pending_context}
+        for _, key, _, _, _, _, mentions, *_ in kept:
+            if key in uncovered:
+                uncovered[key].difference_update(mentions or ())
+        atomic = {key for key, missing in uncovered.items() if missing}
+        atomic.update(
+            unresolved[item.claim_index]
+            for item in wire.physical_evidence
+            if item.claim_index in unresolved
         )
-        if pending_context
-        else None
-    )
+        prepared = [entry for entry in kept if entry[1] not in atomic]
+    normalized = _materialize_payload(wire, index, prepared, pending_context, sources_with_claims)
     return normalized, validation_candidate
 
 
