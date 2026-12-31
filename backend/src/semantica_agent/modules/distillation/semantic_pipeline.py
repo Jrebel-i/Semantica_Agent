@@ -645,7 +645,14 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             }
             if v2 and structured:
                 representatives, review = semantic_reduce.reduce_rules_v2(
-                    structured, journal=journal
+                    structured,
+                    journal=journal,
+                    # Only this path has a fenced, task-wide check before routing.
+                    defer_cross_target_refs=(
+                        run.source == "migration"
+                        and run.frozen.get("project_type") == "warehouse"
+                        and bool(run.task_id)
+                    ),
                 )
                 merged = representatives
             elif not v2:

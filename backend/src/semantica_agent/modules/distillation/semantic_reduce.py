@@ -6,7 +6,7 @@ import re
 import unicodedata
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import combinations
 from typing import NamedTuple
 
@@ -233,20 +233,33 @@ def _formula_references(rule: Rule) -> tuple[str, ...] | None:
     return None if analysis.kind == FormulaClass.INVALID else analysis.references
 
 
-def _unresolved(rule, definitions):
-    names = _formula_references(rule)
-    if names is None:
+def covers_reference(rule, dep):
+    return (
+        (dep.effective_from or "") <= (rule.effective_from or "")
+        and (dep.effective_to or "9999-12-31") >= (rule.effective_to or "9999-12-31")
+        and dep.grain in (rule.grain, "不适用")
+        and set(dep.conditions).issubset(rule.conditions)
+        and set(dep.exceptions).issubset(rule.exceptions)
+    )
+
+
+def _unresolved(rule, definitions, *, defer_cross_target_refs=False):
+    analysis = analyze_business_formula(rule)
+    if analysis.kind == FormulaClass.INVALID:
         return True
-    for name in names:
+    for name, kind in analysis.occurrences():
         ctx = (name, rule.business_domain, rule.object, rule.applicable_scope)
-        if not any(
-            (dep.effective_from or "") <= (rule.effective_from or "")
-            and (dep.effective_to or "9999-12-31") >= (rule.effective_to or "9999-12-31")
-            and dep.grain in (rule.grain, "不适用")
-            and set(dep.conditions).issubset(rule.conditions)
-            and set(dep.exceptions).issubset(rule.exceptions)
-            for dep in definitions.get(ctx, ())
-        ):
+        candidates = definitions.get(ctx, ())
+        if not defer_cross_target_refs:
+            if not any(covers_reference(rule, dep) for dep in candidates):
+                return True
+            continue
+        # Never defer self-references, unmarked dotted identifiers or a local mismatch.
+        if name == rule.target:
+            return True
+        if kind == "explicit" and not any(key[0] == name for key in definitions):
+            continue
+        if sum(covers_reference(rule, dep) for dep in candidates) != 1:
             return True
     return False
 
@@ -968,7 +981,7 @@ def _pre_clusters(group, rules, parse, *, ast_v2):
     return clusters
 
 
-def reduce_rules_v2(by_source, *, journal):
+def reduce_rules_v2(by_source, *, journal, defer_cross_target_refs=False):
     """Map each original fingerprint to an audited representative without synthesizing prose."""
     rules = {}
     origins = defaultdict(set)
@@ -978,12 +991,9 @@ def reduce_rules_v2(by_source, *, journal):
             rules[key] = rule
             origins[key].add(source)
     groups = defaultdict(list)
-    definitions = defaultdict(list)
     for key in sorted(rules, key=lambda k: (rules[k].effective_from or "", k)):
         rule = rules[key]
         groups[_DIMENSIONS[rule.statement_type], _context(rule)].append(key)
-        if rule.statement_type == "definition" and not rule.formula:
-            definitions[_context(rule)].append(rule)
     representatives = dict(rules)
     review = {}
     config = getattr(getattr(journal.calls, "run", None), "config", None) or {}
@@ -1072,9 +1082,21 @@ def reduce_rules_v2(by_source, *, journal):
             representatives[key] = representatives[rep]
             if rep in review:
                 review[key] = review[rep]
-    blocked = {}
+    definitions = defaultdict(list)
     for key, rule in rules.items():
-        if _unresolved(rule, definitions) and review.get(key) != _CONFLICT:
+        if rule.statement_type == "definition" and not rule.formula:
+            context = _context(rule)
+            if defer_cross_target_refs and (key in review or representatives[key] is not rule):
+                # Reserve the name even if no local definition survived review.
+                definitions.setdefault(context, [])
+                continue
+            definitions[context].append(rule)
+    blocked = {}
+    unresolved = _unresolved
+    if defer_cross_target_refs:
+        unresolved = partial(_unresolved, defer_cross_target_refs=True)
+    for key, rule in rules.items():
+        if unresolved(rule, definitions) and review.get(key) != _CONFLICT:
             review[key] = "UNRESOLVED_REFERENCE"
         if key in review:
             reason = review[key]
