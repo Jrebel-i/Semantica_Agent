@@ -103,11 +103,13 @@ def test_tile_origins_only(explicit):
         }
 
 
-@pytest.mark.parametrize("revision", [None, "reduce-tile-v1", "reduce-tile-v2", "reduce-tile-v3"])
+@pytest.mark.parametrize(
+    "revision", [None, "reduce-tile-v1", "reduce-tile-v2", "reduce-tile-v3", "reduce-tile-v4"]
+)
 def test_request_bytes_and_receipt_reconstruction(revision):
     journal = RecordingJournal()
     config = journal.calls.run.config
-    assert config["reducer_revision"] == "reduce-tile-v3"
+    assert config["reducer_revision"] == "reduce-tile-v4"
     config["reducer_revision"] = revision
     by_source = _rules(2)
     texts = {key: f"Excerpt {key}" for key in by_source}
@@ -124,7 +126,15 @@ def test_request_bytes_and_receipt_reconstruction(revision):
     )
     assert reducer.reduce_rules_v2(by_source, journal=journal) == (rules, {})
     if revision == "reduce-tile-v3":
-        expected.update(relation_definitions=reducer._RELATION_DEFINITIONS, source_excerpts=texts)
+        expected.update(
+            relation_definitions=reducer._V3_RELATION_DEFINITIONS, source_excerpts=texts
+        )
+    elif revision == "reduce-tile-v4":
+        expected.update(
+            relation_definitions=reducer._RELATION_DEFINITIONS,
+            comparison_context=reducer._comparison_context(keys, pairs, rules, origins),
+            source_excerpts=texts,
+        )
     assert len(journal.requests) == 3
     for _, group, payload in journal.requests:
         assert group == records.digest(keys)
@@ -132,7 +142,7 @@ def test_request_bytes_and_receipt_reconstruction(revision):
     receipt = (records.digest(keys), records.digest(expected), tuple(keys), tuple(pairs))
     receipts = journal.receipts
     assert verification._complete_reductions(config, rules, origins, receipts, source_texts=texts)
-    if revision == "reduce-tile-v3":
+    if revision in ("reduce-tile-v3", "reduce-tile-v4"):
         assert not verification._complete_reductions(
             config, rules, origins, receipts, source_texts={"0": "changed"}
         )
@@ -142,6 +152,7 @@ def test_request_bytes_and_receipt_reconstruction(revision):
             config, rules, origins, {omitted: receipts[receipt]}, source_texts=texts
         )
         expected.pop("relation_definitions")
+        expected.pop("comparison_context", None)
         downgraded = (receipt[0], records.digest(expected), *receipt[2:])
         assert not verification._complete_reductions(
             config, rules, origins, {downgraded: receipts[receipt]}, source_texts=texts

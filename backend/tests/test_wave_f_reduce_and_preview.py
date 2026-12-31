@@ -204,8 +204,23 @@ def test_legacy_window_and_small_checkpoint():
         frozen.calls.run.config["reducer_revision"] = revision
         run(frozen, rules)
         assert frozen.requests == old.requests
+    frozen_v3 = Journal(output=600)
+    frozen_v3.calls.run.config["reducer_revision"] = "reduce-tile-v3"
+    run(frozen_v3, rules)
+    assert frozen_v3.requests == [
+        (role, group, dict(payload, relation_definitions=reduce._V3_RELATION_DEFINITIONS))
+        for role, group, payload in old.requests
+    ]
     assert new.requests == [
-        (role, group, dict(payload, relation_definitions=reduce._RELATION_DEFINITIONS))
+        (
+            role,
+            group,
+            dict(
+                payload,
+                relation_definitions=reduce._RELATION_DEFINITIONS,
+                comparison_context={"roles": "DD"},
+            ),
+        )
         for role, group, payload in old.requests
     ]
     _, blocked = run(old, [rule(i) for i in range(10)])

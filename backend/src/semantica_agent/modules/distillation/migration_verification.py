@@ -515,7 +515,7 @@ def _complete_reductions(
                     expected[key] = dimension, tiles
 
     excerpts = {}
-    if revision == reducer.REDUCER_REVISION and reductions:
+    if revision in reducer.EXCERPT_REVISIONS and reductions:
         participants = {key for _, _, inputs, _ in reductions for key in inputs}
         if not participants <= expected.keys():
             return False
@@ -543,6 +543,8 @@ def _complete_reductions(
             return False
         dimension, tiles = expected[inputs[0]]
         if group in tiles or any(k not in expected or expected[k][1] is not tiles for k in inputs):
+            return False
+        if any(a not in inputs or b not in inputs for a, b in edges):
             return False
         payload = reducer._payload(
             dimension, inputs, list(edges), rules, origins, revision=revision, excerpts=excerpts
