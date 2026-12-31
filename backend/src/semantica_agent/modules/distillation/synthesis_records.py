@@ -1026,6 +1026,9 @@ def configuration(
             grounding=GROUNDING_VERSION,
             policy_digest=policy.policy_digest,
         )
+        corrections = getattr(semantic_verify, "_EXTRACT_CORRECTIONS", None)
+        if corrections is not None:
+            config["extract_corrections"] = digest(corrections)
         if policy.escalation:
             config["escalation"] = policy.escalation.config_fingerprint
             if policy.escalation.structured_output_profile:
@@ -1172,9 +1175,7 @@ class Journal:
                     existing_reducer = existing_config.get("reducer_revision")
                     if existing_config and existing_reducer in (
                         None,
-                        "reduce-tile-v1",
-                        "reduce-tile-v2",
-                        semantic_reduce.REDUCER_REVISION,
+                        *semantic_reduce.TILED_REVISIONS,
                     ):
                         reducer_revision = existing_reducer
                         if not calls.policy or calls.policy.protocol_version != "semantic_v2":
@@ -1204,6 +1205,8 @@ class Journal:
                                 partition_caps=raw_caps,
                                 reducer_revision=reducer_revision,
                             )
+                            if "extract_corrections" not in existing_config:
+                                self.config.pop("extract_corrections", None)
                             if "inventory_corrections" not in existing_config:
                                 self.config.pop("inventory_corrections")
                             # Keep historical blind request bytes and checkpoint identities.

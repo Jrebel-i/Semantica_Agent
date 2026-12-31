@@ -653,11 +653,12 @@ class _ReduceWindowError(BudgetError):
 
 
 LEGACY_TILED_REVISION = "reduce-tile-v1"
-REDUCER_REVISION = "reduce-tile-v3"
-AST_V2_REVISIONS = ("reduce-tile-v2", REDUCER_REVISION)
+REDUCER_REVISION = "reduce-tile-v4"
+EXCERPT_REVISIONS = ("reduce-tile-v3", REDUCER_REVISION)
+AST_V2_REVISIONS = ("reduce-tile-v2", *EXCERPT_REVISIONS)
 TILED_REVISIONS = (LEGACY_TILED_REVISION, *AST_V2_REVISIONS)
 
-_RELATION_DEFINITIONS = {
+_V3_RELATION_DEFINITIONS = {
     "EQUIVALENT": (
         "Statements express the same semantic rule/fact and are mutually substitutable "
         "under identical applicability conditions."
@@ -675,6 +676,23 @@ _RELATION_DEFINITIONS = {
     "INSUFFICIENT_EVIDENCE": (
         "Statements appear to address the same facet or overlap, yet the supplied text lacks "
         "enough evidence to decide whether they are equivalent or contradictory."
+    ),
+}
+
+
+_RELATION_DEFINITIONS = {
+    "EQUIVALENT": (
+        "Same rule/aggregation under identical scope, including shorthand vs full phrasing."
+    ),
+    "COMPLEMENTARY": (
+        "Non-contradictory rules for distinct facets, attributes, predicates, or metadata."
+    ),
+    "DISTINCT_SCOPE": "Different applicability scopes that do not overlap.",
+    "DISTINCT_PERIOD": "Different non-overlapping effective time periods.",
+    "CONTRADICTORY": "Incompatible claims under overlapping scope and period.",
+    "INSUFFICIENT_EVIDENCE": (
+        "Only if overlap/contradiction is ambiguous from missing context; "
+        "never for distinct non-contradictory aspects."
     ),
 }
 
@@ -718,6 +736,59 @@ def _source_excerpts(source_texts, source_ids, restricted=()):
 _MAX_TILE_EXCERPT_BYTES = 4096
 
 
+_SIMPLE_FACET = re.compile(
+    r"^\s*(?:[-*+]\s*)?`?([\w.]+)`?\s*(>=|<=|!=|==|[=:<>≥≤≠])\s*\S.*$"
+)
+
+
+def _attribute_role(rule):
+    if rule.formula:
+        return "C"
+    if rule.statement_type != "definition" or rule.conditions or rule.exceptions:
+        return "R"
+    return "D"
+
+
+def _facet_signature(rule):
+    clauses = rule.conditions or [rule.assertion]
+    if len(clauses) != 1:
+        return None
+    text = clauses[0].strip()
+    if text.startswith("|"):
+        cells = [cell.strip() for cell in text.strip("|").split("|")]
+        text = cells[0] if cells else ""
+    match = _SIMPLE_FACET.fullmatch(text) if text else None
+    return (match[1], match[2]) if match else None
+
+
+def _comparison_context(part, pairs, rules, origins):
+    """Emit compact closed role string (C=calc, R=rule, D=desc) and sparse index pairs."""
+    idx = {key: pos for pos, key in enumerate(part)}
+    roles = "".join(_attribute_role(rules[key]) for key in part)
+    facets = {key: _facet_signature(rules[key]) for key in part}
+    shared = []
+    distinct_facet = []
+    same_op = []
+    for a, b in pairs:
+        pair_idx = [idx[a], idx[b]]
+        if not origins[a].isdisjoint(origins[b]):
+            shared.append(pair_idx)
+        fa, fb = facets[a], facets[b]
+        if fa and fb:
+            if fa[0] != fb[0]:
+                distinct_facet.append(pair_idx)
+            if fa[1] == fb[1]:
+                same_op.append(pair_idx)
+    ctx = dict(roles=roles)
+    if shared:
+        ctx["shared_span_pairs"] = shared
+    if distinct_facet:
+        ctx["distinct_facet_pairs"] = distinct_facet
+    if same_op:
+        ctx["same_op_pairs"] = same_op
+    return ctx
+
+
 def _payload(dimension, part, pairs, rules, origins, *, revision=None, excerpts=None):
     payload = dict(
         dimension=dimension,
@@ -725,10 +796,14 @@ def _payload(dimension, part, pairs, rules, origins, *, revision=None, excerpts=
         source_ids={k: sorted(origins[k]) for k in part},
         pairs=pairs,
     )
-    if revision == REDUCER_REVISION:
+    if revision in EXCERPT_REVISIONS:
         from .synthesis_records import encoded
 
-        payload["relation_definitions"] = _RELATION_DEFINITIONS
+        if revision == REDUCER_REVISION:
+            payload["relation_definitions"] = _RELATION_DEFINITIONS
+            payload["comparison_context"] = _comparison_context(part, pairs, rules, origins)
+        else:
+            payload["relation_definitions"] = _V3_RELATION_DEFINITIONS
         if excerpts:
             ids = sorted(set().union(*(origins[k] for k in part)))
             scoped = {key: excerpts[key] for key in ids if key in excerpts}
@@ -752,6 +827,8 @@ def _relations(journal, part, pairs, payload, *, group_digest=None):
     from .semantic_verify import _RELATION, PROTOCOL_V3, request
     from .synthesis_records import digest, encoded
 
+    if len(journal.calls.models) != 3:
+        raise ValueError(_REVIEW)
     primary, *verifiers = journal.calls.models
     if len(pairs) > 128 or len(encoded(payload)) > primary.window.reduce_payload_limit:
         raise _ReduceWindowError(_LIMIT)
@@ -1084,7 +1161,7 @@ def reduce_rules_v2(
     tiled = revision in TILED_REVISIONS
     ast_v2 = revision in AST_V2_REVISIONS
     excerpts = {}
-    if revision == REDUCER_REVISION and source_texts is None:
+    if revision in EXCERPT_REVISIONS and source_texts is None:
         source_texts = getattr(journal, "source_texts", None)
     restricted = None
     pre_clusters = {}
@@ -1125,7 +1202,7 @@ def reduce_rules_v2(
                 if oversized:
                     raise _ReduceWindowError(_LIMIT)
                 if tiled:
-                    if revision == REDUCER_REVISION and source_texts:
+                    if revision in EXCERPT_REVISIONS and source_texts:
                         ids = set().union(*(comparison_origins[k] for k in part))
                         if restricted is None:
                             restricted = set()

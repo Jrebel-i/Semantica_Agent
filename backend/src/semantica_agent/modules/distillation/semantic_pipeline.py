@@ -646,9 +646,12 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                 for key, values in rules.items()
             }
             if v2 and structured:
-                if sources:
+                # Journal initialization restores the frozen revision on resumed jobs.
+                if journal.config.get("reducer_revision") in semantic_reduce.EXCERPT_REVISIONS:
                     journal.source_texts = {
-                        key: text for key, text in all_source_texts.items() if isinstance(text, str)
+                        key: text
+                        for key, text in (all_source_texts or {}).items()
+                        if isinstance(text, str)
                     }
                 representatives, review = semantic_reduce.reduce_rules_v2(
                     structured,
