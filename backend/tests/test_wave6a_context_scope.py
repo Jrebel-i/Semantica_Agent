@@ -269,6 +269,7 @@ def test_sibling_exception_must_be_structured(monkeypatch, structured):
     ("prefix", "second", "drift"),
     [
         ("X includes Y. Z applies from", [], False),
+        ("X includes Y. Z applies from", [dict(kind="DEFINITION", value_or_operator="Y")], False),
         ("X includes Y.\nZ applies from", [dict(kind="DEFINITION", value_or_operator="Y")], False),
         ("X includes Y from", [], True),
         ("X includes Y. X applies from", [], True),
@@ -291,7 +292,7 @@ def test_only_unrelated_peer_period_can_be_omitted(monkeypatch, prefix, second, 
         monkeypatch,
         f"{prefix} 2025-01-01 to 2025-12-31.",
         [dict(assertion="X includes Y")],
-        obligations=second if "\n" in prefix else (),
+        obligations=second if second and all(o.get("kind") == "DEFINITION" for o in second) else (),
         second=second,
     )
     assert ("TEMPORAL_DRIFT" in codes) == drift
@@ -303,6 +304,8 @@ def test_only_unrelated_peer_period_can_be_omitted(monkeypatch, prefix, second, 
     [
         dict(effective_from="2025-01-01"),
         dict(effective_to="2025-12-31"),
+        dict(effective_from="2024-06-15"),
+        dict(effective_from="2024-06-15", effective_to="2024-09-30"),
         dict(assertion="X includes Y from 2025-01-01"),
     ],
 )
@@ -311,6 +314,8 @@ def test_claim_bound_keeps_temporal_drift(monkeypatch, fields):
         monkeypatch,
         "X includes Y. Z applies from 2025-01-01 to 2025-12-31.",
         [{"assertion": "X includes Y", **fields}],
+        obligations=[dict(kind="DEFINITION", value_or_operator="Y")],
+        second=[dict(kind="DEFINITION", value_or_operator="Y")],
     )
     assert not accepted and "TEMPORAL_DRIFT" in codes
 

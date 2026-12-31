@@ -40,6 +40,7 @@ from semantica_agent.semantic_audit.grounding import (
     _INTERVAL,
     _strings,
     expression_identifiers,
+    extract_calendar_dates,
     parse_formula_ast,
     physical_identifiers,
     structured_defects,
@@ -2145,14 +2146,26 @@ def _only_peer_intervals(source, claims, views, inv_maps):
     bounds = {date for pair in pairs for date in pair}
     for inventories in inv_maps.values():
         for obligation in inventories[key].obligations:
-            fields = (obligation.source_span, obligation.value_or_operator, obligation.applies_to)
+            fields = (
+                (obligation.value_or_operator, obligation.applies_to)
+                if obligation.source_span == source["text"]
+                else (obligation.source_span, obligation.value_or_operator, obligation.applies_to)
+            )
             if obligation.kind == "PERIOD" or any(
                 date in field for field in fields if field for date in bounds
             ):
                 return False
     # View text includes the structured effective_from and effective_to fields.
+    # Any candidate date (source-grounded or fabricated) disables the peer-interval exemption.
     candidate = "\n".join(v.text for v in views).casefold()
-    if any(date in candidate for date in bounds):
+    if (
+        any(
+            getattr(c.rule, "effective_from", None) or getattr(c.rule, "effective_to", None)
+            for c in claims
+        )
+        or extract_calendar_dates(candidate)
+        or any(date in candidate for date in bounds)
+    ):
         return False
     sentences = [s.strip().casefold() for s in _SENTENCE_BREAK.split(source["text"]) if s.strip()]
     other_sentences = [s for s in sentences if not _INTERVAL.search(s)]
@@ -2206,6 +2219,11 @@ def _audit(
                 binding.detail,
             )
             by_defect_sig[sig].append((binding.role, binding.source_id, binding.obligation_id))
+    required_roles = [v.role for v in journal.calls.policy.verifiers]
+    inv_maps = {
+        role: {r.source_id: r for r in inventories.get(role, ())} for role in required_roles
+    }
+    source_by_id = {source["id"]: source for source in sources}
     for role, rows in votes.items():
         inv_by_source = {r.source_id: r for r in inventories[role]}
         obligations = {
@@ -2216,6 +2234,7 @@ def _audit(
             views = {
                 c.id: SemanticClaimView.from_rule(c.rule, physical.get(c.id)) for c in claims[key]
             }
+            peer_only = None
             related = defaultdict(dict)
             disp_by_oid = {}
             for d in row.dispositions:
@@ -2240,6 +2259,13 @@ def _audit(
                         anchor,
                         related_claims=tuple(related[obl.kind == "FORMULA", anchor].values()),
                     )
+                    if any(item.code == "TEMPORAL_DRIFT" for item in bound):
+                        if peer_only is None:
+                            peer_only = _only_peer_intervals(
+                                source_by_id[key], claims[key], list(views.values()), inv_maps
+                            )
+                        if peer_only:
+                            bound = [item for item in bound if item.code != "TEMPORAL_DRIFT"]
                     solo_claim = (
                         disposition.claim_ids[0] if len(disposition.claim_ids) == 1 else None
                     )
@@ -2251,10 +2277,6 @@ def _audit(
                         by_defect_sig[(key, item.code, item.quote, item.detail)].append(
                             (role, key, oid)
                         )
-    required_roles = [v.role for v in journal.calls.policy.verifiers]
-    inv_maps = {
-        role: {r.source_id: r for r in inventories.get(role, ())} for role in required_roles
-    }
     for source in sources:
         key = source["id"]
         if len(journal.calls.policy.verifiers) < 2:
