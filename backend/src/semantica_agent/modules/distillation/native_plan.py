@@ -4,11 +4,12 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections import defaultdict
+from collections import defaultdict, deque
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import cache
+from graphlib import CycleError, TopologicalSorter
 from itertools import product
 from urllib.parse import unquote
 
@@ -25,13 +26,14 @@ from semantica_agent.modules.semantics.native import (
     check_scalars,
     validate_tree,
 )
-from semantica_agent.modules.semantics.topics import parse_topic, sha
+from semantica_agent.modules.semantics.topics import parse_topic
 from semantica_agent.semantic_audit.grounding import expression_identifiers, validate_public_content
 from semantica_agent.semantic_audit.public_text import (
     has_sensitive_content,
     has_unsafe_source_scalar,
 )
 
+from .business_formula import _normalize_formula_outside_quotes
 from .evidence_identity import (
     Rule,
     Statement,
@@ -52,7 +54,7 @@ from .filter_facts import FilterFact, project_fact, public_filter_text, verify_d
 from .formula_syntax import aggregate_operands, looks_like_aggregate, split_top_level_assignment
 from .metric_admission import AdmissionOutcome, evaluate_metric_admission
 from .migration_mappings import BindingOutcome, assess_definition_binding
-from .migration_topics import route_processes, topic_key
+from .migration_topics import process_units, route_processes, topic_key
 from .public_projection import _restricted, project_public_prose
 from .sql_variant_admission import (
     AdmissionBlocker,
@@ -88,7 +90,7 @@ from .statement_identity import (
     scenario_identity,
     window,
 )
-from .topic_evidence import SourceSpan, TopicBinding
+from .topic_evidence import SourceSpan, TopicBinding, signature
 
 _AMBIGUOUS_OWNER = AdmissionBlocker(
     code="AMBIGUOUS_SIBLING_OWNER",
@@ -370,6 +372,10 @@ def _extension(doc):
     return doc.setdefault("annotations", {}).setdefault("semantica", {"schema_version": 1})
 
 
+def _norm_operand(name: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", name).split()).casefold()
+
+
 def _target_keys(rule):
     return {
         (rule.business_domain, name.strip().casefold())
@@ -381,7 +387,7 @@ def _target_keys(rule):
 def _aliases(asset):
     data = asset.payload
     return {
-        s.casefold()
+        _norm_operand(s) if asset.kind in ("metric", "pending_metric") else s.casefold()
         for s in (asset.name, data.get("name", ""), *data.get("ai_context", {}).get("synonyms", []))
         if s
     }
@@ -456,14 +462,41 @@ def asset_applicable_scope(asset, rule=None, *, docs=None, notes=None):
     return None
 
 
-def _operands(formula: str) -> str | frozenset[str]:
-    _, expression = split_top_level_assignment(formula)
-    if not looks_like_aggregate(expression):
-        return expression.casefold()
-    columns = aggregate_operands(expression)
-    if not columns:
-        raise PlanBlocker("DEPENDENCY_UNPROVEN", "无法核实聚合公式依赖")
-    return columns
+_OPERAND_BOUNDARY = re.compile(
+    r"\$\{([^{}]+)\}|'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`([^`]+)`|"
+    r"[+*/%^(),=<>!&|?:;×÷−≤≥≠＋－＊／（），＝＜＞-]"
+)
+
+
+def _operands(formula: str, *, isolating: bool = False) -> frozenset[str]:
+    normalized = _normalize_formula_outside_quotes(formula).rstrip().rstrip("。.;")
+    lhs, expression = split_top_level_assignment(normalized)
+    if lhs is None:
+        # A top-level comparison on the RHS can obscure the leading assignment.
+        assignment = re.match(r"^[\w\s]+=(?!=)", expression)
+        if assignment:
+            expression = expression[assignment.end() :]
+    if looks_like_aggregate(expression):
+        columns = aggregate_operands(expression)
+        if columns:
+            return frozenset(map(_norm_operand, columns))
+        if not isolating:
+            raise PlanBlocker("DEPENDENCY_UNPROVEN", "无法核实聚合公式依赖")
+        # A malformed aggregate can already be blocked. Still isolate its consumers.
+    # Keep spaces inside a business name. Function heads and quoted literals
+    # are not metric references, and explicit references are indivisible.
+    names = set()
+    start = 0
+    for boundary in _OPERAND_BOUNDARY.finditer(expression):
+        if boundary[0] != "(":
+            names.add(expression[start : boundary.start()])
+        if explicit := boundary[1] or boundary[2]:
+            names.add(explicit)
+        start = boundary.end()
+    names.add(expression[start:])
+    return frozenset(
+        _norm_operand(name) for name in names if any(c.isalpha() or c == "_" for c in name)
+    )
 
 
 def _ref_contains_restricted(value: str, restricted) -> bool:
@@ -607,6 +640,7 @@ class NativePlan:
         self.claims = claims
         self.warehouse = warehouse
         self.bindings = []
+        self.process_paragraphs = defaultdict(list)
         self.unassigned = {}
         self.physical = set()
         self.draft_concepts = defaultdict(list)
@@ -830,10 +864,11 @@ class NativePlan:
         )
         refs.add(_domain(r.business_domain))
         refs.update(self._domain_prefixes(r.business_domain))
+        normalize = _norm_operand if kinds <= {"metric", "pending_metric"} else str.casefold
         return list(
             {
                 a.ref: a
-                for name in {r.target.casefold(), _public_name(r).casefold()}
+                for name in {normalize(r.target), normalize(_public_name(r))}
                 for a in self.names.get(name, [])
                 if a.kind in kinds
                 and (ignore_window or not isinstance(r, Rule) or applicable(r, a))
@@ -908,35 +943,54 @@ class NativePlan:
             [title, *paragraphs], restricted_identifiers=self.restricted_identifiers
         ):
             raise ValueError("专题包含受限内容")
+        units = list(process_units(path, title, paragraphs))
         doc = parse_topic(path, body)
-        # Only the scoped path proves the same subject and applicability. Identical
-        # Markdown in another scope or a manual topic has its own source bindings.
+        if [signature(s) for s in doc["sections"]] != [identity for identity, _ in units]:
+            raise PlanBlocker("EVIDENCE_MISSING", "专题段落或所属标题与原文不一致，请重新核实")
+        # Keep existing Markdown intact. Consume each prior paragraph once, even
+        # when several source positions carry identical text.
         old = self.before.get(path)
-        reused = old is not None and old["content_sha256"] == doc["content_sha256"]
-        if reused:
-            doc = old
-        elif old:
-            # Never replace a manually edited paragraph by regenerating its file.
-            lines = old["markdown"].split("\n")
-            prior = ["\n".join(lines[p["start_line"] - 1 : p["end_line"]]) for p in old["sections"]]
-            if not set(prior) <= paragraphs.keys():
-                raise PlanBlocker("EVIDENCE_MISSING", "专题段落或原文已改变，需重新绑定证据")
-            extra = [p for p in paragraphs if p not in prior]
+        if old and old["content_sha256"] != doc["content_sha256"]:
+            positions = defaultdict(deque)
+            sections = doc["sections"]
+            for index, section in enumerate(sections):
+                positions[signature(section)].append(index)
+            order = []
+            for section in old["sections"]:
+                matches = positions[signature(section)]
+                if not matches:
+                    raise PlanBlocker("EVIDENCE_MISSING", "专题段落或原文已改变，需重新绑定证据")
+                order.append(matches.popleft())
+            added = sorted(i for remaining in positions.values() for i in remaining)
+            # Independent assertions may already appear in a different manual order.
+            # Never reorder steps within one assertion or append across an insertion.
+            last_by_claim = {}
+            for i in order:
+                for claim in units[i][1]:
+                    if i < last_by_claim.get(id(claim), -1):
+                        raise PlanBlocker("EVIDENCE_MISSING", "专题段落顺序已改变，需重新绑定证据")
+                    last_by_claim[id(claim)] = i
+            if added and order != list(range(len(order))):
+                raise PlanBlocker("EVIDENCE_MISSING", "专题段落顺序已改变，需重新绑定证据")
+            lines = body.split("\n")
+            extra = []
+            for i in added:
+                start = sections[i - 1]["end_line"] if i else 1
+                extra.append("\n".join(lines[start : sections[i]["end_line"]]).strip("\n"))
             doc = (
-                parse_topic(path, old["markdown"].rstrip() + "\n\n" + "\n\n".join(extra) + "\n")
+                parse_topic(path, old["markdown"].rstrip("\n") + "\n\n" + "\n\n".join(extra) + "\n")
                 if extra
                 else old
             )
+            order.extend(added)
+            if [signature(s) for s in doc["sections"]] != [signature(sections[i]) for i in order]:
+                raise PlanBlocker("EVIDENCE_MISSING", "专题段落所属标题已改变，需重新绑定证据")
+            units = [units[i] for i in order]
         self.docs[path] = doc
         reused = old == doc
         ref = doc["ref"]
-        by_hash = {sha(p): cs for p, cs in paragraphs.items()}
-        if len(doc["sections"]) != len(by_hash):
-            raise PlanBlocker("EVIDENCE_MISSING", "段落无法唯一绑定")
-        for section in doc["sections"]:
-            cs = by_hash.get(section["content_sha256"])
-            if not cs:
-                raise PlanBlocker("EVIDENCE_MISSING", "专题段落与原文不一致，请重新核实")
+        for section, (_, cs) in zip(doc["sections"], units, strict=True):
+            content_hash = section["content_sha256"]
             anchor = section["section_anchor"]
             spans = {tuple(span.model_dump().values()): span for c in cs for span in c.spans()}
             if not reused:
@@ -949,8 +1003,17 @@ class NativePlan:
                     )
                 )
             for c in cs:
-                c.paragraph = ref + "#" + anchor
-                c.paragraph_sha256 = section["content_sha256"]
+                children = self.process_paragraphs[id(c)]
+                children.append(
+                    dict(
+                        section_anchor=anchor,
+                        content_sha256=content_hash,
+                        heading_path=section["heading_path"],
+                    )
+                )
+                if len(children) == 1:
+                    c.paragraph = ref + "#" + anchor
+                    c.paragraph_sha256 = content_hash
                 c.route("reuse" if reused else "topic", ref, "按原文段落绑定流程依据")
         return ref
 
@@ -1254,14 +1317,15 @@ class NativePlan:
         claim.route("rule", entry["ref"], "本体概念与结构化业务规则，保留条件及例外")
 
     def _resolve_metric_refs(self, name: str, rule, metrics: dict[str, str]) -> set[str]:
+        name = _norm_operand(name)
         matches = self._metric_matcher(name, rule.business_domain)
         frozen = {
             a.ref
             for a in self.assets.values()
             if matches(a) and (not isinstance(rule, Rule) or applicable(rule, a))
         }
-        if name.casefold() in metrics:
-            frozen.add(metrics[name.casefold()])
+        if name in metrics:
+            frozen.add(metrics[name])
         aliases = self.matches(
             rule.model_copy(update={"target": name, "display_label": None}),
             {"metric", "pending_metric"},
@@ -1279,32 +1343,13 @@ class NativePlan:
 
     def dependencies(self, rule, metrics):
         # Match only operands. A name on the left of '=' is never a dependency.
-        operands = _operands(rule.formula)
-        candidate_names = set(metrics)
-        for name, assets in self.names.items():
-            if name in operands and any(a.kind in ("metric", "pending_metric") for a in assets):
-                candidate_names.add(name)
-        if isinstance(operands, str):
-            for token in re.findall(r"[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff]*", operands):
-                if token.casefold() not in candidate_names:
-                    candidate_names.add(token.casefold())
-        names = {}
-        for name in candidate_names:
-            if name not in operands:
-                continue
-            resolved = self._resolve_metric_refs(name, rule, metrics)
-            if resolved:
-                names[name] = resolved
         found = set()
-        for name in sorted(names, key=len, reverse=True):
-            if name not in operands:
-                continue
-            if len(names[name]) != 1:
+        for name in sorted(_operands(rule.formula)):
+            resolved = self._resolve_metric_refs(name, rule, metrics)
+            if len(resolved) > 1:
                 raise PlanBlocker("DEPENDENCY_AMBIGUOUS", "依赖指标存在多个同义定义，需人工核实")
-            found.update(names[name])
-            if isinstance(operands, str):
-                operands = operands.replace(name, "\x00")
-        if metrics[rule.target.casefold()] in found:
+            found.update(resolved)
+        if metrics[_norm_operand(rule.target)] in found:
             raise PlanBlocker("DEPENDENCY_CYCLE", "公式不能引用自身")
         return sorted(found)
 
@@ -1499,10 +1544,10 @@ class NativePlan:
                     if a.kind == "metric" and not self._mapping_context_ok(claim):
                         self._block_claims([claim], a.ref, [_METRIC_COLLISION])
                         return
-                    metrics[r.target.casefold()] = a.ref
+                    metrics[_norm_operand(r.target)] = a.ref
                     return claim.route("reuse", a.ref, "已发布指标及口径一致")
             return claim.conflict(existing, restricted=self.restricted_identifiers)
-        ref = metrics[r.target.casefold()]
+        ref = metrics[_norm_operand(r.target)]
         business_formula = (
             r.assertion
             if self._pending_formula_matches(
@@ -1649,7 +1694,7 @@ class NativePlan:
                         self._block_claims([previous, c], ref, [_METRIC_COLLISION])
                         return
                 by_ref[ref] = c
-                versions[key].append((c, ref))
+                versions[_norm_operand(key)].append((c, ref))
         for key, items in versions.items():
             for c, ref in items:
                 r = c.statement
@@ -1722,10 +1767,22 @@ class NativePlan:
         # and all their aliases. The current asset index still holds the old model.
         if any(c.destination == "conflict" for items in versions.values() for c, _ in items):
             return
+        if by_ref:
+            # Use the settled refs, after period selection, alias resolution and reuse.
+            _, owner = self.owner(domain)
+            root = (owner or {}).get("annotations", {}).get("semantica", {})
+            graph = TopologicalSorter()
+            for entry in (*root.get("pending_metrics", []), *self.unassigned.values()):
+                graph.add(entry["ref"], *entry.get("depends_on_metrics", []))
+            try:
+                graph.prepare()
+            except CycleError as exc:
+                raise PlanBlocker("DEPENDENCY_CYCLE", "指标公式存在循环依赖") from exc
         for c in group:
             if c.statement.statement_type == "scenario":
                 if any(
-                    len(versions.get(name.casefold(), [])) > 1 for name in c.statement.metric_names
+                    len(versions.get(_norm_operand(name), [])) > 1
+                    for name in c.statement.metric_names
                 ):
                     raise PlanBlocker(
                         "DEPENDENCY_PERIOD", "场景引用多个时期的同名指标，须明确有效期"
@@ -3009,6 +3066,7 @@ class NativePlan:
     def reset_outputs(self):
         self.docs = deepcopy(self.before)
         self.bindings.clear()
+        self.process_paragraphs.clear()
         self.unassigned.clear()
         self.physical.clear()
         self.sql_variant_refs.clear()
@@ -3221,7 +3279,7 @@ class NativePlan:
 
         def key(claim):
             rule = claim.statement
-            return rule.business_domain, rule.target.casefold()
+            return rule.business_domain, _norm_operand(rule.target)
 
         blocked = {}
         unsafe_spans = set()
@@ -3240,26 +3298,6 @@ class NativePlan:
             return
 
         dependents = defaultdict(set)
-        synonym_edges, _ = self._synonym_graph()
-        known_names = {
-            name
-            for name, assets in self.names.items()
-            if any(a.kind in ("metric", "pending_metric") for a in assets)
-        }
-        for other_claim in self.claims:
-            if other_claim.statement.statement_type in ("formula", "definition"):
-                visited = set(_target_keys(other_claim.statement))
-                queue = list(visited)
-                while queue:
-                    cur = queue.pop()
-                    for nxt in synonym_edges.get(cur, ()):
-                        if nxt not in visited:
-                            visited.add(nxt)
-                            queue.append(nxt)
-                for _, alias in visited:
-                    if alias:
-                        known_names.add(alias)
-        sorted_known = sorted(known_names, key=len, reverse=True)
         proven_executable = {
             id(c)
             for candidate, _, decision in verified
@@ -3273,11 +3311,19 @@ class NativePlan:
                 cols = set()
                 for src in candidate.evidence.source_tables:
                     cols.update(
-                        c.casefold() for c in by_fqn.get(src.strip().strip("`").casefold(), ())
+                        _norm_operand(c) for c in by_fqn.get(src.strip().strip("`").casefold(), ())
                     )
                 if cols:
                     for c in candidate.claims:
                         proven_columns[id(c)] = cols
+
+        sql_metric_targets = {
+            (c.statement.business_domain, _norm_operand(c.statement.target))
+            for c in self.claims
+            if c.statement.statement_type == "formula"
+            and is_sql_metric_expression(split_top_level_assignment(c.statement.formula or "")[1])
+        }
+        prose_arithmetic = re.compile(r"(?:加上|减去|乘以|除以|扣减|扣除|[加减乘除])")
 
         for claim in self.claims:
             rule = claim.statement
@@ -3285,46 +3331,31 @@ class NativePlan:
             if rule.statement_type == "scenario":
                 names = rule.metric_names
             elif rule.statement_type == "formula":
+                if id(claim) in proven_executable:
+                    continue
                 _, rhs = split_top_level_assignment(rule.formula or "")
-                names = re.findall(r"\$\{([^{}]+)\}", rhs)
                 is_sql = is_sql_metric_expression(rhs)
+                names = set(_operands(rule.formula or "", isolating=True))
                 if not is_sql:
-                    remaining = re.sub(r"\$\{[^{}]+\}", "\x00", rhs).casefold()
-                    for alias in sorted_known:
-                        if alias == rule.target.casefold():
-                            continue
-                        pat = re.escape(alias)
-                        if re.match(r"[a-z0-9_]", alias[0]):
-                            pat = r"(?<![a-z0-9_])" + pat
-                        if re.match(r"[a-z0-9_]", alias[-1]):
-                            pat = pat + r"(?![a-z0-9_])"
-                        if re.search(pat, remaining):
-                            names.append(alias)
-                            remaining = re.sub(pat, "\x00", remaining)
-                    names.extend(re.findall(r"\w+", remaining))
-                elif id(claim) not in proven_executable:
-                    import sqlglot
-                    from sqlglot import exp
-
-                    sql_cols = proven_columns.get(id(claim), ())
-                    try:
-                        tree = sqlglot.parse_one(rhs, read="presto")
-                    except (sqlglot.errors.SqlglotError, ValueError, RecursionError):
-                        tree = None
-                    if tree is not None:
-                        for col in tree.find_all(exp.Column):
-                            col_name = col.name.casefold()
-                            if (
-                                col_name
-                                and col_name != rule.target.casefold()
-                                and col_name not in sql_cols
-                            ):
-                                names.append(col_name)
+                    for operand in list(names):
+                        if prose_arithmetic.search(operand):
+                            for part in prose_arithmetic.split(operand):
+                                cleaned = _norm_operand(part)
+                                if cleaned and any(ch.isalpha() or ch == "_" for ch in cleaned):
+                                    names.add(cleaned)
+                else:
+                    if columns := proven_columns.get(id(claim)):
+                        names = names.difference(columns)
+                    for operand in list(names):
+                        if "." in operand:
+                            suffix = _norm_operand(operand.rsplit(".", 1)[-1])
+                            if (rule.business_domain, suffix) in sql_metric_targets:
+                                names.add(suffix)
             else:
                 continue
             for name in names:
-                dependents[rule.business_domain, name.strip().casefold()].add(target)
-                for ref in self._resolve_metric_refs(name.strip(), rule, {}):
+                dependents[rule.business_domain, _norm_operand(name)].add(target)
+                for ref in self._resolve_metric_refs(name, rule, {}):
                     dependents[("ref", ref)].add(target)
         # Expand names before computing the transitive closure. A retry drops
         # conflicting runs, so it must also drop every consumer of their aliases.
@@ -3339,14 +3370,14 @@ class NativePlan:
             ):
                 continue
             target = key(claim)
-            aliases = _target_keys(rule)
+            aliases = {(domain, _norm_operand(name)) for domain, name in _target_keys(rule)}
             if rule.statement_type == "definition":
                 pair = re.fullmatch(
                     r"(.+?)(?:又称|也称|别名为?|亦称|也叫|同义词为?)(.+?)[。.]?", rule.assertion
                 )
                 if pair:
                     names = {
-                        (rule.business_domain, name.strip(' “”"').casefold())
+                        (rule.business_domain, _norm_operand(name.strip(' “”"')))
                         for name in pair.groups()
                     }
                     if names & aliases:

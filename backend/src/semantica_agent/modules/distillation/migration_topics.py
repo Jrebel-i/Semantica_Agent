@@ -3,8 +3,11 @@
 import re
 from collections import defaultdict
 
+from semantica_agent.modules.semantics.topics import parse_topic
+
 from .feedback import digest
 from .sql_variant_plan import source_pairs
+from .topic_evidence import signature
 
 
 def _scope(statement):
@@ -107,6 +110,14 @@ def _explicit_cross_reference(plan, claim, candidates, target, local_pairs):
         ):
             return False
     return True
+
+
+def process_units(path, title, blocks):
+    """Parse each projected assertion independently so every section has a source."""
+    for text, claims in blocks.items():
+        doc = parse_topic(path, f"# {title}\n\n{text}\n")
+        for section in doc["sections"]:
+            yield signature(section), claims
 
 
 def route_processes(plan):
