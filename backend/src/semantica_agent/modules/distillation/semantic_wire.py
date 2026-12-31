@@ -246,7 +246,7 @@ def _materialize_payload(
     coverage = {key: dict(source_id=key, rule_ids=[]) for key in index.mentions}
     kept = [entry for entry in entries if not drop_unresolved or entry[1] not in pending_context]
     cid_by_index = {claim_index: cid for claim_index, _, cid, *_ in kept}
-    for _claim_index, key, cid, item, ev, rule, mentions, ref_spans in kept:
+    for _claim_index, key, cid, item, ev, rule, mentions, ref_spans, defaulted_fields in kept:
         coverage[key]["rule_ids"].append(cid)
         groups[routes[item.rule.statement_type]].append(
             dict(
@@ -254,6 +254,7 @@ def _materialize_payload(
                 source_id=key,
                 quote=ev.text,
                 rule=rule,
+                **({"defaulted_fields": defaulted_fields} if defaulted_fields else {}),
                 mention_ids=mentions,
                 source_evidence_spans=ref_spans,
                 source_evidence_refs=[ref.model_dump() for ref in item.source_evidence_refs],
@@ -329,12 +330,14 @@ def normalize_extract_with_validation(wire: Stage2ExtractWireV3, index: Stage2Ev
             mentions = list(aliases.values())
         ref_spans = [index.resolve(key, ref).text for ref in item.source_evidence_refs]
         sources_with_claims.add(key)
+        defaulted_fields = []
         if isinstance(item.rule, WireRule):
             data = item.rule.model_dump()
             for name in ("unit", "precision", "grain"):
                 value = data.get(name)
                 if value is None or not value.strip():
                     data[name] = "不适用"
+                    defaulted_fields.append(name)
             data = _resolve_rule_context(data, key, mentions, index)
             missing_domain = not _specific(data.get("business_domain"))
             missing_scope = not _specific(data.get("applicable_scope"))
@@ -353,7 +356,9 @@ def normalize_extract_with_validation(wire: Stage2ExtractWireV3, index: Stage2Ev
         base = stable_id("claim", key, item.lines, rule, mentions)
         cid = stable_id(f"r_{ev.start_line}_{ev.end_line}", base, counts[base])
         counts[base] += 1
-        prepared.append((claim_index, key, cid, item, ev, rule, mentions, ref_spans))
+        prepared.append(
+            (claim_index, key, cid, item, ev, rule, mentions, ref_spans, defaulted_fields)
+        )
 
     for item in wire.physical_evidence:
         if item.claim_index >= len(wire.claims):
@@ -587,10 +592,15 @@ def candidate_payload(index, sources, candidate, inventory, role):
             alias = f"r{len(aliases[key]) + 1}"
             aliases[key][alias] = cid
             ev = evidence[key, cid] = index.claim_evidence(claim)
+            defaulted_fields = claim.get("defaulted_fields") or ()
             item = dict(
                 id=alias,
                 lines=[ev.start_line, ev.end_line],
-                rule={k: v for k, v in claim["rule"].items() if v not in (None, [], "")},
+                rule={
+                    k: v
+                    for k, v in claim["rule"].items()
+                    if v not in (None, [], "") and not (k in defaulted_fields and v == "不适用")
+                },
                 mention_ids=[
                     a for a, mid in index.mentions[key].items() if mid in claim["mention_ids"]
                 ],

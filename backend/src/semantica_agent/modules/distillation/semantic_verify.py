@@ -10,9 +10,10 @@ from dataclasses import replace
 from functools import cache, lru_cache, partial
 from hashlib import sha256
 from itertools import chain, zip_longest
+from typing import Literal
 
 import sqlglot
-from pydantic import Field
+from pydantic import Field, model_serializer
 from sqlglot import exp
 
 from semantica_agent.request_budget import BudgetError
@@ -95,9 +96,17 @@ PROTOCOL_V2 = "verify-v2"
 
 
 class ClaimV2(legacy._Claim):
+    defaulted_fields: list[Literal["unit", "precision", "grain"]] = Field(default_factory=list)
     source_evidence_spans: list[str] = Field(default_factory=list, max_length=32)
     source_evidence_refs: list[EvidenceRef] = Field(default_factory=list, max_length=32)
     mention_ids: list[Key] | None = Field(default=None, max_length=128)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if not self.defaulted_fields:
+            data.pop("defaulted_fields", None)
+        return data
 
 
 class BatchSemanticExtractV2(legacy.BatchSemanticExtract):
@@ -164,7 +173,15 @@ BOUNDARY, UNIT or PERIOD obligations to narrative (scenario, process,
 reference, skip). Reserve process for otherwise unrepresentable procedures.
 For definitions, preserve the mention carrying the explicit mapping.
 Physical candidates are evidence only. A verified B column proves existence,
-never business meaning. Keep physical names out of public descriptions.
+never business meaning. Preserve source-grounded table names, column names,
+predicates, parenthetical qualifiers and SQL expressions verbatim in assertion,
+formula and conditions wherever applicable. Exclude secrets, credentials and
+internal Zone A paths and links.
+For a WireRule, when the source line omits subject or scope, inherit grounded
+business_domain and applicable_scope from readonly_context.heading_path. Never
+invent context absent from both the source and readonly_context. If a WireRule
+still lacks grounded business_domain or applicable_scope, return a pending entry
+for that source.
 Preserve all supported meaning, qualifications and relationships.
 Associate every statement with its supporting source, evidence and
 relevant mention identifiers.
@@ -175,6 +192,10 @@ boundary and exception only. Never invent condition, unit, period or negation.
 Every rule requires object. A complete calculation or aggregation expression
 requires statement_type='formula' with object and a nonempty verbatim formula.
 A standalone abbreviated label such as bare SUM(...) is not a complete computation.
+For operandless aggregation shorthand describing the target itself, use
+statement_type='definition' with object set to target and formula omitted.
+Preserve the exact original wording and syntax in assertion, including any
+backticks, without dropping genuine qualifications.
 Use filter for predicates, conditions for qualifications, and exception or
 exceptions for exclusions and negations. Use boundary or qualify a substantive
 rule for limits. Preserve stated measurements in unit, precision and grain,
@@ -205,6 +226,9 @@ _LIST = (
     """Independently enumerate the semantic obligations of every supplied source.
 Preserve meaning, polarity, quantities, units, relationships, conditions,
 exceptions, scope and validity.
+Reserve FORMULA for complete calculations or expressions with operands.
+Classify an operandless aggregation placeholder such as AGG(...) as DEFINITION
+or CLASSIFICATION.
 Give each obligation the narrowest available supporting evidence pointer.
 An empty inventory is allowed only when no semantic obligation exists.
 Return each source exactly once."""
@@ -224,6 +248,17 @@ When allowed_claim_aliases is empty, mark every obligation in own_inventory
 MISSING with claim_ids=[] and omit claim_id on defects. Never invent a claim alias.
 Never return PASS when any obligation is MISSING.
 Accept equivalent wording and equivalent decomposition.
+Do not report UNSUPPORTED_CLAIM for omitted unstated measurements (unit,
+precision, grain) or for business_domain and applicable_scope grounded in the
+source or readonly_context.heading_path. Reject invented context.
+Accept operandless aggregation shorthand such as AGG(...) as a definition with
+formula omitted. Never require statement_type='formula' for such a placeholder.
+Report CLASSIFICATION_LOSS only when a substantive obligation is downgraded to
+a narrative (scenario, process, reference, skip). For missing structured fields,
+use FORMULA_OR_UNIT_DRIFT for omitted formulas or units, CONDITION_OMISSION for
+omitted conditions or filters, and EXCEPTION_OMISSION for omitted exceptions.
+Accept equivalent structured rule types such as definition and boundary when
+all conditions and exceptions remain structured.
 Do not report PHYSICAL_LEAK for supported table names, column names, or
 SQL expressions present in the source.
 Report omitted, changed, unsupported or incorrectly classified meaning.
