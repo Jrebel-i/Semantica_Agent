@@ -7,8 +7,10 @@ import unicodedata
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
+from enum import StrEnum
 from functools import cache
 from itertools import product
+from urllib.parse import unquote
 
 from pydantic import ValidationError
 
@@ -35,15 +37,23 @@ from .evidence_identity import (
     Statement,
     _public_name,
     equivalent_formula_surfaces,
+    evidence_fingerprint,
     overlaps,
     semantic_fingerprint,
 )
 from .feedback import digest
+from .field_label_evidence import (
+    _safe_label,
+    has_explicit_mapping,
+    resolve_public_field,
+    verified_field_labels,
+)
 from .filter_facts import FilterFact, project_fact, public_filter_text, verify_delivered_facts
 from .formula_syntax import aggregate_operands, looks_like_aggregate, split_top_level_assignment
 from .metric_admission import AdmissionOutcome, evaluate_metric_admission
-from .migration_mappings import MappingUnproven, bind_definition
+from .migration_mappings import BindingOutcome, assess_definition_binding
 from .migration_topics import route_processes, topic_key
+from .public_projection import _restricted, project_public_prose
 from .sql_variant_admission import (
     AdmissionBlocker,
     PinnedZoneBCatalog,
@@ -107,6 +117,12 @@ _SAFE_MESSAGES = {
     "TOPIC_CONFLICT": "已有专题与当前筛选段落不一致，请逐条核实内容和出处",
     "MULTI_SOURCE_UNSUPPORTED": "SQL 变体仅支持单一物理来源",
 }
+
+
+class ReferenceResolution(StrEnum):
+    RESOLVED = "resolved"
+    ABSENT = "absent"
+    AMBIGUOUS = "ambiguous"
 
 
 class PlanBlocker(ValueError):
@@ -185,20 +201,91 @@ def _scope(r):
     )
 
 
-def _business_entry(rule: Rule, concept_ref: str) -> dict:
+_BAD_PUBLIC_SYNTAX = re.compile(r"\]\s*[\[(]|\[\s*\]|\.md(?![a-z0-9_])", re.I | re.ASCII)
+
+
+def _public_label_ok(name: str, restricted) -> bool:
+    if not name or not any(ch.isalnum() for ch in name):
+        return False
+    normalized = unicodedata.normalize("NFKC", name)
+    if _BAD_PUBLIC_SYNTAX.search(unquote(normalized)):
+        return False
+    if restricted and _restricted(normalized, restricted):
+        return False
+    return not validate_public_content([name], restricted_identifiers=restricted)
+
+
+def _project(text, source_text, restricted, *, allow_expression=False, strict_sql=True):
+    prose = project_public_prose(
+        text,
+        source_text=source_text,
+        restricted_identifiers=restricted,
+        allow_expression=allow_expression,
+        strict_sql=strict_sql,
+    )
+    return prose.text if prose else None
+
+
+def _public_rule(rule, source_text, restricted):
     description = rule.assertion
     if rule.statement_type == "definition" and rule.object in ("数据范围", "数据快照"):
         match = re.fullmatch(r"(数据范围|数据快照)[ \t]*=[ \t]*([^=\r\n`]+)", description)
         if match and match[1] == rule.object and match[2].strip():
             description = f"{rule.object}：{match[2].strip()}"
+    # Keep the qualification from a verified two-cell field declaration. The
+    # physical column is evidence, only the business label and qualifier are prose.
+    if rule.statement_type == "definition" and description.startswith("|"):
+        row = re.fullmatch(
+            r"\|[ \t]*([A-Za-z_]\w*_[A-Za-z0-9_]+)（([^|（）\r\n]+)）[ \t]*\|([^|\r\n]+)\|",
+            description,
+            re.ASCII,
+        )
+        excerpts = (source_text,) if isinstance(source_text, str) else source_text
+        if row and any(description in excerpt for excerpt in excerpts):
+            description = f"{row[3].strip()}（{row[2]}）"
+    projected = []
+    for value in (description, *rule.conditions, *rule.exceptions):
+        text = _project(value, source_text, restricted, strict_sql=False) if value else value
+        if text is None:
+            return None
+        projected.append(text)
+    split = 1 + len(rule.conditions)
+    return rule.model_copy(
+        update=dict(
+            assertion=projected[0], conditions=projected[1:split], exceptions=projected[split:]
+        )
+    )
+
+
+def _metric_description(rule, excerpts, restricted):
+    if rule.assertion in {rule.formula, rule.target, _public_name(rule)}:
+        return ""
+    text = _project(rule.assertion, excerpts, restricted)
+    if text is None:
+        formula_rhs = split_top_level_assignment(rule.formula)[1] if rule.formula else ""
+        if (
+            (rule.formula and (rule.formula in rule.assertion or formula_rhs in rule.assertion))
+            or (
+                rule.display_label
+                and _restricted(rule.target, restricted)
+                and rule.assertion.startswith(rule.target)
+            )
+        ):
+            # A private formula (including Markdown wrappers) or labeled physical target
+            # stays evidence; only the generic aggregate description may be published.
+            return ""
+    return text
+
+
+def _projected_entry(rule, public, concept_ref):
     entry = dict(
         ref=f"rule:{_domain(rule.business_domain)}__r{digest(rule.model_dump(exclude={'display_label'}))[:24]}",
         display_name=_public_name(rule),
-        description=description,
+        description=public.assertion,
         scope=_scope(rule),
         concept_refs=[concept_ref],
-        conditions=rule.conditions,
-        exceptions=rule.exceptions,
+        conditions=public.conditions,
+        exceptions=public.exceptions,
     )
     for key in ("effective_from", "effective_to"):
         if value := getattr(rule, key):
@@ -206,15 +293,22 @@ def _business_entry(rule: Rule, concept_ref: str) -> dict:
     return entry
 
 
-def _business_rule_compatible(rule: Rule, *, restricted=()) -> bool:
-    entry = _business_entry(rule, "concept:domain__subject")
+def _business_rule_compatible(rule: Rule, *, restricted=(), source_text="") -> bool:
+    public = _public_rule(rule, source_text, restricted)
+    if public is None:
+        return False
+    entry = _projected_entry(rule, public, "concept:domain__subject")
+    if not _public_label_ok(entry["display_name"], restricted):
+        return False
+    if restricted and _restricted(entry["scope"], restricted):
+        return False
     if validate_public_content(
         [
             entry["description"],
             entry["scope"],
             entry["display_name"],
-            rule.conditions,
-            rule.exceptions,
+            public.conditions,
+            public.exceptions,
         ],
         restricted_identifiers=restricted,
     ) or any(
@@ -223,8 +317,8 @@ def _business_rule_compatible(rule: Rule, *, restricted=()) -> bool:
             entry["description"],
             entry["scope"],
             entry["display_name"],
-            *rule.conditions,
-            *rule.exceptions,
+            *public.conditions,
+            *public.exceptions,
         )
     ):
         return False
@@ -238,17 +332,28 @@ def _business_rule_compatible(rule: Rule, *, restricted=()) -> bool:
     return True
 
 
-def _business_compatible(statement: Statement, *, restricted=()) -> bool:
+def _business_compatible(statement: Statement, *, restricted=(), source_text="") -> bool:
     if isinstance(statement, Rule):
         if statement.statement_type != "formula":
-            return _business_rule_compatible(statement, restricted=restricted)
+            return _business_rule_compatible(
+                statement, restricted=restricted, source_text=source_text
+            )
+        if not _public_label_ok(_public_name(statement), restricted):
+            return False
         values = (
             _public_name(statement),
             statement.object,
             statement.applicable_scope,
         )
     elif statement.statement_type in ("process", "scenario"):
-        values = (_public_name(statement), statement.assertion)
+        if not _public_label_ok(_public_name(statement), restricted):
+            return False
+        assertion = _project(
+            statement.assertion, source_text, restricted, allow_expression=True, strict_sql=False
+        )
+        if assertion is None:
+            return False
+        values = (_public_name(statement), assertion)
     else:
         return True
     return not validate_public_content(values, restricted_identifiers=restricted)
@@ -740,13 +845,63 @@ class NativePlan:
             }.values()
         )
 
+    def _source_excerpt(self, anchor, fallback="", *, fingerprint=None):
+        pair = anchor.get("doc_id"), anchor.get("version_id")
+        text = fallback
+        if pair in self.document_texts:
+            lines = self._mapping_lines(pair)
+            first, last = anchor.get("start_line"), anchor.get("end_line")
+            if (
+                type(first) is not int
+                or type(last) is not int
+                or not 1 <= first <= last <= len(lines)
+            ):
+                return ""
+            text = "\n".join(lines[first - 1 : last])
+            left, right = anchor.get("start_offset"), anchor.get("end_offset")
+            if left is not None or right is not None:
+                if (
+                    type(left) is not int
+                    or type(right) is not int
+                    or not 0 <= left < right <= len(text)
+                ):
+                    return ""
+                text = text[left:right]
+        if fingerprint is not None:
+            try:
+                if evidence_fingerprint(anchor, text) != fingerprint:
+                    return ""
+            except (TypeError, ValueError):
+                return ""
+        return text or ""
+
+    def _source_excerpts(self, claim) -> tuple[str, ...]:
+        return tuple(
+            self._source_excerpt(
+                source.anchor,
+                getattr(source, "text", ""),
+                fingerprint=getattr(source, "fingerprint", None),
+            )
+            for source in claim.sources
+        )
+
     def topic(self, domain, group, key):
         paragraphs = defaultdict(list)
         for claim in group:
-            text = claim.statement.assertion.strip()
+            text = _project(
+                claim.statement.assertion,
+                self._source_excerpts(claim),
+                self.restricted_identifiers,
+                allow_expression=True,
+                strict_sql=False,
+            )
+            if text is None:
+                raise ValueError("专题包含受限内容")
             paragraphs[text].append(claim)
         flow = group[0].statement
         title = _public_name(flow)
+        if not _public_label_ok(title, self.restricted_identifiers):
+            raise ValueError("专题包含受限内容")
         path = f"knowledge/{_domain(domain)}/{key}.md"
         body = f"# {title}\n\n" + "\n\n".join(paragraphs) + "\n"
         if validate_public_content(
@@ -802,13 +957,26 @@ class NativePlan:
     def mapping(self, claim, owner, concept_ref):
         if not self.warehouse or claim.statement.statement_type != "definition":
             return
-        try:
-            ref = bind_definition(
-                self.docs, self.zone_b_catalog, self._mapping_lines, claim, owner, concept_ref
-            )
-        except MappingUnproven as exc:
-            raise PlanBlocker(exc.code, str(exc)) from exc
-        if ref:
+        pending_tables = set()
+        if self.zone_b_catalog and self.unbound_variant_refs:
+            sources = {
+                src for other in self.claims if other.ref in self.unbound_variant_refs
+                for src in other.unbound_evidence.get("definition", {}).get("sources", ())
+            }
+            for src in sources:
+                table = self.zone_b_catalog.resolve_table(src)
+                if not isinstance(table, AdmissionBlocker):
+                    pending_tables.add(table.table_fqn)
+        decision = assess_definition_binding(
+            self.docs, self.zone_b_catalog, self._mapping_lines, claim, owner, concept_ref,
+            pending_tables=pending_tables,
+        )
+        if decision.outcome == BindingOutcome.REVIEW_REQUIRED:
+            raise PlanBlocker(
+                decision.reason_code or "MAPPING_UNPROVEN", decision.message
+            ) from decision.cause
+        if decision.outcome == BindingOutcome.BOUND:
+            ref = decision.ref
             self.physical.add(ref)
             if ref not in claim.mapping_refs:
                 claim.mapping_refs.append(ref)
@@ -938,7 +1106,7 @@ class NativePlan:
         return owner, ref
 
     def business(self, claim, mappings):
-        r = claim.statement
+        r = _public_rule(claim.statement, self._source_excerpts(claim), self.restricted_identifiers)
         domain = r.business_domain
         path, owner = self.owner(domain)
         key = digest(domain, r.target.casefold(), r.object, r.applicable_scope)[:20]
@@ -977,7 +1145,7 @@ class NativePlan:
             owner, concept_ref = draft
         if concepts:
             concept_ref = concepts[0].ref
-        entry = _business_entry(r, concept_ref)
+        entry = _projected_entry(claim.statement, r, concept_ref)
         rules = self.matches(r, {"rule"})
         if not rules and entry["ref"] in self.assets and self.assets[entry["ref"]].kind == "rule":
             rules = [self.assets[entry["ref"]]]
@@ -1060,7 +1228,7 @@ class NativePlan:
                 raise PlanBlocker("OWNER_AMBIGUOUS", "目标归属概念不唯一，请核对定义与适用范围")
             if r.statement_type != "definition" and same_target:
                 concept_ref = same_target[0]["annotations"]["semantica"]["ref"]
-                entry = _business_entry(r, concept_ref)
+                entry = _projected_entry(claim.statement, r, concept_ref)
             else:
                 concept = native_concept("C" + key, concept_ref, _public_name(r), r.assertion)
                 owner["ontology"].append(concept)
@@ -1391,10 +1559,21 @@ class NativePlan:
                 raise PlanBlocker("DEPENDENCY_AMBIGUOUS", "场景指标缺失、歧义或尚未归属本体")
             members.extend(refs)
         ref = f"scenario:{_domain(r.business_domain)}__s{digest(r.target)[:20]}"
+        description = _project(
+            r.assertion,
+            self._source_excerpts(claim),
+            self.restricted_identifiers,
+            allow_expression=True,
+            strict_sql=False,
+        )
+        if description is None or not _public_label_ok(
+            _public_name(r), self.restricted_identifiers
+        ):
+            raise PlanBlocker("PUBLIC_TEXT_UNSAFE", "场景包含受限内容")
         entry = dict(
             ref=ref,
             display_name=_public_name(r),
-            description=r.assertion,
+            description=description,
             metric_groups=[dict(name="业务指标", metrics=list(dict.fromkeys(members)))],
         )
         is_labeled = bool(
@@ -1741,10 +1920,16 @@ class NativePlan:
                 and not any(c in text for c in "\r\n<>")
             )
 
-        assertion = rule.assertion.strip()
-        if assertion not in {rule.formula, rule.target, _public_name(rule)} and public_detail(
-            assertion
-        ):
+        def project_detail(value, source_text):
+            text = _project(value, source_text, restricted)
+            if text is None:
+                raise VariantConflict("PUBLIC_TEXT_UNSAFE", _RESTRICTIONS.message, "restrictions")
+            return text
+
+        assertion = _metric_description(rule, self._source_excerpts(candidate.claim), restricted)
+        if assertion is None:
+            raise VariantConflict("PUBLIC_TEXT_UNSAFE", _RESTRICTIONS.message, "restrictions")
+        if public_detail(assertion):
             try:
                 PendingMetric.model_validate(dict(entry, business_formula=assertion))
                 check_scalars(assertion)
@@ -1782,7 +1967,34 @@ class NativePlan:
         if not any(s for c in formula_claims for s in c.spans()):
             raise VariantConflict("EVIDENCE_MISSING", "缺少已核实的原文依据", "formula")
 
-        def supplement(label, value, origins):
+        def supplement(label, value, origins, claim=None):
+            raw = value.strip().strip("`").rstrip("。")
+            if (
+                not origins
+                or (
+                    "](" not in raw
+                    and not _BAD_PUBLIC_SYNTAX.search(unquote(unicodedata.normalize("NFKC", raw)))
+                    and (
+                        not any(ch.isalnum() for ch in raw)
+                        or not is_substantive_note_condition(raw)
+                        or raw
+                        in {
+                            "补充",
+                            "固定",
+                            "待绑定",
+                            rule.applicable_scope,
+                            rule.precision,
+                            rule.grain,
+                        }
+                        or raw == entry["business_formula"].rstrip("。")
+                    )
+                )
+            ):
+                return
+            excerpts = self._source_excerpts(claim) if claim is not None else tuple(
+                self._source_excerpt(span.model_dump()) for span in origins
+            )
+            value = project_detail(value, excerpts)
             text = value.strip().strip("`").rstrip("。")
             if (
                 not origins
@@ -1800,23 +2012,23 @@ class NativePlan:
         for claim in candidate.restrictions:
             label = "业务例外" if claim.statement.statement_type == "exception" else "适用条件"
             roles[id(claim)] = claim.statement.statement_type
-            supplement(label, claim.statement.assertion, list(claim.spans()))
+            supplement(label, claim.statement.assertion, list(claim.spans()), claim)
         for claim in group:
             statement = claim.statement
             if not isinstance(statement, Rule):
                 continue
             if statement.assertion in candidate.unresolved_exclusions:
                 roles[id(claim)] = "exception"
-                supplement("业务例外", statement.assertion, list(claim.spans()))
+                supplement("业务例外", statement.assertion, list(claim.spans()), claim)
             for condition in statement.conditions:
                 if any(
                     owner is claim and condition.strip().strip("`") in (row.predicate, *row.notes)
                     for row, _, owner in candidate.rows
                 ):
                     continue
-                supplement("适用条件", condition, list(claim.spans()))
+                supplement("适用条件", condition, list(claim.spans()), claim)
             for exception in statement.exceptions:
-                supplement("业务例外", exception, list(claim.spans()))
+                supplement("业务例外", exception, list(claim.spans()), claim)
         rows = []
         for row, origins, peer in candidate.rows:
             role = (
@@ -1832,19 +2044,55 @@ class NativePlan:
             if row.unrecoverable and not row.notes:
                 for note in row.cells:
                     text = _BULLET.sub("", note.strip()).strip().strip("`")
-                    supplement("适用条件", text, origins)
+                    supplement("适用条件", text, origins, peer)
         pairs = source_pairs(candidate.claim)
-        names = (
-            public_field_names(self.document_texts.get(next(iter(pairs)), ""))
-            if len(pairs) == 1 and facts
-            else {}
-        )
+        doc_text = ""
+        names = {}
+        all_labels = candidate.field_labels
+        if len(pairs) == 1 and facts:
+            pair = next(iter(pairs))
+            doc_text = self.document_texts.get(pair, "")
+            names = public_field_names(doc_text)
+            explicit = [
+                c
+                for c in self.claims
+                if source_pairs(c) == pairs
+                and has_explicit_mapping(c)
+                and c.statement.business_domain == rule.business_domain
+                and _norm_scope(c.statement.applicable_scope)
+                in (_norm_scope(rule.applicable_scope), "全部", "不适用")
+                and overlaps(
+                    getattr(c.statement, "effective_from", None),
+                    getattr(c.statement, "effective_to", None),
+                    rule.effective_from,
+                    rule.effective_to,
+                )
+            ]
+            # A label can prove a field name without transferring ownership of its claim.
+            explicit_labels = verified_field_labels(
+                explicit,
+                document_text=doc_text,
+                document_lines=self.document_lines.get(pair, {}),
+                restricted_identifiers=restricted,
+            )
+            all_labels = (*all_labels, *explicit_labels)
         filter_facts = []
         used_names = {}
         for fact in facts:
             if fact.predicate:
                 key = fact.field_name.split(".")[-1].strip('"`').casefold()
-                label = names.get(key, "")
+                resolved = resolve_public_field(
+                    fact, candidate=candidate, labels=all_labels, restricted_identifiers=restricted
+                )
+                if resolved is not None:
+                    label = resolved.label
+                elif any(item.field.casefold() == key for item in all_labels):
+                    label = ""
+                else:
+                    label = (
+                        _safe_label(names.get(key, ""), key, doc_text.splitlines(), restricted)
+                        or ""
+                    )
                 if (
                     not key
                     or not public_detail(label)
@@ -1879,12 +2127,20 @@ class NativePlan:
                 raise VariantConflict("PUBLIC_TEXT_UNSAFE", "专题内容不安全", "knowledge") from exc
             entry["knowledge_refs"] = [dict(ref=topic["ref"], purpose="explanation")]
         try:
-            if validate_public_content(
-                [
-                    entry.get(k)
-                    for k in ("display_name", "business_formula", "pending_reason", "scope", "unit")
-                ],
-                restricted_identifiers=self.restricted_identifiers,
+            if not _public_label_ok(entry["display_name"], self.restricted_identifiers) or (
+                validate_public_content(
+                    [
+                        entry.get(k)
+                        for k in (
+                            "display_name",
+                            "business_formula",
+                            "pending_reason",
+                            "scope",
+                            "unit",
+                        )
+                    ],
+                    restricted_identifiers=self.restricted_identifiers,
+                )
             ):
                 raise VariantConflict(
                     "PENDING_REJECTED", "待绑定指标包含受限内容", "pending_metrics"
@@ -2112,6 +2368,12 @@ class NativePlan:
             rule = restriction.statement
             bucket = exceptions if rule.statement_type == "exception" else conditions
             bucket.append(rule.assertion)
+        for restriction in candidate.external_restrictions:
+            rule = restriction.statement
+            bucket = exceptions if rule.statement_type == "exception" else conditions
+            bucket.append(rule.assertion)
+            exceptions.extend(rule.exceptions)
+            conditions.extend(rule.conditions)
         precision = set()
         start = end = None
         unsafe = bool(
@@ -2126,8 +2388,20 @@ class NativePlan:
         ) or any(unsafe_public_text(note) for row, _, _ in candidate.rows for note in row.notes)
         for claim in candidate.claims:
             rule = claim.statement
+            source_text = self._source_excerpts(claim)
+            if not _public_label_ok(_public_name(rule), self.restricted_identifiers):
+                unsafe = True
             if not isinstance(rule, Rule):
-                unsafe |= bool(validate_public_content([_public_name(rule), rule.assertion]))
+                assertion = _project(
+                    rule.assertion,
+                    source_text,
+                    self.restricted_identifiers,
+                    allow_expression=True,
+                    strict_sql=False,
+                )
+                unsafe |= assertion is None or bool(
+                    validate_public_content([_public_name(rule), assertion])
+                )
                 continue
             unsafe |= bool(
                 validate_public_content(
@@ -2139,15 +2413,24 @@ class NativePlan:
                         rule.grain,
                         rule.unit,
                         rule.precision,
-                        rule.conditions,
-                        rule.exceptions,
                     ]
                 )
             )
+            if rule.statement_type == "formula":
+                description = _metric_description(rule, source_text, self.restricted_identifiers)
+                unsafe |= description is None
+            unsafe |= any(
+                _project(value, source_text, self.restricted_identifiers) is None
+                for value in rule.exceptions
+            )
             exceptions.extend(rule.exceptions)
-            if rule.statement_type == "exception" and rule.assertion not in exceptions and not any(
-                owner is claim and row.predicate in evidence.required_filters
-                for row, _, owner in candidate.rows
+            if (
+                rule.statement_type == "exception"
+                and rule.assertion not in exceptions
+                and not any(
+                    owner is claim and row.predicate in evidence.required_filters
+                    for row, _, owner in candidate.rows
+                )
             ):
                 exceptions.append(rule.assertion)
             if structured:
@@ -2185,6 +2468,11 @@ class NativePlan:
                     continue
                 if proof.admitted and value in evidence.filter_predicates:
                     continue
+                if not any(
+                    owner is claim and value in (row.predicate, *row.notes)
+                    for row, _, owner in candidate.rows
+                ):
+                    unsafe |= _project(condition, source_text, self.restricted_identifiers) is None
                 conditions.append(condition)
         seen_conditions = {c.strip().strip("`") for c in conditions}
         for row, _, _ in candidate.rows:
@@ -2252,6 +2540,7 @@ class NativePlan:
                 owner_aliases=owner_aliases,
                 rejected=rejected,
                 excluded_spans=self.excluded_spans,
+                restricted_identifiers=self.restricted_identifiers,
                 dropped_lines=self.dropped_filter_lines.get(pair),
             )
             candidates.extend(variants)
@@ -2284,10 +2573,15 @@ class NativePlan:
                 "boundary",
             ):
                 continue
-            # A physical predicate from a different document has no local
-            # proof. Leave it on the unsupported-rule review path.
-            if contains_abbreviated_aggregate(rule.assertion) or not _business_compatible(
-                rule, restricted=self.restricted_identifiers
+            explicit = has_explicit_mapping(claim)
+            # An independent mapping cannot discharge an execution obligation.
+            if not explicit and (
+                contains_abbreviated_aggregate(rule.assertion)
+                or not _business_compatible(
+                    rule,
+                    restricted=self.restricted_identifiers,
+                    source_text=self._source_excerpts(claim),
+                )
             ):
                 continue
             rule_scope = _norm_scope(rule.applicable_scope)
@@ -2322,7 +2616,10 @@ class NativePlan:
                 if named - aliases:
                     del matching[key]
             for candidate in matching.values():
-                candidate.restrictions.append(claim)
+                if explicit:
+                    candidate.external_restrictions.append(claim)
+                else:
+                    candidate.restrictions.append(claim)
                 if len(matching) > 1:
                     candidate.ambiguous = True
         verified = []
@@ -2720,6 +3017,9 @@ class NativePlan:
         self.owners = {p: doc for p, doc in self.docs.items() if p.startswith("ontology/")}
         self._index_assets(self.docs)
         self.before_metric_refs = {a.ref for a in self.assets.values() if a.kind == "metric"}
+        self._index_names()
+
+    def _index_names(self):
         self.names.clear()
         for asset in self.assets.values():
             for name in _aliases(asset):
@@ -2837,7 +3137,11 @@ class NativePlan:
                     continue
             if contains_abbreviated_aggregate(rule.assertion):
                 code, message = "AGGREGATE_OWNER_UNPROVEN", "请核对同篇文档中唯一的完整聚合公式依据"
-            elif not _business_compatible(rule, restricted=self.restricted_identifiers):
+            elif not _business_compatible(
+                rule,
+                restricted=self.restricted_identifiers,
+                source_text=self._source_excerpts(claim),
+            ):
                 code, message = (
                     "BUSINESS_RULE_UNSUPPORTED",
                     "业务规则含未核实的公式或物理条件，请核对指标归属",
@@ -3085,8 +3389,102 @@ class NativePlan:
                         "review_blocker", "", blocked[key(claim)], code="DEPENDENCY_BLOCKED"
                     )
 
+    def _resolve_reference(self, claim) -> tuple[ReferenceResolution, str | None, str]:
+        s = claim.statement
+        topic_suffix = "__" + topic_key(s)
+        prefixes = self._domain_prefixes(s.business_domain)
+
+        def topic_domain_ok(asset):
+            if not s.business_domain:
+                return True
+            parts = (asset.file_path or "").split("/")
+            if (
+                len(parts) >= 3 and parts[0] == "knowledge"
+                and re.fullmatch(r"d[0-9a-f]{16}", parts[1])
+            ):
+                return parts[1] in prefixes
+            if re.fullmatch(r"knowledge:[^:]+__t[0-9a-f]{16,20}", asset.ref):
+                return asset.ref.split(":")[1].split("__")[0] in prefixes
+            return True
+
+        hits = {
+            a.ref for a in self.names.get(s.target.casefold(), [])
+            if a.kind == "knowledge" and topic_domain_ok(a) and (
+                a.ref.endswith(topic_suffix)
+                or not re.fullmatch(r"knowledge:[^:]+__t[0-9a-f]{16,20}", a.ref)
+            )
+        }
+        ref_scope = _norm_scope(s.applicable_scope)
+        metric_matches = self._metric_matcher(s.target, s.business_domain)
+        for asset in self.assets.values():
+            if (
+                asset.kind == "knowledge" and asset.ref.endswith(topic_suffix)
+                and topic_domain_ok(asset)
+            ):
+                hits.add(asset.ref)
+            if metric_matches(asset):
+                asset_scope = _norm_scope(asset_applicable_scope(asset, docs=self.docs))
+                if ref_scope in (None, "全部", "不适用"):
+                    if asset_scope not in ("全部", "不适用"):
+                        continue
+                elif asset_scope != ref_scope:
+                    continue
+                for link in asset.payload.get("knowledge_refs", ()):
+                    topic = self.assets.get(link.get("ref")) if isinstance(link, dict) else None
+                    if topic and topic.kind == "knowledge" and topic_domain_ok(topic):
+                        hits.add(topic.ref)
+        if len(hits) == 1:
+            return ReferenceResolution.RESOLVED, next(iter(hits)), "仅引用已审专题，保留原文依据"
+        if hits:
+            return ReferenceResolution.AMBIGUOUS, None, "引用专题不存在或不唯一"
+
+        def covers(outer, inner):
+            if (
+                outer.get("doc_id") != inner.get("doc_id")
+                or outer.get("version_id") != inner.get("version_id")
+                or outer.get("start_line") != inner.get("start_line")
+                or outer.get("end_line") != inner.get("end_line")
+            ):
+                return False
+            o_left, o_right = outer.get("start_offset"), outer.get("end_offset")
+            if o_left is None and o_right is None:
+                return True
+            i_left, i_right = inner.get("start_offset"), inner.get("end_offset")
+            return (
+                type(o_left) is int
+                and type(o_right) is int
+                and type(i_left) is int
+                and type(i_right) is int
+                and o_left <= i_left < i_right <= o_right
+            )
+
+        required = [source.anchor for source in claim.sources]
+        settled = {"rule", "topic", "metric", "pending_metrics", "scenario", "reuse"}
+        companions = {
+            other.ref
+            for other in self.claims
+            if other is not claim
+            and other.statement.statement_type != "reference"
+            and other.destination in settled
+            and other.ref in self.assets
+            and other.statement.business_domain == s.business_domain
+            and other.statement.target.strip().casefold() == s.target.strip().casefold()
+            and _norm_scope(other.statement.applicable_scope) == ref_scope
+            and required
+            and all(any(covers(src.anchor, anchor) for src in other.sources) for anchor in required)
+        }
+        if len(companions) == 1:
+            return (
+                ReferenceResolution.RESOLVED, next(iter(companions)),
+                "同原文已沉淀为结构化资产，保留外部引用依据",
+            )
+        if companions:
+            return ReferenceResolution.AMBIGUOUS, None, "引用专题不存在或不唯一"
+        return ReferenceResolution.ABSENT, None, "引用专题不存在或不唯一"
+
     def _plan_business(self, variants):
         mappings = []
+        references = []
         groups = defaultdict(list)
         for c in self.claims:
             if id(c) in variants:
@@ -3095,52 +3493,7 @@ class NativePlan:
             if s.statement_type == "skip":
                 c.route("skip", "", "已确认跳过，无需生成资产")
             elif s.statement_type == "reference":
-                topic_suffix = "__" + topic_key(s)
-                domain_prefixes = self._domain_prefixes(s.business_domain)
-
-                def _topic_domain_ok(asset, domain=s.business_domain, prefixes=domain_prefixes):
-                    if not domain:
-                        return True
-                    path_parts = (asset.file_path or "").split("/")
-                    if (
-                        len(path_parts) >= 3
-                        and path_parts[0] == "knowledge"
-                        and re.fullmatch(r"d[0-9a-f]{16}", path_parts[1])
-                    ):
-                        return path_parts[1] in prefixes
-                    if re.fullmatch(r"knowledge:[^:]+__t[0-9a-f]{16,20}", asset.ref):
-                        return asset.ref.split(":")[1].split("__")[0] in prefixes
-                    return True
-
-                hits_by_ref = {
-                    a.ref: a
-                    for a in self.names.get(s.target.casefold(), [])
-                    if a.kind == "knowledge"
-                    and _topic_domain_ok(a)
-                    and (
-                        a.ref.endswith(topic_suffix)
-                        or not re.fullmatch(r"knowledge:[^:]+__t[0-9a-f]{16,20}", a.ref)
-                    )
-                }
-                for a in self.assets.values():
-                    if (
-                        a.kind == "knowledge"
-                        and a.ref.endswith(topic_suffix)
-                        and _topic_domain_ok(a)
-                    ):
-                        hits_by_ref[a.ref] = a
-                metric_matches = self._metric_matcher(s.target, s.business_domain)
-                for a in self.assets.values():
-                    if not metric_matches(a):
-                        continue
-                    for kref in a.payload.get("knowledge_refs", ()):
-                        k = self.assets.get(kref.get("ref")) if isinstance(kref, dict) else None
-                        if k and k.kind == "knowledge" and _topic_domain_ok(k):
-                            hits_by_ref[k.ref] = k
-                hits = list(hits_by_ref.values())
-                if len(hits) != 1:
-                    raise PlanBlocker("DEPENDENCY_AMBIGUOUS", "引用专题不存在或不唯一")
-                c.route("reference", hits[0].ref, "仅引用已审专题，保留原文依据")
+                references.append(c)
             else:
                 groups[s.business_domain].append(c)
         for domain, group in groups.items():
@@ -3164,11 +3517,21 @@ class NativePlan:
             if self.review_blockers:
                 return
 
-        if self.warehouse and not any(c.destination == "conflict" for c in self.claims):
+        if self.review_blockers or any(c.destination == "conflict" for c in self.claims):
+            return
+        if self.warehouse:
             # Resolve mappings only after all owners and datasets have been staged.
             for claim, owner, concept_ref in mappings:
                 self.mapping(claim, owner, concept_ref)
             route_processes(self)
+        if references:
+            self._index_assets(self.docs)
+            self._index_names()
+            for claim in references:
+                outcome, ref, reason = self._resolve_reference(claim)
+                if outcome != ReferenceResolution.RESOLVED:
+                    raise PlanBlocker("DEPENDENCY_AMBIGUOUS", reason)
+                claim.route("reference", ref, reason)
 
     def _changes(self):
         if any(not c.destination for c in self.claims):

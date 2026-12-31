@@ -2,7 +2,7 @@
 
 import re
 import unicodedata
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from urllib.parse import unquote
 
@@ -46,13 +46,16 @@ def _restricted(text: str, identifiers: Collection[str]) -> bool:
     )
 
 
-_DESTINATION = re.compile(
-    r"(?:https?://|[./#?]|[A-Za-z0-9_~-]+[./#?])[A-Za-z0-9_~:/?#@!$&'*+,=%().-]+"
-)
+_DESTINATION = re.compile(r"(?:https?://|[./#?]|[\w~-]+[./#?])[\w~:/?#@!$&'*+,=%().-]+")
 
 
 def project_public_prose(
-    text: str, *, source_text: str, restricted_identifiers: Collection[str] = ()
+    text: str,
+    *,
+    source_text: str | Sequence[str],
+    restricted_identifiers: Collection[str] = (),
+    allow_expression: bool = False,
+    strict_sql: bool = True,
 ) -> PublicProse | None:
     parts, removed = [], []
     offset = 0
@@ -82,17 +85,21 @@ def project_public_prose(
         offset = close + 1
     projected = ("".join(parts) + text[offset:]).strip()
     normalized = unicodedata.normalize("NFKC", projected)
+    excerpts = (source_text,) if isinstance(source_text, str) else source_text
+    disallowed = (
+        r"`|~~~|\]\s*[\[(]|\[\s*\]|\.md(?![a-z0-9_])"
+        if strict_sql
+        else r"~~~|\]\s*[\[(]|\[\s*\]|\.md(?![a-z0-9_])"
+    )
     if (
         not any(ch.isalnum() for ch in projected)
-        or (removed and text.strip() not in source_text)
-        or re.search(
-            r"`|~~~|\]\s*[\[(]|\[\s*\]|\.md(?![a-z0-9_])", unquote(normalized), re.I | re.ASCII
-        )
+        or (removed and not any(text.strip() in excerpt for excerpt in excerpts))
+        or re.search(disallowed, unquote(normalized), re.I | re.ASCII)
         or (removed and projected.count("(") != projected.count(")"))
         or _restricted(normalized, restricted_identifiers)
         or validate_public_content(projected, restricted_identifiers=restricted_identifiers)
-        or unsafe_public_text(projected)
-        or rule_has_expression(projected)
+        or (strict_sql and unsafe_public_text(projected))
+        or (not allow_expression and rule_has_expression(projected))
     ):
         return None
     return PublicProse(projected, tuple(removed))

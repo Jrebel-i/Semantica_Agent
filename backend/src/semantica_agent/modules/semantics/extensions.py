@@ -3,6 +3,11 @@
 import re
 import unicodedata
 
+_RULE_CODE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Z]{2,}(?:-[A-Z0-9]{2,})+-\d{2,}|(?:UTF|ISO)-\d+)(?![A-Za-z0-9_])",
+    re.ASCII,
+)
+
 _RULE_SQL = re.compile(
     r"\b(?:select|from|where|join|insert|update|delete|drop|union|alter|create)\b"
     r"|\b(?:sum|count|avg|min|max|agg|round|cast|coalesce)\s*\("
@@ -16,8 +21,8 @@ _CALENDAR_DATE = re.compile(r"(?<!\d)\d{4}([/-])(?:0?[1-9]|1[0-2])\1(?:0?[1-9]|[
 
 
 def rule_has_expression(value: str) -> bool:
-    text = _CALENDAR_DATE.sub(" ", unicodedata.normalize("NFKC", value))
-    return bool(_RULE_SQL.search(text))
+    text = _RULE_CODE.sub("CODE", unicodedata.normalize("NFKC", value))
+    return bool(_RULE_SQL.search(_CALENDAR_DATE.sub(" ", text)))
 
 
 class DimensionPaths:
