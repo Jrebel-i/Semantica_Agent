@@ -90,7 +90,9 @@ from .semantic_extraction import (
     _disclosed_by_tokens,
     _fold,
     _matches,
+    _matches_mapping,
     _owner,
+    _unquote_identifier,
     disclosed,
     filter_grounded_tokens,
     redaction_tokens,
@@ -978,7 +980,7 @@ def _clean_reply(
                 if not (
                     isinstance(candidate[k], str)
                     and candidate[k].strip()
-                    and _matches(
+                    and _matches_mapping(
                         candidate[k],
                         text,
                         identifier=k != "proposed_predicate",
@@ -1243,20 +1245,31 @@ def _row_text(data, span, refs=None):
     return ""
 
 
-def _supported_mapping_fields(data, grounded):
+def _supported_mapping_fields(data, grounded, *, legacy=False):
     if not isinstance(data, dict) or not grounded:
         return set()
     raw_table = data.get("proposed_table_ref")
     raw_col = data.get("proposed_column")
     t = _fold(raw_table).strip() if isinstance(raw_table, str) else ""
     c = _fold(raw_col).strip() if isinstance(raw_col, str) else ""
+    if not legacy:
+        t, c = _unquote_identifier(t), _unquote_identifier(c)
     if t and not _IDENTIFIER.fullmatch(t):
         t = ""
     if c and not _IDENTIFIER.fullmatch(c):
         c = ""
     if raw_table is not None and raw_col is not None:
+        pair = None
+        if t and c:
+            if "." not in c:
+                pair = f"{t}.{c}"
+            else:
+                t_parts, c_parts = t.split("."), c.split(".")
+                qual = c_parts[:-1]
+                if len(qual) <= len(t_parts) and t_parts[-len(qual) :] == qual:
+                    pair = f"{t}.{c_parts[-1]}"
         paired = bool(
-            t and c and (f"{t}.{c}" in grounded or any(g.endswith(f".{t}.{c}") for g in grounded))
+            pair and (pair in grounded or any(g.endswith(f".{pair}") for g in grounded))
         )
         supported = set()
         if t and (t in grounded or paired):
@@ -1314,6 +1327,8 @@ def _redact_row(
         if identifiers:
             tokens = [*tokens, redaction_tokens("0" * 16, identifiers, legacy=legacy)]
         if tokens and text:
+            if not legacy:
+                text = _unquote_identifier(text)
             key = (text, frozenset(identifiers))
             if cache is not None and key in cache:
                 tokens, grounded = cache[key]
@@ -1322,7 +1337,7 @@ def _redact_row(
                 if cache is not None:
                     cache[key] = tokens, grounded
     if grounded:
-        skip.update(_supported_mapping_fields(data, grounded))
+        skip.update(_supported_mapping_fields(data, grounded, legacy=legacy))
     return _redact_mapping_echoes(
         data, private, tokens=tokens, legacy=legacy, grounded_identifiers=grounded, skip=skip
     )

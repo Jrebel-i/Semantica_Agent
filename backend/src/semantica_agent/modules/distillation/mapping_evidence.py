@@ -5,7 +5,12 @@ from collections import defaultdict
 from copy import deepcopy
 from functools import cached_property
 
-from semantica_agent.modules.documents.semantic_extraction import MAPPING_FIELDS, _fold, _matches
+from semantica_agent.modules.documents.semantic_extraction import (
+    MAPPING_FIELDS,
+    _fold,
+    _matches_mapping,
+    _unquote_identifier,
+)
 
 from .feedback import digest
 from .sql_variant_admission import (
@@ -25,14 +30,112 @@ def _term(value):
     return _fold(str(value or "")).strip()
 
 
-def _position(item, term):
-    return (
-        _term(term),
-        item["section_id"],
-        item["start_line"],
-        item["end_line"],
-        item.get("start_offset"),
-        item.get("end_offset"),
+_BINDING_TYPES = {"definition", "concept", "dimension", "enum", "enumeration"}
+
+
+def _interval(item):
+    """Half-open coordinates. A whole line ends at the next line's start."""
+    first, last = item["start_line"], item["end_line"]
+    left, right = item.get("start_offset"), item.get("end_offset")
+    if type(first) is not int or type(last) is not int or not 1 <= first <= last:
+        return None
+    if left is None and right is None:
+        return (first, 0), (last + 1, 0)
+    if first == last and type(left) is int and type(right) is int and 0 <= left < right:
+        return (first, left), (last, right)
+    return None
+
+
+def _negated_prefix(prefix: str) -> bool:
+    """Return True when the text preceding a contained candidate leaves it under odd negation."""
+    stack: list[bool] = []
+    quote = ""
+    i = 0
+    length = len(prefix)
+    while i < length:
+        ch = prefix[i]
+        if quote:
+            if ch == quote and (i == 0 or prefix[i - 1] != "\\"):
+                quote = ""
+            i += 1
+            continue
+        if ch in "\"'`":
+            quote = ch
+        elif ch == "(":
+            before = prefix[:i].rstrip()
+            negated = bool(re.search(r"(?:(?<![a-zA-Z0-9_])not|!)$", before, re.I))
+            stack.append(negated)
+        elif ch == ")" and stack:
+            stack.pop()
+        i += 1
+    if quote:
+        return False
+    trailing_not = bool(re.search(r"(?:(?<![a-zA-Z0-9_])not|!)\s*$", prefix, re.I))
+    return (sum(stack) + int(trailing_not)) % 2 == 1
+
+
+def _candidate_prefix(mention, item, text):
+    lines = text.split("\n")
+    if len(lines) != mention["end_line"] - mention["start_line"] + 1:
+        return ""
+    start = item["start_line"] - mention["start_line"]
+    prefix_lines = lines[:start]
+    if item.get("start_offset") is not None:
+        base = mention.get("start_offset") or 0
+        offset = max(0, item["start_offset"] - base)
+        prefix_lines.append(lines[start][:offset])
+    return "\n".join(prefix_lines)
+
+
+def _candidate_text(mention, item, text, full_lines):
+    lines = text.split("\n")
+    if len(lines) != mention["end_line"] - mention["start_line"] + 1:
+        return None
+    start = item["start_line"] - mention["start_line"]
+    if item.get("start_offset") is None:
+        return "\n".join(lines[start : start + item["end_line"] - item["start_line"] + 1])
+    line = lines[start]
+    left, right = item["start_offset"], item["end_offset"]
+    if mention.get("start_offset") is not None:
+        # The mention itself was sliced. Its edges cannot prove a token boundary.
+        if not full_lines or item["start_line"] > len(full_lines):
+            return None
+        frozen = full_lines[item["start_line"] - 1]
+        line = frozen.get("text") if isinstance(frozen, dict) else frozen
+        if not isinstance(line, str) or mention["end_offset"] > len(line):
+            return None
+        if line[mention["start_offset"] : mention["end_offset"]] != text:
+            return None
+    if right > len(line):
+        return None
+    # A slice through an identifier must not manufacture a token boundary.
+    if any(
+        0 < edge < len(line)
+        and re.search(r"[a-z0-9_]$", _fold(line[edge - 1]))
+        and re.match(r"[a-z0-9_]", _fold(line[edge]))
+        for edge in (left, right)
+    ):
+        return None
+    return line[left:right]
+
+
+_COLUMN_REFERENCE = re.compile(r"(?<![a-z0-9_.])[a-z_][a-z0-9_]*(?:\s*\.\s*[a-z_][a-z0-9_]*)*")
+
+
+def _confirmed_column(column, table, references):
+    column = _term(column)
+    qualifier, _, name = column.rpartition(".")
+    if not _IDENTIFIER.fullmatch(name) or ("." in column and not qualifier):
+        return False
+    if qualifier and not _qualifier_matches(qualifier, table["table_fqn"]):
+        return False
+    if sum(_term(c["name"]) == name for c in table["columns"]) != 1:
+        return False
+    # Check the full occurrence, including any source qualifier omitted by the model.
+    return any(
+        (ref == column or ref.endswith("." + column))
+        and ("." not in ref or _qualifier_matches(ref.rsplit(".", 1)[0], table["table_fqn"]))
+        for ref in references
     )
 
 
@@ -142,14 +245,43 @@ class CandidateIndex:
         ):
             raise ValueError("候选索引与冻结发布不一致")
         self.candidates = defaultdict(list)
+        self.scope = {}
+
+    def _key(self, item, term):
+        if any(item.get(k, value) != value for k, value in self.scope.items()):
+            return None
+        scope = tuple(item.get(k, self.scope.get(k)) for k in ("doc_id", "version_id"))
+        return (*scope, item["section_id"], _term(term))
 
     def load_document(self, data):
         self.candidates.clear()
+        self.scope = {k: data[k] for k in ("doc_id", "version_id") if k in data}
+        owners = defaultdict(list)
+        for mention in data.get("mentions", ()):
+            if mention.get("statement_type") in _BINDING_TYPES and (span := _interval(mention)):
+                key = self._key(mention, mention["normalized_term"])
+                owners[key].append((span, mention.get("mention_id")))
         for item in data.get("candidates", []):
-            if item.get("physical_mapping_blocked") or any(
+            if not item.get("physical_mapping_blocked") and not any(
                 item.get(k) is not None for k in _DECLARATIONS
             ):
-                self.candidates[_position(item, item["term"])].append(item)
+                continue
+            key = self._key(item, item["term"])
+            span = _interval(item)
+            if not key or not key[-1] or not span:
+                continue
+            owner = None
+            if "mentions" in data:
+                # Check the entire frozen snapshot, even when only one target is requested.
+                matches = [
+                    (other, mid)
+                    for other, mid in owners[key]
+                    if other[0] < span[1] and span[0] < other[1]
+                ]
+                if len(matches) != 1:
+                    continue
+                owner = matches[0]
+            self.candidates[key].append((item, span, owner))
 
     @cached_property
     def tables(self):
@@ -165,21 +297,23 @@ class CandidateIndex:
                 tables.pop(name[-2:], None)
         return tables
 
-    def _project(self, item, text):
+    def _project(self, item, text, mention_text, *, prefix_text=""):
         blocked = {"physical_mapping_blocked": True}
-        if (
-            item.get("physical_mapping_blocked")
-            or not self.recall_index.in_scope(item)
-            or item.get("role_verified") is False
-        ):
+        if not self.recall_index.in_scope(item) or item.get("role_verified") is False:
             return blocked
         fields = {k: item[k] for k in _DECLARATIONS if item.get(k) is not None}
         columns = fields.get("proposed_columns", [fields.get("proposed_column")])
-        if not isinstance(columns, list) or not columns or not fields.get("proposed_table_ref"):
+        if (
+            not isinstance(columns, list)
+            or not columns
+            or not all(isinstance(c, str) for c in columns)
+            or not fields.get("proposed_table_ref")
+        ):
             return blocked
         folded = _fold(text)
         if any(
-            not isinstance(v, str) or not _matches(v, folded, identifier=k != "proposed_predicate")
+            not isinstance(v, str)
+            or not _matches_mapping(v, folded, identifier=k != "proposed_predicate")
             for k, value in fields.items()
             for v in (value if k == "proposed_columns" else [value])
         ):
@@ -187,36 +321,63 @@ class CandidateIndex:
         if condition := fields.get("proposed_predicate"):
             from .semantic_verify import _grounded_filter_expression
 
-            if not _grounded_filter_expression(condition, text):
+            scoped_text = f"NOT ({text})" if _negated_prefix(prefix_text) else text
+            if not _grounded_filter_expression(condition, scoped_text) or (
+                text != mention_text and not _grounded_filter_expression(condition, mention_text)
+            ):
                 return blocked
-        matches = self.tables.get(_table_parts(fields["proposed_table_ref"]), ())
-        if len(matches) != 1 or any(
-            not isinstance(column, str)
-            or sum(_term(c["name"]) == _term(column.split(".")[-1]) for c in matches[0]["columns"])
-            != 1
-            for column in columns
+        for name in ("proposed_table_ref", "proposed_column"):
+            if name in fields:
+                fields[name] = _unquote_identifier(fields[name])
+        columns = [_unquote_identifier(c) for c in columns]
+        if "proposed_columns" in fields:
+            fields["proposed_columns"] = columns
+        if (
+            "proposed_column" in fields
+            and "proposed_columns" in fields
+            and fields["proposed_column"] != columns[0]
         ):
+            return blocked
+        matches = self.tables.get(_table_parts(fields["proposed_table_ref"]), ())
+        if len(matches) != 1:
+            return blocked
+        references = {
+            re.sub(r"\s+", "", m.group())
+            for m in _COLUMN_REFERENCE.finditer(_unquote_identifier(folded))
+        }
+        declarations = set(columns)
+        if "proposed_column" in fields:
+            declarations.add(fields["proposed_column"])
+        if not all(_confirmed_column(column, matches[0], references) for column in declarations):
             return blocked
         return dict(fields, b_column_verified=True)
 
-    def enrich(self, mention, text):
-        if mention.get("statement_type") not in {
-            "definition",
-            "concept",
-            "dimension",
-            "enum",
-            "enumeration",
-            "formula",
-            "metric",
-        }:
+    def enrich(self, mention, text, *, full_lines=None):
+        kind = mention.get("statement_type")
+        if kind not in _BINDING_TYPES and kind not in {"formula", "metric"}:
             return mention
         if not self.recall_index.in_scope(mention):
             return mention
         term = mention["normalized_term"]
         candidates = []
-        if mention["statement_type"] == "definition":
-            for item in self.candidates.get(_position(mention, term), ()):
-                evidence = self._project(item, text)
+        if kind in _BINDING_TYPES and (span := _interval(mention)):
+            for item, anchor, owner in self.candidates.get(self._key(mention, term), ()):
+                if owner is not None and owner != (span, mention.get("mention_id")):
+                    continue
+                if not span[0] <= anchor[0] < anchor[1] <= span[1]:
+                    continue
+                if item.get("physical_mapping_blocked"):
+                    evidence = {"physical_mapping_blocked": True}
+                else:
+                    excerpt = _candidate_text(mention, item, text, full_lines)
+                    if excerpt is None:
+                        continue
+                    prefix = (
+                        _candidate_prefix(mention, item, text) if anchor != span else ""
+                    )
+                    evidence = self._project(item, excerpt, text, prefix_text=prefix)
+                    if owner is None and anchor != span and evidence.get("b_column_verified"):
+                        continue
                 if evidence not in candidates:
                     candidates.append(evidence)
         if candidates:

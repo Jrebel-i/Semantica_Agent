@@ -380,7 +380,7 @@ class Stage1ExtractResponse(Record):
                 and (
                     project_type == "knowledge_only"
                     or not data[k].strip()
-                    or not _matches(
+                    or not _matches_mapping(
                         data[k], text, identifier=k != "proposed_predicate", legacy=legacy
                     )
                 )
@@ -521,6 +521,21 @@ _LEADING_NUMBER = re.compile(r"^[+-]?(?:\d|\.\d)")
 _TRAILING_EXP = re.compile(r"(?:^|[^a-z0-9_])(?:\d+(?:\.\d*)?|\.\d+)[eE]$")
 
 
+_QUOTED_IDENTIFIER = re.compile(r"(?<![a-zA-Z0-9_`])`([a-zA-Z_][a-zA-Z0-9_]*)`(?![a-zA-Z0-9_`])")
+
+
+def _unquote_identifier(value):
+    return _QUOTED_IDENTIFIER.sub(r"\1", value)
+
+
+def _matches_mapping(value, text, *, identifier, legacy=False):
+    # Only normalize complete SQL segments. Predicates and disclosure checks need raw text.
+    if identifier and not legacy:
+        value = _unquote_identifier(value)
+        text = _unquote_identifier(text)
+    return _matches(value, text, identifier=identifier, legacy=legacy)
+
+
 def _matches(value, text, *, identifier=False, legacy=False):
     v = _fold(value).strip()
     if not v:
@@ -583,6 +598,15 @@ def _is_ident_char(ch: str) -> bool:
 
 def redaction_tokens(salt: str, values: set[str], *, legacy: bool = False, predicates=()) -> list:
     entries = set()
+    if not legacy:
+        spellings = set(values)
+        for raw in values:
+            folded = _fold(raw).strip()
+            canonical = _unquote_identifier(folded)
+            if canonical != folded and _IDENTIFIER.fullmatch(canonical):
+                spellings.add(canonical)
+                spellings.update(canonical.split("."))
+        values = spellings
     for raw in values:
         folded = _fold(raw).strip()
         if not folded:

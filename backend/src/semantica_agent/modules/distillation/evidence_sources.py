@@ -420,7 +420,7 @@ def _iter_sources(
             if context:
                 mention = dict(mention, _readonly_context=context)
         if candidates:
-            mention = candidates.enrich(mention, text)
+            mention = candidates.enrich(mention, text, full_lines=data["lines"])
         if not semantic_annotations:
             yield mention, anchor, text
             continue
