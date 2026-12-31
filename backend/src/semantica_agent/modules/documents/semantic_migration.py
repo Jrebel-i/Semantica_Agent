@@ -23,7 +23,10 @@ from semantica_agent.semantic_audit.contracts import (
     SourceObligationInventory,
 )
 from semantica_agent.semantic_audit.coverage import validate_dispositions
-from semantica_agent.semantic_audit.diagnostics import is_repair_correction_code
+from semantica_agent.semantic_audit.diagnostics import (
+    classify_validation_error,
+    is_repair_correction_code,
+)
 from semantica_agent.semantic_audit.planning import (
     MAX_SPLIT_DEPTH,
     MAX_TREE_NODES,
@@ -60,18 +63,21 @@ from semantica_agent.semantic_audit.wire import (
 
 from . import semantic_repair as patches
 from .checkpoints import (
-    _PRE_WAVE9A,
     EXECUTION_V3,
     STAGE1_BEHAVIORAL_REVISION,
     STAGE1_PROTOCOL_V3,
+    AuditLinkError,
     Checkpoints,
     FrozenPatchPieces,
+    IncompleteAuditBlockedError,
     NodeCall,
     SplitNode,
+    Stage1Profile,
     local_repair_failure,
     patch_request_format,
     rejection_salt,
     stage1_limits,
+    stage1_profile,
     valid_redaction_tokens,
     validate_restrictions,
 )
@@ -165,8 +171,7 @@ _WAREHOUSE_EXTRACT_GUIDANCE = (
 )
 _KNOWLEDGE_EXTRACT_GUIDANCE = _SINGLE_LINE_GUIDANCE + "\n"
 _INVENTORY_GUIDANCE = (
-    _SINGLE_LINE_GUIDANCE
-    + " Omission instructions apply only when the schema permits omission. "
+    _SINGLE_LINE_GUIDANCE + " Omission instructions apply only when the schema permits omission. "
     "For required nullable fields, use null for absent values.\n"
 )
 _INVENTORY_CORRECTIONS = {
@@ -231,6 +236,44 @@ _PRE_WAVE9A_CORRECTIONS = {
     )
 }
 _STAGE_CORRECTIONS = {"extract": _EXTRACT_CORRECTIONS, "inventory": _INVENTORY_CORRECTIONS}
+_WAVE10_AUDIT_CORRECTIONS = {
+    "incomplete_obligation_link": (
+        "Return exactly one disposition for every supplied obligation alias in each source. "
+        "Use only that source's listed claim aliases. COVERED requires at least one supported "
+        "claim. MISSING requires an empty claim list. Preserve all obligations and report every "
+        "substantive discrepancy. Never infer coverage or return PASS when verification is "
+        "incomplete."
+    )
+}
+_WAVE10_ROWS = (
+    "Preserve independently meaningful table rows with their applicable qualifications. "
+    "Keep expressions intact, including operators, quoted arguments, signs and units. "
+    "Blank or placeholder cells (empty, — or -) establish neither positive nor negative "
+    "assertions. Preserve explicit absence or uncertainty without inferring additional meaning."
+)
+_WAVE10_MAPPING = (
+    "Propose a physical binding only if the candidate's own cited lines directly support every "
+    "proposed component (proposed_table_ref, proposed_column, proposed_predicate) and their "
+    "relationship to the subject. Cite the smallest complete supporting range, spanning adjacent "
+    "lines when they identify the table and column separately. If the components cannot be cited "
+    "together, preserve supported semantic statements and omit the binding. A document title or "
+    "context outside the cited lines cannot establish a binding."
+)
+_WAVE10_INVENTORY = (
+    "Use absolute line IDs from the current source's evidence only, never surrounding context. "
+    "Every retained obligation must cite supporting lines within the current source span. "
+    "Empty or placeholder cells alone establish neither exclusion nor negation."
+)
+
+
+def _corrections():
+    if stage1_profile() is Stage1Profile.PRE_WAVE9A:
+        return _PRE_WAVE9A_CORRECTIONS
+    if stage1_profile() is Stage1Profile.WAVE10:
+        return dict(_STAGE_CORRECTIONS, audit=_WAVE10_AUDIT_CORRECTIONS)
+    return _STAGE_CORRECTIONS
+
+
 _ROUTE_GUIDANCE = (
     _TEMPORAL_GUIDANCE + "\n"
     "Use process, scenario, reference, and skip only when a statement has no independent "
@@ -411,8 +454,9 @@ def _prompts(schemas):
 
 PROMPTS = _prompts(_SCHEMAS)
 _STRICT_INVENTORY = (
-    _COMMON.replace("omit value_or_operator", "set value_or_operator to null")
-    .replace("Omit optional fields when absent.", "Set absent nullable fields to null.")
+    _COMMON.replace("omit value_or_operator", "set value_or_operator to null").replace(
+        "Omit optional fields when absent.", "Set absent nullable fields to null."
+    )
     + "\n"
     + _INVENTORY
     + "\n"
@@ -504,9 +548,16 @@ def _thinking(model, kind, profile=None):
     )
 
 
-def _plan_prompt(prompt):
-    if _PRE_WAVE9A.get():
+def _plan_prompt(prompt, kind, knowledge=False, *, legacy=False):
+    if legacy:
+        return prompt
+    if stage1_profile() is Stage1Profile.PRE_WAVE9A:
         return prompt.replace(_TEMPORAL_GUIDANCE + "\n", "")
+    if stage1_profile() is Stage1Profile.WAVE10:
+        if kind == "inventory":
+            return prompt + "\n" + _WAVE10_INVENTORY
+        if kind in ("extract", "repair"):
+            return prompt + "\n" + _WAVE10_ROWS + ("" if knowledge else "\n" + _WAVE10_MAPPING)
     return prompt
 
 
@@ -595,7 +646,10 @@ def plan_digest_v3(
         policy_digest=policy.policy_digest,
         base_url=policy.base_url,
         models=models,
-        prompts={k: _prompt_digest(_plan_prompt(v)) for k, v in prompts.items()},
+        prompts={
+            k: _prompt_digest(_plan_prompt(v, k, knowledge, legacy=legacy_replacement))
+            for k, v in prompts.items()
+        },
         schemas={k: _wire_schema(v, legacy_replacement)[1] for k, v in schemas.items()},
         parser_version=parser_version,
         content_sha256=content_sha256,
@@ -618,9 +672,13 @@ def plan_digest_v3(
         if structural_index and (fingerprint := structural_index.fingerprint()):
             identity["structural_index"] = fingerprint
         identity["behavior"] = STAGE1_BEHAVIORAL_REVISION
-        if not _PRE_WAVE9A.get():
-            identity["strict_inventory"] = _prompt_digest(_STRICT_INVENTORY)
-            identity["corrections"] = _STAGE_CORRECTIONS
+        if stage1_profile() is Stage1Profile.WAVE10:
+            identity["profile"] = stage1_profile().value
+        if stage1_profile() is not Stage1Profile.PRE_WAVE9A:
+            identity["strict_inventory"] = _prompt_digest(
+                _plan_prompt(_STRICT_INVENTORY, "inventory")
+            )
+            identity["corrections"] = _corrections()
         escalation = getattr(policy, "escalation", None)
         if escalation and escalation.stage1_task_cap:
             identity["escalation"] = escalation.config_fingerprint
@@ -646,6 +704,7 @@ def _request(
     audit = model.role != "primary"
     knowledge = payload.get("project_type") == "knowledge_only"
     if patch_schema:
+        knowledge = patch_schema is KnowledgeRepairWireV3
         system_prompt = _PATCH_PROMPTS[patch_schema]
     elif legacy:
         wire = _WAVE_C_WIRE if legacy is True else legacy
@@ -657,7 +716,7 @@ def _request(
         budget=model.window,
         disable_thinking=model.disable_thinking,
         audit=audit,
-        system_prompt=_plan_prompt(system_prompt),
+        system_prompt=_plan_prompt(system_prompt, kind, knowledge, legacy=legacy),
         payload=payload,
     )
     if legacy and not patch_schema and not wire.json_object:
@@ -700,14 +759,15 @@ def _prepare_stage(
     if _configured(model):
         policy = _thinking(model, kind, profile)
         output = policy.structured_output_profile
-        if not _PRE_WAVE9A.get() and kind == "inventory" and params["system_prompt"] in (
-            PROMPTS["inventory"], _STRICT_INVENTORY
-        ):
-            params["system_prompt"] = (
-                _STRICT_INVENTORY
-                if output and output.preferred_mode in ("json_schema", "forced_tool")
-                else PROMPTS["inventory"]
-            )
+        if kind == "inventory" and stage1_profile() in (Stage1Profile.WAVE9A, Stage1Profile.WAVE10):
+            standard = _plan_prompt(PROMPTS[kind], kind)
+            strict = _plan_prompt(_STRICT_INVENTORY, kind)
+            if params["system_prompt"] in (standard, strict):
+                params["system_prompt"] = (
+                    strict
+                    if output and output.preferred_mode in ("json_schema", "forced_tool")
+                    else standard
+                )
         payload = params["payload"]
         schemas = (
             _KNOWLEDGE_SCHEMAS if payload.get("project_type") == "knowledge_only" else _SCHEMAS
@@ -875,22 +935,42 @@ def prepare_plan(
     )
 
 
+def _primary_prompts(knowledge):
+    family = _KNOWLEDGE_PROMPTS if knowledge else PROMPTS
+    schema = KnowledgeRepairWireV3 if knowledge else Stage1RepairWireV3
+    return family["extract"], _PATCH_PROMPTS[schema]
+
+
+# A caller reconstructing a plan with the original primary templates installed must
+# also get their original inventory, retries and sizing. Match both templates exactly.
+_PRE_WAVE9A_PRIMARY = {
+    knowledge: tuple(p.replace(_TEMPORAL_GUIDANCE + "\n", "") for p in _primary_prompts(knowledge))
+    for knowledge in (False, True)
+}
+
+
 def prepare_task_plan(*args, frozen_replacement_digest=None, file_format=""):
     if not frozen_replacement_digest:
-        return (*prepare_plan(*args, file_format=file_format), _WAVE_C_WIRE)
+        knowledge = args[-1] == "knowledge_only"
+        profile = stage1_profile()
+        if _primary_prompts(knowledge) == _PRE_WAVE9A_PRIMARY[knowledge]:
+            profile = Stage1Profile.PRE_WAVE9A
+        with patch_request_format(profile=profile):
+            pieces, digest = prepare_plan(*args, file_format=file_format)
+        return FrozenPatchPieces(pieces, profile=profile), digest, _WAVE_C_WIRE
 
     # Different instructions change both the preflight byte count and the partition.
     # Match a complete plan before using any receipt. Never retry with a weaker check.
-    for historical in (False, True):
+    for profile in (Stage1Profile.WAVE10, Stage1Profile.WAVE9A, Stage1Profile.PRE_WAVE9A):
         try:
-            with patch_request_format(pre_wave9a=historical):
+            with patch_request_format(profile=profile):
                 pieces, digest = prepare_plan(*args, file_format=file_format)
         except DualModelCallError as exc:
             if exc.code != "MODEL_WINDOW_EXCEEDED":
                 raise
             continue
         if digest == frozen_replacement_digest:
-            return FrozenPatchPieces(pieces, pre_wave9a=historical), digest, _WAVE_C_WIRE
+            return FrozenPatchPieces(pieces, profile=profile), digest, _WAVE_C_WIRE
     for wire in (_WAVE_C_WIRE, _ORIGINAL_WIRE, _WAVE_E_WIRE):
         try:
             pieces, digest = prepare_plan(*args, legacy_replacement=True, replacement_wire=wire)
@@ -1352,9 +1432,7 @@ def _supported_mapping_fields(data, grounded, *, legacy=False):
                 qual = c_parts[:-1]
                 if len(qual) <= len(t_parts) and t_parts[-len(qual) :] == qual:
                     pair = f"{t}.{c_parts[-1]}"
-        paired = bool(
-            pair and (pair in grounded or any(g.endswith(f".{pair}") for g in grounded))
-        )
+        paired = bool(pair and (pair in grounded or any(g.endswith(f".{pair}") for g in grounded)))
         supported = set()
         if t and (t in grounded or paired):
             supported.add("proposed_table_ref")
@@ -1772,14 +1850,44 @@ def _audit_request(
     _question_payload(piece, payload, questions, group)
 
     def validate(answer):
-        votes = materialize_audit_v3(
-            AuditWireV3.model_validate(answer),
-            role=role,
-            sources=index,
-            inventories=local,
-            claim_aliases=aliases,
-            claim_evidence=anchors,
-        ).verdicts
+        wire = None
+        try:
+            wire = AuditWireV3.model_validate(answer)
+            votes = materialize_audit_v3(
+                wire,
+                role=role,
+                sources=index,
+                inventories=local,
+                claim_aliases=aliases,
+                claim_evidence=anchors,
+            ).verdicts
+        except ValueError as exc:
+            if (
+                not legacy
+                and stage1_profile() is Stage1Profile.WAVE10
+                and isinstance(answer, dict)
+                and any(
+                    isinstance(v, dict) and v.get("verdict") == "INCOMPLETE"
+                    for v in (answer.get("verdicts") or ())
+                )
+            ):
+                raise IncompleteAuditBlockedError(str(exc)) from exc
+            if (
+                not legacy
+                and wire is not None
+                and stage1_profile() is Stage1Profile.WAVE10
+                and classify_validation_error(exc) == "incomplete_obligation_link"
+            ):
+                raise AuditLinkError(
+                    exc,
+                    [
+                        owners[v.source_id].source_id
+                        for v in wire.verdicts
+                        if v.source_id in local
+                        and len(v.dispositions) != len(local[v.source_id].obligations)
+                    ],
+                ) from exc
+            raise
         for b in index.bindings:
             key = owners[b.source_id].source_id
             bindings[key].append(
@@ -2012,6 +2120,7 @@ class Runner:
     replacement_wire: _ReplacementWire = _WAVE_C_WIRE
     evidence: EvidenceIndex = field(init=False)
     advisory_notes: list[dict] = field(default_factory=list)
+    audit_diagnostics: set[tuple[str, str, str, str]] = field(default_factory=set, init=False)
     rejected_values: set[str] = field(default_factory=set, repr=False)
     rejected_tokens: list = field(default_factory=list, repr=False)
 
@@ -2242,8 +2351,7 @@ class Runner:
             current, request_digest, verify = (
                 rebuild() if len(self.rejected_tokens) != before_tokens else request
             )
-            stages = _PRE_WAVE9A_CORRECTIONS if _PRE_WAVE9A.get() else _STAGE_CORRECTIONS
-            corrections = stages.get(kind, {})
+            corrections = _corrections().get(kind, {})
             if patch_schema and is_repair_correction_code(retry_reason):
                 payload = current["payload"].copy()
                 instructions = {
@@ -2506,6 +2614,14 @@ class Runner:
                 self.redact, stage_prefix="extract", include_audited=False
             )
         if stage.startswith(("audit", "cross_piece_audit")):
+            if stage1_profile() is Stage1Profile.WAVE10:
+                for vote in validated:
+                    origin = vote.source_id, stage, model.role
+                    if vote.verdict == "INCOMPLETE":
+                        self.audit_diagnostics.add((*origin, "incomplete_verdict"))
+                    self.audit_diagnostics.update(
+                        (*origin, d.code) for d in vote.defects if d.severity == "SUBSTANTIVE"
+                    )
             self.advisory_notes.extend(
                 dict(source_id=vote.source_id, role=model.role, stage=stage, **d.model_dump())
                 for vote in validated
@@ -3360,7 +3476,11 @@ class Runner:
                                 budget=model.window,
                                 disable_thinking=model.disable_thinking,
                                 audit=model.role != "primary",
-                                system_prompt=_plan_prompt(_PATCH_PROMPTS[schema]),
+                                system_prompt=_plan_prompt(
+                                    _PATCH_PROMPTS[schema],
+                                    "repair",
+                                    schema is KnowledgeRepairWireV3,
+                                ),
                                 payload=dict(
                                     self.repair_payload(payload),
                                     execution=node.execution_meta(frozen_digest),
@@ -4491,8 +4611,10 @@ def run_stage1_semantic_v3(
     checkpoints.freeze_semantic_v3(
         pieces, policy.primary.model, ",".join(v.model for v in policy.verifiers)[:128]
     )
-    historical = isinstance(pieces, FrozenPatchPieces) and pieces.pre_wave9a
-    with patch_request_format(pre_wave9a=historical):
+    profile = pieces.profile if isinstance(pieces, FrozenPatchPieces) else stage1_profile()
+    if runner.is_legacy_replacement:
+        profile = Stage1Profile.REPLACEMENT
+    with patch_request_format(profile=profile):
         return finish_semantic(
             runner,
             pieces,
@@ -4530,9 +4652,7 @@ def _apply_quarantine(audited, generated, pieces, owners, verified, warnings):
         local = stage1_defect_codes(entry)
         if not local:
             key = entry.get("source_id") if isinstance(entry, dict) else None
-            if (
-                isinstance(entry, dict) and entry.get("verifier_verdict") == "INCOMPLETE"
-            ) or (
+            if (isinstance(entry, dict) and entry.get("verifier_verdict") == "INCOMPLETE") or (
                 key
                 and isinstance(votes, dict)
                 and any(
@@ -5231,6 +5351,23 @@ def finish_semantic(
             _apply_quarantine(
                 audited, generated, audited_pieces, generated_owners, verified, warnings
             )
+    if (
+        stage1_profile() is Stage1Profile.WAVE10
+        and isinstance(runner, Runner)
+        and not runner.is_legacy_replacement
+    ):
+        # Keep attribution out of the public projection and the semantic receipt hash.
+        diagnostics = runner.audit_diagnostics.copy()
+        diagnostics.update(
+            (key, "sanitize", "primary", "candidate_mapping_blocked")
+            for key in runner.blocked_sources
+        )
+        diagnostics.update((key, "redact", "primary", "invalidated_source") for key in invalidated)
+        if diagnostics:
+            audited["_stage1_diagnostics"] = [
+                dict(source_id=key, stage=stage, role=role, reason=reason)
+                for key, stage, role, reason in sorted(diagnostics)
+            ]
     if not defer_final_scrub and isinstance(checkpoints, Checkpoints):
         checkpoints.apply_final_redaction()
     return generated, audited, warnings, pieces, policy
