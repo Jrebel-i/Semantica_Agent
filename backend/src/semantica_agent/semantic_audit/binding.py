@@ -3,7 +3,7 @@
 import re
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from functools import cache
 
@@ -34,9 +34,13 @@ class SemanticClaimView:
     interval: tuple[str | None, str | None] = (None, None)
     filters: tuple[str, ...] = ()
     scope: str = ""
+    precision: str = ""
+    grain: str = ""
+    target: str = ""
+    object_name: str = ""
 
     @classmethod
-    def from_rule(cls, rule, physical=None):
+    def from_rule(cls, rule, physical=None, *, defaulted_fields=()):
         return cls(
             rule.statement_type,
             rule.assertion,
@@ -49,10 +53,16 @@ class SemanticClaimView:
             if physical
             else (),
             rule.applicable_scope or "",
+            precision="" if "precision" in defaulted_fields else getattr(rule, "precision", ""),
+            grain="" if "grain" in defaulted_fields else getattr(rule, "grain", ""),
+            target=getattr(rule, "target", ""),
+            object_name=getattr(rule, "object", ""),
         )
 
     @property
     def text(self):
+        # Measurements have their own binding rules. Adding them here would let
+        # their numbers, identifiers or dates discharge unrelated obligations.
         return "\n".join(
             v
             for v in (
@@ -314,6 +324,12 @@ def _scan_right_operand(text, pos):
     while pos < len(text) and text[pos] in " \t":
         pos += 1
     return _scan_operand(text, pos, left=False)
+
+
+_UNIT_ANNOTATION = re.compile(
+    r"\s*(?P<subject>[\w.-]+(?:[ \t]+[\w.-]+)*)[ \t]*[（(]"
+    r"(?P<unit>[^()（）\n<>=!]+)[)）]"
+)
 
 
 def _split_top_level_clauses(text, *, sentences=False, split_commas=True, split_cells=True):
@@ -1243,6 +1259,126 @@ def _source_comparisons(source, normalized, literal, literal_numbers, facts):
     ]
 
 
+# The inventory represents measurement fields as facts, without separate wire kinds.
+_FIELD_SEPARATOR = r"\s*(?:(?:is\b|of\b|为|[:：=])\s*)?"
+_DECIMALS = r"(?:decimal(?:s|\s+places?)?\b|位小数)"
+_MEASUREMENT = re.compile(
+    rf"(?:\bprecision\b|精度){_FIELD_SEPARATOR}(?P<precision>\d+(?:\.\d+)?(?:\s*{_DECIMALS})?)"
+    rf"|(?P<decimals>(?<![\w.])\d+\s*{_DECIMALS})"
+    rf"|(?:\bgrain\b|粒度){_FIELD_SEPARATOR}(?P<grain>(?:(?:\d+|per)[ \t]+)?\w+(?:[.-]\w+)*)",
+    re.I,
+)
+
+
+def _owner_matches(claim, subject, claims, original):
+    subj = _normalize(subject).casefold()
+    obj = _normalize(claim.object_name or "").strip()
+    tgt = _normalize(claim.target or "").strip()
+    if not obj and not tgt:
+        return True
+    if obj and obj.casefold() == subj:
+        return True
+    if obj and obj.casefold() != subj:
+        if _contains_term(obj, original) or any(
+            _normalize(other.object_name or "").strip().casefold() == subj for other in claims
+        ):
+            return False
+    return not tgt or tgt.casefold() == subj
+
+
+def _measurement_owners(original, subject, claims, unit):
+    if not subject and unit and len(claims) > 1:
+        annotated = {
+            match["subject"]
+            for clause in _split_top_level_clauses(original, sentences=True)
+            if (match := _UNIT_ANNOTATION.match(clause)) and match["unit"].strip() == unit
+        }
+        if len(annotated) == 1:
+            subject = next(iter(annotated))
+    if subject:
+        return [c for c in claims if _owner_matches(c, subject, claims, original)]
+    return [
+        c
+        for c in claims
+        if not (c.object_name or c.target)
+        or _contains_term(c.object_name or c.target, original)
+    ] or claims
+
+
+def _measurement_source(original, subject, claims):
+    """Carry the current subject across qualifiers until a distinct peer subject starts."""
+    if subject:
+        subjects = {subject} if _contains_term(subject, original) else set()
+    else:
+        subjects = set()
+        for c in claims:
+            for candidate in (c.object_name, c.target, c.assertion):
+                if candidate and _contains_term(candidate, original):
+                    subjects.add(candidate)
+                    break
+    if not subjects:
+        return original
+    norm_subjects = {_normalize(s).casefold() for s in subjects}
+    target_units = {_normalize(c.unit).casefold() for c in claims if c.unit}
+    local = []
+    peer = False
+    clauses = _split_top_level_clauses(original, sentences=True)
+    for clause in clauses:
+        annotation = _UNIT_ANNOTATION.match(clause)
+        if annotation:
+            ann_subj = _normalize(annotation["subject"]).casefold()
+            if ann_subj in norm_subjects:
+                peer = False
+            else:
+                tail = clause[annotation.end() :].lstrip()
+                ann_unit = _normalize(annotation["unit"]).casefold()
+                if tail.startswith((":", "：")) or (
+                    tail.startswith("=") and not tail.startswith("==")
+                ):
+                    # Labelled qualifier like `minimum (inclusive): 10` stays with current subject.
+                    pass
+                elif re.match(r"^(?:<=|>=|!=|<>|[<>≤≥≠])", tail):
+                    # A comparison clause with the same unit (e.g. `limit (kg) >= 10`) is a
+                    # qualifier; a distinct unit (e.g. `Volume (L) >= 10`) starts a peer subject.
+                    if target_units and ann_unit not in target_units:
+                        peer = True
+                else:
+                    peer = True
+        elif any(_contains_term(s, clause) for s in subjects):
+            peer = False
+        if not peer:
+            local.append(clause)
+    if len(local) == len(clauses):
+        return original
+    return "; ".join(local)
+
+
+def _measurement_remainder(source, literal, owners):
+    """Remove only verified field occurrences, never all occurrences of a number."""
+    parts = []
+    start = 0
+    covered = False
+    for match in _MEASUREMENT.finditer(source):
+        field = "grain" if match.lastgroup == "grain" else "precision"
+        value = match[match.lastgroup]
+        if not any(
+            _contains_term(match[0], c.assertion)
+            if (explicit := (getattr(c, field) or "").strip()) in {"", "不适用"}
+            else value.casefold() == explicit.casefold()
+            for c in owners
+        ):
+            return None
+        if literal.casefold() in {match[0].casefold(), value.casefold(), field} or (
+            _NUMBER.fullmatch(literal) and _contains_term(literal, value)
+        ):
+            covered = True
+        parts.append(source[start : match.start()])
+        start = match.end()
+    parts.append(source[start:])
+    remainder = " ".join(parts)
+    return remainder, covered and not _contains_term(literal, remainder)
+
+
 def validate_semantic_binding(
     obligation: ObligationItem,
     linked_claims: Sequence[SemanticClaimView],
@@ -1283,6 +1419,44 @@ def validate_semantic_binding(
             evidence.text, obligation.value_or_operator or "", ref_assertions
         ):
             return defect("MISSING_OBLIGATION")
+    measurement_literal = False
+    check_measurements = (
+        not excluded
+        and kind in {"UNIT", "FACT", "DEFINITION", "SCOPE"}
+        and (
+            kind == "UNIT"
+            or (literal and any(c.unit == literal for c in linked_claims))
+            or _MEASUREMENT.search(original)
+        )
+    )
+    if check_measurements:
+        subject = obligation.applies_to
+        owners = _measurement_owners(
+            original, subject, linked_claims, literal if kind == "UNIT" else None
+        )
+        local = _measurement_source(original, subject, owners)
+        if not owners or (_contains_term(literal, original) and not _contains_term(literal, local)):
+            return defect("FORMULA_OR_UNIT_DRIFT")
+        measurement = _measurement_remainder(local, literal, owners)
+        if measurement is None:
+            return defect("FORMULA_OR_UNIT_DRIFT")
+        original, measurement_literal = measurement
+        if literal and literal in local:
+            literal = _MEASUREMENT.sub(" ", literal).strip()
+        # Keep the same separation in candidate facts across all text fields.
+        linked_claims = [
+            replace(
+                c,
+                assertion=_MEASUREMENT.sub(" ", c.assertion),
+                conditions=tuple(_MEASUREMENT.sub(" ", v) for v in c.conditions),
+                exceptions=tuple(_MEASUREMENT.sub(" ", v) for v in c.exceptions),
+                scope=_MEASUREMENT.sub(" ", c.scope),
+                filters=tuple(_MEASUREMENT.sub(" ", v) for v in c.filters),
+            )
+            for c in owners
+        ]
+        raw_claims = "\n".join(c.text for c in linked_claims)
+        text = claim_text = _normalize(raw_claims)
     literal_numbers = extract_numeric_facts(literal)
     literal_dates = extract_calendar_dates(literal)
     literal_code = None if literal_numbers or literal_dates else _alphanumeric_code_literal(literal)
@@ -1322,9 +1496,8 @@ def validate_semantic_binding(
         original_calendar_dates if text == original else extract_calendar_dates(text)
     )
     if (
-        (literal_dates or kind == "PERIOD")
-        and src_calendar_dates
-        and not src_calendar_dates <= cand_calendar_dates
+        (check_measurements and not original_calendar_dates <= cand_calendar_dates)
+        or ((literal_dates or kind == "PERIOD") and not src_calendar_dates <= cand_calendar_dates)
     ) or (
         original_calendar_dates
         and cand_calendar_dates
@@ -1332,9 +1505,8 @@ def validate_semantic_binding(
     ):
         return defect("TEMPORAL_DRIFT" if kind == "PERIOD" else "FORMULA_OR_UNIT_DRIFT")
     if kind == "UNIT" and literal and not _NUMBER.fullmatch(literal):
-        if literal not in {c.unit for c in linked_claims} and not (
-            not any(ch.isalnum() for ch in literal) and literal in text
-        ):
+        unit_literal = any(c.unit == literal for c in linked_claims)
+        if not unit_literal and not (not any(ch.isalnum() for ch in literal) and literal in text):
             return defect("FORMULA_OR_UNIT_DRIFT")
     formula_ast = kind == "FORMULA" and parse_formula_ast(original, allow_assignment=True)
     # Keep source text and derived facts local to this obligation.
@@ -1390,6 +1562,8 @@ def validate_semantic_binding(
             ):
                 return defect(code)
             text = _obligation_clause(original, literal) or text
+    if measurement_literal:
+        return []
     if literal_code and not _contains_code_literal(literal_code, text):
         return defect("FORMULA_OR_UNIT_DRIFT")
     if not check_symbolic and kind not in {"UNIT", "PERIOD"}:
@@ -1405,7 +1579,9 @@ def validate_semantic_binding(
     else:
         numbers = extract_numeric_facts(src)
     comparison_source = original
-    if (literal_numbers or len(numbers) == 1) and not numbers <= extract_numeric_facts(text):
+    if (
+        literal_numbers or len(numbers) == 1 or kind == "UNIT"
+    ) and not numbers <= extract_numeric_facts(text):
         if (
             literal_numbers
             or kind in {"FORMULA", "UNIT", "PERIOD"}
@@ -1429,12 +1605,15 @@ def validate_semantic_binding(
     if formula_ast:
         return []
     if not excluded and check_symbolic:
-        comparisons = _source_comparisons(evidence.text, original, literal, literal_numbers, facts)
+        comparison_text = original if check_measurements else evidence.text
+        comparisons = _source_comparisons(
+            comparison_text, original, literal, literal_numbers, facts
+        )
         if comparisons and not _symbolic_preserved(
             comparisons,
             _symbolic_comparisons(affirmative),
             {op for op, _, _ in facts(statements)[0]},
-            orig_dates=extract_calendar_date_list(evidence.text),
+            orig_dates=extract_calendar_date_list(comparison_text),
         ):
             return defect("FORMULA_OR_UNIT_DRIFT")
     single = len(related_claims or linked_claims) <= len(linked_claims)
