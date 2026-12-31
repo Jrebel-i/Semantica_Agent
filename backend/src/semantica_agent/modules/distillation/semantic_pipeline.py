@@ -378,8 +378,11 @@ def _map_batches(journal, sources):
     target = journal.calls.run.target
     models = journal.calls.models
     roots = journal.load_or_save_map_plan()
+    guidance = bool(journal.config.get("target_guidance"))
     if roots is None:
-        batches = semantic_verify.plan(target, sources, models, caps=journal.partition_caps)
+        batches = semantic_verify.plan(
+            target, sources, models, caps=journal.partition_caps, guidance=guidance
+        )
         journal.load_or_save_map_plan([semantic_verify.root_manifest(b) for b in batches])
         return batches
     indexed = {s["id"]: s for s in sources}
@@ -388,7 +391,7 @@ def _map_batches(journal, sources):
     batches = []
     for root in roots:
         group = [indexed[k] for k in root["inputs"]]
-        batch = semantic_verify.extract_batch(target, group, models[0])
+        batch = semantic_verify.extract_batch(target, group, models[0], guidance=guidance)
         if (
             semantic_verify.root_manifest(batch) != root
             or len(group) > journal.partition_caps["extract"]
