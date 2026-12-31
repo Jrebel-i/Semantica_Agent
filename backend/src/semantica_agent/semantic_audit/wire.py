@@ -36,14 +36,16 @@ LinePair = Annotated[
 ]
 
 
+LineInput = PositiveLine | Annotated[list[PositiveLine], Field(min_length=1, max_length=2)]
+
+
 class EvidencePointer(Record):
     lines: LinePair
 
     @field_validator(
         "lines",
         mode="before",
-        json_schema_input_type=PositiveLine
-        | Annotated[list[PositiveLine], Field(min_length=1, max_length=2)],
+        json_schema_input_type=LineInput,
     )
     @classmethod
     def normalize_single_line(cls, value):
@@ -217,13 +219,26 @@ INVENTORY_LITERAL_GUIDANCE = (
 )
 
 
+_NUMBER = re.compile(r"[+-]?\d+(?:\.\d+)?%?")
+
+
 class EvidenceIndex:
-    _LITERAL_RE = re.compile(
+    _LEGACY_LITERAL_RE = re.compile(
         r"(?:>=|<=|!=|<>|≥|≤|≠|[><=])"
-        r"|(?<![A-Za-z0-9_.])(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[+-]?[0-9]+(?:[.][0-9]+)?%?)(?![A-Za-z0-9_.])"
+        r"|(?<![A-Za-z0-9_.])(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|"
+        r"[+-]?[0-9]+(?:[.][0-9]+)?%?)(?![A-Za-z0-9_.])"
     )
 
-    def __init__(self, spans, *, include_literals=True):
+    # A trailing dot belongs to a decimal or identifier only if the token continues.
+    _LITERAL_RE = re.compile(
+        r"(?:>=|<=|!=|<>|≥|≤|≠|[><=])"
+        r"|(?<![A-Za-z\d_.])(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|"
+        + _NUMBER.pattern
+        + r")(?![A-Za-z\d_%]|\.[A-Za-z\d_])"
+    )
+
+    def __init__(self, spans, *, include_literals=True, full_lines=None):
+        self._full_lines = (full_lines or {}) if include_literals else {}
         self.spans = tuple(spans)
         self._include_literals = include_literals
         self._sources = {}
@@ -268,14 +283,33 @@ class EvidenceIndex:
                 if len(text) > 256:
                     for i in range(0, len(text), 256):
                         a = (start or 0) + i
-                        part = text[i : i + 256]
-                        refs[f"e{len(refs) + 1}"] = ResolvedEvidence(
-                            key, span.section_id, line, line, a, a + len(part), part
+                        refs[f"e{len(refs) + 1}"] = self.excerpt(
+                            key, line, a, a + min(256, len(text) - i), allow_blank=True
                         )
             self._ref_names[key] = {ev: name for name, ev in refs.items()}
 
     def __contains__(self, key: str) -> bool:
         return key in self._sources
+
+    def excerpt(self, key, line, start, end, *, allow_blank=False) -> ResolvedEvidence:
+        """Materialize server-registered absolute offsets against the frozen source."""
+        if key not in self._sources:
+            raise ValueError("UNKNOWN_SOURCE")
+        span, rows = self._sources[key]
+        if (
+            not valid_coordinates(line, line, start, end)
+            or start is None
+            or not (span.start_line <= line <= span.end_line)
+        ):
+            raise ValueError("INVALID_FRAGMENT")
+        row = rows[line - span.start_line]
+        base = span.start_offset or 0
+        if not base <= start < end <= base + len(row):
+            raise ValueError("INVALID_FRAGMENT")
+        text = row[start - base : end - base]
+        if not allow_blank and not text.strip():
+            raise ValueError("INVALID_EVIDENCE")
+        return ResolvedEvidence(key, span.section_id, line, line, start, end, text)
 
     def _literals(self, key):
         """Receipt replay only needs evidence coordinates. Index literals on first use."""
@@ -283,14 +317,28 @@ class EvidenceIndex:
             span, rows = self._sources[key]
             base = span.start_offset or 0
             literals = {}
+            pattern = self._LITERAL_RE if self._include_literals else self._LEGACY_LITERAL_RE
             for line, text in enumerate(rows, span.start_line):
-                for match in self._LITERAL_RE.finditer(text):
-                    literals[f"l{len(literals) + 1}"] = (
-                        line,
-                        base + match.start(),
-                        base + match.end(),
-                        match.group(),
-                    )
+                original = self._full_lines.get(line) if span.start_offset is not None else None
+                if original is not None and original[base : span.end_offset] != text:
+                    raise ValueError("INVALID_FRAGMENT")
+                offset = base if original is None else 0
+                split_dot = (
+                    span.end_offset is not None
+                    and text.endswith(".")
+                    and (original is None or span.end_offset < len(original))
+                )
+                for match in pattern.finditer(text if original is None else original):
+                    start, end = offset + match.start(), offset + match.end()
+                    if start < base or end > base + len(text):
+                        continue
+                    if (
+                        split_dot
+                        and end == span.end_offset - 1
+                        and _NUMBER.fullmatch(match.group())
+                    ):
+                        continue
+                    literals[f"l{len(literals) + 1}"] = (line, start, end, match.group())
             self._literal_refs[key] = literals
         return self._literal_refs[key]
 
@@ -309,13 +357,35 @@ class EvidenceIndex:
         literal = self._literals(source_id).get(ref) if source_id in self else None
         if literal is None or not self.contains(source_id, evidence):
             raise ValueError("UNGROUNDED_LITERAL")
-        line, start, end, text = literal
-        if not evidence.start_line <= line <= evidence.end_line or (
-            evidence.start_offset is not None
-            and not evidence.start_offset <= start < end <= evidence.end_offset
+        if not self._inside(literal, evidence) or (
+            not self._include_literals and not self.grounds_literal(literal[3], evidence)
         ):
             raise ValueError("UNGROUNDED_LITERAL")
-        return text
+        return literal[3]
+
+    @staticmethod
+    def _inside(literal, evidence):
+        line, start, end, _ = literal
+        return evidence.start_line <= line <= evidence.end_line and (
+            evidence.start_offset is None
+            or evidence.start_offset <= start < end <= evidence.end_offset
+        )
+
+    def grounds_literal(self, value: str, evidence: ResolvedEvidence) -> bool:
+        if value not in evidence.text:
+            return False
+        if not _NUMBER.fullmatch(value):
+            return True
+        if not self._include_literals:
+            # Frozen replacement-v1 receipts used only digit and dot boundaries.
+            return bool(re.search(r"(?<![\d.])" + re.escape(value) + r"(?![\d.])", evidence.text))
+        # Use the full source's tokens even when an excerpt cuts through a number.
+        return any(
+            # A separately cited magnitude can leave the unit to the evidence.
+            (literal[3] == value or literal[3].removesuffix("%") == value)
+            and self._inside(literal, evidence)
+            for literal in self._literals(evidence.source_id).values()
+        )
 
     def _line_evidence(self, key, first, last):
         span, rows = self._sources[key]
@@ -358,6 +428,15 @@ class EvidenceIndex:
         if len(owners) != 1:
             raise ValueError("INVALID_QUESTION_LINE")
         return self.resolve(owners[0], EvidencePointer(lines=[line, line]), require_full_line=True)
+
+    def contains_excerpt(self, source_id: str, evidence: ResolvedEvidence) -> bool:
+        """Verify a server-bound repair excerpt without registering a new public alias."""
+        try:
+            return evidence == self.excerpt(
+                source_id, evidence.start_line, evidence.start_offset, evidence.end_offset
+            )
+        except ValueError:
+            return False
 
     def contains(self, source_id: str, evidence: ResolvedEvidence) -> bool:
         if source_id != evidence.source_id or source_id not in self._sources:
@@ -480,15 +559,7 @@ def materialize_inventory_v3(
             value = item.value_or_operator
             if item.value_ref is not None:
                 value = sources.resolve_literal(key, item.value_ref, evidence)
-            if value and (
-                value not in evidence.text
-                or (
-                    re.fullmatch(r"[+-]?\d+(?:\.\d+)?%?", value)
-                    and not re.search(
-                        r"(?<![\d.])" + re.escape(value) + r"(?![\d.])", evidence.text
-                    )
-                )
-            ):
+            elif value and not sources.grounds_literal(value, evidence):
                 raise ValueError("UNGROUNDED_LITERAL")
             oid, parts = _obligation_identity(role, item, evidence, counts, value_or_operator=value)
             counts[parts] += 1

@@ -2,7 +2,8 @@ from collections import Counter
 from dataclasses import replace
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import ConfigDict, Field, InstanceOf, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from semantica_agent.semantic_audit.contracts import (
     Key,
@@ -14,7 +15,10 @@ from semantica_agent.semantic_audit.wire import (
     EvidenceIndex,
     EvidencePointer,
     IndexedPointer,
+    LineInput,
+    LinePair,
     PositiveLine,
+    ResolvedEvidence,
     canonical_bytes,
     stable_id,
 )
@@ -55,7 +59,66 @@ TextList = Annotated[
 ]
 
 
-class WireClaim(EvidencePointer):
+class _RepairExcerpt:
+    """Server-only binding for request-local refs added by adaptive repair.
+
+    The patch merger rebuilds the standard index and round-trips candidates through
+    Python dictionaries. Keep the binding through that step, never accept it from JSON.
+    """
+
+    def __init__(self, source_id, line, start, end):
+        self.source_id = source_id
+        self.anchor = (line, start, end)
+
+    def resolve(self, index, key):
+        if self.source_id != key:
+            raise ValueError("UNKNOWN_REF")
+        return index.excerpt(key, *self.anchor)
+
+
+ExcerptRef = Key | SkipJsonSchema[InstanceOf[_RepairExcerpt]]
+
+
+class StatementPointer(Record):
+    """A flat, source-local pointer on an extracted or repaired statement."""
+
+    # Strict providers require every property, so the unused pointer may be null.
+    # Keep the object shape visible when projecting the schema for those providers.
+    model_config = ConfigDict(
+        json_schema_extra={
+            "allOf": [
+                {
+                    "oneOf": [
+                        {"required": [key], "properties": {key: {"not": {"type": "null"}}}}
+                        for key in ("lines", "ref")
+                    ]
+                }
+            ]
+        }
+    )
+    lines: LinePair | None = None
+    ref: ExcerptRef | None = None
+
+    @field_validator("lines", mode="before", json_schema_input_type=LineInput | None)
+    @classmethod
+    def validate_lines(cls, value):
+        return None if value is None else EvidencePointer(lines=value).lines
+
+    @model_validator(mode="after")
+    def exclusive_pointer(self):
+        if (self.lines is None) == (self.ref is None):
+            raise ValueError("INVALID_STATEMENT_POINTER")
+        return self
+
+    def resolve(self, index: EvidenceIndex, key: str) -> ResolvedEvidence:
+        if isinstance(self.ref, _RepairExcerpt):
+            return self.ref.resolve(index, key)
+        if self.ref is not None:
+            return index.resolve(key, IndexedPointer(ref=self.ref))
+        return index.resolve(key, EvidencePointer(lines=self.lines))
+
+
+class WireClaim(StatementPointer):
     term: Term
     type: StatementType
     claim: Text
@@ -72,7 +135,7 @@ class WireClaim(EvidencePointer):
     temporal_change: bool = False
 
 
-class WireCandidate(EvidencePointer):
+class WireCandidate(StatementPointer):
     term: Term
     summary: Text
 
@@ -122,8 +185,8 @@ class WireQuestion(Record):
 
     left_line: PositiveLine | None = None
     right_line: PositiveLine | None = None
-    left_ref: Key | None = None
-    right_ref: Key | None = None
+    left_ref: ExcerptRef | None = None
+    right_ref: ExcerptRef | None = None
 
     @model_validator(mode="after")
     def distinct_lines(self):
@@ -149,7 +212,7 @@ class Stage1ExtractWireV3(Record):
     )
 
 
-class KnowledgeCandidate(EvidencePointer):
+class KnowledgeCandidate(StatementPointer):
     term: Term
     summary: Text
 
@@ -213,11 +276,49 @@ class KnowledgeRepairWireV3(Record):
     patches: list[KnowledgeSourcePatch] = Field(min_length=1, max_length=128)
 
 
+def bind_repair_refs(patches, refs):
+    """Bind against this request's table before merging independently split patches."""
+
+    def question_ref(name):
+        owners = [key for key, aliases in refs.items() if name in aliases]
+        if not owners:
+            raise ValueError("UNKNOWN_REF")
+        if len(owners) != 1:
+            raise ValueError("FOREIGN_QUESTION_OWNER")
+        key = owners[0]
+        return _RepairExcerpt(key, *refs[key][name])
+
+    for patch in patches:
+        key = patch.source_id
+        aliases = refs.get(key, {})
+        statements = [
+            *patch.add_mentions,
+            *patch.add_candidates,
+            *(r.value for r in patch.replace_mentions),
+            *(r.value for r in patch.replace_candidates),
+        ]
+        for item in statements:
+            if item.ref is not None:
+                if item.ref not in aliases:
+                    raise ValueError("UNKNOWN_REF")
+                item.ref = _RepairExcerpt(key, *aliases[item.ref])
+        for question in [*patch.add_questions, *(r.value for r in patch.replace_questions)]:
+            if question.left_ref is not None:
+                question.left_ref = question_ref(question.left_ref)
+            if question.right_ref is not None:
+                question.right_ref = question_ref(question.right_ref)
+
+
 def _anchor(item):
     return {k: getattr(item, k) for k in Range.model_fields}
 
 
-def resolve_question_side(questions: EvidenceIndex, line: int | None, ref: str | None):
+def resolve_question_side(questions: EvidenceIndex, line: int | None, ref: ExcerptRef | None):
+    if isinstance(ref, _RepairExcerpt):
+        try:
+            return ref.resolve(questions, ref.source_id)
+        except ValueError as exc:
+            raise ValueError("FOREIGN_QUESTION_OWNER") from exc
     if ref is not None:
         matches = []
         for source in questions.spans:
@@ -262,7 +363,7 @@ def materialize_extract_v3(
         row = rows[key]
         ids = []
         for claim in row.claims:
-            ev = evidence.resolve(key, claim)
+            ev = claim.resolve(evidence, key)
             anchor = dict(section_id=ev.section_id, **_anchor(ev))
             role, triage = derive_statement_route(
                 claim.type,
@@ -291,9 +392,9 @@ def materialize_extract_v3(
             result.mentions.append(Stage1Mention(mention_id=mid, **anchor, **data))
             ids.append(mid)
         for candidate in row.candidates:
-            ev = evidence.resolve(key, candidate)
+            ev = candidate.resolve(evidence, key)
             anchor = dict(section_id=ev.section_id, **_anchor(ev))
-            data = candidate.model_dump(exclude={"lines"}, exclude_none=True)
+            data = candidate.model_dump(exclude={"lines", "ref"}, exclude_none=True)
             cid = identity("c", key, anchor, data)
             result.candidates.append(Stage1Candidate(candidate_id=cid, **anchor, **data))
         disposition = "SKIPPED_NON_SEMANTIC" if row.skip_reason else "EXTRACTED"
@@ -318,20 +419,22 @@ def materialize_extract_v3(
         if left.start_line == right.start_line:
             raise ValueError("SAME_QUESTION_LINE")
         pair = sorted([(left.start_line, left.text), (right.start_line, right.text)])
-        owners = (
-            (left, right)
-            if question_evidence is not None
-            else (max((left, right), key=lambda ev: ev.start_line),)
-        )
-        if left.source_id.partition("_s")[0] != right.source_id.partition("_s")[0] or not any(
-            (
-                key == ev.source_id
+        owned = False
+        for ev, ref in ((left, question.left_ref), (right, question.right_ref)):
+            bound = isinstance(ref, _RepairExcerpt)
+            local = [
+                key
+                for key in rows
+                if key == ev.source_id
                 or (question_evidence is not None and key.startswith(ev.source_id + "."))
-            )
-            and evidence.contains(key, replace(ev, source_id=key))
-            for ev in owners
-            for key in rows
-        ):
+            ]
+            contains = evidence.contains_excerpt if bound else evidence.contains
+            matches = [key for key in local if contains(key, replace(ev, source_id=key))]
+            if bound and local and len(matches) != 1:
+                raise ValueError("FOREIGN_QUESTION_OWNER")
+            if matches and (question_evidence is not None or ev.start_line == pair[-1][0]):
+                owned = True
+        if left.source_id.partition("_s")[0] != right.source_id.partition("_s")[0] or not owned:
             raise ValueError("FOREIGN_QUESTION_OWNER")
         left_quote = left.text if len(left.text) <= 4096 else left.text.strip()[:4096]
         right_quote = right.text if len(right.text) <= 4096 else right.text.strip()[:4096]

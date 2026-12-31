@@ -115,6 +115,7 @@ from .semantic_wire import (
     KnowledgeRepairWireV3,
     Stage1ExtractWireV3,
     Stage1RepairWireV3,
+    bind_repair_refs,
     materialize_extract_v3,
 )
 from .structural_index import StructuralIndex, build_structural_index
@@ -133,6 +134,13 @@ Evidence pointers must use either a two-integer inclusive lines pair
 never both; omit value_or_operator unless it is an exact verbatim
 substring of the cited lines or ref."""
 )
+_STATEMENT_GUIDANCE = (
+    "Each claim and candidate must use exactly one of lines or ref from the same source's "
+    "registered refs. Without refs use lines. If both fields are required, set the unused "
+    "one to null. For each question side use its line or a unique registered excerpt ref, "
+    "never both. Cite two distinct lines.\n"
+)
+
 _SINGLE_LINE_GUIDANCE = (
     "Single-line shorthand [line] or line is also accepted as an equivalent of [line,line]. "
     "A ref may identify a server-registered verbatim excerpt."
@@ -157,11 +165,13 @@ _INVENTORY_GUIDANCE = (
     "from its source evidence instead of supplying value_or_operator.\n"
 )
 _AUDIT_GUIDANCE = (
+    "Use only lines or the same source's registered refs for defect evidence.\n"
     "Each source uses its own local alias namespace via allowed_claim_aliases and\n"
     "allowed_obligation_aliases. Select only aliases listed for that source and never\n"
     "substitute an alias from another source.\n" + _SINGLE_LINE_GUIDANCE + "\n"
 )
 _CROSS_GUIDANCE = (
+    "Ignore any refs in source rows. Cite source_id and inclusive lines [start,end] only.\n"
     "Single-line shorthand [line] or line is also accepted as an equivalent of [line,line].\n"
 )
 _EXTRACT = """Extract every independently meaningful statement from each source.
@@ -304,6 +314,10 @@ def _legacy_schema_dict(schema_cls):
             continue
         if "lines" in props and "anyOf" in props["lines"]:
             props["lines"] = deepcopy(_LEGACY_LINES_SCHEMA)
+        if name in {"WireClaim", "WireCandidate", "KnowledgeCandidate"}:
+            props.pop("ref", None)
+            item.pop("allOf", None)
+            item["required"].insert(0, "lines")
         if name == "WireObligation":
             props.pop("value_ref", None)
         if name == "WireQuestion":
@@ -323,7 +337,9 @@ def _legacy_schema_dict(schema_cls):
 
 def _stage_guidance(kind, *, knowledge=False):
     if kind in ("extract", "repair"):
-        return _KNOWLEDGE_EXTRACT_GUIDANCE if knowledge else _WAREHOUSE_EXTRACT_GUIDANCE
+        return _STATEMENT_GUIDANCE + (
+            _KNOWLEDGE_EXTRACT_GUIDANCE if knowledge else _WAREHOUSE_EXTRACT_GUIDANCE
+        )
     if kind == "inventory":
         return _INVENTORY_GUIDANCE
     if kind == "audit":
@@ -670,8 +686,14 @@ def _prepare_stage(
     return params, prepared.request_sha256, check
 
 
-def _primary_payload(piece, spans, project_type, *, legacy=False):
-    index = EvidenceIndex(spans, include_literals=not legacy)
+def _full_lines(rows):
+    return {row["line_no"]: row["text"] for row in rows if row.get("start_offset") is None}
+
+
+def _primary_payload(piece, spans, project_type, *, legacy=False, full_lines=None):
+    index = EvidenceIndex(
+        spans, include_literals=not legacy, full_lines=full_lines or _full_lines(piece.lines)
+    )
     return dict(**source_payload(piece, spans, evidence=index), project_type=project_type)
 
 
@@ -705,6 +727,7 @@ def prepare_plan(
     if structural_index and structural_index.is_empty:
         structural_index = None
     checked = None
+    full_lines = _full_lines(lines)
 
     def preflight(piece, spans):
         nonlocal checked
@@ -712,7 +735,9 @@ def prepare_plan(
         # Reuse only an exact successful probe under this call's fixed policy.
         if checked == (piece, spans):
             return
-        primary = _primary_payload(piece, spans, project_type, legacy=legacy_replacement)
+        primary = _primary_payload(
+            piece, spans, project_type, legacy=legacy_replacement, full_lines=full_lines
+        )
         if _density_overflows(policy.primary, "extract", spans, primary, structural_index):
             raise DualModelCallError(
                 stage="plan", code="MODEL_WINDOW_EXCEEDED", message="预计超过模型输出预算"
@@ -873,6 +898,13 @@ def _harvest_candidates(reply, patch, sources):
             )
 
 
+def _repair_refs(payload):
+    return {
+        row["id"]: {name: anchor for name, *anchor in row.get("refs", ())}
+        for row in payload.get("sources", ())
+    }
+
+
 def _grounding_text(candidate, span):
     if span is None:
         return ""
@@ -917,6 +949,7 @@ def _clean_reply(
     blocked_sources,
     digest="",
     strict_restrictions=True,
+    repair_refs=None,
 ):
     cleaned = deepcopy(reply)
     blocked = []
@@ -933,7 +966,12 @@ def _clean_reply(
             continue
         span = None if key is _CONFLICT else by_id.get(key, sole)
         if not knowledge:
-            text = _fold(_grounding_text(candidate, span))
+            refs = repair_refs.get(span.source_id) if repair_refs and span else None
+            text = _fold(
+                _row_text(candidate, span, refs)
+                if refs and candidate.get("ref") is not None
+                else _grounding_text(candidate, span)
+            )
             fields = [
                 k
                 for k in fields
@@ -988,6 +1026,7 @@ def _clean_reply(
             {} if knowledge else by_id,
             (),
             [*tokens, redactions],
+            repair_refs=repair_refs,
             legacy=not strict_restrictions,
         )
         cleaned["_redaction_tokens"] = redactions
@@ -995,7 +1034,12 @@ def _clean_reply(
             tokens.append(redactions)
     elif tokens:
         _redact_answer(
-            cleaned, {} if knowledge else by_id, (), tokens, legacy=not strict_restrictions
+            cleaned,
+            {} if knowledge else by_id,
+            (),
+            tokens,
+            repair_refs=repair_refs,
+            legacy=not strict_restrictions,
         )
     if blocked:
         cleaned["_blocked_mappings"] = blocked
@@ -1179,8 +1223,8 @@ def _row_text(data, span, refs=None):
             data = data["evidence"]
             if not isinstance(data, dict):
                 return ""
-        if refs is not None and "ref" in data:
-            if "lines" in data or not isinstance(data["ref"], str):
+        if refs is not None and data.get("ref") is not None:
+            if data.get("lines") is not None or not isinstance(data["ref"], str):
                 return ""
             anchor = refs.get(data["ref"])
             if anchor is None or len(anchor) != 3 or any(type(n) is not int for n in anchor):
@@ -1284,13 +1328,14 @@ def _redact_row(
     )
 
 
-def _redact_answer(data, by_id, private, tokens, *, cache=None, legacy=False):
+def _redact_answer(data, by_id, private, tokens, *, cache=None, legacy=False, repair_refs=None):
     if cache is None:
         cache = {}
     for key in ("sources", "patches"):
         for row in data.get(key, []):
             span = by_id.get(row.get("source_id"))
-            _redact_row(row, span, private, tokens, cache=cache, legacy=legacy)
+            refs = repair_refs.get(span.source_id, {}) if repair_refs is not None and span else None
+            _redact_row(row, span, private, tokens, cache=cache, legacy=legacy, refs=refs)
     for key in data.keys() - {"sources", "patches"} - _KEEP_RESPONSE_KEYS:
         data[key] = _redact_mapping_echoes(data[key], private, tokens=tokens, legacy=legacy)
     return data
@@ -1474,8 +1519,8 @@ def _starts_in(item, span):
 
 
 class AuditEvidence(EvidenceIndex):
-    def __init__(self, spans, *, include_literals=True):
-        super().__init__(spans, include_literals=include_literals)
+    def __init__(self, spans, *, include_literals=True, full_lines=None):
+        super().__init__(spans, include_literals=include_literals, full_lines=full_lines)
         self.dependencies = {}
 
     def register(self, row, ev):
@@ -1551,10 +1596,13 @@ def _audit_request(
     parts=None,
     cache=None,
     legacy=False,
+    full_lines=None,
 ):
     if cache is None:
         cache = {}
-    index = AuditEvidence(group, include_literals=not legacy)
+    index = AuditEvidence(
+        group, include_literals=not legacy, full_lines=full_lines or _full_lines(piece.lines)
+    )
     payload = source_payload(piece, group, evidence=index)
     if not legacy:
         for row in payload["sources"]:
@@ -1870,6 +1918,7 @@ class Runner:
 
     blocked_sources: set[str] = field(default_factory=set)
     warehouse_spans: dict[str, SpanUnit] = field(default_factory=dict, repr=False)
+    repair_refs: dict[str, dict] = field(default_factory=dict, repr=False)
     leaf_ownership: dict[str, tuple[str, ...]] = field(default_factory=dict)
     extract_calls: int = 0
     incomplete_repair: bool = field(default=False, init=False)
@@ -1880,6 +1929,7 @@ class Runner:
 
     file_format: str = ""
     structural_index: StructuralIndex | None = field(default=None, repr=False)
+    full_lines: dict[int, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         if self.is_legacy_replacement:
@@ -1908,19 +1958,24 @@ class Runner:
 
     def redact(self, data):
         return _redact_answer(
-            data, self.warehouse_spans, (), self.rejected_tokens, cache=self._cache()
+            data,
+            self.warehouse_spans,
+            (),
+            self.rejected_tokens,
+            cache=self._cache(),
+            repair_refs=self.repair_refs or None,
         )
 
     def repair_payload(self, payload):
+        refs = _repair_refs(payload)
+        for sid, mapping in refs.items():
+            self.repair_refs.setdefault(sid, {}).update(mapping)
         if not self.rejected_tokens or not self.strict_restrictions:
             return payload
         data = deepcopy(payload)
         cache = self._cache()
 
-        refs = {
-            row["id"]: {name: anchor for name, *anchor in row.get("refs", ())}
-            for row in data.get("sources", ())
-        }
+        refs = _repair_refs(data)
 
         def scrub(row, key):
             return _redact_row(
@@ -2191,10 +2246,15 @@ class Runner:
         if stage.startswith(("extract", "repair")):
             if not knowledge:
                 self.warehouse_spans.update((s.source_id, s) for s in spans)
+            req_repair_refs = _repair_refs(params["payload"]) if patch_schema else None
+            if req_repair_refs:
+                for sid, mapping in req_repair_refs.items():
+                    self.repair_refs.setdefault(sid, {}).update(mapping)
             sanitize = partial(
                 _clean_knowledge_reply if knowledge else _clean_warehouse_reply,
                 spans=spans,
                 patch=bool(patch_schema),
+                repair_refs=req_repair_refs,
                 strict_restrictions=self.strict_restrictions,
                 rejected_values=set(),
                 rejected_tokens=self.rejected_tokens,
@@ -2554,7 +2614,11 @@ class Runner:
                 return response
 
             return _primary_payload(
-                piece, group, project_type, legacy=self.is_legacy_replacement
+                piece,
+                group,
+                project_type,
+                legacy=self.is_legacy_replacement,
+                full_lines=self.full_lines,
             ), validate
 
         parts = []
@@ -2577,7 +2641,7 @@ class Runner:
                 s.source_id for s in leaves if _contains(root, s)
             )
         spans[:] = leaves
-        self.evidence = EvidenceIndex(spans)
+        self.evidence = EvidenceIndex(spans, full_lines=self.full_lines)
         self.checkpoints.mark_batch_stage(self.number, "generated")
         return result
 
@@ -2585,8 +2649,12 @@ class Runner:
         role = model.role
         collected = {s.source_id: {} for s in spans}
 
+        full_lines = self.full_lines or _full_lines(piece.lines)
+
         def prepare(group):
-            index = EvidenceIndex(group, include_literals=not self.is_legacy_replacement)
+            index = EvidenceIndex(
+                group, include_literals=not self.is_legacy_replacement, full_lines=full_lines
+            )
 
             def validate(answer):
                 rows = materialize_inventory_v3(
@@ -2673,6 +2741,7 @@ class Runner:
                     self.rejected_tokens if self.strict_restrictions else (),
                     self.warehouse_spans,
                     parts=by_source,
+                    full_lines=self.full_lines,
                     cache=self._cache(),
                     legacy=self.is_legacy_replacement,
                 )
@@ -2807,7 +2876,11 @@ class Runner:
 
         def prepare(group):
             payload = _primary_payload(
-                piece, group, project_type, legacy=self.is_legacy_replacement
+                piece,
+                group,
+                project_type,
+                legacy=self.is_legacy_replacement,
+                full_lines=self.full_lines,
             )
             active_frozen_q = {
                 q.question_id: q
@@ -3094,12 +3167,13 @@ class Runner:
             ]
 
         def validate(node, request, children):
-            _, _, decode, stage, owned = jobs[node]
+            _, payload, decode, stage, owned = jobs[node]
 
             def check(answer):
                 answer = answer.copy()
                 rejected, tokens = _mapping_metadata(answer)
                 batch = decode(answer, schema is KnowledgeRepairWireV3, rejected)
+                bind_repair_refs(batch.patches, _repair_refs(payload))
                 patches.apply_valid_patches(
                     original=original,
                     patches=[batch],
@@ -3645,7 +3719,7 @@ class Runner:
         if getattr(self.checkpoints, "repair_protocol", EXECUTION_V3["repair"]) == "replacement-v1":
             return self.legacy_audit_piece(piece, spans, project_type, result)
         result = self.redact_extraction(result, spans, project_type)
-        self.evidence = EvidenceIndex(spans)
+        self.evidence = EvidenceIndex(spans, full_lines=self.full_lines)
         candidates, blocked = self.sanitize(result, spans, project_type)
         result = _strip_invalidated_questions(
             result, spans, _block_redacted(result, spans, blocked)
@@ -3968,8 +4042,12 @@ def _cross_units(summaries):
     return summaries, sorted(pairs)
 
 
-def _cross_payload(group, *, legacy=False):
-    index = EvidenceIndex([s for _, units in group for s, _ in units], include_literals=not legacy)
+def _cross_payload(group, *, legacy=False, full_lines=None):
+    index = EvidenceIndex(
+        [s for _, units in group for s, _ in units],
+        include_literals=not legacy,
+        full_lines=full_lines,
+    )
     return dict(
         pieces=[
             dict(
@@ -4152,7 +4230,9 @@ def _cross_piece(runner, summaries, lines, receipt, diffs):
     for model in runner.policy.verifiers:
 
         def prepare(group, role=model.role):
-            payload, index = _cross_payload(group, legacy=legacy)
+            payload, index = _cross_payload(
+                group, legacy=legacy, full_lines=getattr(runner, "full_lines", None)
+            )
 
             def validate(answer):
                 wire = CrossAuditWireV3.model_validate(answer)
@@ -4311,6 +4391,7 @@ def run_stage1_semantic_v3(
         version_id,
         replacement_wire=replacement_wire,
         file_format=file_format,
+        full_lines=_full_lines(lines),
         structural_index=getattr(pieces[0], "structural_index", None) if pieces else None,
     )
     checkpoints.freeze_semantic_v3(
