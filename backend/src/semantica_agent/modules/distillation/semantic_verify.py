@@ -171,6 +171,14 @@ Never list the same source_id in both claims and pending.
 Never route FORMULA, FILTER, CONDITION, EXCEPTION, NEGATION, EXCLUDED,
 BOUNDARY, UNIT or PERIOD obligations to narrative (scenario, process,
 reference, skip). Reserve process for otherwise unrepresentable procedures.
+Use statement_type='reference' only when the source explicitly directs the
+reader to a separate knowledge topic whose existing content supplies the
+referenced business meaning. A statement identifying the current target, its
+source table, source column, aggregation method, or other descriptive
+attributes is a structured definition when it conveys verified meaning.
+Preserve physical identifiers and supporting mention_ids. Never infer a
+knowledge-topic reference from a physical source declaration, descriptive
+label, or document navigation alone.
 For definitions, preserve the mention carrying the explicit mapping.
 Physical candidates are evidence only. A verified B column proves existence,
 never business meaning. Preserve source-grounded table names, column names,
@@ -191,9 +199,16 @@ Valid WireRule statement_type values are definition, formula, enum, filter,
 boundary and exception only. Never invent condition, unit, period or negation.
 Every rule requires object. A complete calculation or aggregation expression
 requires statement_type='formula' with object and a nonempty verbatim formula.
+When a complete calculation or aggregation expression calculates the target
+itself, set object to target so downstream shorthand matching compares matching
+objects.
 A standalone abbreviated label such as bare SUM(...) is not a complete computation.
 For operandless aggregation shorthand describing the target itself, use
 statement_type='definition' with object set to target and formula omitted.
+Populate conditions only with source-supported qualifications that constrain
+applicability, inclusion, calculation, or use. A descriptive value, field
+dependency, aggregation method, identifier, usage count, or observation date
+does not establish a condition by itself.
 Preserve the exact original wording and syntax in assertion, including any
 backticks, without dropping genuine qualifications.
 Use filter for predicates, conditions for qualifications, and exception or
@@ -226,9 +241,20 @@ _LIST = (
     """Independently enumerate the semantic obligations of every supplied source.
 Preserve meaning, polarity, quantities, units, relationships, conditions,
 exceptions, scope and validity.
+Reserve kind='REFERENCE' only for an explicit cross-reference to a separate
+knowledge topic whose existing content supplies the referenced business
+meaning. Classify current-target identity, descriptive facts, source-table
+or source-column declarations, and aggregation descriptors as DEFINITION or
+FACT when they convey verified meaning. Do not treat a physical source
+declaration, descriptive label, or document navigation alone as a topic
+reference.
 Reserve FORMULA for complete calculations or expressions with operands.
 Classify an operandless aggregation placeholder such as AGG(...) as DEFINITION
 or CLASSIFICATION.
+Inventory descriptive properties without manufacturing conditions. A value,
+field dependency, aggregation method, identifier, usage count, or observation
+date is not a condition unless the source states a qualification that constrains
+applicability, inclusion, calculation, or use.
 Give each obligation the narrowest available supporting evidence pointer.
 An empty inventory is allowed only when no semantic obligation exists.
 Return each source exactly once."""
@@ -238,7 +264,18 @@ Return each source exactly once."""
 _ASSESS = """Independently assess the completeness and semantic equivalence of the
 candidate statements against the supplied sources and your own inventory.
 Check each definition's mapping, role and restrictions against the original
-source. Reject unsupported bindings or structured rules reduced to prose.
+source. Accept structured definitions for the current target, source table,
+source column, aggregation method, and other descriptive properties when they
+convey verified meaning. Reserve statement_type='reference' for an explicit
+cross-reference to a separate knowledge topic whose existing content supplies
+the referenced business meaning. Do not treat physical source declarations,
+descriptive labels, or document navigation alone as topic references.
+Accept equivalent structured definitions or facts for descriptive properties,
+with empty conditions and exceptions unless the source independently states a
+qualification or exclusion. Do not manufacture conditions from descriptive
+values, field dependencies, aggregation methods, identifiers, usage counts, or
+observation dates.
+Reject unsupported bindings or structured rules reduced to prose.
 Verify each display_label faithfully names the frozen target from the
 evidence. Reject unsupported or misleading labels with UNSUPPORTED_CLAIM.
 Use only that source's allowed_claim_aliases and allowed_obligation_aliases.
@@ -253,6 +290,9 @@ precision, grain) or for business_domain and applicable_scope grounded in the
 source or readonly_context.heading_path. Reject invented context.
 Accept operandless aggregation shorthand such as AGG(...) as a definition with
 formula omitted. Never require statement_type='formula' for such a placeholder.
+Verify object equals target for a formula calculating the target itself and
+for operandless aggregation shorthand describing the target itself; reject
+a mismatched object when the source describes or computes the target itself.
 Report CLASSIFICATION_LOSS only when a substantive obligation is downgraded to
 a narrative (scenario, process, reference, skip). For missing structured fields,
 use FORMULA_OR_UNIT_DRIFT for omitted formulas or units, CONDITION_OMISSION for
@@ -272,10 +312,16 @@ Repair each expected_field directly. Restore conditions and exceptions
 in their structured fields, not solely in assertion.
 For CLASSIFICATION_LOSS, follow repair_instruction and any required_obligation_kinds.
 Replace the narrative statement_type (scenario, process, reference, skip) with
-the matching rule. For FORMULA use statement_type='formula' with object and the
-complete verbatim formula. Otherwise use filter, boundary, exception, definition
-or enum with supported conditions, exceptions, measurements and effective dates.
+the matching rule. Never leave statement_type='reference' on a substantive
+property or definition of the target.
+For FORMULA use statement_type='formula' with object and the complete
+verbatim formula. Otherwise use filter, boundary, exception, definition or
+enum with supported conditions, exceptions, measurements and effective dates.
 Preserve supporting mention_ids and evidence references.
+When repairing a definition or CLASSIFICATION_LOSS on a substantive property
+or definition, preserve its supported value in assertion and leave conditions
+and exceptions empty unless the source independently states a qualification or
+exclusion.
 Return the complete corrected statements for those sources.
 Do not change other sources.
 When populating unresolved_subterms, include only a specific unresolved
