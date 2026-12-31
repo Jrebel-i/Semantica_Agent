@@ -313,7 +313,12 @@ def _scan_right_operand(text, pos):
     return _scan_operand(text, pos, left=False)
 
 
-def _split_top_level_clauses(text):
+def _split_top_level_clauses(text, *, sentences=False, split_commas=True):
+    separators = "；;。\n" + ("，," if split_commas else "")
+    if sentences:
+        separators += "！？?"
+        if text.strip().startswith("|") and text.strip().endswith("|"):
+            separators += "|"
     clauses = []
     start = 0
     depth = 0
@@ -329,7 +334,20 @@ def _split_top_level_clauses(text):
             depth += 1
         elif ch in ")）" and depth > 0:
             depth -= 1
-        elif depth == 0 and ch in "，,；;。\n":
+        elif sentences and ch in "“‘`":
+            quote = {"“": "”", "‘": "’", "`": "`"}[ch]
+        elif depth == 0:
+            if sentences and ch == ".":
+                # Keep decimal points (including .5) and qualified identifiers intact.
+                if idx + 1 < len(text) and (
+                    text[idx + 1].isdigit()
+                    or (idx and re.match(r"\w\.\w", text[idx - 1 : idx + 2]))
+                ):
+                    continue
+            elif ch not in separators and not (
+                sentences and ch == "!" and not text.startswith("!=", idx)
+            ):
+                continue
             part = text[start:idx].strip()
             if part:
                 clauses.append(part)
@@ -338,6 +356,23 @@ def _split_top_level_clauses(text):
     if tail:
         clauses.append(tail)
     return clauses
+
+
+def _obligation_clause(original: str, literal: str) -> str | None:
+    literal = literal.strip()
+    if (
+        not literal
+        or _PURE_NUM_LITERAL.fullmatch(literal)
+        or extract_numeric_facts(literal)
+        or extract_calendar_dates(literal)
+    ):
+        return None
+    # A literal may itself span a comma, but never a sentence boundary.
+    clauses = _split_top_level_clauses(
+        original, sentences=True, split_commas=not re.search(r"[,，]", literal)
+    )
+    matches = [clause for clause in clauses if _contains_term(literal, clause)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _symbolic_comparisons(text):
@@ -700,6 +735,22 @@ def _constraint_text(claims, excluded, evidence):
     return _normalize("\n".join(values))
 
 
+def _definition_condition_consequence_preserved(claim, *, original, literal) -> bool:
+    if claim.statement_type != "definition" or not claim.conditions:
+        return False
+    source = _obligation_clause(original, literal)
+    assertion = _obligation_clause(_normalize(claim.assertion), literal)
+    if not source or not assertion or _NEGATIVE.search(source):
+        return False
+    # Require the complete relationship, including any operators and time markers.
+    if source != assertion:
+        return False
+    antecedent, found, _ = source.partition(literal)
+    return bool(found) and any(
+        _contains_term(_normalize(condition).strip(), antecedent) for condition in claim.conditions
+    )
+
+
 _START = re.compile(
     r"(?:自|从)\s*\d{4}[/-]\d{1,2}[/-]\d{1,2}|起|开始|生效|\b(?:since|from|starting)\b", re.I
 )
@@ -859,6 +910,54 @@ def _comparisons_preserved(
     return True
 
 
+def _sibling_preserves_numeric_fact(
+    fact, *, original, local_clause, linked_claims, related_claims
+) -> bool:
+    if extract_numeric_facts(local_clause):
+        return False
+    owners = [
+        clause
+        for clause in _split_top_level_clauses(original, sentences=True)
+        if fact in extract_numeric_facts(clause)
+    ]
+    if len(owners) != 1:
+        return False
+    owner = owners[0]
+    expected = re.sub(r"\s*([<>=]+)\s*", r"\1", owner)
+    dates = extract_calendar_dates(owner)
+    for claim in related_claims:
+        if claim in linked_claims or claim.statement_type in {
+            "skip",
+            "reference",
+            "scenario",
+            "process",
+            "exception",
+        }:
+            continue
+        if claim.unit and claim.unit != fact[1] and not _contains_term(claim.unit, owner):
+            continue
+        if not extract_calendar_dates(claim.text) <= dates:
+            continue
+        text = _normalize(_claim_affirmative(claim))
+        if extract_numeric_facts(text) != {fact} or _NEGATIVE.search(text):
+            continue
+        # A bare number cannot identify its subject or its unit. Require the
+        # source clause itself, allowing spacing around normalized comparisons.
+        if not any(
+            re.sub(r"\s*([<>=]+)\s*", r"\1", clause) == expected
+            for clause in _split_top_level_clauses(text, sentences=True)
+        ):
+            continue
+        if (
+            _comparisons_preserved(owner, "", {fact}, text)
+            and _period_preserved(owner, [claim], text)
+            and _year_bounds_preserved(owner, "", text)
+            and not _positive_clause_inverted(owner, "", text, [claim])
+        ):
+            return True
+    return False
+
+
 _CLAUSE_SEP = re.compile(r"[，,；;。.\n]+")
 
 
@@ -903,6 +1002,28 @@ def _exception_steals_phrase(claim, original, phrases, symbols, dates):
     return False
 
 
+def _affirmed_positive_clause(original, literal, linked_claims) -> bool:
+    clause = _obligation_clause(original, literal)
+    if not clause or _NEGATIVE.search(clause) or not _NEGATIVE.search(original):
+        return False
+    phrases = [(phrase, _clean_phrase(phrase)) for phrase in (literal, clause)]
+    symbols = _symbolic_comparisons(clause)
+    dates = extract_calendar_date_list(clause)
+    affirmed = False
+    for claim in linked_claims:
+        if any(_contains_term(literal, _normalize(exc)) for exc in claim.exceptions):
+            return False
+        if _exception_steals_phrase(claim, clause, phrases, symbols, dates):
+            return False
+        for part in _split_top_level_clauses(_normalize(_claim_affirmative(claim)), sentences=True):
+            if _contains_term(literal, part) and _NEGATIVE.search(part):
+                return False
+        assertion = _obligation_clause(_normalize(claim.assertion), literal)
+        if assertion and not _NEGATIVE.search(assertion):
+            affirmed = True
+    return affirmed
+
+
 def _positive_clause_inverted(original, literal, statements, linked_claims):
     positive_only = not _NEGATIVE.search(original)
     if positive_only:
@@ -920,7 +1041,10 @@ def _positive_clause_inverted(original, literal, statements, linked_claims):
             (neg_clauses if _NEGATIVE.search(clause) else pos_clauses).append(clause)
     if not pos_clauses:
         return False
-    if all(c.statement_type == "exception" for c in linked_claims):
+    only_exceptions = all(c.statement_type == "exception" for c in linked_claims)
+    if only_exceptions and (
+        positive_only or not _affirmed_positive_clause(original, literal, linked_claims)
+    ):
         return True
 
     positive_facts = {}
@@ -959,6 +1083,9 @@ def _positive_clause_inverted(original, literal, statements, linked_claims):
         for clause in map(str.strip, _CLAUSE_SEP.split(statements)):
             if _NEGATIVE.search(clause) and hits_positive(clause):
                 return True
+
+    if only_exceptions:
+        return any(hits_positive(_normalize(exc)) for c in linked_claims for exc in c.exceptions)
 
     for claim in linked_claims:
         if positive_only and claim.statement_type == "exception":
@@ -1151,6 +1278,8 @@ def validate_semantic_binding(
     formula_ast = kind == "FORMULA" and parse_formula_ast(original, allow_assignment=True)
     # Keep source text and derived facts local to this obligation.
     facts = cache(_facts)
+    # Keep full-source checks for conflicting comparisons, calls and intervals.
+    # Only the missing-number and missing-comparison fallbacks can use a sibling.
     errors = _structured_defects(
         _strip_assignment(src) if formula_ast else src,
         text,
@@ -1186,6 +1315,17 @@ def validate_semantic_binding(
             and not literal_numbers
             and re.fullmatch(r"\w+", literal)
             and literal not in text
+            and not (
+                required
+                and kind == "CONDITION"
+                and not excluded
+                and any(
+                    _definition_condition_consequence_preserved(
+                        c, original=original, literal=literal
+                    )
+                    for c in linked_claims
+                )
+            )
         ):
             return defect(code)
     if literal_code and not _contains_code_literal(literal_code, text):
@@ -1202,8 +1342,24 @@ def validate_semantic_binding(
         }
     else:
         numbers = extract_numeric_facts(src)
+    comparison_source = original
     if (literal_numbers or len(numbers) == 1) and not numbers <= extract_numeric_facts(text):
-        return defect("FORMULA_OR_UNIT_DRIFT")
+        if (
+            literal_numbers
+            or kind in {"FORMULA", "UNIT", "PERIOD"}
+            or not related_claims
+            or extract_numeric_facts(claim_text)
+            or not (local := _obligation_clause(original, literal))
+            or not _sibling_preserves_numeric_fact(
+                next(iter(numbers)),
+                original=original,
+                local_clause=local,
+                linked_claims=linked_claims,
+                related_claims=related_claims,
+            )
+        ):
+            return defect("FORMULA_OR_UNIT_DRIFT")
+        comparison_source = local
     if formula_ast:
         return []
     if not excluded and check_symbolic:
@@ -1220,7 +1376,7 @@ def validate_semantic_binding(
     if related_claims and related_claims is not linked_claims:
         combined_text = _normalize("\n".join(c.text for c in related_claims))
     if not _comparisons_preserved(
-        original,
+        comparison_source,
         literal,
         numbers,
         text,
