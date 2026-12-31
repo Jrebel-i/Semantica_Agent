@@ -15,9 +15,14 @@ from .field_label_evidence import (
     _claim_labels,
     _field_declaration,
     _original,
+    _safe_label,
     _same_table,
     _verified_lines,
+    candidate_identifiers,
+    compatible_tables,
     has_explicit_mapping,
+    linked_candidates,
+    mapping_columns,
 )
 from .filter_facts import make_filter_fact
 from .formula_syntax import split_top_level_assignment
@@ -49,8 +54,9 @@ from .sql_variant_plan import (
     _equivalent_formula_groups,
     _filter_row,
     _grain,
-    _rows,
+    _normalize_exploratory_cell,
     _sections,
+    _separator,
     _unwrap_cell,
 )
 from .topic_evidence import SourceSpan
@@ -70,7 +76,9 @@ _GROUP = re.compile(
 )
 _ROLE_CUE = re.compile(r"时间|日期|分区|\b(?:time|date|timestamp|partition)\b", re.I)
 _QUALIFICATION = re.compile(
-    r"仅|必须|限定|除外|才可|前提|若|否则|当且仅当|\b(?:only|if|unless|must|except|when|required)\b",
+    r"仅|限|必须|除外|才可|前提|若|否则|当且仅当|条件|过滤|只计|只含|只取|只看|只统计|"
+    r"只适用|满足|大于|小于|等于|至少|至多|排除|[=<>≤≥≠]|"
+    r"\b(?:only|if|unless|must|except|when|required|restricted|limited|where|filter)\b",
     re.I | re.ASCII,
 )
 _PIN = re.compile(r"L(\d+)(?:-L\1)?")
@@ -121,56 +129,31 @@ class _LinkedEvidence:
     blocked: set[str]
     has_blocked: bool
     pairs: set[tuple[str, str]]
-    explicit_mapping: bool
 
 
 def _linked_evidence(source, rule) -> _LinkedEvidence:
     linked, blocked, pairs = set(), set(), set()
     has_blocked = False
-    explicit_mapping = False
-    key = semantic_fingerprint(rule)
-    ids = {
-        mid
-        for link in getattr(source, "rules", ())
-        if link.get("fingerprint") == key
-        for mid in link.get("mention_ids", ())
-    }
-    for mention in getattr(source, "mentions", None) or ():
-        if mention.get("mention_id") not in ids:
+    for item in linked_candidates(source, rule):
+        item_tables = {
+            table.casefold()
+            for name in ("proposed_table_ref", "verified_b_table_fqn")
+            if isinstance(table := item.get(name), str) and table.strip()
+        }
+        if item.get("physical_mapping_blocked"):
+            has_blocked = True
+            blocked.update(item_tables)
             continue
-        for item in mention.get("physical_candidates", ()):
-            is_blocked = bool(item.get("physical_mapping_blocked"))
-            has_blocked |= is_blocked
-            item_tables = {
-                table.casefold()
-                for name in ("proposed_table_ref", "verified_b_table_fqn")
-                if isinstance(table := item.get(name), str) and table.strip()
-            }
-            if is_blocked:
-                blocked.update(item_tables)
-                continue
-            linked.update(item_tables)
-            item_fields = set()
-            for name in ("proposed_column", "verified_b_column_name", "physical_column", "column"):
-                value = item.get(name)
-                if isinstance(value, str) and value.strip():
-                    item_fields.add(value.split(".")[-1].strip().casefold())
-            proposed_cols = item.get("proposed_columns")
-            if isinstance(proposed_cols, (list, tuple)):
-                for value in proposed_cols:
-                    if isinstance(value, str) and value.strip():
-                        item_fields.add(value.split(".")[-1].strip().casefold())
-            for field_name in item_fields:
-                for table_name in item_tables:
-                    pairs.add((field_name, table_name))
-            explicit_mapping |= bool(
-                item.get("proposed_column")
-                or item.get("verified_b_column_name")
-                or (isinstance(proposed_cols, (list, tuple)) and any(proposed_cols))
-            )
+        linked.update(item_tables)
+        columns = mapping_columns(item)
+        if columns is None:
+            continue
+        for value in (*columns, item.get("physical_column"), item.get("column")):
+            if isinstance(value, str) and value.strip():
+                pairs.update((value.split(".")[-1].strip().casefold(), t) for t in item_tables)
     allowed_tables = linked - blocked
     allowed_pairs = {(f, t) for f, t in pairs if t in allowed_tables}
-    return _LinkedEvidence(allowed_tables, blocked, has_blocked, allowed_pairs, explicit_mapping)
+    return _LinkedEvidence(allowed_tables, blocked, has_blocked, allowed_pairs)
 
 
 def _linked_tables(source, rule):
@@ -253,9 +236,23 @@ def _statement_matches_row(row, value):
 
 
 def _field_table_rows(text):
-    """Return only rows in 涉及字段 with one explicit field and one explicit source-table column."""
+    """Index headed rows, retaining invalid rows to prevent headerless fallback."""
     result = {}
-    for number, header, cells in _rows(_sections(text).get("涉及字段", ())):
+    rows = [_cells(line) for line in text.splitlines()]
+    header = None
+    for number, cells in enumerate(rows, 1):
+        if not cells:
+            header = None
+            continue
+        if number < len(rows) and _separator(rows[number]):
+            header = [_normalize_exploratory_cell(c) for c in cells]
+            if len(header) != len(rows[number]):
+                header = []
+        if header is None:
+            continue
+        result[number] = None
+        if len(header) != len(cells):
+            continue
         field_indices = [i for i, name in enumerate(header) if name in _FIELDS]
         table_indices = [i for i, name in enumerate(header) if name in _TABLES]
         if len(field_indices) != 1 or len(table_indices) != 1:
@@ -270,9 +267,7 @@ def _field_table_rows(text):
     return result
 
 
-def _is_field_table_line(number, text, sections, raw_lines):
-    if sections.get(number) != "涉及字段":
-        return False
+def _is_field_table_line(number, text, raw_lines):
     return "|" in text or (1 <= number <= len(raw_lines) and "|" in raw_lines[number - 1])
 
 
@@ -436,7 +431,7 @@ def _contribution(claim, raw_lines, rows, dropped, sections, relationship_rows=N
     expected = _grain({}, getattr(rule, "grain", ""))[0]
     asserted = _grain_clause(rule.assertion)
     linked_by_source = [_linked_evidence(source, rule) for source in claim.sources]
-    claim_explicit_mapping = any(info.explicit_mapping for info in linked_by_source)
+    claim_explicit_mapping = has_explicit_mapping(claim)
     for source, linked_info in zip(claim.sources, linked_by_source, strict=True):
         original = _original(source, raw_lines)
         linked = linked_info.tables
@@ -462,7 +457,7 @@ def _contribution(claim, raw_lines, rows, dropped, sections, relationship_rows=N
             if _NEGATIVE.search(rule.assertion):
                 continue
             formula = rule.statement_type == "formula"
-            in_field_table = _is_field_table_line(number, text, sections, raw_lines)
+            in_field_table = _is_field_table_line(number, text, raw_lines)
             if in_field_table:
                 relation_table = (
                     None
@@ -533,22 +528,43 @@ def _typed_part(claim, raw_lines, rows, dropped, sections, relationships, lines,
         return part
     private = DeliveryKind.PRIVATE_BINDING_EVIDENCE
     part = _contribution(claim, raw_lines, rows, dropped, sections, relationships)
+    if rule.statement_type != "definition":
+        # Keep the complete row as evidence and the visible restriction as a note.
+        part.tables.clear()
+        part.grains.clear()
+        verified_spans = [span for _, span in verified]
+        for row, span in part.rows:
+            if row.predicate or row.notes != [rule.assertion] or span not in verified_spans:
+                continue
+            if declaration := _field_declaration(rule.assertion):
+                column, _, name = declaration
+                if name and "|" not in rule.assertion and _QUALIFICATION.search(name):
+                    prose = project_public_prose(
+                        name, source_text=rule.assertion,
+                        restricted_identifiers=(*restricted, column),
+                    )
+                    if prose:
+                        row.notes = [prose.text]
+        _record_roles(part, verified, key, restricted)
+        return part
+    if rule.conditions or rule.exceptions or any(
+        _QUALIFICATION.search(value) or _NEGATIVE.search(value)
+        for value in (rule.assertion, *(text for text, _ in verified))
+    ):
+        return _Contribution()
+    if rule.effective_from or rule.effective_to:
+        # Dated source/grain declarations participate in the owner's interval check.
+        # Never turn a dated field declaration into private binding evidence.
+        if not part.grains and any(_field_declaration(text) for text, _ in verified):
+            return _Contribution()
+        _record_roles(part, verified, key, restricted, table_delivery=DeliveryKind.STRUCTURED_ASSET)
+        return part
     labels = list(_claim_labels(claim, raw_lines, lines, restricted))
     links = [_linked_evidence(s, rule) for s in claim.sources]
-    conditions = getattr(rule, "conditions", ())
-    exceptions = getattr(rule, "exceptions", ())
-    if not part.rows and not part.exclusions and _QUALIFICATION.search(rule.assertion):
-        return _Contribution()
     for text, span in verified:
         n = span.start_line
         declaration = _field_declaration(text)
-        if (
-            rule.statement_type not in ("definition", "boundary", "filter")
-            or _NEGATIVE.search(text)
-            or _NEGATIVE.search(rule.assertion)
-            or any(info.has_blocked for info in links)
-            or n in rows
-        ):
+        if any(info.has_blocked for info in links) or n in rows:
             continue
         if not declaration:
             # A bullet or a fully qualified three-part name can stand alone.
@@ -576,9 +592,12 @@ def _typed_part(claim, raw_lines, rows, dropped, sections, relationships, lines,
         column, table, name = declaration
         if table and _TABLE_PREFIX.search(text.split(table + ".")[0]):
             continue
-        if _is_field_table_line(n, text, sections, raw_lines) and table and n not in relationships:
-            continue
-        if _QUALIFICATION.search(text) or _QUALIFICATION.search(rule.assertion):
+        if table and n in relationships:
+            relation = relationships[n]
+            if not relation or (relation[0].casefold(), relation[1]) != (column, table):
+                continue
+        if table and n not in relationships and any(i.tables and not i.pairs for i in links):
+            # A linked table without a column cannot disambiguate a headerless row.
             continue
         if not any(label.spans == (span,) for label in labels) and not (
             (table and not name)
@@ -603,8 +622,6 @@ def _typed_part(claim, raw_lines, rows, dropped, sections, relationships, lines,
                 continue
             if (table, span) not in part.tables:
                 part.tables.append((table, span))
-        # A declaration is not a predicate even when extracted as a filter claim.
-        part.rows = [(row, s) for row, s in part.rows if s != span]
         part.records.append(
             VerifiedContribution(
                 ContributionKind.SOURCE_COLUMN, private, key, (span,), column, table
@@ -625,22 +642,19 @@ def _typed_part(claim, raw_lines, rows, dropped, sections, relationships, lines,
                     ContributionKind.FIELD_LABEL, private, key, (span,), column, table, label.label
                 )
             )
-    # Keep qualifications independently routable when a physical declaration
-    # would otherwise replace the entire claim, including its extra conditions.
-    if not part.rows and not part.exclusions and (
-        exceptions or any(c not in _cells(rule.assertion) for c in conditions)
-    ):
-        return _Contribution()
     _record_roles(part, verified, key, restricted)
     return part
 
 
-def _record_roles(part, verified, key, restricted):
-    private = DeliveryKind.PRIVATE_BINDING_EVIDENCE
+def _record_roles(
+    part, verified, key, restricted, *, table_delivery=DeliveryKind.PRIVATE_BINDING_EVIDENCE
+):
     obligation = DeliveryKind.EXECUTION_OBLIGATION
     for table, span in part.tables:
         part.records.append(
-            VerifiedContribution(ContributionKind.SOURCE_TABLE, private, key, (span,), table=table)
+            VerifiedContribution(
+                ContributionKind.SOURCE_TABLE, table_delivery, key, (span,), table=table
+            )
         )
     for names, span in part.grains:
         for name in names:
@@ -756,8 +770,8 @@ def contribution_owners(contribution, claim, candidates) -> tuple[VariantCandida
     if len(possible) != 1 or possible[0].ambiguous or possible[0].period_conflict:
         return ()
     owner = possible[0]
-    if contribution.table and any(
-        not _same_table(t, contribution.table) for t in owner.evidence.source_tables
+    if contribution.table and not compatible_tables(
+        [*owner.evidence.source_tables, contribution.table]
     ):
         return ()
     return (owner,)
@@ -853,13 +867,13 @@ def _receipt_part(source, item, excerpt, raw_lines, sections, rule, relationship
     operand_tables = defaultdict(set)
     for number, text in enumerate(excerpt.splitlines(), source.anchor["start_line"]):
         span = _line_span(source, number)
-        legacy_row = _is_field_table_line(number, text, sections, raw_lines)
+        table_row = _is_field_table_line(number, text, raw_lines)
         relation = relationship_rows.get(number)
-        if not legacy_row and "|" in text and (decl := _field_declaration(text)):
+        if number not in relationship_rows and "|" in text and (decl := _field_declaration(text)):
             column, table, _ = decl
             if table and _QUALIFIED.fullmatch(table):
                 relation = (column, table)
-        if legacy_row or relation:
+        if table_row:
             relation_table = _relationship_row(
                 number,
                 text,
@@ -898,14 +912,9 @@ def _receipt_part(source, item, excerpt, raw_lines, sections, rule, relationship
             part.rows.append((row, span))
     incompatible = False
     for tables in operand_tables.values():
-        table_list = list(tables)
-        if any(
-            not _same_table(a, b)
-            for idx, a in enumerate(table_list)
-            for b in table_list[idx + 1 :]
-        ):
+        if not compatible_tables(tables):
             return None
-        for table in table_list:
+        for table in tables:
             if any(_same_table(table, decl) for decl in item.source_tables):
                 continue
             # Preserve the ambiguous candidate for review only if another receipt
@@ -989,7 +998,8 @@ def _excluded_note(row, span, ignored):
 
 
 def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, rows, sections,
-                  dropped, excluded, cited, project_targets, relationship_rows, lines):
+                  dropped, excluded, cited, project_targets, relationship_rows, lines,
+                  restricted_identifiers):
     proposed = []
     ownership = defaultdict(set, {n: set(ids) for n, ids in cited.items()})
     ambiguous, covered = [], set()
@@ -997,7 +1007,8 @@ def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, ro
         rule = peer.statement
         if rule.statement_type in ("formula", "skip", "reference", "scenario"):
             continue
-        part = _typed_part(peer, raw_lines, rows, dropped, sections, relationship_rows, lines)
+        part = _typed_part(peer, raw_lines, rows, dropped, sections, relationship_rows, lines,
+                           restricted_identifiers)
         if not part:
             continue
         target, obj = rule.target.casefold(), getattr(rule, "object", "").casefold()
@@ -1045,15 +1056,14 @@ def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, ro
     for _, part, owner in proposed:
         if not any(r.kind == ContributionKind.SOURCE_COLUMN for r in part.records):
             declared[id(owner)].extend(t for t, _ in part.tables)
-    sources = defaultdict(list)
+    sources = {key: set(tables) for key, tables in declared.items()}
     for _, part, owner in proposed:
-        sources[id(owner)].extend(t for t, _ in part.tables)
+        sources[id(owner)].update(t for t, _ in part.tables)
+    incompatible = {key for key, tables in sources.items() if not compatible_tables(tables)}
     compatible = []
     for peer, part, owner in proposed:
-        tables = declared[id(owner)] or sources[id(owner)]
-        if any(r.kind == ContributionKind.SOURCE_COLUMN for r in part.records) and any(
-            not _same_table(t, other) for t, _ in part.tables for other in tables
-        ):
+        has_column = any(r.kind == ContributionKind.SOURCE_COLUMN for r in part.records)
+        if has_column and id(owner) in incompatible:
             if not declared[id(owner)]:
                 owner.ambiguous = True
                 ambiguous.append(peer)
@@ -1080,7 +1090,7 @@ def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, ro
 
 
 def attach_verified_metadata(claims, candidates, text, lines, dropped, targets,
-                             frozen_targets, owner_aliases, excluded):
+                             frozen_targets, owner_aliases, excluded, restricted_identifiers=()):
     """Route verified declarations alongside legacy formulas without reusing legacy rows."""
     peers = [c for c in claims if c.statement.statement_type == "definition"
              and any(getattr(s, "fingerprint", None) for s in c.sources)]
@@ -1097,9 +1107,27 @@ def attach_verified_metadata(claims, candidates, text, lines, dropped, targets,
     ambiguous, _, _ = _assign_peers(
         peers, candidates, aliases, reserved, len(candidates) > 1 or bool(reserved - active),
         text.splitlines(), rows, sections, dropped, excluded, {}, targets,
-        _field_table_rows(text), lines,
+        _field_table_rows(text), lines, restricted_identifiers,
     )
+    _check_candidate_labels(candidates, restricted_identifiers)
     return ambiguous
+
+
+def _check_candidate_labels(candidates, restricted_identifiers):
+    # Check after all peers and receipts have contributed their physical identifiers.
+    for candidate in candidates:
+        if not candidate.field_labels:
+            continue
+        restricted = candidate_identifiers(candidate.evidence).union(restricted_identifiers)
+        candidate.field_labels = tuple(
+            item for item in candidate.field_labels
+            if _safe_label(item.label, item.field, "", restricted)
+        )
+        candidate.contributions = tuple(
+            record for record in candidate.contributions
+            if record.kind != ContributionKind.FIELD_LABEL
+            or _safe_label(record.public_text, record.field, "", restricted)
+        )
 
 
 def _physical_rows(text):
@@ -1137,7 +1165,7 @@ def _physical_rows(text):
 
 def compose_structured_variants(
     claims, evidence, text, lines, all_targets, excluded_spans, dropped_lines,
-    frozen_formula_targets, owner_aliases, rejected,
+    frozen_formula_targets, owner_aliases, rejected, restricted_identifiers=(),
 ):
     """Assign claim-local evidence first, then check document-wide WHERE coverage."""
     raw_lines = text.splitlines()
@@ -1186,7 +1214,7 @@ def compose_structured_variants(
     ambiguous, ownership, covered = _assign_peers(
         claims, candidates, aliases, reserved, multiple, raw_lines, rows, sections, dropped,
         excluded_spans or {}, cited, {t.casefold() for t in all_targets or ()},
-        relationship_rows, lines,
+        relationship_rows, lines, restricted_identifiers,
     )
     by_owner = defaultdict(lambda: defaultdict(list))
     for number, row in rows.items():
@@ -1213,4 +1241,5 @@ def compose_structured_variants(
         key = next(iter(ownership[number]))
         by_owner[key][_canonical_filter_list([row.predicate])].append(row)
     _apply_structured_filters(candidates, filters, lines, by_owner, covered)
+    _check_candidate_labels(candidates, restricted_identifiers)
     return candidates, ambiguous

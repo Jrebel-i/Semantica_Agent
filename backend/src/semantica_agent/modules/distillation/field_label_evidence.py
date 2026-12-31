@@ -6,7 +6,10 @@ import re
 import unicodedata
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import combinations
 from typing import Any
+
+from semantica_agent.semantic_audit.grounding import expression_identifiers
 
 from .evidence_identity import evidence_fingerprint, semantic_fingerprint
 from .filter_facts import FilterFact
@@ -36,6 +39,28 @@ def _same_table(left: str, right: str) -> bool:
     return left == right or left.endswith("." + right) or right.endswith("." + left)
 
 
+def compatible_tables(tables):
+    return all(_same_table(a, b) for a, b in combinations(set(tables), 2))
+
+
+def candidate_identifiers(evidence):
+    names = set(getattr(evidence, "grain_columns", ()))
+    names.update(getattr(evidence, "dimension_columns", ()))
+    names.update(getattr(evidence, "logical_field_map", {}).values())
+    for table in evidence.source_tables:
+        names.update(table.split("."))
+    for expression in (
+        getattr(evidence, "formula", ""),
+        *getattr(evidence, "filter_predicates", ()),
+        *getattr(evidence, "required_filters", ()),
+    ):
+        names.update(expression_identifiers(expression))
+    for fact in getattr(evidence, "filter_facts", ()):
+        names.update(expression_identifiers(fact.predicate))
+        names.update(part.strip('"`') for part in fact.field_name.split("."))
+    return names
+
+
 def _original(source, raw_lines):
     anchor = source.anchor
     first, last = anchor.get("start_line"), anchor.get("end_line")
@@ -62,28 +87,65 @@ def _original(source, raw_lines):
     return ""
 
 
+def linked_candidates(source, rule):
+    key = semantic_fingerprint(rule)
+    ids = {
+        mid
+        for link in getattr(source, "rules", ())
+        if link.get("fingerprint") == key
+        for mid in link.get("mention_ids", ())
+    }
+    for mention in getattr(source, "mentions", None) or ():
+        if mention.get("mention_id") in ids:
+            yield from mention.get("physical_candidates", ())
+
+
 def _mapping_items(claim):
     yield from getattr(claim, "mapping_evidence", ())
-    key = semantic_fingerprint(claim.statement)
     for source in claim.sources:
-        ids = {
-            mid
-            for link in getattr(source, "rules", ())
-            if link.get("fingerprint") == key
-            for mid in link.get("mention_ids", ())
-        }
-        for mention in getattr(source, "mentions", None) or ():
-            if mention.get("mention_id") in ids:
-                yield from mention.get("physical_candidates", ())
+        yield from linked_candidates(source, claim.statement)
+
+
+def _explicit(item):
+    return any(
+        item.get(k) for k in ("proposed_column", "proposed_columns", "verified_b_column_name")
+    )
 
 
 def has_explicit_mapping(claim) -> bool:
-    return any(
-        item.get("proposed_column")
-        or item.get("proposed_columns")
-        or item.get("verified_b_column_name")
-        for item in _mapping_items(claim)
-    )
+    return any(map(_explicit, _mapping_items(claim)))
+
+
+def mapping_columns(item):
+    columns = item.get("proposed_columns") or ()
+    if not isinstance(columns, (list, tuple)) or len(columns) > 1:
+        return None
+    return (item.get("proposed_column"), *columns, item.get("verified_b_column_name"))
+
+
+def _single_mapping(items):
+    fields, tables = set(), set()
+    for item in items:
+        columns = mapping_columns(item)
+        if columns is None:
+            return None
+        for value in columns:
+            if value is None:
+                continue
+            if not isinstance(value, str) or not re.fullmatch(_REF, token := value.strip("`")):
+                return None
+            qualifier, _, field = token.rpartition(".")
+            fields.add(field.casefold())
+            if qualifier:
+                tables.add(qualifier)
+        for table in (item.get("proposed_table_ref"), item.get("verified_b_table_fqn")):
+            if table:
+                if not isinstance(table, str) or not re.fullmatch(_REF, table):
+                    return None
+                tables.add(table)
+    if len(fields) != 1 or not compatible_tables(tables):
+        return None
+    return fields.pop(), max(tables, key=lambda t: (len(t), t), default=None)
 
 
 def _verified_lines(claim, raw_lines, document_lines):
@@ -124,8 +186,11 @@ def _field_declaration(line):
     if text.startswith("|") and text.endswith("|"):
         cells = [c.strip() for c in text[1:-1].split("|") if c.strip() not in ("", "—", "-")]
         refs, names = [], []
+        marked_field = any(re.fullmatch(rf"`{_NAME}`", cell) for cell in cells)
         for cell in cells:
-            if match := _CELL.fullmatch(cell):
+            if marked_field and re.fullmatch(r"[A-Za-z]+", cell):
+                names.append(cell)
+            elif match := _CELL.fullmatch(cell):
                 explanation = cell[match.end(1) :]
                 if re.search(r"[A-Za-z]+_[A-Za-z0-9_]+|[=<>]", explanation):
                     return None
@@ -163,7 +228,7 @@ def _safe_label(value, field, source, restricted):
     normalized = unicodedata.normalize("NFKC", label)
     if (
         normalized == "该字段"
-        or re.fullmatch(_NAME, normalized)
+        or (re.fullmatch(_NAME, normalized) and not normalized.isalpha())
         or not any(c.isalpha() for c in normalized)
         or re.search(r"[_|:：;；。!?！？，,]", normalized)
     ):
@@ -182,44 +247,24 @@ def _claim_labels(claim, raw_lines, document_lines, restricted):
     if not lines:
         return
     key = semantic_fingerprint(rule)
-    if has_explicit_mapping(claim):
-        columns = {
-            v.strip("`").casefold()
-            for item in items
-            for v in (
-                item.get("proposed_column"),
-                item.get("verified_b_column_name"),
-                *(item.get("proposed_columns") or ()),
-            )
-            if v
-        }
-        mapped = [item for item in items if item.get("proposed_column")]
-        if not mapped:
+    if any(map(_explicit, items)):
+        if not (mapping := _single_mapping(items)):
             return
-        tables = {
-            v
-            for item in mapped
-            for v in (item.get("proposed_table_ref"), item.get("verified_b_table_fqn"))
-            if v
-        }
-        if len(columns) != 1 or not re.fullmatch(_REF, column := next(iter(columns))):
-            return
-        qualifier, _, field = column.rpartition(".")
-        if qualifier:
-            tables.add(qualifier)
-        table = max(tables, key=lambda t: (len(t), t), default=None)
-        if any(not _same_table(t, table) for t in tables):
-            return
+        field, table = mapping
         source = "\n".join(line for line, _ in lines)
         for value in (rule.object, rule.display_label, rule.target):
             if label := _safe_label(value, field, source, restricted):
                 yield FieldLabelEvidence(field, label, table, tuple(s for _, s in lines), key)
                 return
         return
+    asserted = f"{rule.assertion}\n{rule.object or ''}".casefold()
     for line, span in lines:
         if declaration := _field_declaration(line):
             field, table, name = declaration
-            if label := _safe_label(name, field, line, restricted):
+            if not re.search(rf"(?<!\w){re.escape(field)}(?!\w)", asserted, re.ASCII):
+                continue
+            label = _safe_label(name, field, line, restricted)
+            if label and label.casefold() in asserted:
                 yield FieldLabelEvidence(field, label, table, (span,), key)
 
 
@@ -239,22 +284,28 @@ def verified_field_labels(
 
 
 def resolve_public_field(
-    fact: FilterFact, *, candidate: Any, labels: Sequence[FieldLabelEvidence]
+    fact: FilterFact,
+    *,
+    candidate: Any,
+    labels: Sequence[FieldLabelEvidence],
+    restricted_identifiers: Collection[str] = (),
 ) -> FieldLabelEvidence | None:
     field = fact.field_name.split(".")[-1].strip('"`').casefold()
     tables = candidate.evidence.source_tables
     matches = [item for item in labels if item.field.casefold() == field]
-    if tables:
-        specific = [
-            item
-            for item in matches
-            if item.table and any(_same_table(item.table, t) for t in tables)
-        ]
-        matches = specific or [item for item in matches if not item.table]
+    specific = [
+        item for item in matches if item.table and any(_same_table(item.table, t) for t in tables)
+    ]
+    if not compatible_tables([*tables, *(item.table for item in specific)]):
+        return None
+    matches = specific or [item for item in matches if item.table is None]
     normalized = {
         " ".join(unicodedata.normalize("NFKC", item.label).casefold().split()) for item in matches
     }
-    if len(normalized) != 1 or not _safe_label(matches[0].label, field, "", ()):
+    restricted = candidate_identifiers(candidate.evidence).union(restricted_identifiers)
+    if len(normalized) != 1 or not all(
+        _safe_label(m.label, field, "", restricted) for m in matches
+    ):
         return None
     spans = {tuple(s.model_dump().values()): s for item in matches for s in item.spans}
     return replace(matches[0], spans=tuple(spans.values()))

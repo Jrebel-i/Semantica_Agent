@@ -997,6 +997,7 @@ def document_variants(
     rejected=None,
     excluded_spans=None,
     dropped_lines=None,
+    restricted_identifiers=(),
 ):
     formulas = [c for c in claims if c.statement.statement_type == "formula"]
     if not formulas:
@@ -1013,7 +1014,7 @@ def document_variants(
 
         structured, ambiguous_peers = compose_structured_variants(
             claims, evidence, text, lines, all_targets, excluded_spans, dropped_lines,
-            frozen_formula_targets, owner_aliases or {}, local_rejected,
+            frozen_formula_targets, owner_aliases or {}, local_rejected, restricted_identifiers,
         )
         if rejected is not None:
             rejected.extend(local_rejected)
@@ -1110,6 +1111,7 @@ def document_variants(
         ambiguous_peers.extend(attach_verified_metadata(
             remaining_claims, candidates, text, lines, attributed, targets,
             frozen_formula_targets, owner_aliases or {}, excluded_spans or {},
+            restricted_identifiers,
         ))
     _attach_aggregate_metadata(
         claims, formula_groups, [*structured, *candidates], rejected_ids

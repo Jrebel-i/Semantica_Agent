@@ -1,6 +1,7 @@
 import pytest
+from test_migration_mappings import CANDIDATE, binding, definition, plan_for
 from test_sql_variant_integration import claim
-from test_verified_variant_evidence import receipt, verified
+from test_verified_variant_evidence import TEXT, build, receipt, sections, verified
 
 from semantica_agent.modules.distillation.evidence_identity import semantic_fingerprint
 from semantica_agent.modules.distillation.field_label_evidence import (
@@ -42,6 +43,8 @@ def test_direct_mapping_remains_independently_routable(key):
     "line, label",
     [
         ("| Signal level | `Sample_Value` |", "Signal level"),
+        ("| Currency | `sample_value` |", "Currency"),
+        ("| [采样强度](labels.md) | `sample_value` |", "采样强度"),
         ("| sample_value（注） | 采样强度 |", "采样强度"),
         ("| 采样强度 | sample_value，注 |", "采样强度"),
         (f"| — | {TABLE} | sample_value | Signal level | - |", "Signal level"),
@@ -107,6 +110,176 @@ def test_unverified_unrelated_or_modified_lines_cannot_supply_labels():
     )
     peer.sources[0].rules.clear()
     assert not verified_field_labels([peer], document_text=line)
+
+
+def test_single_line_requires_both_field_and_label_in_claim():
+    line = "| sample_value | 采样强度 |"
+    for assertion in ("另一项说明", "sample_value", "采样强度", "other_sample_value 采样强度"):
+        peer = verified("definition", assertion, raw=line)
+        assert not verified_field_labels([peer], document_text=line)
+
+
+@pytest.mark.parametrize("key", ["proposed_column", "proposed_columns", "verified_b_column_name"])
+@pytest.mark.parametrize("label", ["Currency", "Region", "Status"])
+def test_explicit_single_field_shapes(key, label):
+    peer = verified("definition", label, object=label)
+    peer.mapping_evidence = [{key: ["sample_value"] if key.endswith("s") else "sample_value"}]
+    (item,) = verified_field_labels([peer], document_text=label)
+    assert (item.label, item.field) == (label, "sample_value")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        dict(proposed_columns=["sample_value", "sample_value"]),
+        dict(verified_b_column_name="sample_value", verified_b_table_fqn="ds.other"),
+        dict(verified_b_column_name="sample_value", verified_b_table_fqn="catB.ds.samples"),
+        dict(proposed_column="other_value"),
+    ],
+)
+def test_conflicting_linked_mappings_are_rejected(extra):
+    peer = verified("definition", "采样强度", object="采样强度")
+    peer.mapping_evidence = [dict(proposed_column="sample_value", proposed_table_ref=TABLE)]
+    source = peer.sources[0]
+    source.rules[0]["mention_ids"] = ["m"]
+    source.mentions = [dict(mention_id="m", physical_candidates=[extra])]
+    assert not verified_field_labels([peer], document_text="采样强度")
+
+
+def test_table_suffix_cannot_bridge_catalogs_or_supply_missing_scope():
+    tables = ["catA.ds.samples", "ds.samples", "catB.ds.samples"]
+    rows = [f"| sample_value | {table} | 采样强度 |" for table in tables]
+    peers = [verified("definition", line, i) for i, line in enumerate(rows, 2)]
+    labels = verified_field_labels(peers, document_text="\n".join([FORMULA, *rows]))
+    fact = make_filter_fact("sample_value = 3")
+    assert resolve_public_field(fact, candidate=variants(), labels=labels[:1]) is None
+    short = variants(verified("definition", "table: ds.samples", 2))
+    assert resolve_public_field(fact, candidate=short, labels=labels) is None
+    assert resolve_public_field(fact, candidate=short, labels=labels[:2])
+    assert not variants(*peers).field_labels
+    assert not variants(
+        verified("definition", "table: ds.samples", 2),
+        peers[1],
+        verified("definition", rows[0], 4),
+        verified("definition", rows[2], 5),
+    ).field_labels
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_private_names_are_blocked_through_composition_and_resolution(legacy):
+    line = "| sample_value | private name |"
+    parent = claim(text=FORMULA, line=1) if legacy else verified("formula", FORMULA)
+    peer = verified("definition", line, 2, target=parent.statement.target)
+    doc = f"{FORMULA}\n{line}"
+    labels = verified_field_labels([peer], document_text=doc)
+    assert labels and not verified_field_labels(
+        [peer], document_text=doc, restricted_identifiers={"private"}
+    )
+    (candidate,), _ = document_variants(
+        [parent, peer], doc, {}, {}, restricted_identifiers={"private"}
+    )
+    assert not candidate.field_labels
+    assert (
+        resolve_public_field(
+            make_filter_fact("sample_value = 3"),
+            candidate=candidate,
+            labels=labels,
+            restricted_identifiers={"private"},
+        )
+        is None
+    )
+
+
+def test_candidate_identifiers_include_formula_and_peer_tables():
+    for name in ("samples", "amount"):
+        parent = verified("formula", "SUM(amount)")
+        label = verified("definition", f"| other_value | {name} name |", 2)
+        table = verified("definition", f"table: {TABLE}", 3)
+        claims = [parent, label, table]
+        doc = "\n".join(c.statement.assertion for c in claims)
+        assert verified_field_labels([label], document_text=doc)
+        (candidate,), _ = document_variants(claims, doc, {}, {})
+        assert not candidate.field_labels
+        assert all(r.kind != ContributionKind.FIELD_LABEL for r in candidate.contributions)
+
+
+@pytest.mark.parametrize("heading", ["涉及字段", "α", "Fields"])
+@pytest.mark.parametrize(
+    "header,accepted", [("字段 | 来源表", True), ("α | β", False), ("字段 | 字段", False)]
+)
+def test_table_headers_have_identical_meaning_under_any_heading(heading, header, accepted):
+    line = f"| sample_value | {TABLE} |"
+    text = f"{FORMULA}\n## {heading}\n| {header} |\n| --- | --- |\n{line}"
+    peer = verified("definition", line, 5)
+    (candidate,), _ = document_variants([verified("formula", FORMULA), peer], text, {}, {})
+    assert bool(candidate.evidence.source_tables) == accepted
+    item = receipt(formula=FORMULA, formula_span=FORMULA, source_tables=[TABLE])
+    parent = verified("formula", FORMULA, raw=text, items=[item])
+    assert bool(document_variants([parent], text, {}, {})[0]) == accepted
+
+
+@pytest.mark.parametrize("kind", ["filter", "boundary", "exception"])
+def test_restrictions_do_not_become_private_declarations(kind):
+    peer = verified(kind, "限已付款订单: `sample_value`", 2)
+    candidate = variants(peer)
+    assert candidate.contributions and not candidate.field_labels
+    assert all(r.delivery != DeliveryKind.PRIVATE_BINDING_EVIDENCE for r in candidate.contributions)
+
+
+@pytest.mark.parametrize(
+    "extra", [dict(effective_to="2027-01-01"), dict(effective_from="2024-01-01")]
+)
+def test_dated_labels_are_not_absorbed(extra):
+    peer = verified("definition", "| sample_value | 采样强度 |", 2, **extra)
+    assert peer not in variants(peer).claims
+
+
+def test_native_plan_keeps_explicit_binding_and_destination():
+    owner = dict(target="金额", business_domain="机票")
+    parent = verified("formula", "SUM(paid_cny)", **owner)
+    table = verified("definition", f"table: {CANDIDATE['proposed_table_ref']}", 2, **owner)
+    grain = verified("definition", "物理粒度为 order_no", 3, **owner)
+    rule = definition().statement
+    peer = verified(
+        "definition",
+        rule.assertion,
+        4,
+        target=rule.target,
+        business_domain=rule.business_domain,
+        object=rule.object,
+        applicable_scope=rule.applicable_scope,
+        unit=rule.unit,
+        precision=rule.precision,
+    )
+    peer.mapping_evidence = [CANDIDATE]
+    plan = plan_for(peer)
+    plan.claims = [parent, table, grain, peer]
+    plan.document_texts["a", "v1"] = "\n".join(c.statement.assertion for c in plan.claims)
+    plan.build()
+    assert parent.destination == "metric" and not parent.mapping_refs
+    assert peer.destination == "rule"
+    assert peer.mapping_refs == [binding(plan, peer)["ref"]]
+
+
+@pytest.mark.parametrize(
+    "kind,line,restriction",
+    [
+        ("filter", "限已付款订单: `o_price_gap_cny`", "限已付款订单"),
+        ("definition", "| o_price_gap_cny（仅限已支付） | 价差 |", "仅限已支付"),
+        ("definition", "| o_price_gap_cny（限已付款订单） | 价差 |", "限已付款订单"),
+    ],
+)
+def test_native_plan_preserves_restriction_and_destination(kind, line, restriction):
+    peer = verified(kind, line, len(TEXT.splitlines()) + 1)
+    claims = sections() + [peer]
+    plan = build(claims, TEXT + line)
+    assert not peer.mapping_refs
+    assert restriction in str(plan.docs)
+    if kind == "filter":
+        assert peer.destination == claims[0].destination == "pending_metrics"
+        assert peer.ref == claims[0].ref
+    else:
+        assert peer.destination == "rule" and peer.ref != claims[0].ref
 
 
 def test_explicit_column_can_supply_a_label_without_absorbing_mapping():

@@ -46,6 +46,11 @@ def _restricted(text: str, identifiers: Collection[str]) -> bool:
     )
 
 
+_DESTINATION = re.compile(
+    r"(?:https?://|[./#?]|[A-Za-z0-9_~-]+[./#?])[A-Za-z0-9_~:/?#@!$&'*+,=%().-]+"
+)
+
+
 def project_public_prose(
     text: str, *, source_text: str, restricted_identifiers: Collection[str] = ()
 ) -> PublicProse | None:
@@ -64,14 +69,13 @@ def project_public_prose(
         close = _closing(text, end + 1, "(", ")")
         if (
             close is None
-            or text[start : close + 1] not in source_text
             or (start and text[start - 1] in "!\\")
             or not any(ch.isalnum() for ch in label)
             or "](" in label
         ):
             return None
         destination = text[end + 2 : close]
-        if not destination.strip():
+        if not _DESTINATION.fullmatch(destination):
             return None
         parts.append(label)
         removed.append(destination)
@@ -80,7 +84,10 @@ def project_public_prose(
     normalized = unicodedata.normalize("NFKC", projected)
     if (
         not any(ch.isalnum() for ch in projected)
-        or re.search(r"`|~~~|\]\s*\(|\.md(?![a-z0-9_])", unquote(normalized), re.I | re.ASCII)
+        or (removed and text.strip() not in source_text)
+        or re.search(
+            r"`|~~~|\]\s*[\[(]|\[\s*\]|\.md(?![a-z0-9_])", unquote(normalized), re.I | re.ASCII
+        )
         or (removed and projected.count("(") != projected.count(")"))
         or _restricted(normalized, restricted_identifiers)
         or validate_public_content(projected, restricted_identifiers=restricted_identifiers)
