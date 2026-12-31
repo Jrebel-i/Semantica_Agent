@@ -40,6 +40,7 @@ from .evidence_identity import (
     verified_aggregate_expression,
 )
 from .feedback import digest
+from .field_label_evidence import FieldLabelEvidence, has_explicit_mapping
 from .filter_facts import (
     FilterKind,
     filter_conjuncts,
@@ -58,6 +59,7 @@ from .topic_evidence import SourceSpan
 
 if TYPE_CHECKING:
     from .native_plan import Claim
+    from .verified_variant_evidence import VerifiedContribution
 
 _IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
 _BULLET = re.compile(r"^(?:[-*+][ \t]+|\d+[.)][ \t]+)")
@@ -248,7 +250,11 @@ def _attach_aggregate_metadata(claims, formula_groups, candidates, rejected_ids=
         for peer in (*candidate.peers, *candidate.metadata)
     }
     for claim in claims:
-        if id(claim) in associated or not aggregate_shorthand(claim.statement):
+        if (
+            id(claim) in associated
+            or not aggregate_shorthand(claim.statement)
+            or has_explicit_mapping(claim)
+        ):
             continue
         owner = _aggregate_metadata_owner(claim, formula_primaries)
         if owner is None:
@@ -739,6 +745,9 @@ class VariantCandidate:
 
     rows: list[tuple[VariantRow, list[SourceSpan], Claim | None]] = field(default_factory=list)
 
+    contributions: tuple[VerifiedContribution, ...] = ()
+    field_labels: tuple[FieldLabelEvidence, ...] = ()
+
     @property
     def filter_facts(self):
         facts = self.evidence.filter_facts.copy()
@@ -852,6 +861,8 @@ def variant_siblings(claims, candidates, targets, rows):
         if row.filter_kind in ("required", "default_freq", "note_only"):
             index.setdefault((dimension, None, row.predicate), position)
     for peer in peers:
+        if has_explicit_mapping(peer):
+            continue
         if not (row := _sibling_row(peer, rows, index)):
             continue
         rule = peer.statement
@@ -986,6 +997,7 @@ def document_variants(
     rejected=None,
     excluded_spans=None,
     dropped_lines=None,
+    restricted_identifiers=(),
 ):
     formulas = [c for c in claims if c.statement.statement_type == "formula"]
     if not formulas:
@@ -1002,7 +1014,7 @@ def document_variants(
 
         structured, ambiguous_peers = compose_structured_variants(
             claims, evidence, text, lines, all_targets, excluded_spans, dropped_lines,
-            frozen_formula_targets, owner_aliases or {}, local_rejected,
+            frozen_formula_targets, owner_aliases or {}, local_rejected, restricted_identifiers,
         )
         if rejected is not None:
             rejected.extend(local_rejected)
@@ -1093,6 +1105,14 @@ def document_variants(
             ):
                 continue
             candidates[0].add_row(row, [span] if span is not None else [])
+    if not mixed:
+        from .verified_variant_evidence import attach_verified_metadata
+
+        ambiguous_peers.extend(attach_verified_metadata(
+            remaining_claims, candidates, text, lines, attributed, targets,
+            frozen_formula_targets, owner_aliases or {}, excluded_spans or {},
+            restricted_identifiers,
+        ))
     _attach_aggregate_metadata(
         claims, formula_groups, [*structured, *candidates], rejected_ids
     )
