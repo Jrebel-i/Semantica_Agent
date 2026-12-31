@@ -65,7 +65,7 @@ def _discover_target_run(kb, target, task_id, *, tails=None, dual=True, configur
 
     fake.generate_structured_candidates = candidates
     engine, settings, snapshot = scenario(
-        kb, 1, tails=[target] if tails is None else tails, dual=dual
+        kb, 1, tails=[target] if tails is None else tails, dual=True
     )
     run = discover(
         engine,
@@ -81,6 +81,11 @@ def _discover_target_run(kb, target, task_id, *, tails=None, dual=True, configur
             db.get(Run, run.run_id).config = synthesis_records.configuration(
                 calls.models, policy=calls.policy
             )
+    if not dual:
+        from semantica_agent.modules.operations.models import PlatformModelConfig
+
+        with Session(engine) as db, db.begin():
+            db.get(PlatformModelConfig, "default").secondary_verify_model = ""
     return engine, settings, snapshot, run
 
 
@@ -188,9 +193,20 @@ def _amount_catalog(*, has_grain):
     )
 
 
+def _amount_docs(*docs):
+    from test_native_plan import physical_document
+
+    body = (
+        physical_document()
+        + "## 涉及字段\n| 字段 | 业务名称 |\n|---|---|\n| Category | 业务分类 |\n"
+    )
+    return {(doc, "v1"): body for doc in (docs or ("a",))}
+
+
 def _amount_claim(*, doc="a", **updates):
-    from test_native_plan import physical_item
+    from test_native_plan import physical_document, physical_item
     from test_sql_variant_integration import claim as sql_claim
+    from test_sql_variant_integration import freeze_claim
 
     claim = sql_claim(text="SUM(Amount)", doc=doc)
     claim.statement = claim.statement.model_copy(update=updates)
@@ -200,6 +216,9 @@ def _amount_claim(*, doc="a", **updates):
             physical_evidence=[physical_item()],
         )
     ]
+    text = physical_document()
+    freeze_claim(claim, text)
+    claim.sources[0].text = "\n".join(text.splitlines())
     return claim
 
 
@@ -544,6 +563,8 @@ def test_formula_assertion_redacts_restricted_identifier_in_draft():
     claim = batch.grouped()[source["id"]][0]
     ev = SimpleNamespace(
         anchor=source["anchor"],
+        text=source["text"],
+        fingerprint=source["id"],
         rules=[
             dict(
                 fingerprint=semantic_fingerprint(claim.rule),
@@ -552,6 +573,17 @@ def test_formula_assertion_redacts_restricted_identifier_in_draft():
         ],
     )
     existing_docs = _flight_docs()
+    existing_docs["ontology/flight.ontology.yaml"]["ontology"] = [
+        dict(
+            concept="Order",
+            type="ValueType",
+            extends=["String"],
+            description="机票订单",
+            annotations=dict(
+                semantica=dict(schema_version=1, ref="concept:flight__order", display_name="订单")
+            ),
+        )
+    ]
     plan = NativePlan(
         existing_docs,
         [Claim(claim.rule, [ev])],
@@ -1623,10 +1655,12 @@ def test_r6_disclosure_grounding_identity_and_label_invariance_regressions(kb):
 
     unbound_catalog = _amount_catalog(has_grain=False)
     cu1 = _amount_claim(display_label="订单合计")
-    pu1 = NativePlan({}, [cu1], True, zone_b_catalog=unbound_catalog)
+    pu1 = NativePlan({}, [cu1], True, zone_b_catalog=unbound_catalog, document_texts=_amount_docs())
     assert pu1.build() and cu1.destination == "pending_metrics"
     cu2 = _amount_claim(display_label="订单总计")
-    pu2 = NativePlan(pu1.docs, [cu2], True, zone_b_catalog=unbound_catalog)
+    pu2 = NativePlan(
+        pu1.docs, [cu2], True, zone_b_catalog=unbound_catalog, document_texts=_amount_docs()
+    )
     pu2.build()
     assert cu2.destination == "reuse" and not pu2.review_blockers
 
@@ -1752,13 +1786,15 @@ def test_r7_scoped_ref_fullwidth_grounding_and_same_batch_label_regressions():
     ):
         a1 = _amount_claim(doc="d1", display_label="订单合计")
         a2 = _amount_claim(doc="d2", display_label="订单总计")
-        p_same = NativePlan({}, [a1, a2], True, zone_b_catalog=cat)
+        p_same = NativePlan(
+            {}, [a1, a2], True, zone_b_catalog=cat, document_texts=_amount_docs("d1", "d2")
+        )
         assert p_same.build() and not p_same.review_blockers
         assert a1.destination == expected_dest and a2.destination == expected_dest
 
     unbound_cat = _amount_catalog(has_grain=False)
     cu = _amount_claim(display_label="订单合计", exceptions=["测试单除外"])
-    pu = NativePlan({}, [cu], True, zone_b_catalog=unbound_cat)
+    pu = NativePlan({}, [cu], True, zone_b_catalog=unbound_cat, document_texts=_amount_docs())
     assert pu.build()
     wrong_ref = _narrative(
         "reference", "订单合计", "见专题", business_domain=cu.statement.business_domain
@@ -1860,7 +1896,7 @@ def test_r8_remaining_grounding_identity_and_formal_sql_regressions():
         business_domain="统计",
         exceptions=["测试单除外"],
     )
-    pu = NativePlan({}, [cu], True, zone_b_catalog=unbound_cat)
+    pu = NativePlan({}, [cu], True, zone_b_catalog=unbound_cat, document_texts=_amount_docs())
     assert pu.build()
     wrong_dom = _narrative("reference", "OrderTotalGrossRevenue", "见专题", business_domain="机票")
     with pytest.raises(ValueError, match="引用专题不存在或不唯一"):
@@ -1968,7 +2004,7 @@ def test_r9_grounding_scope_and_dated_scenario_fixes():
     cu = _amount_claim(
         target="事件总额", display_label="事件总额", business_domain="统计", object="事件"
     )
-    pu = NativePlan({}, [cu], True, zone_b_catalog=unbound_cat)
+    pu = NativePlan({}, [cu], True, zone_b_catalog=unbound_cat, document_texts=_amount_docs())
     assert pu.build()
     r_cust = _verified_rule(
         target="客户",

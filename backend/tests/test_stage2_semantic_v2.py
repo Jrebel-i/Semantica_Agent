@@ -46,8 +46,12 @@ def setup(kb, count=1, dual=True, tails=None):
         settings.platform_model_budgets["second"] = settings.platform_model_budgets[
             config.default_verify_model
         ]
-    # These S16 fixtures read historical S04 snapshots. Always run both S16 verifiers.
-    return prepare(kb, count, tails=tails)
+    # These S16 fixtures read historical S04 snapshots; keep dual S16 verifiers unless dual=False.
+    result = prepare(kb, count, tails=tails)
+    if not dual:
+        with Session(client.app.state.engine) as db, db.begin():
+            db.get(PlatformModelConfig, "default").secondary_verify_model = ""
+    return result
 
 
 class ScriptedGateway:
@@ -2082,9 +2086,11 @@ def _amount_release(warehouse, task_id, summary):
 
     fake.generate_structured_candidates = candidates
     doc = (
-        f"{summary}。来自 {TABLE}。\n"
-        "|字段|主键|分类|\n|---|---|---|\n|名称|EventID|Category|\n"
-        "固定 Category = 'A'，探索 Category = 'B'，示例 Category = 'C'。"
+        f"{summary}。来源表 {TABLE}。物理粒度为 EventID。\n"
+        "GROUP BY Category\n"
+        "Category = 'A'\n"
+        "Category = 'B'\n"
+        "Category = 'C'"
     )
     frozen, user, _ = setup_release(warehouse, document=doc, formula="SUM(Amount)")
     settings.stage2_verification_protocol = "semantic_v2"
@@ -2139,6 +2145,7 @@ def test_novel_layout_from_frozen_source_to_native_proposal(warehouse, sources):
     from semantica_agent.modules.distillation.native_plan import Claim
     from semantica_agent.modules.distillation.sql_variant_plan import extract_sql_variant_evidence
     from semantica_agent.modules.distillation.synthesis_draft import materialize
+    from semantica_agent.modules.documents.models import ZoneADocumentVersion
 
     engine, settings, factory, user, run = _amount_release(
         warehouse, "novel", "每笔有效订单按业务范围汇总"
@@ -2149,8 +2156,13 @@ def test_novel_layout_from_frozen_source_to_native_proposal(warehouse, sources):
     with factory.begin() as db:
         live = db.get(Run, done.run_id)
         row = db.scalar(select(Evidence).filter_by(run_id=live.run_id))
+        version = db.scalar(
+            select(ZoneADocumentVersion).filter_by(
+                doc_id=row.anchor["doc_id"], version_id=row.anchor["version_id"]
+            )
+        )
         statement = parse_statement(row.rules[0]["rule"])
-        ev, _ = extract_sql_variant_evidence(Claim(statement, [row]), [])
+        ev, _ = extract_sql_variant_evidence(Claim(statement, [row]), [], version.normalized_text)
         assert ev.required_filters == ["Category = 'A'"]
         materialize(db, live, settings=settings, user_id=user)
         assert live.proposal_id and live.phase == "merged", live.blocker
