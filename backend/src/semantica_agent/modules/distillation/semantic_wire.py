@@ -396,10 +396,49 @@ _EXPECTED_FIELDS = {
 }
 
 
+_GENERIC_RULE_REPAIR = (
+    "Replace the narrative statement_type with an appropriate structured rule "
+    "(definition, formula, enum, filter, boundary, or exception) preserving all "
+    "supported qualifications and evidence references."
+)
+_EXCEPTION_REPAIR = (
+    "Preserve exclusions and negations via statement_type='exception' or exceptions."
+)
+_RULE_REPAIRS = {
+    "FORMULA": "Use statement_type='formula' with object and the complete verbatim formula "
+    "from this source.",
+    "FILTER": "Use statement_type='filter' with the grounded predicate and its qualifications.",
+    "CONDITION": "Put supported conditions in the structured rule's conditions field.",
+    "EXCEPTION": _EXCEPTION_REPAIR,
+    "NEGATION": _EXCEPTION_REPAIR,
+    "EXCLUDED": _EXCEPTION_REPAIR,
+    "BOUNDARY": "Use statement_type='boundary' or qualify the substantive rule with the limit.",
+    "UNIT": "Populate the structured rule's unit, precision and grain as supported.",
+    "PERIOD": "Populate the structured rule's effective_from and effective_to as supported.",
+}
+
+
+def _classification_repair(matched):
+    required = set()
+    for kind, polarity in matched:
+        required.add(kind)
+        if polarity == "EXCLUDED" and kind not in {"EXCEPTION", "NEGATION"}:
+            required.add("EXCLUDED")
+    if not required:
+        return {"repair_instruction": _GENERIC_RULE_REPAIR}
+    kinds = sorted(required)
+    instructions = dict.fromkeys(_RULE_REPAIRS[kind] for kind in kinds if kind in _RULE_REPAIRS)
+    return {
+        "required_obligation_kinds": kinds,
+        "repair_instruction": " ".join(instructions) or _GENERIC_RULE_REPAIR,
+    }
+
+
 def repair_payload(index, group, candidate, decision, *, inventories=None, obligation_map=None):
     rows, aliases, _ = candidate_payload(index, group, candidate, [], None)
     row_by_key = {row["id"]: row for row in rows}
     alias_by_oid = {}
+    obligations_by_alias = {}
     if inventories:
         for key, row in row_by_key.items():
             seen = {}
@@ -423,6 +462,7 @@ def repair_payload(index, group, candidate, decision, *, inventories=None, oblig
                         continue
                     alias = f"o{len(entries) + 1}"
                     seen[sig] = alias
+                    obligations_by_alias[key, alias] = (obl.kind, obl.polarity)
                     alias_by_oid[(role, key, obl.id)] = alias
                     item = dict(
                         id=alias,
@@ -466,6 +506,9 @@ def repair_payload(index, group, candidate, decision, *, inventories=None, oblig
         use_index_refs = isinstance(index_refs, list) and len(index_refs) == len(
             decision.defects_by_source[key]
         )
+        sig_counts = Counter(
+            (key, item.code, item.quote, item.detail) for item in decision.defects_by_source[key]
+        )
         for defect_idx, defect in enumerate(decision.defects_by_source[key]):
             data = defect.model_dump(exclude={"claim_id", "quote"}, exclude_none=True)
             if field := _EXPECTED_FIELDS.get(defect.code):
@@ -477,23 +520,28 @@ def repair_payload(index, group, candidate, decision, *, inventories=None, oblig
                 row_by_key[key].get("allowed_obligation_aliases", ())
             )
             matched_aliases = []
+            classification = defect.code == "CLASSIFICATION_LOSS"
             if use_index_refs:
                 indexed_ref = index_refs[defect_idx]
-                if indexed_ref in alias_by_oid:
+                if indexed_ref in alias_by_oid and indexed_ref[1] == key:
                     matched_aliases = [alias_by_oid[indexed_ref]]
                     if defect.code == "MISSING_OBLIGATION":
                         claimed_missing.add(matched_aliases[0])
-            if not matched_aliases:
+            if not matched_aliases and not (classification and use_index_refs):
                 sig_key = (key, defect.code, defect.quote, defect.detail)
                 explicit_aliases = list(
                     dict.fromkeys(
                         alias_by_oid[ref]
                         for ref in by_defect_sig.get(sig_key, ())
-                        if ref in alias_by_oid
+                        if ref in alias_by_oid and ref[1] == key
                     )
                 )
                 cursor = sig_cursors.get(sig_key, 0)
-                if cursor < len(explicit_aliases):
+                if classification:
+                    # A source-wide distortion or a shared signature cannot identify this defect.
+                    if sig_counts[sig_key] == 1 and len(explicit_aliases) == 1:
+                        matched_aliases = explicit_aliases
+                elif cursor < len(explicit_aliases):
                     matched_aliases = [explicit_aliases[cursor]]
                     sig_cursors[sig_key] = cursor + 1
                     if defect.code == "MISSING_OBLIGATION":
@@ -507,6 +555,10 @@ def repair_payload(index, group, candidate, decision, *, inventories=None, oblig
                         matched_aliases = list(missing_queue)
                 elif defect.severity == "SUBSTANTIVE" and distorted_queue:
                     matched_aliases = list(distorted_queue)
+            if classification:
+                data.update(
+                    _classification_repair(obligations_by_alias[key, a] for a in matched_aliases)
+                )
             if matched_aliases:
                 data["obligation_aliases"] = matched_aliases
                 if len(matched_aliases) == 1:
