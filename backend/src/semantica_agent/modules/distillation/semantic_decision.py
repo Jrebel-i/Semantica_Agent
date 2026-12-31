@@ -2,9 +2,17 @@
 
 import re
 from collections import defaultdict
+from dataclasses import dataclass, replace
+from functools import cache
+
+import sqlglot
+from sqlglot import exp
+from sqlglot.tokens import TokenType
 
 from semantica_agent.semantic_audit.binding import (
     SemanticClaimView,
+    _case_repetitions,
+    _sql_expression,
     claim_intervals,
     validate_semantic_binding,
 )
@@ -12,7 +20,9 @@ from semantica_agent.semantic_audit.contracts import AuditDefect, SemanticAuditR
 from semantica_agent.semantic_audit.grounding import (
     _INTERVAL,
     extract_calendar_dates,
+    extract_plain_numeric_facts,
     structured_defects,
+    unwrap_markdown_sql,
 )
 from semantica_agent.semantic_audit.policy import evaluate_quorum
 
@@ -84,8 +94,177 @@ def _only_peer_intervals(source, claims, views, inv_maps):
     return found == len(pairs)
 
 
+def _valid_scalar_branch(node) -> bool:
+    if node is None:
+        return False
+    return not any(
+        isinstance(item, (exp.Star, exp.Placeholder))
+        or (isinstance(item, exp.Tuple) and not item.expressions)
+        for item in node.walk()
+    )
+
+
+def _conditional(text):
+    """Recognize one complete searched CASE, optionally inside a single-arg aggregate."""
+    if not re.search(r"\bcase\s+when\b", text, re.I):
+        return None
+    tree = _sql_expression(text)
+    if isinstance(tree, exp.AggFunc):
+        if any(k != "this" and v not in (None, False, []) for k, v in tree.args.items()):
+            return None
+        case = tree.this
+    else:
+        case = tree
+    if not isinstance(case, exp.Case) or case.this or len(case.args["ifs"]) != 1:
+        return None
+    if any(node.comments or isinstance(node, (exp.Alias, exp.Query)) for node in tree.walk()):
+        return None
+    if len(list(tree.find_all(exp.Case))) != 1:
+        return None
+    then_expr = case.args["ifs"][0].args.get("true")
+    default = case.args.get("default")
+    if not (_valid_scalar_branch(then_expr) and _valid_scalar_branch(default)):
+        return None
+    markers = (TokenType.WHEN, TokenType.THEN, TokenType.ELSE, TokenType.END)
+    tokens = [t for t in sqlglot.tokenize(text, read="doris") if t.token_type in markers]
+    if tuple(t.token_type for t in tokens) != markers:
+        return None
+    when, then, alternative, end = tokens
+    predicate = text[when.end + 1 : then.start].strip()
+    fallback = text[alternative.end + 1 : end.start].strip()
+    default_nums = [n for n in default.find_all(exp.Literal) if n.is_number]
+    all_nums = [n for n in tree.find_all(exp.Literal) if n.is_number]
+    exclusive_fallback = (
+        len(default_nums) == 1
+        and len(all_nums) == 1
+        and bool(re.fullmatch(r"-?\d+(?:\.\d+)?", fallback))
+        and not extract_plain_numeric_facts(text[: alternative.start])
+        and not extract_plain_numeric_facts(text[end.end + 1 :])
+        and extract_plain_numeric_facts(text) == extract_plain_numeric_facts(fallback)
+    )
+    return predicate, case.args["ifs"][0].this.unnest(), fallback, exclusive_fallback
+
+
+@dataclass(frozen=True)
+class _BranchBinding:
+    view: SemanticClaimView
+    fallback_quantity: str | None = None
+    inverted: bool = False
+    drift: bool = False
+
+
+def _conjuncts(node):
+    node = node.unnest()
+    if isinstance(node, exp.And):
+        return [*_conjuncts(node.this), *_conjuncts(node.expression)]
+    return [node]
+
+
+def _conditions_consistent(conditions, test) -> bool:
+    if not conditions:
+        return True
+    parsed = []
+    for item in conditions:
+        expr = _sql_expression(item)
+        if expr is None or any(node.comments for node in expr.walk()):
+            return False
+        parsed.append(expr.unnest())
+    if all(expr == test for expr in parsed):
+        return True
+    expected = _conjuncts(test)
+    actual = [part for expr in parsed for part in _conjuncts(expr)]
+    return len(expected) > 1 and sorted(map(repr, actual)) == sorted(map(repr, expected))
+
+
+def _conditional_view(text, claim):
+    """Keep branch metadata local to the validator. Never modify the frozen claim."""
+    unchanged = _BranchBinding(claim)
+    if not claim.exceptions or claim.statement_type != "formula":
+        return unchanged
+    text = unwrap_markdown_sql(text)
+    branch = _conditional(text)
+    if not branch:
+        return unchanged
+    predicate, test, fallback, exclusive_fallback = branch
+    exact = unwrap_markdown_sql(claim.assertion) == text and (
+        not claim.formula or unwrap_markdown_sql(claim.formula) == text
+    )
+    negated = isinstance(test, (exp.Not, exp.NEQ))
+    if not exact:
+        return _BranchBinding(claim, drift=True, inverted=not negated)
+    reps = _case_repetitions(text, claim)
+    if reps and reps == set(claim.exceptions):
+        non_rep_conditions = [c for c in claim.conditions if c not in reps]
+        if _conditions_consistent(non_rep_conditions, test):
+            return unchanged
+        return _BranchBinding(claim, drift=True, inverted=True)
+    if not _conditions_consistent(claim.conditions, test):
+        return _BranchBinding(claim, drift=True, inverted=True)
+    fallback_only = all(
+        re.fullmatch(r"(?i:else)\s+" + re.escape(fallback), e.strip()) for e in claim.exceptions
+    )
+    if negated:
+        inverse = (
+            test.this.unnest()
+            if isinstance(test, exp.Not)
+            else exp.EQ(this=test.this.copy(), expression=test.expression.copy())
+        )
+        if len(claim.exceptions) == 1:
+            exception = _sql_expression(claim.exceptions[0])
+            if exception == inverse and not any(node.comments for node in exception.walk()):
+                # The generic call scanner sees NOT IN and IN as opposing calls. Retain
+                # the source spelling once the exception proves the exact complement.
+                view = (
+                    replace(claim, exceptions=(predicate,))
+                    if isinstance(inverse, exp.In) and re.search(r"\bnot\s+in\b", predicate, re.I)
+                    else claim
+                )
+                return _BranchBinding(view, fallback if exclusive_fallback else None)
+        if fallback_only:
+            return _BranchBinding(replace(claim, exceptions=()))
+        return _BranchBinding(claim, drift=True)
+    if fallback_only:
+        return _BranchBinding(replace(claim, exceptions=()))
+    return _BranchBinding(claim, inverted=True)
+
+
+def _validate_binding(obl, linked, anchor, peers, conditional_view):
+    if len(linked) != 1 or anchor.text != obl.source_span:
+        return validate_semantic_binding(obl, linked, anchor, related_claims=peers)
+    branch = conditional_view(anchor.text, linked[0])
+    bound = validate_semantic_binding(obl, [branch.view], anchor, related_claims=peers)
+    if (
+        branch.fallback_quantity
+        and not branch.drift
+        and not branch.inverted
+        and obl.polarity == "EXCLUDED"
+        and not extract_plain_numeric_facts(obl.value_or_operator or "")
+        and [d.code for d in bound] == ["FORMULA_OR_UNIT_DRIFT"]
+    ):
+        # Retry only the missing result quantity. All constraint, formula and
+        # comparison checks must still pass.
+        view = replace(
+            branch.view, exceptions=(*branch.view.exceptions, f"ELSE {branch.fallback_quantity}")
+        )
+        return validate_semantic_binding(obl, [view], anchor, related_claims=peers)
+    if branch.drift and not any(d.code == "FORMULA_OR_UNIT_DRIFT" for d in bound):
+        bound.append(
+            AuditDefect(code="FORMULA_OR_UNIT_DRIFT", severity="SUBSTANTIVE", quote=anchor.text)
+        )
+    if (
+        branch.inverted
+        and obl.polarity in {"REQUIRED", "NEUTRAL"}
+        and not any(d.code == "NEGATION_INVERSION" for d in bound)
+    ):
+        bound.append(
+            AuditDefect(code="NEGATION_INVERSION", severity="SUBSTANTIVE", quote=anchor.text)
+        )
+    return bound
+
+
 def evaluate_sources(sources, batch, inventories, votes, required_roles, index, unresolved):
     """Return the quorum decision and repair attribution without mutating inputs."""
+    conditional_view = cache(_conditional_view)
     claims = batch.grouped()
     physical = {item.candidate_id: item for item in batch.physical_evidence}
     defects = defaultdict(list)
@@ -137,12 +316,9 @@ def evaluate_sources(sources, batch, inventories, votes, required_roles, index, 
                     oid = disposition.obligation_id
                     anchor = index.obligation_evidence[role, key, oid]
                     obl = obligations[key][oid]
-                    bound = validate_semantic_binding(
-                        obl,
-                        [views[c] for c in disposition.claim_ids],
-                        anchor,
-                        related_claims=tuple(related[obl.kind == "FORMULA", anchor].values()),
-                    )
+                    linked = [views[c] for c in disposition.claim_ids]
+                    peers = tuple(related[obl.kind == "FORMULA", anchor].values())
+                    bound = _validate_binding(obl, linked, anchor, peers, conditional_view)
                     if any(item.code == "TEMPORAL_DRIFT" for item in bound):
                         if peer_only is None:
                             peer_only = _only_peer_intervals(
@@ -181,7 +357,7 @@ def evaluate_sources(sources, batch, inventories, votes, required_roles, index, 
         ]
         structured = structured_defects(
             source["text"],
-            "\n".join(v.text for v in views),
+            "\n".join(conditional_view(source["text"], v).view.text for v in views),
             intervals=claim_intervals(views),
             allow_subset=True,
         )
