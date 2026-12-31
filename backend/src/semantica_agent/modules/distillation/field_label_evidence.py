@@ -128,6 +128,47 @@ def mapping_columns(item):
     return (item.get("proposed_column"), *columns, item.get("verified_b_column_name"))
 
 
+def linked_field_pairs(item):
+    columns = mapping_columns(item)
+    if columns is None:
+        return set()
+    tables = {
+        table.strip().casefold()
+        for key in ("proposed_table_ref", "verified_b_table_fqn")
+        if isinstance(table := item.get(key), str) and table.strip()
+    }
+    pairs = set()
+    for value in (*columns, item.get("physical_column"), item.get("column")):
+        if isinstance(value, str) and value.strip():
+            qualifier, _, column = value.strip().strip("`").rpartition(".")
+            field = column.strip().casefold()
+            pairs.update((field, table) for table in tables)
+            if qualifier:
+                pairs.add((field, qualifier.casefold()))
+    return pairs
+
+
+def field_table_origins(pairs, field):
+    return {origin for column, origin in pairs if column == field.casefold()}
+
+
+def resolve_field_table(pairs, field, table):
+    # Preserve the most specific catalog-qualified name when metadata confirms a table.
+    origins = field_table_origins(pairs, field)
+    if not origins:
+        return table, False
+    if not compatible_tables([table, *origins]):
+        return None, False
+    best = max((table, *sorted(origins)), key=lambda name: (len(name.split(".")), name == table))
+    return best, True
+
+
+def supports_field_table(pairs, field, table):
+    # An abbreviation can match two mutually incompatible catalog names.
+    resolved, supported = resolve_field_table(pairs, field, table)
+    return supported and resolved is not None
+
+
 def _single_mapping(items):
     fields, tables = set(), set()
     for item in items:
@@ -164,10 +205,9 @@ def _verified_lines(claim, raw_lines, document_lines):
         original = _original(source, raw_lines)
         if not original:
             continue
+        sliced = anchor.get("start_offset") is not None or anchor.get("end_offset") is not None
         for number, line in enumerate(original.splitlines(), anchor["start_line"]):
-            if anchor.get("start_offset") is not None and (
-                not raw_lines or line.strip() != raw_lines[number - 1].strip()
-            ):
+            if sliced and (not raw_lines or line.strip() != raw_lines[number - 1].strip()):
                 continue
             span = SourceSpan(
                 doc_id=anchor["doc_id"],
@@ -185,15 +225,24 @@ def _verified_lines(claim, raw_lines, document_lines):
             yield line.strip(), span
 
 
-def _field_declaration(line):
+def _field_declaration(line, confirmed=()):
     """Return (column, table, possible label) only for one complete declaration."""
     text = _BULLET.sub("", line.strip())
-    if text.startswith("|") and text.endswith("|"):
-        cells = [c.strip() for c in text[1:-1].split("|") if c.strip() not in ("", "—", "-")]
+    if "|" in text:
+        body = text.removeprefix("|").removesuffix("|")
+        cells = [c.strip() for c in body.split("|") if c.strip() not in ("", "—", "-")]
         refs, names = [], []
         marked_field = any(re.fullmatch(rf"`{_NAME}`", cell) for cell in cells)
+        # A bare word may be either a label or an identifier. Resolve it only
+        # with an independently known column in a table-qualified declaration.
+        known = {c.casefold() for c in cells if c.casefold() in confirmed}
+        inferred = len(known) == 1 and len(cells) == 3 and any(
+            "." in c and re.fullmatch(_TOKEN, c) for c in cells
+        )
         for cell in cells:
-            if marked_field and re.fullmatch(r"[A-Za-z]+", cell):
+            if (marked_field or (inferred and cell.casefold() not in known)) and re.fullmatch(
+                r"[A-Za-z]+", cell
+            ):
                 names.append(cell)
             elif match := _CELL.fullmatch(cell):
                 explanation = cell[match.end(1) :]
@@ -241,7 +290,7 @@ def _safe_label(value, field, source, restricted):
     return label
 
 
-def _claim_labels(claim, raw_lines, document_lines, restricted):
+def _claim_labels(claim, raw_lines, document_lines, restricted, confirmed=()):
     rule = claim.statement
     if rule.statement_type not in ("definition", "filter", "boundary"):
         return
@@ -252,20 +301,35 @@ def _claim_labels(claim, raw_lines, document_lines, restricted):
     if not lines:
         return
     key = semantic_fingerprint(rule)
+    mapping = None
     if any(map(_explicit, items)):
         if not (mapping := _single_mapping(items)):
             return
         field, table = mapping
         source = "\n".join(line for line, _ in lines)
-        for value in (rule.object, rule.display_label, rule.target):
-            if label := _safe_label(value, field, source, restricted):
-                yield FieldLabelEvidence(field, label, table, tuple(s for _, s in lines), key)
-                return
-        return
+        if "|" not in source:
+            for value in (rule.object, rule.display_label, rule.target):
+                if label := _safe_label(value, field, source, restricted):
+                    yield FieldLabelEvidence(field, label, table, tuple(s for _, s in lines), key)
+                    return
+            return
+        # A row must prove its own label and agree with the explicit mapping.
+        confirmed = {field}
+    linked_pairs = {pair for item in items for pair in linked_field_pairs(item)}
+    confirmed = set(confirmed) | {column for column, _ in linked_pairs}
     asserted = f"{rule.assertion}\n{rule.object or ''}".casefold()
     for line, span in lines:
-        if declaration := _field_declaration(line):
+        if declaration := _field_declaration(line, confirmed):
             field, table, name = declaration
+            if mapping:
+                mapped_field, mapped_table = mapping
+                if field != mapped_field or "|" not in line:
+                    continue
+                if table and mapped_table and not _same_table(table, mapped_table):
+                    continue
+                table = mapped_table or table
+            if table and linked_pairs and not supports_field_table(linked_pairs, field, table):
+                continue
             if not re.search(rf"(?<!\w){re.escape(field)}(?!\w)", asserted, re.ASCII):
                 continue
             label = _safe_label(name, field, line, restricted)
