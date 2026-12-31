@@ -128,6 +128,14 @@ def _span(source):
     )
 
 
+_CONTEXT_FIELDS = ("business_domain", "applicable_scope")
+
+
+def _context_fragments(source: dict) -> tuple[str, ...]:
+    headings = (source.get("readonly_context") or {}).get("heading_path") or ()
+    return (source["text"], *(text for _, text in headings))
+
+
 class Stage2EvidenceIndex(EvidenceIndex):
     def __init__(self, sources):
         sources = tuple(sources)
@@ -136,10 +144,9 @@ class Stage2EvidenceIndex(EvidenceIndex):
             s["id"]: {f"u{i}": m["mention_id"] for i, m in enumerate(s["mentions"], 1)}
             for s in sources
         }
+        self.context_fragments = {s["id"]: _context_fragments(s) for s in sources}
         self.mention_context = {
-            (s["id"], m["mention_id"]): {
-                field: m.get(field) for field in ("business_domain", "applicable_scope")
-            }
+            (s["id"], m["mention_id"]): {field: m.get(field) for field in _CONTEXT_FIELDS}
             for s in sources
             for m in s["mentions"]
         }
@@ -150,11 +157,20 @@ class Stage2EvidenceIndex(EvidenceIndex):
         if source.get("readonly_context"):
             data["readonly_context"] = source["readonly_context"]
         if not blind:
-            data["mentions"] = [
-                dict({k: v for k, v in m.items() if v and not k.startswith("_")}, mention_id=alias)
-                for alias, m in zip(self.mentions[key], source["mentions"], strict=True)
-            ]
+            data["mentions"] = []
+            for alias, mention in zip(self.mentions[key], source["mentions"], strict=True):
+                projected = {k: v for k, v in mention.items() if v and not k.startswith("_")}
+                projected["mention_id"] = alias
+                for field in _CONTEXT_FIELDS:
+                    if not self.grounds_context(key, projected.get(field)):
+                        projected.pop(field, None)
+                data["mentions"].append(projected)
         return data
+
+    def grounds_context(self, source_id, value):
+        return _specific(value) and _grounded_context_value(
+            value, *self.context_fragments[source_id]
+        )
 
     def claim_evidence(self, claim):
         _, first, last, _ = claim["id"].split("_", 3)
@@ -169,15 +185,17 @@ _CONTEXT_CLAUSE_SEP = re.compile(r"[\n。；;，,！?？]|!(?!=)")
 _CONTEXT_PREFIX_NEGATION_RE = re.compile(
     r"(?:并非|不是|不适用|不用于|不包括|不包含|不含|不计入|不涉及|不参与|"
     r"禁止|排除|剔除|去除|去掉|过滤掉|除了|除|[不非未无]|!=|<>|≠|"
-    r"(?<![a-z0-9_])(?:not|no|never|without|except\w*|exclude\w*|omit\w*|non)(?![a-z0-9_]))"
+    r"(?<![a-z0-9_])(?:not|no|never|without|except\w*|exclud\w*|omit\w*|non)(?![a-z0-9_]))"
 )
 _CONTEXT_PAREN_EXCLUSION_RE = re.compile(
     r"[(（][^()（）]{0,6}(?:排除|除外|不适用|不计入|不可用|不参与|不纳入|非适用|"
-    r"(?<![a-z0-9_])(?:excluded|not\s+applicable)(?![a-z0-9_]))"
+    r"不支持|不包含|不包括|(?<![a-z0-9_])(?:excluded|unsupported|omitted|deprecated|"
+    r"not\s+(?:included|applicable|supported|covered)|out\s+of\s+scope)(?![a-z0-9_]))"
 )
 _CONTEXT_SUFFIX_NEGATION_RE = re.compile(
     r"(?:不适用|不用于|不计入|不参与|除外|以外|之外|排除|剔除|"
-    r"(?<![a-z0-9_])(?:excluded|not\s+applicable|unsupported)(?![a-z0-9_]))"
+    r"不包含|不包括|不支持|(?<![a-z0-9_])(?:excluded|unsupported|omitted|deprecated|"
+    r"(?:is|are|was|were)?\s*not\s+(?:included|applicable|supported|covered))(?![a-z0-9_]))"
 )
 _CONTEXT_BALANCED_PAREN_RE = re.compile(r"[(（][^()（）]*[)）]")
 
@@ -186,14 +204,64 @@ def _is_ascii_ident(ch: str) -> bool:
     return bool(ch) and ch.isascii() and (ch.isalnum() or ch == "_")
 
 
-def _grounded_context_value(value, source_text):
+def _grounded_context_value(value, source_text, *headings):
     folded_value = unicodedata.normalize("NFKC", value).casefold().strip()
-    folded_text = unicodedata.normalize("NFKC", source_text).casefold()
     if not folded_value:
         return False
+    grounded = False
+    for fragment in (source_text, *headings):
+        match = _context_match(folded_value, fragment)
+        if match is False:
+            return False
+        if match is True:
+            grounded = True
+    return grounded
+
+
+def _visible_context_text(fragment: str) -> str:
+    """Keep labels of complete inline links without changing frozen evidence."""
+    if "](" not in fragment:
+        return fragment
+    visible = []
+    brackets = []
+    pos = 0
+    while pos < len(fragment):
+        char = fragment[pos]
+        if char == "\\":
+            visible.extend(fragment[pos : pos + 2])
+            pos += 2
+            continue
+        if char == "[":
+            brackets.append(len(visible))
+        elif char == "]" and brackets:
+            opening = brackets.pop()
+            if fragment.startswith("](", pos):
+                depth = 1
+                end = pos + 2
+                while depth and end < len(fragment):
+                    if fragment[end] == "\\":
+                        end += 2
+                        continue
+                    if fragment[end] == "(":
+                        depth += 1
+                    elif fragment[end] == ")":
+                        depth -= 1
+                    end += 1
+                if not depth:
+                    visible[opening] = ""
+                    pos = end
+                    continue
+        visible.append(char)
+        pos += 1
+    return "".join(visible)
+
+
+def _context_match(folded_value: str, fragment: str) -> bool | None:
+    """Return None for no matching token, False for any exclusion, True for support."""
+    folded_text = unicodedata.normalize("NFKC", _visible_context_text(fragment)).casefold()
     token_start = _is_ascii_ident(folded_value[0])
     token_end = _is_ascii_ident(folded_value[-1])
-    saw_affirmative = False
+    saw_affirmative = None
     for match in re.finditer(re.escape(folded_value), folded_text):
         before = folded_text[match.start() - 1] if match.start() else ""
         after = folded_text[match.end()] if match.end() < len(folded_text) else ""
@@ -221,14 +289,13 @@ def _grounded_context_value(value, source_text):
 
 def _resolve_rule_context(data, source_id, mention_ids, index):
     resolved = dict(data)
-    span = next(s for s in index.spans if s.source_id == source_id)
-    for field in ("business_domain", "applicable_scope"):
+    for field in _CONTEXT_FIELDS:
         if _specific(resolved.get(field)):
             continue
         values = []
         for mention_id in mention_ids or ():
             value = index.mention_context.get((source_id, mention_id), {}).get(field)
-            if _specific(value) and _grounded_context_value(value, span.text):
+            if index.grounds_context(source_id, value):
                 values.append(value.strip())
         unique = {
             unicodedata.normalize("NFKC", value).casefold(): value for value in values

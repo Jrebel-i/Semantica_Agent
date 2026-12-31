@@ -254,10 +254,10 @@ def test_stage2_general_prompt_snapshot():
     assert semantic_verify.STAGE2_BEHAVIOR_REVISION == "stage2-ossie-v1"
     assert semantic_verify.PROTOCOL_V3 == "verify-v3"
     assert [sha256(prompt.encode()).hexdigest() for prompt in semantic_verify.PROMPTS] == [
-        "020ca1f0c42dbaf291bc277898368bc3d7036e899d035f1da1603fb8cc21df38",
-        "ac4b47395cea0c267269bfb2c1730428216efd4a4bb5e24fcc1334335eb9aa68",
-        "92ad60b24da281762a16507bf6b0dc489f86444e1142279da2641710c11f00af",
-        "1c5dfb7ae3c66f5cf71145e682c512e1822727a02586df01bd7f254c4b4ac5f1",
+        "c23428662ada93c31f7ae0f27c0c22ee6e0bcaa94e901d62ed015534247e8956",
+        "b8bfda4fff4bf0b9d9ddd0ea717503ec922a7f642c33b423acd1a297c9c96f6e",
+        "44eab6253b8f0be7279bdf96a3279a763d3f16fe6457c895e0d3b4fefd333e53",
+        "e509446155aa7249a303e10d69c4cb63c86cd35a57c853bf2868df4292bbbdab",
         "634243c2bf51aba03d7297b1d6b914a5dfbc41a19487428e88ad791723e46f91",
     ]
 
