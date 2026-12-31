@@ -1,20 +1,17 @@
 """Bound the four S16 Reduce dimensions and assemble only original rule identities."""
 
-import ast
 import json
 import math
 import re
 import unicodedata
 from collections import defaultdict
 from decimal import Decimal
-from fractions import Fraction
 from functools import lru_cache
 from typing import NamedTuple
 
-from sqlglot.dialects.doris import Doris
-
 from semantica_agent.request_budget import BudgetError, ModelBudget
 
+from .business_formula import FormulaClass, analyze_business_formula
 from .evidence_identity import (
     Rule,
     conflicts,
@@ -22,8 +19,6 @@ from .evidence_identity import (
     statement_data,
     verified_aggregate_expression,
 )
-from .formula_syntax import split_top_level_assignment
-from .sql_variant_admission import is_sql_metric_expression
 from .synthesis import serialize
 
 _CONFLICT = "规则存在冲突，需回读双方原文"
@@ -115,92 +110,9 @@ def _overlap_pairs(group, rules):
             yield key, other
 
 
-_DOTTED_NAME = r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\b"
-_REF = re.compile(rf"\$\{{([^{{}}]+)\}}|({_DOTTED_NAME})")
-_QUOTED_SQL_LITERAL = re.compile(r"'(?:''|[^'])*'")
-_DOT_TOKEN = re.compile(r"[\w.]+(?:(?<=[0-9][eE])[+-][\w.]*)?")
-_FLOAT_TOKEN = re.compile(r"(?:\d+\.\d+|\.\d+)(?:[eE][+-]?\d+)?", re.ASCII)
-_DOTTED_IDENT_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", re.ASCII)
-_NON_RESERVED_FORMULA_NAMES = frozenset(
-    {
-        "DATE",
-        "TIME",
-        "KEY",
-        "VALUE",
-        "TYPE",
-        "LEVEL",
-        "NAME",
-        "CODE",
-        "STATUS",
-        "TEXT",
-        "DATA",
-        "TOTAL",
-        "INDEX",
-        "COMMENT",
-        "SOURCE",
-        "TARGET",
-        "SCOPE",
-        "RESULT",
-        "YEAR",
-        "MONTH",
-        "DAY",
-        "HOUR",
-        "MINUTE",
-        "SECOND",
-        "COUNT",
-        "SUM",
-        "AVG",
-        "MIN",
-        "MAX",
-        "NUMBER",
-        "PERCENT",
-    }
-)
-_SQL_VALUE_KEYWORDS = (
-    frozenset(
-        part.upper()
-        for token in Doris.Tokenizer.KEYWORDS
-        for part in token.split()
-        if part.isascii() and part.isalpha()
-    )
-    | {
-        "NONE",
-        "RETURN",
-        "RETURNING",
-        "UNKNOWN",
-        "ISNULL",
-        "NOTNULL",
-        "COLLATE",
-        "QUALIFY",
-        "LATERAL",
-        "RECURSIVE",
-        "TABLESAMPLE",
-        "PIVOT",
-        "UNPIVOT",
-    }
-) - _NON_RESERVED_FORMULA_NAMES
 _LEADING_PARTICLES = re.compile(
     r"^(?:其中|并且|同时|另外|此外|但是|对于|而且|然而|不过|且|并|但|而|将|把|对)+"
 )
-_FORMULA_AST_OPS = (
-    ast.Expression,
-    ast.BinOp,
-    ast.UnaryOp,
-    ast.Constant,
-    ast.Name,
-    ast.Attribute,
-    ast.Call,
-    ast.Load,
-    ast.Add,
-    ast.Sub,
-    ast.Mult,
-    ast.Div,
-    ast.Mod,
-    ast.Pow,
-    ast.UAdd,
-    ast.USub,
-)
-_FORMULA_UNICODE_OPS = str.maketrans({"×": "*", "÷": "/", "−": "-"})
 _MULTI_MODALS = re.compile(r"(?:应当|应该|必须|需要|一律|统一|直接|单独)+$")
 _SINGLE_MODALS = re.compile(r"[应须需均都也亦仍]+$")
 _MODAL_NOUN_SUFFIX = re.compile(r"(?:供应|相应|响应|对应|适应|平均|均衡|按需|刚需|成都|首都)$")
@@ -229,17 +141,6 @@ _MARKER = re.compile(
 )
 _COMPARE = re.compile(r"([\w.]+)(>=|<=|>|<|≥|≤|!=|==|=|≠)(-?\d+(?:\.\d+)?)")
 _OPPOSITE = {">=": "<", "<=": ">", "≥": "<", "≤": ">", "!=": "=", "≠": "="}
-
-
-def _normalize_formula_outside_quotes(text: str) -> str:
-    parts = []
-    pos = 0
-    for match in _QUOTED_SQL_LITERAL.finditer(text):
-        parts.append(unicodedata.normalize("NFKC", text[pos : match.start()]))
-        parts.append(match[0])
-        pos = match.end()
-    parts.append(unicodedata.normalize("NFKC", text[pos:]))
-    return "".join(parts)
 
 
 def _signs(rule):
@@ -326,219 +227,9 @@ def _incompatible(left, right, left_signs, right_signs):
     return False
 
 
-_ALLOWED_FORMULA_FUNCS = frozenset(
-    {
-        "ROUND",
-        "ABS",
-        "FLOOR",
-        "CEIL",
-        "CEILING",
-        "COALESCE",
-        "NULLIF",
-        "IFNULL",
-        "NVL",
-        "LEAST",
-        "GREATEST",
-        "POWER",
-        "POW",
-        "SQRT",
-        "MOD",
-        "TRUNC",
-        "TRUNCATE",
-        "SUM",
-        "AVG",
-        "MIN",
-        "MAX",
-        "COUNT",
-        "AGG",
-    }
-)
-_MAX_INT_LITERAL = 10**38
-_MAX_CONST_BITS = 2048
-_MAX_FORMULA_LEN = 2048
-_MAX_AST_DEPTH = 32
-_MAX_AST_NODES = 256
-_UNDERSCORE_NUMBER = re.compile(r"(?<![A-Za-z_\u4e00-\u9fff])\d[\d.]*+(?:[eE][+-]?\d*+)?_")
-_CJK_QUALIFIER = re.compile(r"^[\u4e00-\u9fff][\u4e00-\u9fff0-9_]*$")
-_VALID_VAR_NAME = re.compile(
-    r"^(?:[A-Za-z_][A-Za-z0-9_]*|[\u4e00-\u9fffA-Za-z0-9_]*[\u4e00-\u9fff][\u4e00-\u9fffA-Za-z0-9_]*)$"
-)
-_CONST_ERR = object()
-
-
-def _bounded_fraction(val: Fraction) -> Fraction | object:
-    if (
-        val.numerator.bit_length() > _MAX_CONST_BITS
-        or val.denominator.bit_length() > _MAX_CONST_BITS
-    ):
-        return _CONST_ERR
-    return val
-
-
-def _formula_nodes(tree: ast.AST) -> list[ast.AST]:
-    """Visit parents before their children so reverse order evaluates each constant once."""
-    stack: list[tuple[ast.AST, int]] = [(tree, 0)]
-    nodes = []
-    while stack:
-        node, depth = stack.pop()
-        if len(nodes) >= _MAX_AST_NODES or depth > _MAX_AST_DEPTH:
-            return []
-        if not isinstance(node, _FORMULA_AST_OPS):
-            return []
-        nodes.append(node)
-        for child in ast.iter_child_nodes(node):
-            stack.append((child, depth + 1))
-    return nodes
-
-
-def _const_number(node: ast.AST, source: bytes, values: dict[ast.AST, Fraction]):
-    if isinstance(node, ast.Constant):
-        if type(node.value) is int:
-            return _CONST_ERR if abs(node.value) > _MAX_INT_LITERAL else Fraction(node.value)
-        if type(node.value) is not float or not math.isfinite(node.value):
-            return _CONST_ERR
-        # Single-line AST offsets are UTF-8 bytes. Check scale before forming a ratio.
-        try:
-            val = Decimal(source[node.col_offset : node.end_col_offset].decode("ascii"))
-        except (ArithmeticError, ValueError):
-            return _CONST_ERR
-        if not val:
-            return Fraction(0)
-        if val.adjusted() < -_MAX_CONST_BITS or val.copy_abs() > _MAX_INT_LITERAL:
-            return _CONST_ERR
-        return _bounded_fraction(Fraction(val))
-    if isinstance(node, ast.UnaryOp):
-        inner = values.get(node.operand)
-        return -inner if inner is not None and isinstance(node.op, ast.USub) else inner
-    if isinstance(node, ast.BinOp):
-        left, right = values.get(node.left), values.get(node.right)
-        if isinstance(node.op, (ast.Div, ast.Mod)) and right == 0:
-            return _CONST_ERR
-        if left is None or right is None:
-            return None
-        try:
-            if isinstance(node.op, ast.Add):
-                return _bounded_fraction(left + right)
-            if isinstance(node.op, ast.Sub):
-                return _bounded_fraction(left - right)
-            if isinstance(node.op, ast.Mult):
-                return _bounded_fraction(left * right)
-            if isinstance(node.op, ast.Div):
-                return _bounded_fraction(left / right)
-            if isinstance(node.op, ast.Mod):
-                return _bounded_fraction(left % right)
-            if isinstance(node.op, ast.Pow):
-                if right.denominator == 1 and abs(right.numerator) <= 32:
-                    exp_int = right.numerator
-                    if left == 0 and exp_int < 0:
-                        return _CONST_ERR
-                    return _bounded_fraction(left**exp_int)
-                return _CONST_ERR
-        except (ArithmeticError, ValueError, OverflowError):
-            return _CONST_ERR
-    return None
-
-
-def _valid_arithmetic_rhs(rhs: str) -> bool:
-    expr = re.sub(r"\$\{[^{}]+\}", " __ref__ ", rhs).translate(_FORMULA_UNICODE_OPS).strip()
-    if (
-        not expr
-        or len(expr) > _MAX_FORMULA_LEN
-        or any(ch in expr for ch in "[]{}#;\\\r\n")
-        or "**" in expr
-        or re.search(r"\b0[xXoObB][0-9a-fA-F_]+", expr)
-        or _UNDERSCORE_NUMBER.search(expr, 0, expr.rfind("_") + 1)
-        or re.search(r",\s*\)", expr)
-        or re.search(r"(?:\w|\))[ \t]+\(", expr)
-        or re.search(r"\)\s*\(", expr)
-    ):
-        return False
-    expr = re.sub(r"(?<=\d)%(?=\s*(?:$|[+\-*/),]))", "/100", expr)
-    expr = expr.replace("^", "**")
-    try:
-        nodes = _formula_nodes(ast.parse(expr, mode="eval"))
-    except (SyntaxError, RecursionError, ValueError):
-        return False
-    if not nodes:
-        return False
-    source = expr.encode("utf-8")
-    values = {}
-    call_funcs = {node.func for node in nodes if isinstance(node, ast.Call)}
-    for node in reversed(nodes):
-        if isinstance(node, ast.Call):
-            if not isinstance(node.func, ast.Name) or not node.args:
-                return False
-            fname = node.func.id
-            if fname.isascii():
-                if fname.upper() not in _ALLOWED_FORMULA_FUNCS:
-                    return False
-            elif not _VALID_VAR_NAME.fullmatch(fname) or not all(
-                isinstance(arg, ast.Name) and _CJK_QUALIFIER.fullmatch(arg.id) for arg in node.args
-            ):
-                return False
-        elif isinstance(node, ast.Attribute):
-            if (
-                not isinstance(node.value, (ast.Name, ast.Attribute))
-                or not node.attr.isascii()
-                or node.attr.startswith("_")
-            ):
-                return False
-        elif isinstance(node, ast.Name):
-            if not _VALID_VAR_NAME.fullmatch(node.id):
-                return False
-            if node not in call_funcs and node.id.upper() in _SQL_VALUE_KEYWORDS:
-                return False
-        elif isinstance(node, (ast.Constant, ast.UnaryOp, ast.BinOp)):
-            number = _const_number(node, source, values)
-            if number is _CONST_ERR:
-                return False
-            if number is not None:
-                values[node] = number
-    return True
-
-
 def _formula_references(rule: Rule) -> tuple[str, ...] | None:
-    text = rule.formula or ""
-    normalized = _normalize_formula_outside_quotes(text)
-    unquoted = _QUOTED_SQL_LITERAL.sub(" '' ", normalized)
-    if "." in unquoted:
-        for match in _DOT_TOKEN.finditer(unquoted):
-            token = match[0]
-            if "." not in token:
-                continue
-            if _DOTTED_IDENT_TOKEN.fullmatch(token):
-                continue
-            if not _FLOAT_TOKEN.fullmatch(token):
-                return None
-    refs = list(_REF.finditer(normalized))
-    if normalized.count("${") != sum(match[1] is not None for match in refs):
-        return None
-    rhs = verified_aggregate_expression(rule)
-    valid_rhs = bool(rhs and text.rstrip().endswith(rhs) and normalized.rstrip().endswith(rhs))
-    if text.strip() and not valid_rhs:
-        lhs, expr_rhs = split_top_level_assignment(normalized)
-        # Qualified columns inside grounded SQL belong to physical proof. Explicit
-        # business references still need independent resolution.
-        if (
-            lhs in (None, rule.target)
-            and text in rule.assertion
-            and normalized == text
-            # A variable followed by a parenthesized number is ambiguous
-            # business arithmetic even though SQLGlot accepts it as a UDF.
-            and not re.fullmatch(r"[A-Za-z]\s+\(\s*[.\d]+\s*\)", expr_rhs)
-            and is_sql_metric_expression(expr_rhs)
-            and "${" not in normalized
-        ):
-            return ()
-        if not _valid_arithmetic_rhs(expr_rhs):
-            return None
-    start = len(normalized.rstrip()) - len(rhs) if valid_rhs else len(normalized)
-    names = tuple(
-        (match[1] or match[2]).strip()
-        for match in refs
-        if match[1] is not None or match.start() < start
-    )
-    return names if all(names) else None
+    analysis = analyze_business_formula(rule)
+    return None if analysis.kind == FormulaClass.INVALID else analysis.references
 
 
 def _unresolved(rule, definitions):
