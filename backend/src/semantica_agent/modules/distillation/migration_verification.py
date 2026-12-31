@@ -323,16 +323,18 @@ def has_dual_verification(db, runs, verified):
 
 def _complete_reductions(config, rules, origins, reductions):
     """Rebuild comparisons before looking at receipts. Tiles may partition one group."""
-    tiled = config.get("reducer_revision") == reducer.REDUCER_REVISION
+    revision = config.get("reducer_revision")
+    tiled = revision in (reducer.LEGACY_TILED_REVISION, reducer.REDUCER_REVISION)
+    ast_v2 = revision == reducer.REDUCER_REVISION
     groups = defaultdict(list)
     for key in sorted(rules, key=lambda k: (rules[k].effective_from or "", k)):
         rule = rules[key]
         groups[reducer._DIMENSIONS[rule.statement_type], reducer._context(rule)].append(key)
     expected = {}
-    parse = reducer._normalized_formula_ast
+    parse = reducer._formula_parser(ast_v2)
     for (dimension, _), group in groups.items():
         if tiled:
-            clusters = reducer._pre_clusters(group, rules, parse)
+            clusters = reducer._pre_clusters(group, rules, parse, ast_v2=ast_v2)
             group = [key for key in group if key in clusters]
             for rep, members in clusters.items():
                 origins[rep] = set().union(*(origins[k] for k in members))
@@ -340,7 +342,7 @@ def _complete_reductions(config, rules, origins, reductions):
             if len(part) < 2:
                 continue
             conflicts = {}
-            pairs = reducer._pending_pairs(part, rules, conflicts, tiled, parse)
+            pairs = reducer._pending_pairs(part, rules, conflicts, tiled, parse, ast_v2=ast_v2)
             if conflicts:
                 return False
             for pair in pairs:

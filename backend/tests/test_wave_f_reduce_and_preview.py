@@ -118,7 +118,7 @@ def test_root_collapses_leaf_cliques_but_never_assumes_missing_equivalence():
     assert [len(p["pairs"]) for p in leaves] == [3, 3, 1]
     survivors = [min(p["rules"]) for p in leaves[:2]]
     assert journal.requests[-1][1] == records.digest(
-        ["reduce-tile-v1", "core_definitions", "root", survivors, [survivors]]
+        [reduce.REDUCER_REVISION, "core_definitions", "root", survivors, [survivors]]
     )
     assert blocked == dict.fromkeys(map(str, range(6)), reduce._REVIEW)
     assert all(semantic_fingerprint(value) == key for key, value in reps.items())

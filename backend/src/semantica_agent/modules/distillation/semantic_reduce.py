@@ -4,9 +4,10 @@ import json
 import math
 import re
 import unicodedata
-from collections import defaultdict
-from decimal import Decimal
+from collections import Counter, defaultdict
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
+from itertools import combinations
 from typing import NamedTuple
 
 from semantica_agent.request_budget import BudgetError, ModelBudget
@@ -320,7 +321,8 @@ def _bounds(rule):
     return result
 
 
-def _normalized_formula_ast(formula, *, strip_qualifiers=True, tiled=True):
+def _legacy_formula_ast(formula, *, strip_qualifiers=True, tiled=True):
+    """Frozen SQL normalization for pre-tile and reduce-tile-v1 receipts."""
     from sqlglot import exp, parse_one
 
     def strip_qualifier(node):
@@ -344,6 +346,35 @@ def _normalized_formula_ast(formula, *, strip_qualifiers=True, tiled=True):
         return None
 
 
+def _normalized_formula_ast(formula):
+    from sqlglot import exp, parse_one
+    from sqlglot.errors import SqlglotError
+
+    # Business arithmetic uses powers, percentages and Unicode operators that
+    # Doris may interpret as XOR, modulo or parts of identifiers.
+    if any(op in formula for op in "^%×÷−"):
+        return None
+    try:
+        tree = parse_one(formula, read="doris").unnest()
+        for node in reversed(list(tree.walk())):
+            if isinstance(node, exp.Literal) and not node.is_string:
+                if not Decimal(node.this).is_finite():
+                    return None
+            elif isinstance(node, exp.Paren):
+                node.replace(node.this)
+            elif isinstance(node, (exp.Add, exp.Mul)) and repr(node.left) > repr(node.right):
+                left, right = node.left, node.right
+                node.set("this", right)
+                node.set("expression", left)
+        return tree
+    except (SqlglotError, InvalidOperation, ValueError, RecursionError):
+        return None
+
+
+def _formula_parser(ast_v2):
+    return lru_cache(maxsize=1024)(_normalized_formula_ast if ast_v2 else _legacy_formula_ast)
+
+
 def _conflict_signature(rule, tiled):
     return (
         rule.unit,
@@ -362,31 +393,155 @@ class _Comparison(NamedTuple):
     unknown: bool
 
 
-def _comparison(rule, tiled, parse):
+def _comparison(rule, tiled, parse, *, ast_v2):
+    from sqlglot import exp
+
     expr = verified_aggregate_expression(rule)
-    tree = parse(expr, tiled=tiled) if expr else None
-    unknown = bool(expr and tree is None or tiled and rule.formula and not expr)
+    tree = None
+    if expr:
+        tree = parse(expr) if ast_v2 else parse(expr, tiled=tiled)
+    if ast_v2 and not expr and rule.statement_type == "formula" and rule.formula:
+        # The aggregate verifier excludes bare arithmetic and SQL FILTER.
+        # Recognize only direct operands here, without granting them verification.
+        candidate = parse(rule.formula)
+        operands = (exp.Column, exp.Literal)
+        if isinstance(candidate, (exp.Sub, exp.Div)) and all(
+            isinstance(arg, operands) for arg in candidate.iter_expressions()
+        ):
+            tree = candidate
+        elif (
+            isinstance(candidate, exp.Filter)
+            and isinstance(candidate.this, exp.AggFunc)
+            and isinstance(candidate.expression, exp.Where)
+            and isinstance(candidate.expression.this, exp.Binary)
+            and all(
+                isinstance(arg, operands) for arg in candidate.expression.this.iter_expressions()
+            )
+        ):
+            tree = candidate
+    unknown = bool((expr or tiled and rule.formula) and tree is None)
     return _Comparison(_conflict_signature(rule, tiled), _bounds(rule), tree, unknown)
 
 
-def _proven_conflict(left, right, *, tiled=True):
+def _terms(node, operator):
+    if isinstance(node, operator):
+        yield from _terms(node.left, operator)
+        yield from _terms(node.right, operator)
+    else:
+        yield node
+
+
+def _incompatible_ast(left, right):
+    """Prove substitutions only in recognized, position-sensitive contexts."""
+    from sqlglot import exp
+
+    # The common aggregate case needs only its single operand checked.
+    if type(left) is type(right) and isinstance(left, (exp.Sum, exp.Avg, exp.Min, exp.Max)):
+        if isinstance(left.this, exp.Column) and isinstance(right.this, exp.Column):
+            return _different_columns(left.this, right.this)
+    return _incompatible_operand(left, right)
+
+
+def _different_columns(left, right):
+    # Case-only differences need binding context. Compare only qualification
+    # levels explicitly supplied on both sides.
+    if left.this != right.this:
+        return left.name.casefold() != right.name.casefold()
+    return any(
+        a.name.casefold() != b.name.casefold()
+        for a, b in zip(reversed(left.parts), reversed(right.parts), strict=False)
+    )
+
+
+def _incompatible_operand(left, right):
+    from sqlglot import exp
+
+    if left == right:
+        return False
+    arithmetic = (exp.Add, exp.Sub, exp.Mul, exp.Div)
+    predicates = (exp.EQ, exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE)
+    if type(left) is not type(right):
+        if isinstance(left, exp.AggFunc) and isinstance(right, exp.AggFunc):
+            return True
+        if isinstance(left, arithmetic) and isinstance(right, arithmetic):
+            # A precedence change can move an entire subtree across operators.
+            if not left.find(exp.Column) or not right.find(exp.Column):
+                return False
+            return Counter((left.left, left.right)) == Counter((right.left, right.right)) or all(
+                isinstance(x, exp.Column) for x in (left.left, left.right, right.left, right.right)
+            )
+        return (
+            isinstance(left, predicates)
+            and isinstance(right, predicates)
+            and left.left == right.left
+            and left.right == right.right
+        )
+    if isinstance(left, exp.Column):
+        return _different_columns(left, right)
+    if isinstance(left, exp.Literal):
+        if left.is_string or right.is_string:
+            return left.is_string and right.is_string
+        return Decimal(left.this) != Decimal(right.this) or (
+            left.is_int != right.is_int and isinstance(left.parent, exp.Div)
+        )
+    if isinstance(left, exp.AggFunc):
+        if isinstance(left.this, exp.Distinct) != isinstance(right.this, exp.Distinct):
+            return isinstance(left, (exp.Sum, exp.Avg, exp.Count))
+    elif isinstance(left, arithmetic):
+        # Literal-only expressions may fold to the same value.
+        if not left.find(exp.Column) or not right.find(exp.Column):
+            return False
+        if isinstance(left, (exp.Add, exp.Mul)):
+            a = Counter(_terms(left, type(left)))
+            b = Counter(_terms(right, type(right)))
+            # Reassociation has no unmatched terms. Compare an isolated
+            # substitution independently of grouping and commutative order.
+            removed, added = a - b, b - a
+            if not removed and not added:
+                return False
+            if removed.total() == added.total() == 1:
+                return _incompatible_operand(next(iter(removed)), next(iter(added)))
+            # Multiple column substitutions also change the operand multiset.
+            # Different literal combinations can still evaluate equally.
+            return all(isinstance(x, exp.Column) for x in (*removed, *added)) and (
+                removed.total() != added.total()
+                or all(_different_columns(x, y) for x in removed for y in added)
+            )
+    elif not isinstance(left, (*predicates, exp.Case, exp.If, exp.Filter, exp.Where, exp.Distinct)):
+        return False
+    if isinstance(left, (exp.EQ, exp.NEQ, exp.Sub, exp.Div)):
+        if left.left == right.right and left.right == right.left:
+            return isinstance(left, (exp.Sub, exp.Div))
+    a, b = list(left.iter_expressions()), list(right.iter_expressions())
+    if len(a) != len(b) or any(x.arg_key != y.arg_key for x, y in zip(a, b, strict=True)):
+        return False
+    differences = [(x, y) for x, y in zip(a, b, strict=True) if x != y]
+    return len(differences) == 1 and _incompatible_operand(*differences[0])
+
+
+def _proven_conflict(left, right, *, tiled=True, incompatible=None):
     if isinstance(left, Rule):
-        left = _comparison(left, tiled, _normalized_formula_ast)
-        right = _comparison(right, tiled, _normalized_formula_ast)
+        parse = _formula_parser(tiled)
+        left = _comparison(left, tiled, parse, ast_v2=tiled)
+        right = _comparison(right, tiled, parse, ast_v2=tiled)
     if left.signature != right.signature:
         return False
     if left.unknown or right.unknown:
         return not tiled and _disjoint(left.bounds | right.bounds)
-    return (left.tree is not None and right.tree is not None and left.tree != right.tree) or (
-        _disjoint(left.bounds | right.bounds)
-    )
+    if (left.bounds or right.bounds) and _disjoint(left.bounds | right.bounds):
+        return True
+    if left.tree is None or right.tree is None or left.tree == right.tree:
+        return False
+    if incompatible is None:
+        return not tiled or _incompatible_ast(left.tree, right.tree)
+    return incompatible(left.tree, right.tree)
 
 
-def _pending_pairs(part, rules, review, tiled, parse):
-    data = {k: _comparison(rules[k], tiled, parse) for k in part}
-    # Identical signatures imply identical dates. With no numeric bounds and
-    # a known aggregate for every rule, only equal trees need model review.
-    if (
+def _pending_pairs(part, rules, review, tiled, parse, *, ast_v2=None):
+    if ast_v2 is None:
+        ast_v2 = tiled
+    data = {k: _comparison(rules[k], tiled, parse, ast_v2=ast_v2) for k in part}
+    if not ast_v2 and (
         all(v.tree is not None and not v.bounds for v in data.values())
         and len({v.signature for v in data.values()}) == 1
     ):
@@ -396,16 +551,36 @@ def _pending_pairs(part, rules, review, tiled, parse):
         if len(by_tree) > 1:
             review.update(dict.fromkeys(part, _CONFLICT))
         return [(a, b) for a in part for b in by_tree[data[a].tree] if a < b]
+
+    # Only repeated trees can reuse a comparison. Never allocate a quadratic
+    # cache for a part containing entirely distinct formulas.
+    counts = Counter(item.tree for item in data.values() if item.tree is not None)
+    repeated = {tree for tree, count in counts.items() if count > 1}
+    compared = {}
+
+    def incompatible(left, right):
+        if not ast_v2:
+            return True
+        if left not in repeated and right not in repeated:
+            return _incompatible_ast(left, right)
+        key = frozenset((left, right))
+        if key not in compared:
+            compared[key] = _incompatible_ast(left, right)
+        return compared[key]
+
     pairs = []
     for a, b in _overlap_pairs(part, rules):
-        if _proven_conflict(data[a], data[b], tiled=tiled):
+        if _proven_conflict(data[a], data[b], tiled=tiled, incompatible=incompatible):
             review[a] = review[b] = _CONFLICT
         else:
             pairs.append((a, b))
     return pairs
 
 
-def _bucket_proven_conflicts(part, rules, *, tiled=True, parse=None) -> set[str]:
+def _bucket_proven_conflicts(part, rules, *, tiled=True, parse=None, ast_v2=None) -> set[str]:
+    if ast_v2 is None:
+        ast_v2 = tiled
+    parse = parse or _formula_parser(ast_v2)
     buckets = defaultdict(list)
     for key in part:
         buckets[_conflict_signature(rules[key], tiled)].append(key)
@@ -416,7 +591,7 @@ def _bucket_proven_conflicts(part, rules, *, tiled=True, parse=None) -> set[str]
         by_formula = defaultdict(list)
         by_lhs = defaultdict(list)
         for key in keys:
-            item = _comparison(rules[key], tiled, parse or _normalized_formula_ast)
+            item = _comparison(rules[key], tiled, parse, ast_v2=ast_v2)
             if item.unknown:
                 continue
             ast_value = item.tree
@@ -429,7 +604,18 @@ def _bucket_proven_conflicts(part, rules, *, tiled=True, parse=None) -> set[str]
                 by_formula[ast_value].append(key)
             for bound in item.bounds:
                 by_lhs[bound[0]].append((key, bound))
-        if len(by_formula) > 1:
+        if ast_v2:
+            proven = set()
+            for left, right in combinations(by_formula, 2):
+                if left in proven and right in proven:
+                    continue
+                if _incompatible_ast(left, right):
+                    proven.update((left, right))
+                    if len(proven) == len(by_formula):
+                        break
+            for tree in proven:
+                conflicted.update(by_formula[tree])
+        elif len(by_formula) > 1:
             for formula_keys in by_formula.values():
                 conflicted.update(formula_keys)
         for items in by_lhs.values():
@@ -528,7 +714,8 @@ def _relations(journal, dimension, part, pairs, rules, origins, *, group_digest=
     }
 
 
-REDUCER_REVISION = "reduce-tile-v1"
+LEGACY_TILED_REVISION = "reduce-tile-v1"
+REDUCER_REVISION = "reduce-tile-v2"
 MAX_REDUCE_SURVIVORS = 64
 MAX_REDUCE_TILES = 32
 REDUCER_LIMITS = dict(
@@ -638,7 +825,7 @@ def _largest_pairs(dimension, part, pairs, rules, origins):
         yield max(pairs, key=lambda pair: sizes[pair[0]][index] + sizes[pair[1]][index])
 
 
-def _tiled_relations(journal, dimension, part, pairs, rules, origins, review):
+def _tiled_relations(journal, dimension, part, pairs, rules, origins, review, revision):
     from semantica_agent.semantic_audit.contracts import ReduceRelationResponse
 
     from .semantic_verify import _RELATION, request
@@ -678,7 +865,7 @@ def _tiled_relations(journal, dimension, part, pairs, rules, origins, review):
         if executed >= MAX_REDUCE_TILES:
             raise _ReduceWindowError(_LIMIT)
         executed += 1
-        checkpoint = digest([REDUCER_REVISION, dimension, level, *indices, keys, edges])
+        checkpoint = digest([revision, dimension, level, *indices, keys, edges])
         votes = _relations(journal, dimension, keys, edges, rules, origins, group_digest=checkpoint)
         if votes.keys() != set(edges):
             raise ValueError(_REVIEW)
@@ -739,23 +926,28 @@ class ReduceBudgetError(BudgetError):
         self.blocked = blocked
 
 
-def _pre_clusters(group, rules, parse):
+def _pre_clusters(group, rules, parse, *, ast_v2):
     from .target_triage import is_safe_public_label
 
     buckets = defaultdict(list)
     clusters = {}
     for key in group:
         rule = rules[key]
-        tree = parse(rule.formula, strip_qualifiers=False) if rule.formula else None
+        tree = None
+        if rule.formula:
+            tree = parse(rule.formula) if ast_v2 else parse(rule.formula, strip_qualifiers=False)
         if (rule.formula and tree is None) or (
             rule.display_label
             and not is_safe_public_label(rule.target, rule.display_label, require_distinct=False)
         ):
             clusters[key] = [key]
             continue
+        assertion = unicodedata.normalize("NFC", rule.assertion.strip())
+        if ast_v2 and rule.formula and rule.assertion.strip() == rule.formula.strip():
+            assertion = tree
         signature = (
             rule.statement_type,
-            unicodedata.normalize("NFC", rule.assertion.strip()),
+            assertion,
             tree,
             rule.unit,
             rule.precision,
@@ -795,20 +987,22 @@ def reduce_rules_v2(by_source, *, journal):
     representatives = dict(rules)
     review = {}
     config = getattr(getattr(journal.calls, "run", None), "config", None) or {}
-    tiled = config.get("reducer_revision") == REDUCER_REVISION
+    revision = config.get("reducer_revision")
+    tiled = revision in (LEGACY_TILED_REVISION, REDUCER_REVISION)
+    ast_v2 = revision == REDUCER_REVISION
     pre_clusters = {}
     comparison_origins = {}
     max_reductions = math.isqrt(2 * MAX_REDUCE_TILES * 128 * MAX_REDUCE_SURVIVORS)
     max_part = max_reductions + MAX_REDUCE_SURVIVORS if tiled else 129
     budget_exceeded = False
-    # Scope parsed business formulas to this run. Cluster and conflict
-    # comparisons deliberately use different qualifier modes.
-    parse = lru_cache(maxsize=1024)(_normalized_formula_ast)
+    # Keep parsed formulas local to the run. Only frozen executions use
+    # different qualifier modes for pre-clustering and conflict checks.
+    parse = _formula_parser(ast_v2)
     for (dimension, _), group in groups.items():
         if tiled:
             if budget_exceeded:
                 break
-            clusters = _pre_clusters(group, rules, parse)
+            clusters = _pre_clusters(group, rules, parse, ast_v2=ast_v2)
             pre_clusters.update(clusters)
             group = [k for k in group if k in clusters]
             for rep, originals in clusters.items():
@@ -820,10 +1014,12 @@ def reduce_rules_v2(by_source, *, journal):
                 continue
             oversized = len(part) > max_part
             if oversized:
-                for key in _bucket_proven_conflicts(part, rules, tiled=tiled, parse=parse):
+                for key in _bucket_proven_conflicts(
+                    part, rules, tiled=tiled, parse=parse, ast_v2=ast_v2
+                ):
                     review[key] = _CONFLICT
             else:
-                pairs = _pending_pairs(part, rules, review, tiled, parse)
+                pairs = _pending_pairs(part, rules, review, tiled, parse, ast_v2=ast_v2)
                 if not pairs:
                     continue
             if budget_exceeded:
@@ -833,7 +1029,7 @@ def reduce_rules_v2(by_source, *, journal):
                     raise _ReduceWindowError(_LIMIT)
                 if tiled:
                     relations = _tiled_relations(
-                        journal, dimension, part, pairs, rules, comparison_origins, review
+                        journal, dimension, part, pairs, rules, comparison_origins, review, revision
                     )
                     for rep, members in _clusters(part, rules, relations, review).items():
                         for key in members:
