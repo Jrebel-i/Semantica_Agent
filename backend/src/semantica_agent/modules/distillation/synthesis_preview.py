@@ -2,6 +2,7 @@
 
 import json
 from bisect import bisect_right
+from collections import defaultdict
 from functools import cache
 from itertools import accumulate
 from uuid import uuid4
@@ -247,6 +248,81 @@ def publication_closed(db, runs, anchors=(), bindings=(), refs=()):
             if key in whole or _covers(index, key, right, left):
                 return False
     return True
+
+
+def _spans_overlap(q_span, p_span):
+    doc, version, left, right = q_span
+    other_doc, other_version, start, end = p_span
+    if doc != other_doc or (version and other_version and version != other_version):
+        return False
+    return None in (left, right, start, end) or (start <= right and end >= left)
+
+
+def quarantine_overlap_run_ids(
+    db,
+    runs,
+    anchors=(),
+    bindings=(),
+    refs=(),
+    *,
+    claims=None,
+    reused_anchors=(),
+    reused_bindings=(),
+    quarantine_runs=None,
+) -> set[str]:
+    """Attribute a failed closure check, blocking the batch for any unknown owner."""
+    ids = {r.run_id for r in runs}
+    q_ids = {r.run_id for r in (quarantine_runs or runs)}
+    stmt, read = _evidence_query(db, Evidence.run_id)
+    quarantined = read(stmt.where(Evidence.run_id.in_(q_ids)).filter_by(status="QUARANTINED")).all()
+    if not quarantined:
+        return set()
+
+    by_fingerprint = defaultdict(set)
+    by_span = defaultdict(set)
+    for claim in (claims or {}).values():
+        for source in claim.sources:
+            by_fingerprint[source.fingerprint].add(source.run_id)
+            by_span[span_tuple(source.anchor)].add(source.run_id)
+
+    # Keep each public occurrence separate: reused or unowned references must never
+    # inherit ownership from a fresh claim sharing identical coordinates.
+    public = [
+        (row.fingerprint, span_tuple(row.anchor), {row.run_id})
+        for row in read(stmt.where(Evidence.run_id.in_(ids)).filter_by(status="MERGED"))
+    ]
+    for anchor in anchors:
+        data = anchor if isinstance(anchor, dict) else anchor.model_dump()
+        if data.get("source_type", "zone_a") == "zone_a":
+            key, span = data.get("evidence_id"), span_tuple(data)
+            public.append((key, span, by_fingerprint[key] | by_span[span]))
+    for anchor in reused_anchors:
+        data = anchor if isinstance(anchor, dict) else anchor.model_dump()
+        if data.get("source_type", "zone_a") == "zone_a":
+            public.append((data.get("evidence_id"), span_tuple(data), set()))
+    for binding in bindings:
+        data = binding if isinstance(binding, dict) else binding.model_dump()
+        for source in data["source_evidence_refs"]:
+            span = span_tuple(source)
+            public.append((None, span, by_span[span]))
+    for binding in reused_bindings:
+        data = binding if isinstance(binding, dict) else binding.model_dump()
+        for source in data["source_evidence_refs"]:
+            public.append((None, span_tuple(source), set()))
+    for doc, version in _zone_a_anchors(list(refs), [], []):
+        public.append((None, (doc, version, None, None), set()))
+
+    offending_ids = set()
+    for row in quarantined:
+        q_span = span_tuple(row.anchor)
+        for fingerprint, span, owners in public:
+            if fingerprint == row.fingerprint or _spans_overlap(q_span, span):
+                if not owners or not owners <= ids:
+                    return ids
+                if row.run_id in ids:
+                    offending_ids.add(row.run_id)
+                offending_ids.update(owners)
+    return offending_ids
 
 
 def is_span_excluded(span, excluded_spans, index=None):
