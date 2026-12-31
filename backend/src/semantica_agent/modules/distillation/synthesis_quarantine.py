@@ -32,6 +32,15 @@ from .semantic_verify import (
 from .semantic_wire import UNRESOLVED_CONTEXT_REASON, Stage2EvidenceIndex
 
 
+class _MissingReceipt(KeyError):
+    pass
+
+
+class _ReceiptSlots(dict):
+    def __missing__(self, slot):
+        raise _MissingReceipt(slot)
+
+
 def _attempt(db, run, row, ancestors):
     for rid in ancestors:
         owner = db.get(ledger.Run, rid)
@@ -69,13 +78,13 @@ def _attempt(db, run, row, ancestors):
             ):
                 raise ValueError
             return receipt
-    raise ValueError
+    raise _MissingReceipt
 
 
 def _receipts(db, run, pending):
     batch = records.BatchRecord
     ancestors = records.eligible_ancestor_run_ids(db, run)
-    index = defaultdict(dict)
+    index = defaultdict(_ReceiptSlots)
     rows = list(db.scalars(select(batch).filter_by(run_id=run.run_id)))
     # Follow audit -> primary -> prior primary edges, including non-pending peers.
     needed = {"extract": set(pending), "repair": set(pending)}
@@ -248,6 +257,52 @@ def _proof(item, receipts, roles, source=None):
     )
 
 
+def _pending_proofs(db, run, pending, roles):
+    from .migration_verification import _reduction_sources
+
+    texts = _reduction_sources(db, run, set(pending))
+    receipts = _receipts(db, run, set(pending))
+    return {
+        k: _proof(
+            r,
+            receipts,
+            roles,
+            dict(id=k, anchor=r.anchor, mentions=r.mentions, text=texts[k], target=run.target),
+        )
+        for k, r in pending.items()
+    }
+
+
+def inspect_pending_quarantine_readiness(db, run, issues):
+    """Report local proof status only. A ready source grants no run transition."""
+    models = run.config.get("models", [])
+    supported = run.config.get("protocol") == PROTOCOL_V3 and len(models) in (2, 3)
+    roles = [(i, f"verifier_{i}") for i in range(1, len(models))]
+    statuses = {}
+    rows = db.scalars(
+        select(ledger.Evidence).filter_by(run_id=run.run_id, required=True, status="PENDING")
+    )
+    for row in rows:
+        key = row.fingerprint
+        if (
+            not supported
+            or issues.get(key) != row.reason
+            or not stage2_reason_quarantinable(row.reason)
+        ):
+            statuses[key] = "ineligible"
+            continue
+        try:
+            # Follow the full dependency chain for this source, isolating unrelated failures.
+            _pending_proofs(db, run, {key: row}, roles)
+        except _MissingReceipt:
+            statuses[key] = "missing_receipt"
+        except (AppError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+            statuses[key] = "invalid_proof"
+        else:
+            statuses[key] = "ready"
+    return statuses
+
+
 def quarantine_pending(db, run, user_id, issues):
     models = run.config.get("models", [])
     if run.config.get("protocol") != PROTOCOL_V3 or len(models) not in (2, 3):
@@ -273,19 +328,7 @@ def quarantine_pending(db, run, user_id, issues):
     ):
         return
     try:
-        from .migration_verification import _reduction_sources
-
-        texts = _reduction_sources(db, run, set(pending))
-        receipts = _receipts(db, run, set(pending))
-        proofs = {
-            k: _proof(
-                r,
-                receipts,
-                roles,
-                dict(id=k, anchor=r.anchor, mentions=r.mentions, text=texts[k], target=run.target),
-            )
-            for k, r in pending.items()
-        }
+        proofs = _pending_proofs(db, run, pending, roles)
     except (AppError, ValueError, TypeError, KeyError, IndexError, AttributeError):
         return
     run.version += 1
