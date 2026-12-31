@@ -199,7 +199,15 @@ def test_legacy_window_and_small_checkpoint():
     for journal in (old, new):
         run(journal, rules)
         assert journal.requests[0][1] == records.digest(sorted(map(semantic_fingerprint, rules)))
-    assert old.requests == new.requests
+    for revision in ("reduce-tile-v1", "reduce-tile-v2"):
+        frozen = Journal(output=600)
+        frozen.calls.run.config["reducer_revision"] = revision
+        run(frozen, rules)
+        assert frozen.requests == old.requests
+    assert new.requests == [
+        (role, group, dict(payload, relation_definitions=reduce._RELATION_DEFINITIONS))
+        for role, group, payload in old.requests
+    ]
     _, blocked = run(old, [rule(i) for i in range(10)])
     assert set(blocked.values()) == {reduce._LIMIT}
     assert len(old.requests) == 3

@@ -31,7 +31,7 @@ from semantica_agent.semantic_audit.coverage import index_sources, validate_disp
 
 from . import semantic_reduce as reducer
 from .budget_ledger import _Reservation
-from .evidence_identity import Narrative, semantic_fingerprint
+from .evidence_identity import Narrative, evidence_fingerprint, semantic_fingerprint
 from .evidence_ledger import Evidence
 from .semantic_verify import (
     PROTOCOL_V3,
@@ -321,16 +321,179 @@ def has_dual_verification(db, runs, verified):
         return False
 
 
-def _complete_reductions(config, rules, origins, reductions):
+def _reduction_sources(db, run, source_ids):
+    """Restore the original spans from the pinned snapshot, never from a live document."""
+    from .evidence_sources import _original
+
+    catalog = snapshot_catalog(db, run.project_id, run.frozen["a_snapshot_ref"])
+    by_document = defaultdict(list)
+    for key, anchor in db.execute(
+        select(Evidence.fingerprint, Evidence.anchor).filter_by(run_id=run.run_id)
+    ):
+        if key in source_ids:
+            by_document[anchor["doc_id"]].append((key, anchor))
+    texts = {}
+    for doc_id, rows in by_document.items():
+        version_id, checksum = catalog[doc_id]
+        data = verified_payload(db, run.project_id, doc_id, version_id, checksum)
+        for key, anchor in rows:
+            if (anchor["project_id"], anchor["version_id"]) != (run.project_id, version_id):
+                raise ValueError
+            _, text = _original(anchor, data, data)
+            if evidence_fingerprint(anchor, text) != key:
+                raise ValueError
+            texts[key] = text
+    if texts.keys() != source_ids:
+        raise ValueError
+    return texts
+
+
+def _matches_payload(config, payload, checksum):
+    return digest(payload) == checksum
+
+
+def _verified_matrix(keys, origin, edges, remaining, checkpoint):
+    # Every survivor in a matrix block travels in exactly the same requests, even
+    # when some members have no overlap with the other block in a request.
+    memberships = defaultdict(set)
+    for group, (inputs, _) in remaining.items():
+        for key in inputs:
+            memberships[key].add(group)
+    blocks = []
+    for key in keys:
+        if not blocks or (
+            origin[key] != origin[blocks[-1][-1]] or memberships[key] != memberships[blocks[-1][-1]]
+        ):
+            blocks.append([])
+        blocks[-1].append(key)
+    locations = {key: i for i, block in enumerate(blocks) for key in block}
+    pending = defaultdict(list)
+    for a, b in edges:
+        i, j = locations[a], locations[b]
+        if i >= j:
+            return False
+        pending[i, j].append((a, b))
+    if len(pending) != len(remaining):
+        return False
+    for (i, j), comparisons in pending.items():
+        inputs = blocks[i] + blocks[j]
+        group = checkpoint("cross", [i, j], inputs, comparisons)
+        if group not in remaining:
+            return False
+        actual, votes = remaining[group]
+        if actual != inputs or list(votes) != comparisons:
+            return False
+    return True
+
+
+def _verified_tiles(revision, dimension, part, pairs, rules, tiles):
+    if not tiles or len(tiles) > reducer.MAX_REDUCE_TILES:
+        return False
+
+    def complete_equivalence():
+        all_votes = {}
+        for _, votes in tiles.values():
+            all_votes.update(votes)
+        final_review = {}
+        reducer._clusters(part, rules, all_votes, final_review)
+        return not final_review
+
+    if digest(part) in tiles:
+        inputs, votes = tiles[digest(part)]
+        return (
+            len(tiles) == 1
+            and inputs == part
+            and list(votes) == pairs
+            and complete_equivalence()
+        )
+    if revision is None:
+        return False
+
+    def checkpoint(level, indices, keys, edges):
+        return digest([revision, dimension, level, *indices, keys, edges])
+
+    # Edge-free leaves make no call. Their number lies between the smallest
+    # contiguous partition without overlaps and the number of individual rules.
+    remaining = dict(tiles)
+    origin = {}
+    survivors = set()
+    review = {}
+    first_index = last_index = 0
+    stop = ""
+    for start, key in enumerate(part):
+        if key in origin:
+            continue
+        for group, (inputs, votes) in remaining.items():
+            if inputs[0] != key:
+                continue
+            index = next(
+                (
+                    i
+                    for i in range(first_index, last_index + 1)
+                    if group == checkpoint("leaf", [i], inputs, list(votes))
+                ),
+                None,
+            )
+            if index is None:
+                continue
+            if inputs != part[start : start + len(inputs)] or inputs == part:
+                return False
+            members = set(inputs)
+            if list(votes) != sorted((a, b) for a, b in pairs if a in members and b in members):
+                return False
+            origin.update(dict.fromkeys(inputs, group))
+            survivors.update(reducer._clusters(inputs, rules, votes, review))
+            first_index = last_index = index + 1
+            stop = ""
+            del remaining[group]
+            break
+        else:
+            if not stop or (rules[key].effective_from or "") <= stop:
+                first_index += 1
+            last_index += 1
+            stop = rules[key].effective_to or "9999-12-31"
+            origin[key] = None
+            survivors.add(key)
+    if review or len(survivors) > reducer.MAX_REDUCE_SURVIVORS:
+        return False
+    keys = [key for key in part if key in survivors]
+    # Equal intervals in each verified clique guarantee the same overlap for its minimum.
+    edges = [
+        (a, b)
+        for a, b in pairs
+        if a in survivors and b in survivors and (origin[a] is None or origin[a] != origin[b])
+    ]
+    if not edges:
+        return not remaining and complete_equivalence()
+    root = checkpoint("root", [], keys, edges)
+    if root in remaining:
+        inputs, votes = remaining[root]
+        return (
+            len(remaining) == 1
+            and inputs == keys
+            and list(votes) == edges
+            and edges != pairs
+            and complete_equivalence()
+        )
+    return _verified_matrix(keys, origin, edges, remaining, checkpoint) and complete_equivalence()
+
+
+def _complete_reductions(
+    config, rules, origins, reductions, *, source_texts=None, load_sources=None
+):
     """Rebuild comparisons before looking at receipts. Tiles may partition one group."""
     revision = config.get("reducer_revision")
-    tiled = revision in (reducer.LEGACY_TILED_REVISION, reducer.REDUCER_REVISION)
-    ast_v2 = revision == reducer.REDUCER_REVISION
+    tiled = revision in reducer.TILED_REVISIONS
+    if revision is not None and not tiled:
+        return False
+    ast_v2 = revision in reducer.AST_V2_REVISIONS
+    origins = dict(origins)
     groups = defaultdict(list)
     for key in sorted(rules, key=lambda k: (rules[k].effective_from or "", k)):
         rule = rules[key]
         groups[reducer._DIMENSIONS[rule.statement_type], reducer._context(rule)].append(key)
     expected = {}
+    parts = []
     parse = reducer._formula_parser(ast_v2)
     for (dimension, _), group in groups.items():
         if tiled:
@@ -345,24 +508,58 @@ def _complete_reductions(config, rules, origins, reductions):
             pairs = reducer._pending_pairs(part, rules, conflicts, tiled, parse, ast_v2=ast_v2)
             if conflicts:
                 return False
-            for pair in pairs:
-                expected[pair] = dimension, part
-    for (group_digest, checksum, inputs, relations), roles in reductions.items():
-        if roles != set(_ROLES):
+            if pairs:
+                tiles = {}
+                parts.append((dimension, part, pairs, tiles))
+                for key in part:
+                    expected[key] = dimension, tiles
+
+    excerpts = {}
+    if revision == reducer.REDUCER_REVISION and reductions:
+        participants = {key for _, _, inputs, _ in reductions for key in inputs}
+        if not participants <= expected.keys():
             return False
-        pairs = [(a, b) for a, b, _ in relations]
-        dimension, part = expected[pairs[0]]
-        if (not tiled or tuple(part) == inputs) and group_digest != digest(part):
+        ids = set().union(*(origins[key] for key in participants))
+        restricted = ()
+        if load_sources:
+            source_texts, restricted = load_sources(ids)
+        excerpts = reducer._source_excerpts(source_texts or {}, ids, restricted)
+
+    for (group, checksum, inputs, edges), role_votes in reductions.items():
+        if not inputs or not edges or len(edges) > 128 or set(role_votes) != set(_ROLES):
             return False
-        if (
-            len(set(inputs)) != len(inputs)
-            or not set(inputs) <= set(part)
-            or any(expected.pop(pair) != (dimension, part) for pair in pairs)
+        # Frozen pre-v2 callers supplied unanimous triples and a role set.
+        if isinstance(role_votes, set) and not ast_v2:
+            role_votes = dict.fromkeys(role_votes, tuple(kind for _, _, kind in edges))
+            edges = tuple((a, b) for a, b, _ in edges)
+        if not isinstance(role_votes, dict) or any(
+            len(votes) != len(edges) or not set(votes) <= reducer._COMPATIBLE
+            for votes in role_votes.values()
         ):
             return False
-        if checksum != digest(reducer._payload(dimension, inputs, pairs, rules, origins)):
+        if len(set(inputs)) != len(inputs) or len(set(edges)) != len(edges):
             return False
-    return not expected
+        if inputs[0] not in expected:
+            return False
+        dimension, tiles = expected[inputs[0]]
+        if group in tiles or any(k not in expected or expected[k][1] is not tiles for k in inputs):
+            return False
+        payload = reducer._payload(
+            dimension, inputs, list(edges), rules, origins, revision=revision, excerpts=excerpts
+        )
+        if not _matches_payload(config, payload, checksum):
+            return False
+        tiles[group] = (
+            list(inputs),
+            {
+                pair: reducer._decision({votes[i] for votes in role_votes.values()})
+                for i, pair in enumerate(edges)
+            },
+        )
+    return all(
+        _verified_tiles(revision, dimension, part, pairs, rules, tiles)
+        for dimension, part, pairs, tiles in parts
+    )
 
 
 def _match_receipts(db, run, rows, verified, models, *, dispatched=None, counts=None):
@@ -375,7 +572,7 @@ def _match_receipts(db, run, rows, verified, models, *, dispatched=None, counts=
             )
         )
     candidates, inventories, votes = {}, {}, {}
-    reductions = defaultdict(set)
+    reductions = defaultdict(dict)
     for row in rows:
         if (
             row.protocol_version != PROTOCOL_V3
@@ -400,11 +597,11 @@ def _match_receipts(db, run, rows, verified, models, *, dispatched=None, counts=
                 for r in relations
             ):
                 return False
-            pairs = tuple((r.left_id, r.right_id, r.relation) for r in relations)
+            pairs = tuple((r.left_id, r.right_id) for r in relations)
             roles = reductions[row.group_digest, row.candidate_digest, tuple(row.inputs), pairs]
             if row.role in roles:
                 return False
-            roles.add(row.role)
+            roles[row.role] = tuple(r.relation for r in relations)
             continue
         if row.group_digest != digest(row.inputs):
             return False
@@ -472,4 +669,12 @@ def _match_receipts(db, run, rows, verified, models, *, dispatched=None, counts=
             )
             if counts is not None:
                 counts[role, "passed"] += 1
-    return complete and _complete_reductions(run.config, originals, origins, reductions)
+    if not complete:
+        return False
+
+    def load_sources(ids):
+        return _reduction_sources(db, run, ids), reducer._excerpt_restrictions(db, run)
+
+    return _complete_reductions(
+        run.config, originals, origins, reductions, load_sources=load_sources
+    )
