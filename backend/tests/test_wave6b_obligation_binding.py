@@ -79,6 +79,22 @@ def test_sibling_cannot_replace_the_linked_literal():
     owner = Claim("definition", "count 14")
     linked = Claim("boundary", "unrelated")
     assert codes("count 14; review sample", "review sample", linked, owner) == [DRIFT]
+    assert codes("count 14; review A", "review", Claim("boundary", "review B"), owner) == [DRIFT]
+
+
+def test_round2_regression_guards():
+    # B3: contradictory nonnumeric condition on sibling must fail
+    contradictory = Claim("definition", "only A rate >= 14%", ("exclude A",))
+    review = Claim("boundary", "review")
+    assert codes("only A rate >= 14%; review", "review", review, contradictory) == [DRIFT]
+    # B7: unrelated numeric clause in definition assertion must not satisfy original count
+    bad_def = Claim("definition", "urgent samples expedite; other 14", ("urgent samples",))
+    assert codes("urgent samples expedite; count 14", "expedite", bad_def) == [DRIFT]
+    # B4: consequence token cannot be supplied as a condition
+    conseq_cond = Claim(
+        "definition", "urgent samples expedite dispatch", ("urgent samples", "dispatch")
+    )
+    assert codes("urgent samples expedite dispatch", "expedite", conseq_cond) == [OMITTED]
 
 
 @pytest.mark.parametrize("kind", ["FORMULA", "UNIT", "PERIOD"])

@@ -761,11 +761,7 @@ def _definition_condition_consequence_preserved(claim, *, original, literal) -> 
         return False
     antecedent, found, _ = source.partition(literal)
     conditions = [_normalize(c).strip() for c in claim.conditions]
-    return (
-        bool(found)
-        and all(_contains_term(c, source) for c in conditions)
-        and any(_contains_term(c, antecedent) for c in conditions)
-    )
+    return bool(found) and all(_contains_term(c, antecedent) for c in conditions)
 
 
 _START = re.compile(
@@ -978,7 +974,12 @@ def _sibling_preserves_numeric_fact(
         ):
             continue
         text = _normalize(claim.assertion)
-        if extract_numeric_facts(text) != {fact} or _NEGATIVE.search(text):
+        if (
+            extract_numeric_facts(text) != {fact}
+            or _NEGATIVE.search(text)
+            or claim.exceptions
+            or any(_NEGATIVE.search(_normalize(c)) for c in claim.conditions)
+        ):
             continue
         # Match subject, operator and unit together. A second occurrence of
         # the same number can assert a different relationship.
@@ -1385,7 +1386,7 @@ def validate_semantic_binding(
                 )
             ):
                 return defect(code)
-            text = claim_text
+            text = _obligation_clause(original, literal) or text
     if literal_code and not _contains_code_literal(literal_code, text):
         return defect("FORMULA_OR_UNIT_DRIFT")
     if not check_symbolic and kind not in {"UNIT", "PERIOD"}:
@@ -1407,8 +1408,11 @@ def validate_semantic_binding(
             or kind in {"FORMULA", "UNIT", "PERIOD"}
             or not related_claims
             or extract_numeric_facts(claim_text)
-            or not _contains_term(literal.strip(), text)
             or not (local := _obligation_clause(original, literal))
+            or not any(
+                _obligation_clause(_normalize(c.assertion), literal) == local
+                for c in linked_claims
+            )
             or not _sibling_preserves_numeric_fact(
                 next(iter(numbers)),
                 original=original,
