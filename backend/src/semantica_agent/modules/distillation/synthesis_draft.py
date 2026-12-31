@@ -48,7 +48,7 @@ from .synthesis_preview import (
 )
 from .synthesis_review import BlockerKind, set_run_blocker
 from .target_triage import _norm_text, is_safe_public_label
-from .topic_evidence import SourceSpan, freeze_topics
+from .topic_evidence import SourceSpan, freeze_topics, signature
 from .usecases import (
     CreateProposalRequest,
     EvidenceAnchorInput,
@@ -216,6 +216,52 @@ def _variant_source_identity(row, link):
                   link.get("mention_ids"), row.mentions)
 
 
+def _check_process_paragraphs(link, asset, topics, changed_topics, anchor):
+    children = link.get("process_paragraphs")
+    if (
+        not children
+        or not asset
+        or asset.kind != "knowledge"
+        or digest(asset.ref, children, anchor) != link.get("process_identity")
+        or link.get("paragraph") != asset.ref + "#" + children[0]["section_anchor"]
+        or link.get("paragraph_sha256") != children[0]["content_sha256"]
+    ):
+        raise invalid()
+    changed = asset.ref in changed_topics
+    if link.get("topic_binding_required") and not changed:
+        raise invalid()
+    bindings = {}
+    for topic in topics:
+        if topic["knowledge_ref"] == asset.ref:
+            if topic["section_anchor"] in bindings:
+                raise invalid()
+            bindings[topic["section_anchor"]] = topic
+    # A single forward cursor consumes each occurrence at most once, in source order.
+    sections = iter(asset.payload["sections"])
+    for child in children:
+        expected = signature(child)
+        for section in sections:
+            if signature(section) != expected:
+                continue
+            key = section["section_anchor"]
+            if not changed:
+                if key == child["section_anchor"]:
+                    break
+                continue
+            binding = bindings.get(key)
+            if (
+                binding
+                and binding["content_sha256"] == child["content_sha256"]
+                and not binding["needs_rebind"]
+                and any(
+                    _span_key(span) == _span_key(anchor) for span in binding["source_evidence_refs"]
+                )
+            ):
+                break
+        else:
+            raise invalid()
+
+
 def check_routes(db, proposal, runs, *, actor_user_id=None):
     """An edited draft must still implement its verified statements at approval time."""
     revision = db.scalar(
@@ -369,7 +415,9 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                 concept = assets.get(cref)
                 if not concept or asset_identity(concept) != expected_identity:
                     raise invalid()
-            if paragraph := link.get("paragraph"):
+            if "process_paragraphs" in link or "process_identity" in link:
+                _check_process_paragraphs(link, asset, topics, changed_topics, row.anchor)
+            elif paragraph := link.get("paragraph"):
                 ref = paragraph.partition("#")[0]
                 if (
                     ref not in assets
@@ -972,6 +1020,27 @@ def _record_routes(db, runs, claims, user_id, plan):
                     )
                 )
                 route = links[-1]
+                route.pop("process_paragraphs", None)
+                route.pop("process_identity", None)
+                if c.statement.statement_type == "process" and c.paragraph:
+                    children = plan.process_paragraphs[id(c)]
+                    # Keep the singular fields for legacy readers alongside stronger identity.
+                    if (
+                        len(children) > 1
+                        or len(children[0]["heading_path"]) > 1
+                        or any(
+                            line.lstrip().startswith(
+                                ("# ", "## ", "### ", "#### ", "##### ", "###### ")
+                            )
+                            for line in c.statement.assertion.splitlines()
+                        )
+                        or sum(
+                            s["content_sha256"] == c.paragraph_sha256
+                            for s in assets[c.ref].payload["sections"]
+                        ) > 1
+                    ):
+                        route["process_paragraphs"] = children
+                        route["process_identity"] = digest(c.ref, children, row.anchor)
                 route.pop("delivered_facts", None)
                 route.pop("note_identities", None)
                 if c.destination != "reference" and (
