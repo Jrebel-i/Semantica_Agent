@@ -732,6 +732,8 @@ class VariantCandidate:
     override: bool
     peers: list[Claim] = field(default_factory=list)
     restrictions: list[Claim] = field(default_factory=list)
+    # Independently routed mappings still constrain execution.
+    external_restrictions: list[Claim] = field(default_factory=list)
     metadata: list[Claim] = field(default_factory=list)
     corroborating: list[Claim] = field(default_factory=list)
     ambiguous: bool = False

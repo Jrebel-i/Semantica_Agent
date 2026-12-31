@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from enum import StrEnum
 
 from semantica_agent.modules.semantics.ledger import _append_binding
 from semantica_agent.modules.semantics.scoped import predicate
@@ -30,12 +31,34 @@ _LINK = r"\s*(?:对应|映射到|绑定到|使用|用|为|[:：=])\s*"
 _FILTER = re.compile(r"筛选|过滤|仅限|\b(?:where|filter_predicate)\b", re.I)
 
 
+class BindingOutcome(StrEnum):
+    BOUND = "bound"
+    NOT_REQUIRED = "not_required"
+    MISSING_METADATA = "missing_metadata"
+    REVIEW_REQUIRED = "review_required"
+
+
+@dataclass(frozen=True)
+class BindingDecision:
+    outcome: BindingOutcome
+    ref: str | None = None
+    reason_code: str | None = None
+    message: str = ""
+    cause: Exception | None = None
+
+
 class MappingUnproven(ValueError):
     code = "MAPPING_UNPROVEN"
 
 
 class MappingAmbiguous(MappingUnproven):
     code = "MAPPING_AMBIGUOUS"
+
+
+class _MissingGrain(MappingUnproven):
+    def __init__(self, table_fqn):
+        super().__init__("请核实冻结快照中的来源表及唯一粒度")
+        self.table_fqn = table_fqn
 
 
 def _unique(values):
@@ -231,7 +254,32 @@ def _distinct_role_fields(model, fields, role):
     return model, [dataset + "." + alias, *fields[1:]]
 
 
-def _dataset(docs, catalog, logical, table_name, columns, condition, declared_grain):
+def _validate_declared_grain(table, dataset, declared_grain):
+    if declared_grain == "不适用":
+        return
+    aliases = {
+        field["name"].casefold(): field["expression"]["sql"]
+        for field in (dataset or {}).get("fields", ())
+    }
+    resolved = set()
+    for part in re.split(r"[,，、]\s*", declared_grain):
+        key = part.strip().casefold()
+        try:
+            try:
+                physical = table.exact_column_name(key)
+            except ValueError:
+                physical = table.exact_column_name(aliases[key])
+        except (ValueError, KeyError) as exc:
+            raise MappingUnproven("请核实定义中的粒度与冻结快照的一致性") from exc
+        if not key or physical in resolved:
+            raise MappingUnproven("请核实定义中的粒度与冻结快照的一致性")
+        resolved.add(physical)
+
+
+def _dataset(docs, catalog, evidence, owner, concept_ref):
+    logical, table_name = evidence["logical"], evidence["table"]
+    columns, condition = evidence["columns"], evidence["condition"]
+    declared_grain = evidence["grain"]
     if not catalog:
         raise MappingUnproven("缺少冻结的 B 区快照，请核实")
     table = catalog.resolve_table(table_name) if table_name else None
@@ -281,10 +329,10 @@ def _dataset(docs, catalog, logical, table_name, columns, condition, declared_gr
     else:
         path, model, dataset = _unique(datasets) or (None, None, None)
         name = column
-    if isinstance(table, AdmissionBlocker) or len(table.grain_candidates) != 1:
+    if isinstance(table, AdmissionBlocker) or len(table.grain_candidates) > 1:
         raise MappingUnproven("请核实冻结快照中的来源表及唯一粒度")
-    (grain,) = table.grain_candidates
-    if not grain or len(set(grain)) != len(grain):
+    grain = table.grain_candidates[0] if table.grain_candidates else ()
+    if table.grain_candidates and (not grain or len(set(grain)) != len(grain)):
         raise MappingUnproven("请核实冻结快照中的粒度字段")
     node = None
     required = [*requested_columns, *grain, *table.partition_columns]
@@ -308,17 +356,53 @@ def _dataset(docs, catalog, logical, table_name, columns, condition, declared_gr
                     raise MappingAmbiguous("同一来源列有多个逻辑字段，请核实歧义")
                 aliases[sql] = field["name"]
         ext = dataset.get("nonportable_extensions")
-        if (
+        if grain and (
             not set(grain).issubset(aliases)
             or not ext
             or set(ext[0]["data"].get("grain", [])) != {aliases[g] for g in grain}
         ):
             raise MappingUnproven("请核实既有模型的粒度、分区列和筛选字段")
-    if aliases.keys() != exact.keys():
+    extend_dataset = aliases.keys() != exact.keys()
+    if extend_dataset:
         for key in exact:
             aliases.setdefault(key, key)
         if len(set(aliases.values())) != len(aliases):
             raise MappingAmbiguous("新增来源列与既有逻辑字段有歧义，请核实")
+    if dataset:
+        existing_by_name = {
+            field["name"]: field["expression"]["sql"]
+            for field in dataset["fields"]
+            if not (
+                (role := projections.get((model["name"], dataset["name"] + "." + field["name"])))
+                and field["name"] == _role_field(role, field["expression"]["sql"].casefold())
+            )
+        }
+        existing_by_sql = {sql.casefold(): name for name, sql in existing_by_name.items()}
+        for physical, logical_name in aliases.items():
+            exact_sql = exact[physical]
+            if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,47}", logical_name):
+                raise MappingUnproven("逻辑字段名称无效，请核实")
+            if logical_name in existing_by_name and existing_by_name[logical_name] != exact_sql:
+                raise MappingAmbiguous("已有数据集缺少一致的物理列绑定，请核实")
+            if (
+                exact_sql.casefold() in existing_by_sql
+                and existing_by_sql[exact_sql.casefold()] != logical_name
+            ):
+                raise MappingAmbiguous("已有数据集已将物理列绑定至其他逻辑字段，请核实")
+    rewritten = None
+    if node is not None:
+        rewritten = _rewrite_columns(node, aliases, predicate=True)
+        predicate(rewritten, set(aliases.values()), "filter_predicate")
+    # Only a fully proved request can be deferred. Never synthesize a grainless dataset.
+    if not table.grain_candidates:
+        _validate_declared_grain(table, dataset, declared_grain)
+        if model and dataset:
+            fields = [dataset["name"] + "." + aliases[value] for value in requested_columns]
+            _check_existing_binding(
+                docs, owner, concept_ref, model, fields, rewritten, evidence["role_alias"]
+            )
+        raise _MissingGrain(table.table_fqn)
+    if extend_dataset:
         evidence = _DatasetEvidence(
             table.table_fqn, table.raw_table_fqn, aliases, {}, exact, [aliases[g] for g in grain]
         )
@@ -334,12 +418,30 @@ def _dataset(docs, catalog, logical, table_name, columns, condition, declared_gr
         keys = re.split(r"[,，、]\s*", declared_grain.casefold())
         if keys not in (list(grain), [aliases[key].casefold() for key in grain]):
             raise MappingUnproven("请核实定义中的粒度与冻结快照的一致性")
-    rewritten = None
-    if node is not None:
-        rewritten = _rewrite_columns(node, aliases, predicate=True)
-        predicate(rewritten, set(aliases.values()), "filter_predicate")
     fields = [dataset["name"] + "." + aliases[value] for value in requested_columns]
     return path, model, fields, rewritten
+
+
+def assess_definition_binding(
+    docs, catalog, source_lines, claim, owner, concept_ref, *, pending_tables=()
+) -> BindingDecision:
+    try:
+        ref = bind_definition(docs, catalog, source_lines, claim, owner, concept_ref)
+    except MappingUnproven as exc:
+        if isinstance(exc, _MissingGrain) and exc.table_fqn.casefold() in {
+            t.casefold() for t in pending_tables
+        }:
+            return BindingDecision(
+                BindingOutcome.MISSING_METADATA,
+                reason_code="B_GRAIN_MISSING",
+                message="冻结快照缺少唯一物理粒度，已保留本体概念与业务规则，待补充粒度后再建立映射",
+            )
+        return BindingDecision(
+            BindingOutcome.REVIEW_REQUIRED, reason_code=exc.code, message=str(exc), cause=exc
+        )
+    if ref is None:
+        return BindingDecision(BindingOutcome.NOT_REQUIRED)
+    return BindingDecision(BindingOutcome.BOUND, ref=ref)
 
 
 def bind_definition(docs, catalog, source_lines, claim, owner, concept_ref):
@@ -364,19 +466,40 @@ def bind_definition(docs, catalog, source_lines, claim, owner, concept_ref):
     if len(identify_by) <= 1 and evidence["composite"]:
         raise MappingUnproven("非复合概念不能携带复合键列组合")
     try:
-        path, model, fields, condition = _dataset(
-            docs,
-            catalog,
-            evidence["logical"],
-            evidence["table"],
-            evidence["columns"],
-            evidence["condition"],
-            evidence["grain"],
+        path, model, fields, condition = _dataset(docs, catalog, evidence, owner, concept_ref)
+        mapping, mapping_path, model, fields, existing = _check_existing_binding(
+            docs, owner, concept_ref, model, fields, condition, evidence["role_alias"]
         )
     except MappingUnproven:
         raise
     except (ValueError, KeyError) as exc:
         raise MappingUnproven("请核实冻结快照中的列、粒度与筛选条件") from exc
+    if existing:
+        docs[path] = model
+        return existing["ref"]
+    role_alias = evidence["role_alias"] or "default"
+    identity = fields if role_alias == "default" else [*fields, role_alias]
+    binding = dict(
+        ref="binding:migration__b" + digest(concept_ref, model["name"], *identity)[:24],
+        concept_ref=concept_ref,
+        fields=fields,
+    )
+    if role_alias != "default":
+        binding["role_alias"] = role_alias
+    if len(fields) > 1:
+        binding["composite_keys"] = [field.split(".")[1] for field in fields]
+        binding["relationship_path"] = list(identify_by)
+    if condition:
+        binding["filter_predicate"] = condition
+    _append_binding(mapping, concept, binding)
+    docs[path] = model
+    if mapping_path:
+        docs[mapping_path] = mapping
+    return binding["ref"]
+
+
+def _check_existing_binding(docs, owner, ref, model, fields, condition, declared_role):
+    """Resolve conflicts without installing the mapping or any role projections."""
     pair = (owner["name"], model["name"])
     mapping = _unique(
         [
@@ -399,8 +522,7 @@ def bind_definition(docs, catalog, source_lines, claim, owner, concept_ref):
             semantic_model_ref=dict(name=pair[1]),
             nonportable_extensions=extensions(),
         )
-    ref = concept_ref
-    role_alias = evidence["role_alias"] or "default"
+    role_alias = declared_role or "default"
     dataset_name = fields[0].split(".")[0]
     related = [
         b
@@ -408,35 +530,14 @@ def bind_definition(docs, catalog, source_lines, claim, owner, concept_ref):
         if b["concept_ref"] == ref and b["fields"][0].split(".")[0] == dataset_name
     ]
     if (
-        not evidence["role_alias"]
+        not declared_role
         and related
         and not any(b.get("role_alias", "default") == "default" for b in related)
     ):
         raise MappingAmbiguous("已有角色绑定，未声明角色的新增绑定不安全")
     if any(b["fields"] == fields and b.get("role_alias", "default") != role_alias for b in related):
         model, fields = _distinct_role_fields(model, fields, role_alias)
-    for existing in related:
-        if existing.get("role_alias", "default") != role_alias:
-            continue
-        if existing["fields"] == fields and existing.get("filter_predicate") == condition:
-            docs[path] = model
-            return existing["ref"]
+    existing = _unique([b for b in related if b.get("role_alias", "default") == role_alias])
+    if existing and (existing["fields"] != fields or existing.get("filter_predicate") != condition):
         raise MappingAmbiguous("已有绑定与本次字段、角色或筛选条件有歧义，请核实")
-    identity = fields if role_alias == "default" else [*fields, role_alias]
-    binding = dict(
-        ref="binding:migration__b" + digest(ref, model["name"], *identity)[:24],
-        concept_ref=ref,
-        fields=fields,
-    )
-    if role_alias != "default":
-        binding["role_alias"] = role_alias
-    if len(fields) > 1:
-        binding["composite_keys"] = [field.split(".")[1] for field in fields]
-        binding["relationship_path"] = list(identify_by)
-    if condition:
-        binding["filter_predicate"] = condition
-    _append_binding(mapping, concept, binding)
-    docs[path] = model
-    if mapping_path:
-        docs[mapping_path] = mapping
-    return binding["ref"]
+    return mapping, mapping_path, model, fields, existing

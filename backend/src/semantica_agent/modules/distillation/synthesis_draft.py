@@ -974,7 +974,9 @@ def _record_routes(db, runs, claims, user_id, plan):
                 route = links[-1]
                 route.pop("delivered_facts", None)
                 route.pop("note_identities", None)
-                if c.ref in plan.sql_variant_refs or c.ref in plan.unbound_variant_refs:
+                if c.destination != "reference" and (
+                    c.ref in plan.sql_variant_refs or c.ref in plan.unbound_variant_refs
+                ):
                     if c.ref in structured_refs:
                         route["variant_source_identity"] = _variant_source_identity(row, link)
                     route["delivered_facts"] = [
@@ -985,7 +987,7 @@ def _record_routes(db, runs, claims, user_id, plan):
                     route["shorthand_identity"] = _shorthand_identity(row, route)
                 route.pop("unbound_variant", None)
                 route.pop("unbound_identity", None)
-                if c.ref in plan.unbound_variant_refs:
+                if c.destination != "reference" and c.ref in plan.unbound_variant_refs:
                     route["unbound_variant"] = c.unbound_evidence
                     route["unbound_identity"] = _unbound_identity(
                         route, assets[c.ref], assets, topics, row.anchor
