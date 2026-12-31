@@ -12,14 +12,15 @@ from .grounding import (
     _CALENDAR_PARTS,
     _COMPARISON,
     _extract_calls,
-    _facts,
     _strip_assignment,
-    _structured_defects,
-    extract_calendar_date_list,
-    extract_calendar_dates,
-    extract_numeric_facts,
-    parse_formula_ast,
+    plain_structured_defects,
 )
+from .grounding import _facts_plain as _facts
+from .grounding import _plain_calendar_dates as extract_calendar_dates
+from .grounding import extract_plain_calendar_date_list as extract_calendar_date_list
+from .grounding import extract_plain_numeric_facts as extract_numeric_facts
+from .grounding import parse_plain_formula_ast as parse_formula_ast
+from .markdown_projection import project_markdown
 from .wire import ResolvedEvidence
 
 
@@ -648,14 +649,12 @@ def _clean_phrase(text):
     return _PHRASE_PUNCT.sub("", text).casefold()
 
 
-def _reference_preserved(original, literal, text):
+def _reference_preserved(original, literal, text, *, line_start):
     src = literal or original
     links = _extract_md_links(src)
-    visible_src = src
-    for label, url in links:
-        visible_src = visible_src.replace(f"[{label}]({url})", label)
+    visible_src = project_markdown(src, line_start=line_start and original.startswith(src))
     src_nums = extract_numeric_facts(visible_src)
-    if src_nums and not src_nums <= extract_numeric_facts(text):
+    if src_nums and not src_nums <= extract_numeric_facts(project_markdown(text)):
         return False
     if not links and src != original:
         links = _extract_md_links(original)
@@ -748,7 +747,7 @@ def _constraint_operands(text):
     return {(before or after).casefold() for before, after in _QUALIFIED_OPERAND.findall(text)}
 
 
-def _constraint_text(claims, excluded, evidence, original):
+def _constraint_text(claims, excluded, visible_source, original):
     values = []
     for claim in claims:
         if (
@@ -764,7 +763,7 @@ def _constraint_text(claims, excluded, evidence, original):
         values.extend(claim.exceptions if excluded else claim.conditions)
         if claim.statement_type in {"exception", "boundary", "filter", "enum"}:
             values.append(claim.assertion)
-        values.extend(f for f in claim.filters if f in evidence.text)
+        values.extend(f for f in claim.filters if f in visible_source)
     return _normalize("\n".join(values))
 
 
@@ -943,8 +942,8 @@ def _comparisons_preserved(
 
 
 def _numeric_clause_key(clause):
-    for label, target in _extract_md_links(clause):
-        clause = clause.replace(f"[{label}]({target})", label)
+    # Projection pads removed Markdown with spaces to preserve source offsets.
+    clause = " ".join(clause.split())
     return re.sub(r"\s*([<>=]+)\s*", r"\1", clause)
 
 
@@ -1218,6 +1217,12 @@ def _formula_preserved(original, literal, linked, related, tree, facts):
         if facts(original)[1] and not facts(original)[1] <= facts(combined)[1]:
             return False
     formulas = "\n".join(c.formula for c in linked if c.formula)
+    # A fragment beginning with a binary operator has no complete AST. The
+    # call-only fallback must still require that operator in a linked formula.
+    if not tree and (leading := re.match(r"\s*([*/×÷])", original)):
+        operators = "*×" if leading[1] in "*×" else "/÷"
+        if not any(op in formulas for op in operators):
+            return False
     if not literal and (not tree or tree[0] == "value") and len(related) > len(linked):
         return bool(formulas)
     expected = literal if _extract_calls(literal) else original
@@ -1379,6 +1384,22 @@ def _measurement_remainder(source, literal, owners):
     return remainder, covered and not _contains_term(literal, remainder)
 
 
+def _visible_claim(claim: SemanticClaimView, source: str, visible: str) -> SemanticClaimView:
+    def project(value: str) -> str:
+        # A verbatim claim shares the evidence fragment's line-start context.
+        return visible if value == source else project_markdown(value)
+
+    return replace(
+        claim,
+        assertion=project(claim.assertion),
+        formula=project(claim.formula),
+        conditions=tuple(map(project, claim.conditions)),
+        exceptions=tuple(map(project, claim.exceptions)),
+        filters=tuple(map(project, claim.filters)),
+        scope=project(claim.scope),
+    )
+
+
 def validate_semantic_binding(
     obligation: ObligationItem,
     linked_claims: Sequence[SemanticClaimView],
@@ -1403,10 +1424,8 @@ def validate_semantic_binding(
         for c in linked_claims
     ):
         return defect("MISSING_OBLIGATION")
-    raw_claims = "\n".join(c.text for c in linked_claims)
-    text = claim_text = _normalize(raw_claims)
-    original = text if evidence.text == raw_claims else _normalize(evidence.text)
-    literal = _normalize(obligation.value_or_operator or "")
+    line_start = evidence.start_offset in (None, 0)
+    raw_literal = obligation.value_or_operator or ""
     if (
         required
         and kind == "REFERENCE"
@@ -1416,9 +1435,22 @@ def validate_semantic_binding(
             c.assertion for c in linked_claims if c.statement_type == "reference"
         )
         if not ref_assertions or not _reference_preserved(
-            evidence.text, obligation.value_or_operator or "", ref_assertions
+            evidence.text, raw_literal, ref_assertions, line_start=line_start
         ):
             return defect("MISSING_OBLIGATION")
+    # Project once. Reinterpreting a stripped heading or a fragment as a new line
+    # would discard a leading number or arithmetic operator.
+    visible_source = project_markdown(evidence.text, line_start=line_start)
+    original = _normalize(visible_source)
+    literal = _normalize(
+        project_markdown(
+            raw_literal, line_start=line_start and evidence.text.startswith(raw_literal)
+        ).strip()
+    )
+    linked_claims = [_visible_claim(c, evidence.text, visible_source) for c in linked_claims]
+    related_claims = [_visible_claim(c, evidence.text, visible_source) for c in related_claims]
+    raw_claims = "\n".join(c.text for c in linked_claims)
+    text = claim_text = _normalize(raw_claims)
     measurement_literal = False
     check_measurements = (
         not excluded
@@ -1513,16 +1545,18 @@ def validate_semantic_binding(
     facts = cache(_facts)
     # Keep full-source checks for conflicting comparisons, calls and intervals.
     # Only the missing-number and missing-comparison fallbacks can use a sibling.
-    errors = _structured_defects(
-        _strip_assignment(src) if formula_ast else src,
+    structured_source = _strip_assignment(src) if formula_ast else src
+    errors = plain_structured_defects(
+        structured_source,
         text,
         intervals=claim_intervals(linked_claims) if "-" in src else None,
         allow_subset=not literal,
-        facts=facts,
+        source_facts=facts(structured_source),
+        candidate_facts=facts(text),
         claims=linked_claims,
     )
     if errors:
-        return errors
+        return [d.model_copy(update={"quote": obligation.source_span}) for d in errors]
     if kind == "FORMULA":
         if not _formula_preserved(
             original, literal, linked_claims, related_claims or linked_claims, formula_ast, facts
@@ -1532,7 +1566,7 @@ def validate_semantic_binding(
         if formulas:
             text = _normalize(formulas)
     if excluded or (required and kind in {"CONDITION", "FILTER"}):
-        text = _constraint_text(linked_claims, excluded, evidence, original)
+        text = _constraint_text(linked_claims, excluded, visible_source, original)
         code = "EXCEPTION_OMISSION" if excluded else "CONDITION_OMISSION"
         if not text or (
             excluded and not _NEGATIVE.search(text) and not any(c.exceptions for c in linked_claims)
@@ -1605,7 +1639,7 @@ def validate_semantic_binding(
     if formula_ast:
         return []
     if not excluded and check_symbolic:
-        comparison_text = original if check_measurements else evidence.text
+        comparison_text = original if check_measurements else visible_source
         comparisons = _source_comparisons(
             comparison_text, original, literal, literal_numbers, facts
         )

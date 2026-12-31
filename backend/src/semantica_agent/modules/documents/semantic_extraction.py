@@ -12,12 +12,13 @@ from semantica_agent.semantic_audit.coverage import index_sources
 from semantica_agent.semantic_audit.grounding import (
     _extract_calls,
     claim_local_prose_fragment_preserved,
-    extract_calendar_date_list,
-    extract_numeric_facts,
-    parse_formula_ast,
+    extract_plain_calendar_date_list,
+    extract_plain_numeric_facts,
+    parse_plain_formula_ast,
+    plain_structured_defects,
     prose_parenthetical_preserved,
-    structured_defects,
 )
+from semantica_agent.semantic_audit.markdown_projection import project_markdown
 
 from .migrator import _migration_digest, _normalize_anchor
 from .review import _PHYSICAL_CHECK
@@ -760,9 +761,9 @@ def defect(code, **kwargs):
     return AuditDefect(code=code, severity="SUBSTANTIVE", **kwargs)
 
 
-def claims_text(claims):
+def claims_text(claims, *, source=None, visible=None):
     return "\n".join(
-        t
+        visible if (source is not None and t == source) else project_markdown(t)
         for m in claims
         for t in (
             m.summary_claim,
@@ -793,7 +794,7 @@ _LITERAL = re.compile(r"(\d{4}-\d\d-\d\d)|(-?\d+(?:\.\d+)?)\s*(%?)")
 def _literals(text, *, legacy=False):
     if legacy:
         return {date or (Decimal(value), unit) for date, value, unit in _LITERAL.findall(text)}
-    return set(extract_calendar_date_list(text)) | extract_numeric_facts(text)
+    return set(extract_plain_calendar_date_list(text)) | extract_plain_numeric_facts(text)
 
 
 _RESTRICTION_LOGIC = re.compile(
@@ -897,7 +898,7 @@ def _operators(text):
         .replace("÷", "/")
     )
     try:
-        tree = parse_formula_ast(formula_text, allow_assignment=True)
+        tree = parse_plain_formula_ast(formula_text, allow_assignment=True)
     except RecursionError:
         tree = None
     if tree is not None:
@@ -947,8 +948,12 @@ def _negation_preserved(src, linked):
     def related(value):
         return bool(terms & _terms(value))
 
-    direct = [t for m in linked for t in (m.summary_claim, *m.conditions, m.applicable_scope)]
-    exceptions = [t for m in linked for t in m.exceptions]
+    direct = [
+        project_markdown(t)
+        for m in linked
+        for t in (m.summary_claim, *m.conditions, m.applicable_scope)
+    ]
+    exceptions = [project_markdown(t) for m in linked for t in m.exceptions]
     if any(
         related(t)
         and re.search(r"\b(?:include\w*|allow\w*|accept\w*)\b|计入|包括|纳入", t, re.I)
@@ -959,7 +964,10 @@ def _negation_preserved(src, linked):
     return (
         any(_NEGATION.search(_normalize_bounds(t)) for t in direct)
         or any(related(t) for t in exceptions)
-        or any(m.statement_type == "exception" and related(m.summary_claim) for m in linked)
+        or any(
+            m.statement_type == "exception" and related(project_markdown(m.summary_claim))
+            for m in linked
+        )
     )
 
 
@@ -982,6 +990,14 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
             )
         return ("span", ev)
 
+    def starts_line(o):
+        return not getattr(anchor(o.id), "start_offset", None)
+
+    def projected_literal(o):
+        value = getattr(o, "value_or_operator", None) or ""
+        at_start = starts_line(o) and o.source_span.startswith(value)
+        return _normalize_bounds(project_markdown(value, line_start=at_start).strip())
+
     structured_cache = {}
 
     def check(d):
@@ -1003,16 +1019,18 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
                 quote=o.source_span,
                 detail="Qualified statements require a substantive route",
             )
-        text = _normalize_bounds(claims_text(linked))
-        literal = getattr(o, "value_or_operator", None)
-        original = _normalize_bounds(o.source_span)
-        lit_norm = _normalize_bounds(literal) if literal else None
+        visible_source = project_markdown(o.source_span, line_start=starts_line(o))
+        text = _normalize_bounds(
+            claims_text(linked, source=o.source_span, visible=visible_source)
+        )
+        original = _normalize_bounds(visible_source)
+        lit_norm = projected_literal(o)
         lit_vals = _literals(lit_norm, legacy=legacy) if lit_norm else set()
         src = lit_norm if lit_vals else original
-        if literal and re.fullmatch(r"[+-]?\d+(?:\.\d+)?%?", literal):
-            literal_with_unit = literal
-            if not literal.endswith("%"):
-                value = Decimal(literal)
+        if re.fullmatch(r"[+-]?\d+(?:\.\d+)?%?", lit_norm):
+            literal_with_unit = lit_norm
+            if not lit_norm.endswith("%"):
+                value = Decimal(lit_norm)
                 values = _literals(original, legacy=legacy)
                 if (value, "%") in values and (value, "") not in values:
                     literal_with_unit += "%"
@@ -1046,7 +1064,9 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
                 )
             )
         related_claims = [claims[mid] for mid in related_ids] if related_ids else linked
-        related_text = _normalize_bounds(claims_text(related_claims))
+        related_text = _normalize_bounds(
+            claims_text(related_claims, source=o.source_span, visible=visible_source)
+        )
         original_values = _literals(original, legacy=legacy)
         shared_values = (
             not lit_vals
@@ -1057,14 +1077,14 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
                 and anchor(row.obligation_id) == anchor(o.id)
                 and original_values
                 <= _literals(
-                    getattr(obligations[row.obligation_id], "value_or_operator", None) or "",
+                    projected_literal(obligations[row.obligation_id]),
                     legacy=legacy,
                 )
                 for row in vote.dispositions
             )
         )
         if shared_values or (
-            not literal and (len(original_values) > 1 or len(_extract_calls(src)) > 1)
+            not lit_norm and (len(original_values) > 1 or len(_extract_calls(src)) > 1)
         ):
             text = related_text
         expression = (
@@ -1088,14 +1108,14 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
             yield defect("NEGATION_INVERSION", quote=o.source_span)
         if o.kind in {"CONDITION", "FILTER"} and not lit_vals:
             if (
-                literal
+                lit_norm
                 and not _matches(lit_norm, _fold(local_text), legacy=legacy)
                 and (
                     legacy
                     or not (
                         any(
                             prose_parenthetical_preserved(
-                                lit_norm, _normalize_bounds(m.summary_claim)
+                                lit_norm, _normalize_bounds(project_markdown(m.summary_claim))
                             )
                             for m in linked
                         )
@@ -1104,7 +1124,7 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
                 )
             ):
                 yield defect("CONDITION_OMISSION", quote=o.source_span)
-            elif not literal and _condition_omitted(original, local_text, related_text, linked):
+            elif not lit_norm and _condition_omitted(original, local_text, related_text, linked):
                 yield defect("CONDITION_OMISSION", quote=o.source_span)
         # A placeholder cannot satisfy an obligation even if the model voted COVERED.
         redacted_only = (
@@ -1132,16 +1152,18 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
         }
         if legacy:
             if lit_norm and _extract_calls(lit_norm):
-                yield from structured_defects(lit_norm, local_text, allow_prose_parenthetical=False)
-                yield from structured_defects(
+                yield from plain_structured_defects(
+                    lit_norm, local_text, allow_prose_parenthetical=False
+                )
+                yield from plain_structured_defects(
                     original,
                     related_text,
                     intervals=intervals or None,
                     allow_prose_parenthetical=False,
                 )
             else:
-                yield from structured_defects(src, text, allow_prose_parenthetical=False)
-                yield from structured_defects(
+                yield from plain_structured_defects(src, text, allow_prose_parenthetical=False)
+                yield from plain_structured_defects(
                     original,
                     related_text,
                     intervals=intervals or None,
@@ -1179,7 +1201,7 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
             results = structured_cache.get(key)
             if results is None:
                 results = tuple(
-                    structured_defects(
+                    plain_structured_defects(
                         expected,
                         actual,
                         intervals=call_intervals,

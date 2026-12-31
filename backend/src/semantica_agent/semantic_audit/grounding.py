@@ -6,6 +6,7 @@ import sqlglot
 from sqlglot import exp
 
 from .contracts import AuditDefect
+from .markdown_projection import project_markdown
 from .public_text import (
     _CALENDAR_DATE,
     _HYPHEN_CODE,
@@ -40,6 +41,10 @@ _CALENDAR_PARTS = re.compile(r"(?<!\d)(\d{4})([/-])(0?[1-9]|1[0-2])\2(0?[1-9]|[1
 def extract_calendar_date_list(text: str) -> list[str]:
     if "-" not in text and "/" not in text:
         return []
+    return extract_plain_calendar_date_list(project_markdown(text))
+
+
+def extract_plain_calendar_date_list(text: str) -> list[str]:
     return [
         f"{int(year):04d}-{int(month):02d}-{int(day):02d}"
         for year, _, month, day in _CALENDAR_PARTS.findall(text)
@@ -49,12 +54,22 @@ def extract_calendar_date_list(text: str) -> list[str]:
 def extract_calendar_dates(text: str) -> set[tuple[int, int, int]]:
     if "-" not in text and "/" not in text:
         return set()
+    return _plain_calendar_dates(project_markdown(text))
+
+
+def _plain_calendar_dates(text: str) -> set[tuple[int, int, int]]:
     return {
-        (int(year), int(month), int(day)) for year, _, month, day in _CALENDAR_PARTS.findall(text)
+        (int(year), int(month), int(day))
+        for year, _, month, day in _CALENDAR_PARTS.findall(text)
     }
 
 
 def extract_numeric_facts(text: str) -> set[tuple[Decimal, str]]:
+    return extract_plain_numeric_facts(project_markdown(text))
+
+
+def extract_plain_numeric_facts(text: str) -> set[tuple[Decimal, str]]:
+    """Scan plain or already projected text without reinterpreting line starts."""
     if "-" in text or "/" in text:
         text = _HYPHEN_CODE.sub(" ", _CALENDAR_DATE.sub(" ", text))
     if "e" in text or "E" in text:
@@ -108,6 +123,12 @@ def _strip_assignment(text: str) -> str:
 
 def parse_formula_ast(text, *, allow_assignment=False):
     """Parse a complete expression, keeping dates atomic and rejecting ambiguous prose."""
+    if allow_assignment:
+        text = project_markdown(text)
+    return parse_plain_formula_ast(text, allow_assignment=allow_assignment)
+
+
+def parse_plain_formula_ast(text, *, allow_assignment=False):
     cleaned = _strip_assignment(text) if allow_assignment else text
     tokens = iter(_FORMULA_TOKEN.findall(cleaned.casefold().replace("×", "*").replace("÷", "/")))
     token = next(tokens, None)
@@ -293,7 +314,7 @@ def claim_local_prose_annotations(source: str, claims) -> frozenset:
     """Return source call identities preserved within their linked claim."""
     if not claims:
         return frozenset()
-    source_calls = _facts(source)[1]
+    source_calls = _facts_plain(source)[1]
     preserved = set()
     for name, parts in _prose_regions(source):
         matching = []
@@ -445,6 +466,10 @@ def _missing_calls_preserved(
 
 
 def _facts(text):
+    return _facts_plain(project_markdown(text))
+
+
+def _facts_plain(text):
     text = _normalize_comparisons(text)
     comparisons = {
         (op, Decimal(value), unit or "") for op, value, unit in _COMPARISON.findall(text)
@@ -467,23 +492,30 @@ def structured_defects(
     allow_prose_parenthetical=True,
     claims=None,
 ):
-    return _structured_defects(
-        text, candidate, intervals, allow_subset, _facts, allow_prose_parenthetical, claims
+    return plain_structured_defects(
+        project_markdown(text),
+        project_markdown(candidate),
+        intervals=intervals,
+        allow_subset=allow_subset,
+        allow_prose_parenthetical=allow_prose_parenthetical,
+        claims=claims,
     )
 
 
-def _structured_defects(
+def plain_structured_defects(
     text,
     candidate,
-    intervals,
-    allow_subset,
-    facts,
+    *,
+    intervals=None,
+    allow_subset=False,
     allow_prose_parenthetical=True,
     claims=None,
+    source_facts=None,
+    candidate_facts=None,
 ):
     codes = []
-    before, calls = facts(text)
-    after, expressions = facts(candidate)
+    before, calls = source_facts or _facts_plain(text)
+    after, expressions = candidate_facts or _facts_plain(candidate)
     if before and after and not after <= before:
         codes.append("FORMULA_OR_UNIT_DRIFT")
     if calls and expressions:
@@ -521,8 +553,8 @@ def _structured_defects(
             drift = first == -1 or candidate.find(end, first + len(start)) == -1
         if drift:
             codes.append("TEMPORAL_DRIFT")
-    before_dates = extract_calendar_dates(text)
-    after_dates = extract_calendar_dates(candidate)
+    before_dates = _plain_calendar_dates(text)
+    after_dates = _plain_calendar_dates(candidate)
     if (
         "TEMPORAL_DRIFT" not in codes
         and before_dates
