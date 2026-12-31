@@ -1132,14 +1132,18 @@ class Journal:
                     if not existing_config and stages:
                         raise StaleExecutionConfig()
                     reducer_revision = semantic_reduce.REDUCER_REVISION
-                    if existing_config and existing_config.get("reducer_revision") is None:
-                        reducer_revision = None
+                    existing_reducer = existing_config.get("reducer_revision")
+                    if existing_config and existing_reducer in (
+                        None,
+                        semantic_reduce.LEGACY_TILED_REVISION,
+                    ):
+                        reducer_revision = existing_reducer
                         if not calls.policy or calls.policy.protocol_version != "semantic_v2":
                             self.config = configuration(
                                 calls.models,
                                 policy=calls.policy,
                                 settings=calls.settings,
-                                reducer_revision=None,
+                                reducer_revision=reducer_revision,
                             )
                     if calls.policy and calls.policy.protocol_version == "semantic_v2":
                         if existing_config:
