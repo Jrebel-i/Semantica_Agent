@@ -255,7 +255,7 @@ def test_stage2_general_prompt_snapshot():
     assert semantic_verify.PROTOCOL_V3 == "verify-v3"
     assert [sha256(prompt.encode()).hexdigest() for prompt in semantic_verify.PROMPTS] == [
         "c23428662ada93c31f7ae0f27c0c22ee6e0bcaa94e901d62ed015534247e8956",
-        "b8bfda4fff4bf0b9d9ddd0ea717503ec922a7f642c33b423acd1a297c9c96f6e",
+        "b1590dbc65d169bb3d1714f886c3551b8edd358e698beb8e4bd35b3b26127bed",
         "44eab6253b8f0be7279bdf96a3279a763d3f16fe6457c895e0d3b4fefd333e53",
         "e509446155aa7249a303e10d69c4cb63c86cd35a57c853bf2868df4292bbbdab",
         "634243c2bf51aba03d7297b1d6b914a5dfbc41a19487428e88ad791723e46f91",
