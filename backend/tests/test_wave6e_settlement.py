@@ -296,7 +296,7 @@ def test_public_rule_and_topic_use_only_grounded_labels():
 @pytest.mark.parametrize(
     "text",
     [
-        "[Hidden](./说明.md)",
+        "a_zone/internal.md",
         "a - 1",
         "AMOUNT-1",
         "A-1",
@@ -317,7 +317,9 @@ def test_unsafe_rules_still_block(text):
 
 
 @pytest.mark.parametrize("kind", ["definition", "process"])
-@pytest.mark.parametrize("text", ["Hidden", "See ./说明.md", "[Value][Ref]", "[Value] (./说明.md)"])
+@pytest.mark.parametrize(
+    "text", ["zone-a/internal.md", "See ./说明.md", "[Value][Ref]", "[Value] (./说明.md)"]
+)
 def test_unlinked_prose_is_validated(kind, text):
     claim = item(kind, text) if kind == "definition" else narrative(kind, text)
     plan = NativePlan(
@@ -329,7 +331,11 @@ def test_unlinked_prose_is_validated(kind, text):
 
 @pytest.mark.parametrize(
     "changes",
-    [dict(conditions=["Hidden"]), dict(display_label="Hidden"), dict(applicable_scope="Hidden")],
+    [
+        dict(conditions=["See ./说明.md"]),
+        dict(display_label="See ./说明.md"),
+        dict(applicable_scope="See ./说明.md"),
+    ],
 )
 def test_grounded_link_does_not_exempt_other_rule_fields(changes):
     text = "[Value](./说明.md)"
@@ -655,23 +661,24 @@ def test_missing_grain_still_blocks_existing_logical_field_collision():
     assert decision.reason_code == "MAPPING_AMBIGUOUS"
 
 
-@pytest.mark.parametrize("bad_name", ["raw_value", "See ./说明.md"])
-def test_display_names_reject_restricted_tokens_and_markdown_paths(bad_name):
-    rule = item("definition", "Clean description", target=bad_name, display_label=bad_name)
-    process = narrative("process", "Clean step", target=bad_name, display_label=bad_name)
-    for claim in (rule, process):
-        plan = NativePlan({}, [claim], True, restricted_identifiers={"raw_value"})
-        plan.build()
-        assert plan.review_blockers and not plan.docs
+def test_display_names_reject_restricted_tokens_and_markdown_paths():
+    for bad_name in ("See ./说明.md", "zone-a/internal.md"):
+        rule = item("definition", "Clean description", target=bad_name, display_label=bad_name)
+        process = narrative("process", "Clean step", target=bad_name, display_label=bad_name)
+        for claim in (rule, process):
+            plan = NativePlan({}, [claim], True, restricted_identifiers={"raw_value"})
+            plan.build()
+            assert plan.review_blockers and not plan.docs
 
-    pending = batch(labels=("Level",), mapping=False)
-    pending.claims[0].statement = pending.claims[0].statement.model_copy(
-        update=dict(target="Total", display_label=bad_name)
-    )
-    pending.restricted_identifiers.add("raw_value")
-    pending.build()
-    assert pending.claims[0].blocker_code == "PUBLIC_TEXT_UNSAFE"
-    assert not pending.unbound_variant_refs and bad_name not in str(pending.docs)
+    for bad_name in ("raw_value", "See ./说明.md"):
+        pending = batch(labels=("Level",), mapping=False)
+        pending.claims[0].statement = pending.claims[0].statement.model_copy(
+            update=dict(target="Total", display_label=bad_name)
+        )
+        pending.restricted_identifiers.add("raw_value")
+        pending.build()
+        assert pending.claims[0].blocker_code == "PUBLIC_TEXT_UNSAFE"
+        assert not pending.unbound_variant_refs and bad_name not in str(pending.docs)
 
 
 def test_legacy_field_label_fallback_enforces_safe_label_hygiene():

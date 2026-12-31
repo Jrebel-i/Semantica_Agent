@@ -204,13 +204,13 @@ def _scope(r):
 _BAD_PUBLIC_SYNTAX = re.compile(r"\]\s*[\[(]|\[\s*\]|\.md(?![a-z0-9_])", re.I | re.ASCII)
 
 
-def _public_label_ok(name: str, restricted) -> bool:
+def _public_label_ok(name: str, restricted=(), *, enforce_restricted: bool = False) -> bool:
     if not name or not any(ch.isalnum() for ch in name):
         return False
     normalized = unicodedata.normalize("NFKC", name)
     if _BAD_PUBLIC_SYNTAX.search(unquote(normalized)):
         return False
-    if restricted and _restricted(normalized, restricted):
+    if enforce_restricted and restricted and _restricted(normalized, restricted):
         return False
     return not validate_public_content([name], restricted_identifiers=restricted)
 
@@ -245,7 +245,7 @@ def _public_rule(rule, source_text, restricted):
             description = f"{row[3].strip()}（{row[2]}）"
     projected = []
     for value in (description, *rule.conditions, *rule.exceptions):
-        text = _project(value, source_text, restricted, strict_sql=False) if value else value
+        text = _project(value, source_text, (), strict_sql=False) if value else value
         if text is None:
             return None
         projected.append(text)
@@ -300,7 +300,7 @@ def _business_rule_compatible(rule: Rule, *, restricted=(), source_text="") -> b
     entry = _projected_entry(rule, public, "concept:domain__subject")
     if not _public_label_ok(entry["display_name"], restricted):
         return False
-    if restricted and _restricted(entry["scope"], restricted):
+    if _BAD_PUBLIC_SYNTAX.search(unquote(unicodedata.normalize("NFKC", entry["scope"]))):
         return False
     if validate_public_content(
         [
@@ -349,7 +349,7 @@ def _business_compatible(statement: Statement, *, restricted=(), source_text="")
         if not _public_label_ok(_public_name(statement), restricted):
             return False
         assertion = _project(
-            statement.assertion, source_text, restricted, allow_expression=True, strict_sql=False
+            statement.assertion, source_text, (), allow_expression=True, strict_sql=False
         )
         if assertion is None:
             return False
@@ -891,7 +891,7 @@ class NativePlan:
             text = _project(
                 claim.statement.assertion,
                 self._source_excerpts(claim),
-                self.restricted_identifiers,
+                (),
                 allow_expression=True,
                 strict_sql=False,
             )
@@ -1562,7 +1562,7 @@ class NativePlan:
         description = _project(
             r.assertion,
             self._source_excerpts(claim),
-            self.restricted_identifiers,
+            (),
             allow_expression=True,
             strict_sql=False,
         )
@@ -2127,7 +2127,9 @@ class NativePlan:
                 raise VariantConflict("PUBLIC_TEXT_UNSAFE", "专题内容不安全", "knowledge") from exc
             entry["knowledge_refs"] = [dict(ref=topic["ref"], purpose="explanation")]
         try:
-            if not _public_label_ok(entry["display_name"], self.restricted_identifiers) or (
+            if not _public_label_ok(
+                entry["display_name"], self.restricted_identifiers, enforce_restricted=True
+            ) or (
                 validate_public_content(
                     [
                         entry.get(k)
@@ -2389,7 +2391,9 @@ class NativePlan:
         for claim in candidate.claims:
             rule = claim.statement
             source_text = self._source_excerpts(claim)
-            if not _public_label_ok(_public_name(rule), self.restricted_identifiers):
+            if not _public_label_ok(
+                _public_name(rule), self.restricted_identifiers, enforce_restricted=True
+            ):
                 unsafe = True
             if not isinstance(rule, Rule):
                 assertion = _project(
