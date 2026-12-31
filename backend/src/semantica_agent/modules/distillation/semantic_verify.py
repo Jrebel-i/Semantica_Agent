@@ -2232,7 +2232,10 @@ def _audit(
         for row in rows:
             key = row.source_id
             views = {
-                c.id: SemanticClaimView.from_rule(c.rule, physical.get(c.id)) for c in claims[key]
+                c.id: SemanticClaimView.from_rule(
+                    c.rule, physical.get(c.id), defaulted_fields=c.defaulted_fields
+                )
+                for c in claims[key]
             }
             peer_only = None
             related = defaultdict(dict)
@@ -2289,7 +2292,12 @@ def _audit(
                         )
                     )
                     det_refs[key].append(None)
-        views = [SemanticClaimView.from_rule(c.rule, physical.get(c.id)) for c in claims[key]]
+        views = [
+            SemanticClaimView.from_rule(
+                c.rule, physical.get(c.id), defaulted_fields=c.defaulted_fields
+            )
+            for c in claims[key]
+        ]
         structured = structured_defects(
             source["text"],
             "\n".join(v.text for v in views),
