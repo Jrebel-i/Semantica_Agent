@@ -634,10 +634,13 @@ def _clean_phrase(text):
 
 def _reference_preserved(original, literal, text):
     src = literal or original
-    src_nums = extract_numeric_facts(src)
+    links = _extract_md_links(src)
+    visible_src = src
+    for label, url in links:
+        visible_src = visible_src.replace(f"[{label}]({url})", label)
+    src_nums = extract_numeric_facts(visible_src)
     if src_nums and not src_nums <= extract_numeric_facts(text):
         return False
-    links = _extract_md_links(src)
     if not links and src != original:
         links = _extract_md_links(original)
     if not links:

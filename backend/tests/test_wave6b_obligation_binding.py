@@ -95,6 +95,13 @@ def test_round2_regression_guards():
         "definition", "urgent samples expedite dispatch", ("urgent samples", "dispatch")
     )
     assert codes("urgent samples expedite dispatch", "expedite", conseq_cond) == [OMITTED]
+    # Numeric Markdown path destination must not block label-preserving reference
+    ref_ok = Claim("reference", "See Visible Label")
+    assert codes("See [Visible Label](./2025/topic.md)", None, ref_ok, kind="REFERENCE") == []
+    ref_bad = Claim("reference", "See Policy")
+    assert codes("See [2025 Policy](./2025/topic.md)", None, ref_bad, kind="REFERENCE") == [
+        "MISSING_OBLIGATION"
+    ]
 
 
 @pytest.mark.parametrize("kind", ["FORMULA", "UNIT", "PERIOD"])
