@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from enum import StrEnum
 from functools import partial
 from hashlib import sha256
 from typing import TYPE_CHECKING
@@ -68,6 +69,8 @@ EXECUTION_V3 = dict(
 
 CALL_V3 = "stage1-call-v3"
 CAPACITY_REASONS = {"finish_length", "content_bytes", "wire_bytes"}
+_AUDIT_LINK_RETRY = "incomplete_obligation_link"
+_INCOMPLETE_MIXED_REASON = "incomplete_verdict_mixed"
 _VALIDATION_ERRORS = frozenset({"MODEL_RESPONSE_INVALID", "MIGRATION_MODEL_INVALID_JSON"})
 
 
@@ -77,17 +80,30 @@ def _prepare_with_retry_reason(prepare_request, retry_reason=None):
     return prepare_request(retry_reason=retry_reason)
 
 
+class Stage1Profile(StrEnum):
+    WAVE10 = "stage1-wave10-v1"
+    WAVE9A = "wave9a"
+    PRE_WAVE9A = "pre-wave9a"
+    REPLACEMENT = "replacement-v1"
+
+
 # Preflight, packing, retries and receipt validation must all serialize the same format.
-_PRE_WAVE9A = ContextVar("stage1_pre_wave9a", default=False)
+_STAGE1_PROFILE = ContextVar("stage1_profile", default=Stage1Profile.WAVE10)
+
+
+def stage1_profile() -> Stage1Profile:
+    return _STAGE1_PROFILE.get()
 
 
 @contextmanager
-def patch_request_format(*, pre_wave9a):
-    token = _PRE_WAVE9A.set(pre_wave9a)
+def patch_request_format(*, profile=None, pre_wave9a=None):
+    if profile is None:
+        profile = Stage1Profile.PRE_WAVE9A if pre_wave9a else Stage1Profile.WAVE9A
+    token = _STAGE1_PROFILE.set(Stage1Profile(profile))
     try:
         yield
     finally:
-        _PRE_WAVE9A.reset(token)
+        _STAGE1_PROFILE.reset(token)
 
 
 def _repair_retry_reason(
@@ -101,7 +117,14 @@ def _repair_retry_reason(
         return reason if is_repair_correction_code(reason) else None
     if (
         not legacy
-        and not _PRE_WAVE9A.get()
+        and stage1_profile() is Stage1Profile.WAVE10
+        and stage.startswith("audit")
+        and reason == _AUDIT_LINK_RETRY
+    ):
+        return reason
+    if (
+        not legacy
+        and stage1_profile() in (Stage1Profile.WAVE9A, Stage1Profile.WAVE10)
         and stage.startswith("extract")
         and reason in ("incomplete_temporal_route", "invalid_temporal_route")
     ):
@@ -141,15 +164,40 @@ def stage1_limits(settings=None):
     }
 
 
-def _can_split(exc: DualModelCallError) -> bool:
-    return exc.code == "MODEL_RESPONSE_INVALID" or (
-        exc.code == "MIGRATION_MODEL_OUTPUT_LIMIT" and exc.capacity_reason in CAPACITY_REASONS
-    )
+def _can_split(exc: DualModelCallError, retry_reason=None) -> bool:
+    # Splitting an exhausted disposition correction would grant the same obligations
+    # fresh validation retries. Keep capacity splits independent of validation.
+    if _blocks_retry_or_split(exc):
+        return False
+    if exc.code == "MODEL_RESPONSE_INVALID":
+        return retry_reason != _AUDIT_LINK_RETRY
+    return exc.code == "MIGRATION_MODEL_OUTPUT_LIMIT" and exc.capacity_reason in CAPACITY_REASONS
+
+
+class AuditLinkError(ValueError):
+    """Only server-owned source IDs may accompany an incomplete disposition count."""
+
+    def __init__(self, error, source_ids):
+        super().__init__(str(error))
+        self.source_ids = sorted(set(source_ids))
+
+
+class IncompleteAuditBlockedError(ValueError):
+    """Fail closed when a malformed audit batch also contains an explicit INCOMPLETE verdict."""
+
+
+def _blocks_retry_or_split(exc: DualModelCallError) -> bool:
+    return isinstance(exc.__cause__, IncompleteAuditBlockedError)
 
 
 def _diagnostic(exc):
     cause = exc.__cause__ if exc.code == "MODEL_RESPONSE_INVALID" else None
-    diagnostic = {"reason": classify_validation_error(cause or exc)}
+    if isinstance(cause, IncompleteAuditBlockedError):
+        diagnostic = {"reason": _INCOMPLETE_MIXED_REASON}
+    else:
+        diagnostic = {"reason": classify_validation_error(cause or exc)}
+    if diagnostic["reason"] == _AUDIT_LINK_RETRY and isinstance(cause, AuditLinkError):
+        diagnostic["source_ids"] = cause.source_ids
     if isinstance(exc.diagnostic, dict) and isinstance(usage := exc.diagnostic.get("usage"), dict):
         diagnostic["usage"] = extract_usage_metrics(
             usage,
@@ -612,9 +660,9 @@ def latest_migration_call(session: Session, task_id: str) -> ZoneAMigrationCall 
 class FrozenPatchPieces(list):
     """A partition matched against the complete saved obligation-patch-v1 digest."""
 
-    def __init__(self, pieces, *, pre_wave9a):
+    def __init__(self, pieces, *, profile):
         super().__init__(pieces)
-        self.pre_wave9a = pre_wave9a
+        self.profile = profile
 
 
 def _frozen_repair_protocol(task: ZoneAMigrationTask | None) -> str | None:
@@ -1508,7 +1556,8 @@ class Checkpoints:
                     pending_reason = _repair_retry_reason(stage, row.error_code, data) or reason
                 elif kind == "validation_retry":
                     if (
-                        type(data["attempt"]) is not int
+                        reason == _AUDIT_LINK_RETRY
+                        or type(data["attempt"]) is not int
                         or data["attempt"] != 1
                         or ("invalid_response_retry_attempt" in data)
                         != (row.error_code == "MODEL_RESPONSE_INVALID")
@@ -1554,6 +1603,7 @@ class Checkpoints:
                             )
                             or (
                                 row.error_code == "MODEL_RESPONSE_INVALID"
+                                and reason != _AUDIT_LINK_RETRY
                                 and (
                                     fallback
                                     or retries.get(data["task_attempt"], 0)
@@ -1566,16 +1616,21 @@ class Checkpoints:
                         raise ValueError
                     found = row, data
                 elif kind == "terminal" and data["reason"] == row.error_code:
+                    mixed_incomplete = (
+                        isinstance(data.get("diagnostic"), dict)
+                        and data["diagnostic"].get("reason") == _INCOMPLETE_MIXED_REASON
+                    )
                     if (
                         (
                             row.error_code == "MODEL_RESPONSE_INVALID"
+                            and not mixed_incomplete
                             and (
                                 (
                                     not fallback
                                     and retries.get(data["task_attempt"], 0)
                                     != MAX_VALIDATION_ATTEMPTS_PER_NODE - 1
                                 )
-                                or bool(node_call.children())
+                                or (reason != _AUDIT_LINK_RETRY and bool(node_call.children()))
                             )
                         )
                         or (
@@ -1586,7 +1641,11 @@ class Checkpoints:
                         or (
                             row.error_code == "MIGRATION_MODEL_INVALID_JSON"
                             and (
-                                (not fallback and data["task_attempt"] not in json_retries)
+                                (
+                                    not fallback
+                                    and reason != _AUDIT_LINK_RETRY
+                                    and data["task_attempt"] not in json_retries
+                                )
                                 or type(data.get("invalid_json_retry_attempt")) is not int
                                 or data["invalid_json_retry_attempt"] != data["task_attempt"]
                             )
@@ -1599,6 +1658,7 @@ class Checkpoints:
                         raise ValueError
                     if (
                         local_repair_failure(row.error_code, data)
+                        or mixed_incomplete
                         or data["task_attempt"] == self.attempt
                         or row.error_code
                         in {
@@ -2124,7 +2184,13 @@ class Checkpoints:
                 ):
                     exc.capacity_reason = "content_bytes"
                 retry_args = (call_id, prior, exc, new_tokens, new_blocked, prior_retries)
-                if self._retry_node(*retry_args):
+                # A malformed correction exhausts this audit node even if the error
+                # changes from disposition validation to JSON decoding.
+                if (
+                    not (isinstance(exc, DualModelCallError) and _blocks_retry_or_split(exc))
+                    and selected_reason != _AUDIT_LINK_RETRY
+                    and self._retry_node(*retry_args)
+                ):
                     continue
                 if (
                     role == "primary"
@@ -2161,6 +2227,7 @@ class Checkpoints:
                     stage,
                     exc,
                     prior_stage=prior,
+                    retry_reason=selected_reason,
                     diagnostics=True,
                     node_call=node_call,
                     new_tokens=new_tokens,
@@ -2206,6 +2273,7 @@ class Checkpoints:
         prior_stage=None,
         diagnostics=False,
         node_call=None,
+        retry_reason=None,
         new_tokens=(),
         blocked_state: set[str] | None = None,
         prior_retries=(),
@@ -2231,7 +2299,8 @@ class Checkpoints:
             if exc.code == "MIGRATION_MODEL_INVALID_JSON":
                 payload["invalid_json_retry_attempt"] = self.attempt
         encoded = json.dumps(payload) if payload and not node_call else None
-        if node_call and _can_split(exc):
+        can_split = node_call is not None and _can_split(exc, retry_reason)
+        if can_split:
             node_call.children()
         with self.factory.begin() as session:
             task = self.lock(session)
@@ -2251,7 +2320,8 @@ class Checkpoints:
                         strict=self.strict_restrictions,
                         prior_retries=prior_retries,
                     )
-                    self.confirm_split(node_call, exc, marker)
+                    if can_split:
+                        self.confirm_split(node_call, exc, marker)
                 encoded = json.dumps(marker, allow_nan=False)
             if (
                 node_call
