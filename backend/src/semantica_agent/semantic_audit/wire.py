@@ -209,13 +209,16 @@ INVENTORY_LITERAL_GUIDANCE = (
     "Each source may provide registered literals as [alias, line, start_offset, "
     "end_offset, exact_text]. Prefer value_ref whenever the intended literal has "
     "a registered alias from the same source wholly inside the cited evidence. "
-    "Use either value_ref or value_or_operator, never both. Never concatenate "
+    "value_ref and value_or_operator are mutually exclusive. Populate at most one "
+    "field per obligation. Use either value_ref or value_or_operator, never both, "
+    "even for the same literal. For required nullable fields, always set the unused "
+    "field to null (omit only when the schema permits omission). Never concatenate "
     "aliases or rewrite operators, whitespace, punctuation, numbers, units, dates, "
     "or signs. When no registered alias applies, value_or_operator must be one "
     "exact contiguous substring of the cited evidence. If an obligation has no "
-    "separately expressible exact literal, omit both optional value fields and "
-    "preserve the complete obligation through kind, polarity, evidence, and "
-    "applicability."
+    "separately expressible exact literal, set both to null when required by schema "
+    "or omit both optional value fields when permitted, and preserve the complete "
+    "obligation through kind, polarity, evidence, and applicability."
 )
 
 

@@ -84,7 +84,11 @@ def _repair_retry_reason(
     reason = diagnostic.get("reason") if isinstance(diagnostic, dict) else None
     if stage.startswith("repair"):
         return reason if is_repair_correction_code(reason) else None
-    if not legacy and stage.startswith("inventory") and reason == "ungrounded_literal":
+    if (
+        not legacy
+        and stage.startswith("inventory")
+        and reason in ("ungrounded_literal", "duplicate_value_source")
+    ):
         return reason
     return None
 

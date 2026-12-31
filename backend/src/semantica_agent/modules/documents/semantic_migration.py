@@ -163,9 +163,20 @@ _WAREHOUSE_EXTRACT_GUIDANCE = (
 _KNOWLEDGE_EXTRACT_GUIDANCE = _SINGLE_LINE_GUIDANCE + "\n"
 _INVENTORY_GUIDANCE = (
     _SINGLE_LINE_GUIDANCE
-    + " An obligation may use value_ref to select one exact registered literal\n"
-    "from its source evidence instead of supplying value_or_operator.\n"
+    + " Omission instructions apply only when the schema permits omission. "
+    "For required nullable fields, use null for absent values.\n"
 )
+_INVENTORY_CORRECTIONS = {
+    "ungrounded_literal": (
+        "Use an in-evidence registered literal reference or an exact contiguous "
+        "source substring. Preserve every obligation."
+    ),
+    "duplicate_value_source": (
+        "value_ref and value_or_operator are mutually exclusive. Populate at most one "
+        "and set the other to null. Set both to null if no exact literal applies. "
+        "Preserve every obligation."
+    ),
+}
 _AUDIT_GUIDANCE = (
     "Use only lines or the same source's registered refs for defect evidence.\n"
     "Each source uses its own local alias namespace via allowed_claim_aliases and\n"
@@ -2214,15 +2225,12 @@ class Runner:
             elif (
                 not self.is_legacy_replacement
                 and stage.startswith("inventory")
-                and retry_reason == "ungrounded_literal"
+                and retry_reason in _INVENTORY_CORRECTIONS
             ):
                 payload = current["payload"].copy()
                 payload["correction"] = {
-                    "failure_code": "ungrounded_literal",
-                    "instruction": (
-                        "Use an in-evidence registered literal reference or an exact contiguous "
-                        "source substring. Preserve every obligation."
-                    ),
+                    "failure_code": retry_reason,
+                    "instruction": _INVENTORY_CORRECTIONS[retry_reason],
                 }
                 current, request_digest, verify = _request(
                     model,
@@ -4437,39 +4445,58 @@ def _apply_quarantine(audited, generated, pieces, owners, verified, warnings):
     receipt = audited["semantic_audit"]
     diffs = audited["verification_diffs"]
     pending = audited["pending_verification_items"]
+
+    def deny(reason):
+        if diffs:
+            receipt["quarantine_denial_reason"] = reason
+
+    votes = receipt["verifier_verdicts"]
     codes = defaultdict(set)
     messages = defaultdict(set)
     for entry in chain(diffs, pending):
         local = stage1_defect_codes(entry)
         if not local:
-            return
+            key = entry.get("source_id") if isinstance(entry, dict) else None
+            if (
+                isinstance(entry, dict) and entry.get("verifier_verdict") == "INCOMPLETE"
+            ) or (
+                key
+                and isinstance(votes, dict)
+                and any(
+                    isinstance(rows, dict) and rows.get(key, {}).get("verdict") == "INCOMPLETE"
+                    for rows in votes.values()
+                )
+            ):
+                return deny("incomplete_verdict")
+            return deny("non_quarantinable_defect")
         key = entry["source_id"]
         codes[key].update(local)
         messages[key].add(entry.get("message") or entry.get("reason"))
     if codes.keys() != {entry["source_id"] for entry in diffs}:
-        return
+        return deny("diff_source_mismatch")
     spans = {}
     local_batches = set()
-    votes = receipt["verifier_verdicts"]
     if not votes or len(votes) != receipt["quorum_required"]:
-        return
+        return deny("quorum_mismatch")
     for number, _, outcome in pieces:
         for span in outcome.spans:
             key = span.source_id
             accepted = key in outcome.decision.accepted_source_ids
             if key in spans or (key in codes) == accepted:
-                return
+                return deny("source_span_mismatch")
             for rows in votes.values():
                 verdict = rows.get(key, {}).get("verdict")
                 if verdict != "PASS" and (
                     accepted or verdict not in ("FAIL_BLOCKING", "FAIL_REPAIRABLE")
                 ):
-                    return
+                    return deny("incomplete_verdict")
             spans[key] = span
             if not accepted:
                 local_batches.add(number)
-    if not codes.keys() <= spans.keys() or warnings - local_batches:
-        return
+    if not codes.keys() <= spans.keys():
+        return deny("source_span_mismatch")
+    if warnings - local_batches:
+        return deny("warning_outside_quarantined_batches")
 
     def anchored(span, row):
         return (
@@ -4483,18 +4510,20 @@ def _apply_quarantine(audited, generated, pieces, owners, verified, warnings):
     kept = {"mentions": [], "candidates": []}
     for _, span, name, row in owners:
         if name in kept:
-            if not anchored(span, row) or row.get("physical_mapping_blocked"):
-                return
+            if not anchored(span, row):
+                return deny("unanchored_mention")
+            if row.get("physical_mapping_blocked"):
+                return deny("blocked_physical_mapping")
             if span.source_id not in codes:
                 kept[name].append(row)
     remaining = []
     for _, span, row in verified:
         if not anchored(span, row):
-            return
+            return deny("unanchored_mention")
         if span.source_id not in codes:
             remaining.append(row)
     if not remaining:
-        return
+        return deny("no_remaining_mentions")
     sources = []
     for key in sorted(codes):
         source = spans[key].wire()
@@ -5105,8 +5134,17 @@ def finish_semantic(
         partial_quarantine_enabled and getattr(runner, "incomplete_repair", False)
     ):
         audited["final_status"] = "verify_warning"
-    elif partial_quarantine_enabled and diffs and not invalidated:
-        _apply_quarantine(audited, generated, audited_pieces, generated_owners, verified, warnings)
+        if diffs:
+            receipt["quarantine_denial_reason"] = (
+                "business_questions_present" if question_block else "incomplete_repair"
+            )
+    elif partial_quarantine_enabled and diffs:
+        if invalidated:
+            receipt["quarantine_denial_reason"] = "invalidated_sources"
+        else:
+            _apply_quarantine(
+                audited, generated, audited_pieces, generated_owners, verified, warnings
+            )
     if not defer_final_scrub and isinstance(checkpoints, Checkpoints):
         checkpoints.apply_final_redaction()
     return generated, audited, warnings, pieces, policy
