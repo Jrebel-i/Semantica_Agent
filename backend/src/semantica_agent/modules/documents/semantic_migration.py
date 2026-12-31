@@ -139,8 +139,12 @@ _SINGLE_LINE_GUIDANCE = (
 )
 _WAREHOUSE_EXTRACT_GUIDANCE = (
     "Preserve supported terminology, identifiers, and expressions faithfully from the source.\n"
-    "For an explicit definition-to-column mapping, emit proposed_table_ref and proposed_column\n"
+    "For an explicit definition-to-column mapping, emit proposed_table_ref and singular "
+    "proposed_column\n"
     "with the same term and span as the definition. Preserve any proposed_predicate.\n"
+    "Emit proposed_table_ref and proposed_column only when the source explicitly maps that "
+    "term itself to that column, not when listing a supporting operand, referenced field, or "
+    "source table of a composite subject.\n"
     "Only emit mappings directly supported by that frozen evidence.\n"
     "Put structured conditions and exceptions in their typed fields.\n"
     + _SINGLE_LINE_GUIDANCE
@@ -181,7 +185,15 @@ _ROUTE_GUIDANCE = (
     "substantive qualification. Represent conditions, exceptions, boundaries, formulas, "
     "and validity constraints through supported substantive statements. When narrative "
     "context and qualified meaning coexist, separate independently supported statements. "
-    "Never remove a qualification to make a narrative classification valid."
+    "Never remove a qualification to make a narrative classification valid.\n"
+    "When a document or section governs a single named semantic subject, use that subject as term "
+    "for its formulas, source declarations, filters, dimensions, grains, boundaries, and "
+    "attributes. Do not turn generic section titles or attribute labels into separate terms. Keep "
+    "independently defined business concepts under their own terms.\n"
+    "Preserve comparison operators, SQL predicates, and formula expressions verbatim in claim "
+    "and conditions. Never omit or paraphrase operators such as <=, >=, =, or IN.\n"
+    "Omit empty or dash placeholders (— or -) or describe them neutrally. If the source "
+    "contains no negation, never infer negation or unrestricted scope (such as 'no restriction')."
 )
 _INVENTORY_THRESHOLD_GUIDANCE = (
     "Classify an obligation by the meaning it asserts and do not classify incidental context "
