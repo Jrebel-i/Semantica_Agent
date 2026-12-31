@@ -182,7 +182,10 @@ def test_frozen_pair_receipt_replays(revision, left, right):
 
 def test_frozen_tile_checkpoint_uses_original_revision():
     journal = Journal(output=904)
-    assert journal.calls.run.config["reducer_revision"] == "reduce-tile-v2"
+    assert journal.calls.run.config["reducer_revision"] == "reduce-tile-v3"
+    assert {"reduce-tile-v1", "reduce-tile-v2"} <= set(reducer.TILED_REVISIONS)
+    assert "reduce-tile-v2" in reducer.AST_V2_REVISIONS
+    assert "reduce-tile-v1" not in reducer.AST_V2_REVISIONS
     journal.calls.run.config["reducer_revision"] = "reduce-tile-v1"
     journal.verdict = lambda *args: "EQUIVALENT"
     run(journal, [rule(i) for i in range(6)])

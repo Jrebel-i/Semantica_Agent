@@ -652,22 +652,106 @@ class _ReduceWindowError(BudgetError):
     pass
 
 
-def _payload(dimension, part, pairs, rules, origins):
-    return dict(
+LEGACY_TILED_REVISION = "reduce-tile-v1"
+REDUCER_REVISION = "reduce-tile-v3"
+AST_V2_REVISIONS = ("reduce-tile-v2", REDUCER_REVISION)
+TILED_REVISIONS = (LEGACY_TILED_REVISION, *AST_V2_REVISIONS)
+
+_RELATION_DEFINITIONS = {
+    "EQUIVALENT": (
+        "Statements express the same semantic rule/fact and are mutually substitutable "
+        "under identical applicability conditions."
+    ),
+    "COMPLEMENTARY": (
+        "Statements describe distinct, non-contradictory attributes, properties, constraints, "
+        "or facets of the same target that can hold simultaneously without conflict."
+    ),
+    "DISTINCT_SCOPE": "Statements apply to different populations or conditions.",
+    "DISTINCT_PERIOD": "Statements apply to different time periods.",
+    "CONTRADICTORY": (
+        "Statements are mutually incompatible and cannot both hold under the same applicable "
+        "conditions."
+    ),
+    "INSUFFICIENT_EVIDENCE": (
+        "Statements appear to address the same facet or overlap, yet the supplied text lacks "
+        "enough evidence to decide whether they are equivalent or contradictory."
+    ),
+}
+
+
+def _excerpt_restrictions(db, run):
+    from .semantic_pipeline import _collect_run_restriction_records
+    from .semantic_verify import BatchSemanticExtractV2, _batch_restricted
+
+    restricted, payloads = _collect_run_restriction_records(db, run)
+    for payload in payloads:
+        batch = BatchSemanticExtractV2.model_validate(payload)
+        restricted.update(_batch_restricted(batch, require_quote=False))
+    return restricted
+
+
+def _source_excerpts(source_texts, source_ids, restricted=()):
+    from semantica_agent.modules.evaluation.sanitize import _SECRET
+    from semantica_agent.semantic_audit.grounding import validate_public_content
+
+    from .public_projection import _restricted
+    from .target_triage import _contains_physical_token
+
+    excerpts = {}
+    for key in sorted(source_ids):
+        text = source_texts.get(key)
+        if not isinstance(text, str) or not text.strip():
+            continue
+        # Check the entire span before slicing through a possible credential or identifier.
+        normalized = unicodedata.normalize("NFKC", text)
+        if (
+            validate_public_content(normalized)
+            or _SECRET.search(normalized)
+            or _contains_physical_token(normalized)
+            or _restricted(normalized, restricted)
+        ):
+            continue
+        excerpts[key] = text[:240]
+    return excerpts
+
+
+_MAX_TILE_EXCERPT_BYTES = 4096
+
+
+def _payload(dimension, part, pairs, rules, origins, *, revision=None, excerpts=None):
+    payload = dict(
         dimension=dimension,
         rules={k: statement_data(rules[k]) for k in part},
         source_ids={k: sorted(origins[k]) for k in part},
         pairs=pairs,
     )
+    if revision == REDUCER_REVISION:
+        from .synthesis_records import encoded
+
+        payload["relation_definitions"] = _RELATION_DEFINITIONS
+        if excerpts:
+            ids = sorted(set().union(*(origins[k] for k in part)))
+            scoped = {key: excerpts[key] for key in ids if key in excerpts}
+            if scoped and len(encoded(scoped)) <= _MAX_TILE_EXCERPT_BYTES:
+                payload["source_excerpts"] = scoped
+    return payload
 
 
-def _relations(journal, dimension, part, pairs, rules, origins, *, group_digest=None):
+_COMPATIBLE = frozenset({"EQUIVALENT", "COMPLEMENTARY", "DISTINCT_SCOPE", "DISTINCT_PERIOD"})
+
+
+def _decision(kinds):
+    if len(kinds) == 1:
+        return next(iter(kinds))
+    return "COMPLEMENTARY" if kinds <= _COMPATIBLE else "INSUFFICIENT_EVIDENCE"
+
+
+def _relations(journal, part, pairs, payload, *, group_digest=None):
     from semantica_agent.semantic_audit.contracts import ReduceRelationResponse
 
     from .semantic_verify import _RELATION, PROTOCOL_V3, request
     from .synthesis_records import digest, encoded
 
-    payload = _payload(dimension, part, pairs, rules, origins)
     primary, *verifiers = journal.calls.models
     if len(pairs) > 128 or len(encoded(payload)) > primary.window.reduce_payload_limit:
         raise _ReduceWindowError(_LIMIT)
@@ -714,21 +798,9 @@ def _relations(journal, dimension, part, pairs, rules, origins, *, group_digest=
     for response, _ in responses:
         for r in checked_rows(response):
             votes[r.left_id, r.right_id].add(r.relation)
-    compatible = frozenset({"EQUIVALENT", "COMPLEMENTARY", "DISTINCT_SCOPE", "DISTINCT_PERIOD"})
-    return {
-        pair: (
-            next(iter(kinds))
-            if len(kinds) == 1
-            else "COMPLEMENTARY"
-            if kinds <= compatible
-            else "INSUFFICIENT_EVIDENCE"
-        )
-        for pair, kinds in votes.items()
-    }
+    return {pair: _decision(kinds) for pair, kinds in votes.items()}
 
 
-LEGACY_TILED_REVISION = "reduce-tile-v1"
-REDUCER_REVISION = "reduce-tile-v2"
 MAX_REDUCE_SURVIVORS = 64
 MAX_REDUCE_TILES = 32
 REDUCER_LIMITS = dict(
@@ -838,7 +910,7 @@ def _largest_pairs(dimension, part, pairs, rules, origins):
         yield max(pairs, key=lambda pair: sizes[pair[0]][index] + sizes[pair[1]][index])
 
 
-def _tiled_relations(journal, dimension, part, pairs, rules, origins, review, revision):
+def _tiled_relations(journal, dimension, part, pairs, rules, origins, review, revision, excerpts):
     from semantica_agent.semantic_audit.contracts import ReduceRelationResponse
 
     from .semantic_verify import _RELATION, request
@@ -848,21 +920,27 @@ def _tiled_relations(journal, dimension, part, pairs, rules, origins, review, re
     if max_pairs <= 0:
         raise _ReduceWindowError(_LIMIT)
 
-    def fits(keys, edges):
+    def prepare(keys, edges):
         if len(edges) > max_pairs:
-            return False
-        payload = _payload(dimension, keys, edges, rules, origins)
+            return None
+        payload = _payload(
+            dimension, keys, edges, rules, origins, revision=revision, excerpts=excerpts
+        )
         if len(encoded(payload)) > payload_limit:
-            return False
+            return None
         try:
             for i, model in enumerate(journal.calls.models):
                 request(model, _RELATION, payload, ReduceRelationResponse, audit=bool(i))
+            return payload
         except BudgetError:
-            return False
-        return True
+            return None
 
-    if fits(part, pairs):
-        return _relations(journal, dimension, part, pairs, rules, origins)
+    def fits(keys, edges):
+        return prepare(keys, edges) is not None
+
+    payload = prepare(part, pairs)
+    if payload is not None:
+        return _relations(journal, part, pairs, payload)
 
     for largest in _largest_pairs(dimension, part, pairs, rules, origins):
         if not fits(list(largest), [largest]):
@@ -879,7 +957,10 @@ def _tiled_relations(journal, dimension, part, pairs, rules, origins, review, re
             raise _ReduceWindowError(_LIMIT)
         executed += 1
         checkpoint = digest([revision, dimension, level, *indices, keys, edges])
-        votes = _relations(journal, dimension, keys, edges, rules, origins, group_digest=checkpoint)
+        payload = prepare(keys, edges)
+        if payload is None:
+            raise _ReduceWindowError(_LIMIT)
+        votes = _relations(journal, keys, edges, payload, group_digest=checkpoint)
         if votes.keys() != set(edges):
             raise ValueError(_REVIEW)
         all_relations.update(votes)
@@ -981,7 +1062,9 @@ def _pre_clusters(group, rules, parse, *, ast_v2):
     return clusters
 
 
-def reduce_rules_v2(by_source, *, journal, defer_cross_target_refs=False):
+def reduce_rules_v2(
+    by_source, *, journal, defer_cross_target_refs=False, source_texts: dict[str, str] | None = None
+):
     """Map each original fingerprint to an audited representative without synthesizing prose."""
     rules = {}
     origins = defaultdict(set)
@@ -998,8 +1081,12 @@ def reduce_rules_v2(by_source, *, journal, defer_cross_target_refs=False):
     review = {}
     config = getattr(getattr(journal.calls, "run", None), "config", None) or {}
     revision = config.get("reducer_revision")
-    tiled = revision in (LEGACY_TILED_REVISION, REDUCER_REVISION)
-    ast_v2 = revision == REDUCER_REVISION
+    tiled = revision in TILED_REVISIONS
+    ast_v2 = revision in AST_V2_REVISIONS
+    excerpts = {}
+    if revision == REDUCER_REVISION and source_texts is None:
+        source_texts = getattr(journal, "source_texts", None)
+    restricted = None
     pre_clusters = {}
     comparison_origins = {}
     max_reductions = math.isqrt(2 * MAX_REDUCE_TILES * 128 * MAX_REDUCE_SURVIVORS)
@@ -1038,14 +1125,31 @@ def reduce_rules_v2(by_source, *, journal, defer_cross_target_refs=False):
                 if oversized:
                     raise _ReduceWindowError(_LIMIT)
                 if tiled:
+                    if revision == REDUCER_REVISION and source_texts:
+                        ids = set().union(*(comparison_origins[k] for k in part))
+                        if restricted is None:
+                            restricted = set()
+                            if hasattr(journal, "factory"):
+                                with journal.factory.begin() as db:
+                                    restricted = _excerpt_restrictions(db, journal.calls.run)
+                        excerpts = _source_excerpts(source_texts, ids, restricted)
                     relations = _tiled_relations(
-                        journal, dimension, part, pairs, rules, comparison_origins, review, revision
+                        journal,
+                        dimension,
+                        part,
+                        pairs,
+                        rules,
+                        comparison_origins,
+                        review,
+                        revision,
+                        excerpts,
                     )
                     for rep, members in _clusters(part, rules, relations, review).items():
                         for key in members:
                             representatives[key] = rules[rep]
                     continue
-                relations = _relations(journal, dimension, part, pairs, rules, origins)
+                payload = _payload(dimension, part, pairs, rules, origins)
+                relations = _relations(journal, part, pairs, payload)
             except _ReduceWindowError:
                 from .semantic_verify import PROTOCOL_V3
 
