@@ -28,7 +28,7 @@ from .field_label_evidence import (
     resolve_field_table,
     supports_field_table,
 )
-from .filter_facts import make_filter_fact
+from .filter_facts import conflicting_filter_labels, is_filter_role_label, make_filter_fact
 from .formula_syntax import split_top_level_assignment
 from .public_projection import project_public_prose
 from .semantic_verify import (
@@ -284,6 +284,27 @@ def _plain_predicate(text):
     return value if _is_required_predicate(value) else ""
 
 
+def _annotated_example(number, text):
+    """Split only a terminal role annotation after a complete SQL predicate."""
+    match = re.fullmatch(r"(.+?)\s*(?:\(([^()]*)\)|（([^（）]*)）)", text.strip())
+    if not match:
+        return None
+    note = (match[2] or match[3] or "").strip()
+    if not is_filter_role_label(note):
+        return None
+    predicate = _plain_predicate(match[1].strip())
+    if not predicate:
+        return None
+    row = _filter_row(number, [], [predicate, note])
+    if row.filter_kind != "example":
+        return None
+    # One trailing annotation cannot establish the role of an entire conjunction.
+    if isinstance(_parse_doris(predicate), (exp.And, exp.Or)):
+        return None
+    row.cells = [text.strip()]
+    return row
+
+
 def _statement_matches_row(row, value):
     v_cells = _cells(value)
     if len(v_cells) > 1 and len(row.cells) > 1:
@@ -384,9 +405,16 @@ def _filter(number, text, statements, document_row):
     cells = _cells(text)
     if document_row and document_row.predicate:
         row = document_row
+        labels = [s for s in statements if is_filter_role_label(s)]
+        if conflicting_filter_labels([*row.notes, *labels]):
+            return None
         if cells and cells != row.cells:
             return None
-        if not cells and (row.notes or _plain_predicate(text) != row.predicate):
+        if not cells and row.notes:
+            if [text.strip()] != row.cells or text.strip() not in statements:
+                return None
+            return row
+        if not cells and _plain_predicate(text) != row.predicate:
             return None
     elif cells:
         if document_row and document_row.unrecoverable:
@@ -396,6 +424,8 @@ def _filter(number, text, statements, document_row):
         value = _unwrap_cell(_BULLET.sub("", text.strip()))
         if predicate := _plain_predicate(value):
             row = _filter_row(number, [], [predicate])
+        elif annotated := _annotated_example(number, text):
+            return annotated if text.strip() in statements else None
         elif (
             value
             and any(value == _unwrap_cell(_BULLET.sub("", s.strip())) for s in statements)
@@ -599,6 +629,16 @@ def _typed_part(claim, raw_lines, rows, dropped, sections, relationships, lines,
         # Keep the complete row as evidence and the visible restriction as a note.
         part.tables.clear()
         part.grains.clear()
+        if lines:
+            part.rows = [
+                (row, span)
+                for row, span in part.rows
+                if (
+                    lines[row.line] == span
+                    if row.line in lines
+                    else row.filter_kind == "example"
+                )
+            ]
         verified_spans = [span for _, span in verified]
         restricted_folded = {r.casefold() for r in restricted if r}
         for row, span in part.rows:
@@ -903,6 +943,11 @@ def _filter_coordinates(f, excerpt, first):
         if f.expression not in line or not _is_required_predicate(f.expression):
             continue
         if f.kind == "REQUIRED" and _EXCLUSION_CUE.search(line.replace(f.expression, "")):
+            continue
+        annotated = _annotated_example(number, line)
+        if annotated:
+            if f.kind != "REQUIRED" and f.expression == annotated.predicate:
+                yield number
             continue
         if f.expression in _cells(line) or _plain_predicate(line) == f.expression:
             yield number
@@ -1363,7 +1408,9 @@ def _physical_rows(text):
     rows = {}
     for row in _document_rows(sections):
         if row.unrecoverable and len(row.cells) == 1 and "|" not in row.cells[0]:
-            if predicate := _plain_predicate(row.cells[0]):
+            if annotated := _annotated_example(row.line, row.cells[0]):
+                row = annotated
+            elif predicate := _plain_predicate(row.cells[0]):
                 row = _filter_row(row.line, [], [predicate])
         rows[row.line] = row
     return rows, headings

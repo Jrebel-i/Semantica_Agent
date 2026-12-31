@@ -1,6 +1,7 @@
 """Materialize one task's verified native changes in the fenced worker transaction."""
 
 import json
+import logging
 from collections import defaultdict
 from dataclasses import asdict
 from functools import cache
@@ -1807,6 +1808,10 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
         except ValueError as exc:
             if not warehouse and live.source == "migration" and not isinstance(exc, PlanBlocker):
                 raise invalid() from None
+            if isinstance(exc, PlanBlocker) and exc.reference_resolution is not None:
+                logging.getLogger(__name__).info(
+                    "Native reference resolution failed: %s", exc.reference_resolution.value
+                )
             failures = [(live, exc)]
             if warehouse and not live.proposal_id and len(runs) > 1:
                 failures = []

@@ -43,8 +43,10 @@ from .feedback import digest
 from .field_label_evidence import FieldLabelEvidence, has_explicit_mapping
 from .filter_facts import (
     FilterKind,
+    conflicting_filter_labels,
     filter_conjuncts,
     filter_role,
+    is_filter_role_label,
     make_filter_fact,
     merge_filter_facts,
     public_filter_text,
@@ -114,10 +116,12 @@ _FILTER_ROLE_CLAUSE = re.compile(
 )
 
 
-def is_substantive_note_condition(note: str) -> bool:
+def is_substantive_note_condition(note: str, *, standalone=False) -> bool:
     """Fail-closed: any non-role, non-placeholder filter note is a substantive condition."""
     raw = unicodedata.normalize("NFKC", note.strip())
     if not raw or _DEFAULT_SCOPE_LABEL.fullmatch(raw):
+        return False
+    if not standalone and is_filter_role_label(raw):
         return False
     if unsafe_public_text(note):
         return True
@@ -633,7 +637,10 @@ def _filter_row(number, header, cells):
     if predicate in ("", "—", "-"):
         if any(
             not _DEFAULT_SCOPE_LABEL.fullmatch(unicodedata.normalize("NFKC", note.strip()))
-            and (_MANDATORY_NOTE_HINT.search(note) or is_substantive_note_condition(note))
+            and (
+                _MANDATORY_NOTE_HINT.search(note)
+                or is_substantive_note_condition(note, standalone=True)
+            )
             for note in result.notes
         ):
             result.unrecoverable = True
@@ -716,7 +723,7 @@ def _document_rows(sections):
             and not _DEFAULT_SCOPE_LABEL.fullmatch(unicodedata.normalize("NFKC", cleaned))
             and (
                 contains_sql_predicate_or_expression(cleaned)
-                or is_substantive_note_condition(cleaned)
+                or is_substantive_note_condition(cleaned, standalone=True)
             )
         ):
             yield VariantRow(number, [line], unrecoverable=True)
@@ -768,6 +775,33 @@ class VariantCandidate:
     @property
     def claims(self) -> list[Claim]:
         return [self.claim, *self.peers, *self.corroborating, *self.metadata, *self.restrictions]
+
+    def has_unsettled_evidence(self):
+        # Legacy in-memory claims have no ledger status. A recorded non-merged
+        # source or claim link must never provide execution proof.
+        for claim in (*self.claims, *self.external_restrictions):
+            for source in claim.sources:
+                if getattr(source, "status", None) not in (None, "MERGED"):
+                    return True
+                for link in getattr(source, "rules", ()) or ():
+                    if link.get("status", "MERGED") != "MERGED" and (
+                        link.get("fingerprint") == semantic_fingerprint(claim.statement)
+                    ):
+                        return True
+        return False
+
+    def has_conflicting_filter_roles(self):
+        roles = {}
+        for fact in self.evidence.filter_facts:
+            if not fact.predicate:
+                continue
+            if conflicting_filter_labels(fact.notes):
+                return True
+            role = "required" if fact.executable else fact.kind
+            for key in _canonical_filter_list([fact.predicate]):
+                if roles.setdefault(key, role) != role:
+                    return True
+        return False
 
     def add_row(self, row, spans, peer=None):
         self.rows.append((row, spans, peer))
@@ -953,7 +987,11 @@ def _apply_structured_filters(candidates, filters, lines, by_owner, covered, con
                 match = matches[0]
                 if (
                     len(labels) != 1
-                    or (match.filter_kind in ("required", "default_freq") and kind != "required")
+                    or any(
+                        (r.filter_kind in ("required", "default_freq")) != (kind == "required")
+                        or (r.filter_kind == "example") != (kind == "example")
+                        for r in matches
+                    )
                     or (
                         source != f.expression
                         and cells != match.cells
