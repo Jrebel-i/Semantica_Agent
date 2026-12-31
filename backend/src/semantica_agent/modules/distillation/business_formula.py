@@ -197,8 +197,14 @@ def _formula_nodes(tree: ast.AST) -> list[ast.AST]:
     return nodes
 
 
-def _constant_power(base: Fraction, exponent: Fraction):
-    if exponent.denominator != 1 or abs(exponent) > 32 or (base == 0 and exponent < 0):
+def _constant_power(base: Fraction, exponent: Fraction, *, allow_fractional: bool = False):
+    if base == 0 and exponent < 0:
+        return _CONST_ERR
+    if exponent.denominator != 1:
+        if allow_fractional and base >= 0:
+            return Fraction(0) if base == 0 else None
+        return _CONST_ERR
+    if abs(exponent) > 32:
         return _CONST_ERR
     return _bounded_fraction(base**exponent.numerator)
 
@@ -234,7 +240,7 @@ def _constant_call(name: str, args: list):
     if name in {"CEIL", "CEILING"}:
         return Fraction(math.ceil(value))
     if name in {"POWER", "POW"}:
-        return _constant_power(value, args[1])
+        return _constant_power(value, args[1], allow_fractional=True)
     if name == "SQRT":
         if value < 0:
             return _CONST_ERR
@@ -469,7 +475,11 @@ def analyze_business_formula(rule: Rule) -> FormulaAnalysis:
         ):
             return _INVALID
 
-    if re.search(r"(?:^|\s)/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+", normalized):
+    if re.search(
+        r"(?:^|\s)/(?=[A-Za-z0-9._-]*[A-Za-z])[A-Za-z0-9._-]+/"
+        r"(?=[A-Za-z0-9._-]*[A-Za-z])[A-Za-z0-9._/-]+",
+        normalized,
+    ):
         return _INVALID
     refs = list(_REF.finditer(normalized))
     for match in refs:

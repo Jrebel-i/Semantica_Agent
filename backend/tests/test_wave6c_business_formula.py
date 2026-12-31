@@ -243,3 +243,18 @@ def test_aggregate_with_label_preserves_explicit_dependencies(field):
 def test_assignment_accepts_normalized_rule_labels(field, rhs):
     rule = formula_rule(f"Gross Sales = {rhs}").model_copy(update={field: "Ｇross  Sales"})
     assert not _unresolved(rule, {})
+
+
+def test_round2_chained_division_and_fractional_powers():
+    assert analyze_business_formula(
+        formula_rule("SUM(a.duration_ms)\n/1000/60")
+    ) == FormulaAnalysis(FormulaClass.PHYSICAL_SQL, ())
+    assert analyze_business_formula(
+        formula_rule("ROUND(a.x * POWER(4, 0.5), 2)")
+    ) == FormulaAnalysis(FormulaClass.PHYSICAL_SQL, ())
+    assert analyze_business_formula(
+        formula_rule("Principal Amount * POWER(1.05, 1/12)")
+    ) == FormulaAnalysis(FormulaClass.ARITHMETIC, ())
+    assert analyze_business_formula(
+        formula_rule("Net Cost / POWER(0, 2)")
+    ) == FormulaAnalysis(FormulaClass.INVALID, ())
