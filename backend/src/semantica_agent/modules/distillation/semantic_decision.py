@@ -142,7 +142,36 @@ def _conditional(text):
         and not extract_plain_numeric_facts(text[end.end + 1 :])
         and extract_plain_numeric_facts(text) == extract_plain_numeric_facts(fallback)
     )
-    return predicate, case.args["ifs"][0].this.unnest(), fallback, exclusive_fallback
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", fallback):
+        fallback_facts = extract_plain_numeric_facts(fallback)
+        branch_nums = {
+            fact
+            for n in case.args["ifs"][0].find_all(exp.Literal)
+            if n.is_number
+            for fact in extract_plain_numeric_facts(n.sql(dialect="doris"))
+        }
+        unique_fallback = (
+            bool(fallback_facts)
+            and not (fallback_facts & branch_nums)
+            and not (fallback_facts & extract_plain_numeric_facts(text[: alternative.start]))
+            and not (fallback_facts & extract_plain_numeric_facts(text[end.end + 1 :]))
+        )
+    elif isinstance(default, exp.Null):
+        unique_fallback = not any(isinstance(n, exp.Null) for n in case.args["ifs"][0].walk())
+    elif isinstance(default, exp.Literal) and default.is_string:
+        unique_fallback = not any(
+            isinstance(n, exp.Literal) and n.is_string and n.this == default.this
+            for n in case.args["ifs"][0].walk()
+        )
+    else:
+        unique_fallback = False
+    return (
+        predicate,
+        case.args["ifs"][0].this.unnest(),
+        fallback,
+        exclusive_fallback,
+        unique_fallback,
+    )
 
 
 @dataclass(frozen=True)
@@ -151,6 +180,8 @@ class _BranchBinding:
     fallback_quantity: str | None = None
     inverted: bool = False
     drift: bool = False
+    fallback_exception: str | None = None
+    unique_fallback: bool = False
 
 
 def _conjuncts(node):
@@ -176,6 +207,16 @@ def _conditions_consistent(conditions, test) -> bool:
     return len(expected) > 1 and sorted(map(repr, actual)) == sorted(map(repr, expected))
 
 
+def _has_case_without_else(text: str) -> bool:
+    if not re.search(r"\bcase\s+when\b", text, re.I):
+        return False
+    tree = _sql_expression(text)
+    if tree is None:
+        return False
+    cases = list(tree.find_all(exp.Case))
+    return bool(cases) and all(case.args.get("default") is None for case in cases)
+
+
 def _conditional_view(text, claim):
     """Keep branch metadata local to the validator. Never modify the frozen claim."""
     unchanged = _BranchBinding(claim)
@@ -184,8 +225,12 @@ def _conditional_view(text, claim):
     text = unwrap_markdown_sql(text)
     branch = _conditional(text)
     if not branch:
+        if any(re.match(r"(?i:else)\b", e.strip()) for e in claim.exceptions) and (
+            _has_case_without_else(text)
+        ):
+            return _BranchBinding(claim, drift=True)
         return unchanged
-    predicate, test, fallback, exclusive_fallback = branch
+    predicate, test, fallback, exclusive_fallback, unique_fallback = branch
     exact = unwrap_markdown_sql(claim.assertion) == text and (
         not claim.formula or unwrap_markdown_sql(claim.formula) == text
     )
@@ -203,6 +248,17 @@ def _conditional_view(text, claim):
     fallback_only = all(
         re.fullmatch(r"(?i:else)\s+" + re.escape(fallback), e.strip()) for e in claim.exceptions
     )
+    if fallback_only:
+        proved_fallback = (
+            fallback
+            if (claim.formula and claim.conditions and len(claim.exceptions) == 1)
+            else None
+        )
+        return _BranchBinding(
+            replace(claim, exceptions=()),
+            fallback_exception=proved_fallback,
+            unique_fallback=unique_fallback,
+        )
     if negated:
         inverse = (
             test.this.unnest()
@@ -220,18 +276,151 @@ def _conditional_view(text, claim):
                     else claim
                 )
                 return _BranchBinding(view, fallback if exclusive_fallback else None)
-        if fallback_only:
-            return _BranchBinding(replace(claim, exceptions=()))
         return _BranchBinding(claim, drift=True)
-    if fallback_only:
-        return _BranchBinding(replace(claim, exceptions=()))
     return _BranchBinding(claim, inverted=True)
 
 
-def _validate_binding(obl, linked, anchor, peers, conditional_view):
-    if len(linked) != 1 or anchor.text != obl.source_span:
+_SQL_KEYWORDS = frozenset(
+    {
+        "case", "when", "then", "else", "end", "and", "or", "not", "in", "is",
+        "null", "sum", "count", "avg", "min", "max", "distinct", "as",
+    }
+)
+
+
+def _applies_to_compatible(applies_to, claim, source_text) -> bool:
+    scope = (applies_to or "").strip()
+    if not scope:
+        return True
+    folded = scope.casefold()
+    primary_owner = (claim.target or "").strip().casefold()
+    if primary_owner:
+        if primary_owner in folded:
+            return True
+    else:
+        obj_owner = (claim.object_name or "").strip().casefold()
+        if obj_owner and obj_owner in folded:
+            return True
+    idents = {
+        tok.casefold()
+        for tok in re.findall(r"[A-Za-z_]\w*", source_text)
+        if tok.casefold() not in _SQL_KEYWORDS and len(tok) >= 2
+    }
+    if any(re.search(rf"(?<!\w){re.escape(ident)}(?!\w)", folded) for ident in idents):
+        return True
+    if primary_owner or (claim.object_name or "").strip():
+        return False
+    return bool(re.search(r"(?i:\belse\b|\botherwise\b)|否则", scope))
+
+
+def _matches_fallback(value, fallback, *, unique_fallback, applies_to, claim, source_text):
+    # Require unambiguous branch attribution, preserved SQL literal types, and
+    # compatible ownership before validating against the original exception view.
+    if not _applies_to_compatible(applies_to, claim, source_text):
+        return False
+    raw = (value or "").strip()
+    if not raw:
+        return False
+    stripped = re.sub(
+        r"^(?:(?:else|otherwise)\s+(?:(?:return|use|take)\s+)?|否则\s*(?:取值为|取|为|返回)?\s*)",
+        "",
+        raw,
+        flags=re.I,
+    )
+    explicit_prefix = stripped != raw
+    if not explicit_prefix and not unique_fallback:
+        return False
+    if fallback.startswith("'") and fallback.endswith("'"):
+        if stripped == fallback:
+            return True
+        if stripped.casefold() == "null":
+            return False
+        inner = fallback[1:-1]
+        if inner.casefold() == "null":
+            return False
+        return bool(
+            explicit_prefix
+            and re.fullmatch(r"[^\W\d]\w*", inner)
+            and stripped.casefold() == inner.casefold()
+        )
+    if fallback.casefold() == "null":
+        return stripped.casefold() == "null"
+    number = r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)"
+    if re.fullmatch(number, fallback):
+        return bool(
+            re.fullmatch(number, stripped)
+            and extract_plain_numeric_facts(stripped) == extract_plain_numeric_facts(fallback)
+        )
+    return stripped == fallback
+
+
+def _validate_binding(obl, linked, anchor, peers, conditional_view, *, source_text=None):
+    if len(linked) != 1:
         return validate_semantic_binding(obl, linked, anchor, related_claims=peers)
-    branch = conditional_view(anchor.text, linked[0])
+    claim = linked[0]
+    full_text = source_text if source_text is not None else anchor.text
+    full_span = anchor.text == obl.source_span and full_text == anchor.text
+    branch = conditional_view(full_text, claim)
+    if not full_span:
+        if obl.kind != "EXCEPTION":
+            return validate_semantic_binding(obl, linked, anchor, related_claims=peers)
+        if (
+            branch.fallback_exception is not None
+            and not branch.drift
+            and not branch.inverted
+            and re.fullmatch(
+                r"(?i:else)\s+" + re.escape(branch.fallback_exception),
+                (obl.source_span or "").strip(),
+            )
+            and _matches_fallback(
+                obl.value_or_operator,
+                branch.fallback_exception,
+                unique_fallback=branch.unique_fallback,
+                applies_to=getattr(obl, "applies_to", ""),
+                claim=claim,
+                source_text=full_text,
+            )
+        ):
+            return validate_semantic_binding(obl, [claim], anchor, related_claims=peers)
+        target_view = [branch.view] if (branch.view is not claim or branch.drift) else linked
+        bound = validate_semantic_binding(obl, target_view, anchor, related_claims=peers)
+        if branch.drift and not any(d.code == "FORMULA_OR_UNIT_DRIFT" for d in bound):
+            bound.append(
+                AuditDefect(code="FORMULA_OR_UNIT_DRIFT", severity="SUBSTANTIVE", quote=anchor.text)
+            )
+        if (
+            branch.inverted
+            and obl.polarity in {"REQUIRED", "NEUTRAL"}
+            and not any(d.code == "NEGATION_INVERSION" for d in bound)
+        ):
+            bound.append(
+                AuditDefect(code="NEGATION_INVERSION", severity="SUBSTANTIVE", quote=anchor.text)
+            )
+        if (
+            branch.inverted
+            and obl.polarity == "EXCLUDED"
+            and any(re.match(r"(?i:else)\b", e.strip()) for e in claim.exceptions)
+            and not any(d.code == "FORMULA_OR_UNIT_DRIFT" for d in bound)
+        ):
+            bound.append(
+                AuditDefect(code="FORMULA_OR_UNIT_DRIFT", severity="SUBSTANTIVE", quote=anchor.text)
+            )
+        return bound
+    if (
+        obl.kind == "EXCEPTION"
+        and branch.fallback_exception is not None
+        and not branch.drift
+        and not branch.inverted
+        and _matches_fallback(
+            obl.value_or_operator,
+            branch.fallback_exception,
+            unique_fallback=branch.unique_fallback,
+            applies_to=getattr(obl, "applies_to", ""),
+            claim=claim,
+            source_text=full_text,
+        )
+    ):
+        return validate_semantic_binding(obl, [claim], anchor, related_claims=peers)
     bound = validate_semantic_binding(obl, [branch.view], anchor, related_claims=peers)
     if (
         branch.fallback_quantity
@@ -248,6 +437,16 @@ def _validate_binding(obl, linked, anchor, peers, conditional_view):
         )
         return validate_semantic_binding(obl, [view], anchor, related_claims=peers)
     if branch.drift and not any(d.code == "FORMULA_OR_UNIT_DRIFT" for d in bound):
+        bound.append(
+            AuditDefect(code="FORMULA_OR_UNIT_DRIFT", severity="SUBSTANTIVE", quote=anchor.text)
+        )
+    if (
+        branch.inverted
+        and obl.kind == "EXCEPTION"
+        and obl.polarity == "EXCLUDED"
+        and any(re.match(r"(?i:else)\b", e.strip()) for e in claim.exceptions)
+        and not any(d.code == "FORMULA_OR_UNIT_DRIFT" for d in bound)
+    ):
         bound.append(
             AuditDefect(code="FORMULA_OR_UNIT_DRIFT", severity="SUBSTANTIVE", quote=anchor.text)
         )
@@ -318,7 +517,14 @@ def evaluate_sources(sources, batch, inventories, votes, required_roles, index, 
                     obl = obligations[key][oid]
                     linked = [views[c] for c in disposition.claim_ids]
                     peers = tuple(related[obl.kind == "FORMULA", anchor].values())
-                    bound = _validate_binding(obl, linked, anchor, peers, conditional_view)
+                    bound = _validate_binding(
+                        obl,
+                        linked,
+                        anchor,
+                        peers,
+                        conditional_view,
+                        source_text=source_by_id[key]["text"],
+                    )
                     if any(item.code == "TEMPORAL_DRIFT" for item in bound):
                         if peer_only is None:
                             peer_only = _only_peer_intervals(
