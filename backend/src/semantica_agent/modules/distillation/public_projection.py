@@ -1,5 +1,6 @@
 """Project grounded Markdown links in business prose without rewriting qualifications."""
 
+import html
 import re
 import unicodedata
 from collections.abc import Collection, Sequence
@@ -37,16 +38,170 @@ def _closing(text: str, start: int, left: str, right: str) -> int | None:
     return None
 
 
+# Fold compatibility forms and common cross-script lookalikes before token matching.
+_LOOKALIKES = str.maketrans(
+    {
+        **dict(zip("авсԁеіјкӏмнорѕтху", "abcdeijklmhopstxy", strict=True)),
+        **dict(zip("αβεικμνορτυχ", "abeikmvoptyx", strict=True)),
+        "ո": "n",
+    }
+)
+_INLINE_MARKS = str.maketrans("", "", "*`")
+
+
+def _fold(text):
+    normalized = unicodedata.normalize("NFKC", text).casefold().translate(_LOOKALIKES)
+    return "".join(c for c in normalized if unicodedata.category(c) != "Cf")
+
+
+def identifier_tokens(text):
+    return set(re.findall(r"[a-z0-9_]+", _fold(text)))
+
+
 def _restricted(text: str, identifiers: Collection[str]) -> bool:
-    folded = text.casefold()
-    return any(
-        re.search(rf"(?<!\w){re.escape(name.casefold())}(?!\w)", folded, re.ASCII)
-        for name in identifiers
-        if name
-    )
+    if not identifiers:
+        return False
+    raw = _fold(text)
+    forms = {raw}
+    if any(mark in raw for mark in "&*`_"):
+        decoded = _fold(html.unescape(text)) if "&" in raw else raw
+        visible = decoded.translate(_INLINE_MARKS)
+        # Preserve literal underscores as well as the visible emphasized words.
+        unwrapped = re.sub(r"[a-z0-9_]+", lambda match: match[0].strip("_"), visible)
+        forms.update((decoded, visible, unwrapped))
+    tokens = {token for form in forms for token in re.findall(r"[a-z0-9_]+", form)}
+    for identifier in identifiers:
+        if not identifier:
+            continue
+        name = identifier.casefold() if identifier.isascii() else _fold(identifier)
+        if name in tokens:
+            return True
+        if not re.fullmatch(r"[a-z0-9_]+", name) and any(
+            re.search(rf"(?<!\w){re.escape(name)}(?!\w)", form, re.ASCII) for form in forms
+        ):
+            return True
+    return False
 
 
 _DESTINATION = re.compile(r"(?:https?://|[./#?]|[\w~-]+[./#?])[\w~:/?#@!$&'*+,=%().-]+")
+
+
+_GROUPING = re.compile(
+    r"\|[ \t]*(`?)([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*\|[ \t]*✅[ \t]*\|[ \t]*"
+    r"GROUP[ \t]+BY[ \t]*\|([ \t]*[—-]?[ \t]*\|)?",
+    re.I | re.ASCII,
+)
+
+
+def grouping_field(rule):
+    if rule.statement_type == "definition" and (row := _GROUPING.fullmatch(rule.assertion.strip())):
+        # A three-cell capability row without field-specific ownership is physical dimension
+        # evidence. Field-specific assertions and explicit four-cell declarations carry prose.
+        if (
+            row[3] is None
+            and (rule.object or "").strip().strip("`").casefold() != row[2].casefold()
+        ):
+            return None
+        return row[2].casefold()
+    return None
+
+
+def project_grouping(rule, field, label):
+    updates = {"assertion": f"可按{label}分组。"}
+    for key in ("object", "applicable_scope", "display_label"):
+        if (getattr(rule, key) or "").strip().strip("`").casefold() == field:
+            updates[key] = label
+    if not rule.display_label and rule.target.strip("`").casefold() == field:
+        updates["display_label"] = label
+    return rule.model_copy(update=updates)
+
+
+def _technical_position(path):
+    """Only schema-defined scalar bindings and references may contain physical names."""
+    if not path:
+        return False
+    if path in (("name",), ("version",), ("ref",), ("content_sha256",)):
+        return True
+    parent, key = path[:-1], path[-1]
+    if parent == ("sections",):
+        return key in {"content_sha256", "section_anchor"}
+    if parent == ("datasets",):
+        return key in {"name", "source"}
+    if parent == ("relationships",):
+        return key in {"name", "from", "to", "from_columns", "to_columns", "cardinality"}
+    if parent == ("ontology",):
+        return key in {"concept", "extends", "type", "identify_by"}
+    if parent == ("ontology", "relationships", "roles"):
+        return key in {"name", "concept"}
+    if parent == ("ontology", "relationships"):
+        return key in {"name", "multiplicity"}
+    if path[:2] == ("annotations", "semantica"):
+        if parent[2:] in (("scenarios",), ("rules",), ("pending_metrics",)):
+            return key in {"ref", "concept_refs", "depends_on_metrics", "overview_metrics"}
+        if parent[2:] == ("scenarios", "metric_groups"):
+            return key == "metrics"
+    if parent == ("ontology", "annotations", "semantica") and key == "ref":
+        return True
+    if parent[-1:] == ("knowledge_refs",) and key in {"ref", "purpose"}:
+        return parent[:-1] in {
+            ("ontology", "annotations", "semantica"),
+            ("annotations", "semantica", "pending_metrics"),
+            ("annotations", "semantica", "scenarios"),
+            ("metrics", "nonportable_extensions", "data"),
+            ("datasets", "metrics", "nonportable_extensions", "data"),
+        }
+    relative = path[1:] if path[0] == "datasets" else path
+    if relative and relative[0] in {"metrics", "fields"}:
+        relative = relative[1:]
+        if relative in (("name",), ("expression", "sql")):
+            return True
+        if relative[:-1] == ("expression", "nonportable_dialects"):
+            return key in {"dialect", "expression"}
+    if relative[:1] == ("relationships",):
+        relative = relative[1:]
+    if relative == ("nonportable_extensions", "vendor_name"):
+        return True
+    if relative[:2] != ("nonportable_extensions", "data"):
+        return False
+    binding = relative[2:]
+    if len(binding) == 1:
+        return key in {
+            "ref", "grain", "required_filters", "supported_dimensions", "unsupported_dimensions",
+            "depends_on_metrics", "approval_policy", "quality_report_sha256",
+        }
+    return (
+        binding in (("metric_variants", "sql"), ("deprecated", "replacement_ref"))
+        or len(binding) == 2 and binding[0] in {"dimension_roles", "partition_alignment"}
+    )
+
+
+def exposes_identifier(doc, restricted, *, executable_lines=None):
+    """Inspect public prose, including nested annotations, independently of SQL bindings."""
+
+    def unsafe(value, path=(), owner=None):
+        if isinstance(value, dict):
+            if path in (("metrics",), ("datasets", "metrics")):
+                extensions = value.get("nonportable_extensions") or [{}]
+                owner = extensions[0].get("data", {}).get("ref")
+            return any(unsafe(item, (*path, key), owner) for key, item in value.items())
+        if isinstance(value, (list, tuple)):
+            return any(unsafe(item, path, owner) for item in value)
+        if not isinstance(value, str) or _technical_position(path):
+            return False
+        if path == ("markdown",):
+            owner = doc.get("ref")
+        elif path not in (("metrics", "description"), ("datasets", "metrics", "description")):
+            owner = None
+        for line in value.splitlines():
+            # Executable facts can use an admitted logical alias. Only its exact
+            # rendered field position is authorized, never values or notes.
+            if executable_lines and owner:
+                line = line.removeprefix(executable_lines.get((owner, value, line), ""))
+            if _restricted(line, restricted):
+                return True
+        return False
+
+    return unsafe(doc)
 
 
 def project_public_prose(

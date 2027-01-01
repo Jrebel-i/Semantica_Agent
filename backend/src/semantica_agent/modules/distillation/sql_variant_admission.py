@@ -17,7 +17,7 @@ from itertools import pairwise
 from typing import Any, Self
 
 import sqlglot
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlglot import exp
@@ -98,6 +98,15 @@ class _Pinned(_StrictModel):
 
 class PinnedTableProof(_Pinned):
     """A normalized, queryable table schema from one exact B snapshot."""
+
+    # Snapshot-only evidence. A copied proof with a different pin cannot reuse it.
+    _labels: tuple[tuple[str | None, str, str, str, str], ...] = PrivateAttr(default=())
+
+    def column_label(self, field: str) -> str | None:
+        key = (self.project_id, self.snapshot_ref, self.table_fqn, field.casefold())
+        if self._lookup.get(key[-1]) is None:
+            return None
+        return next((item[-1] for item in self._labels if item[:-1] == key), None)
 
     table_fqn: str = Field(min_length=1)
     raw_table_fqn: str = Field(min_length=1)
@@ -1147,17 +1156,30 @@ def _table_from_row(
     snapshot_ref: str,
     *,
     project_id: str | None = None,
-) -> PinnedTableProof | dict[str, Any]:
+) -> PinnedTableProof:
+    from .field_label_evidence import pinned_column_label
+
+    identities = [_row_value(row, key) for key in ("snapshot_ref", "batch_id")]
+    proven = (
+        bool(project_id)
+        and _row_value(row, "project_id") == project_id
+        and snapshot_ref in identities
+        and all(value is None or value == snapshot_ref for value in identities)
+    )
     if isinstance(row, PinnedTableProof):
         updates: dict[str, Any] = {}
         if row.snapshot_ref is None:
             updates["snapshot_ref"] = snapshot_ref
         if project_id is not None and row.project_id is None:
             updates["project_id"] = project_id
-        return row.model_copy(update=updates) if updates else row
+        proof = row.model_copy(update=updates)
+        identity = (project_id, snapshot_ref, proof.table_fqn)
+        proof._labels = tuple(item for item in row._labels if proven and item[:3] == identity)
+        return proof
     if isinstance(row, ZoneBTableSnapshot) or _row_value(row, "columns_json") is not None:
         try:
-            columns = list(read_schema(row).columns)
+            metadata = read_schema(row).columns
+            columns = list(metadata)
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             raise ValueError("invalid pinned columns or B1 schema") from exc
     else:
@@ -1168,13 +1190,17 @@ def _table_from_row(
             item.get("column_name", item.get("name")) if isinstance(item, Mapping) else item
             for item in raw_columns
         ]
+        metadata = {
+            name: item
+            for name, item in zip(columns, raw_columns, strict=True)
+            if isinstance(name, str) and isinstance(item, Mapping)
+        }
     if any(not isinstance(c, str) or not _IDENTIFIER.fullmatch(c) for c in columns):
         raise ValueError("invalid pinned columns")
     partitions = _row_collection(row, "partition_columns")
     if not isinstance(partitions, (tuple, list)):
         raise ValueError("invalid pinned partition column list")
-    # The enclosing catalog constructs and validates each nested proof once.
-    return dict(
+    proof = PinnedTableProof(
         table_fqn=str(_row_value(row, "table_fqn") or ""),
         columns=columns,
         raw_columns=_row_value(row, "raw_columns") or (),
@@ -1184,6 +1210,15 @@ def _table_from_row(
         snapshot_ref=snapshot_ref,
         project_id=project_id or _row_value(row, "project_id"),
     )
+    if not proven:
+        return proof
+    restricted = {*proof.columns, *proof.table_fqn.split(".")}
+    proof._labels = tuple(
+        (proof.project_id, snapshot_ref, proof.table_fqn, name.casefold(), label)
+        for name, item in metadata.items()
+        if (label := pinned_column_label(item, name, restricted))
+    )
+    return proof
 
 
 def _row_collection(row: Any, name: str) -> Any:

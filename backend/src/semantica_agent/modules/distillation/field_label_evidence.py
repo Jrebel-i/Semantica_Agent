@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import combinations
 from typing import Any
 
@@ -13,7 +13,7 @@ from semantica_agent.semantic_audit.grounding import expression_identifiers
 
 from .evidence_identity import evidence_fingerprint, semantic_fingerprint
 from .filter_facts import FilterFact
-from .public_projection import project_public_prose
+from .public_projection import _fold, identifier_tokens, project_public_prose
 from .topic_evidence import SourceSpan
 
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
@@ -194,11 +194,15 @@ def _single_mapping(items):
     return fields.pop(), max(tables, key=lambda t: (len(t), t), default=None)
 
 
-def _verified_lines(claim, raw_lines, document_lines):
+def _verified_lines(claim, raw_lines, document_lines, *, public_only=False):
     key = semantic_fingerprint(claim.statement)
     for source in claim.sources:
+        if public_only and getattr(source, "status", None) not in (None, "MERGED"):
+            continue
         if not getattr(source, "fingerprint", None) or not any(
-            link.get("fingerprint") == key for link in getattr(source, "rules", ())
+            link.get("fingerprint") == key
+            and (not public_only or link.get("status", "MERGED") == "MERGED")
+            for link in getattr(source, "rules", ())
         ):
             continue
         anchor = source.anchor
@@ -236,8 +240,10 @@ def _field_declaration(line, confirmed=()):
         # A bare word may be either a label or an identifier. Resolve it only
         # with an independently known column in a table-qualified declaration.
         known = {c.casefold() for c in cells if c.casefold() in confirmed}
-        inferred = len(known) == 1 and len(cells) == 3 and any(
-            "." in c and re.fullmatch(_TOKEN, c) for c in cells
+        inferred = (
+            len(known) == 1
+            and len(cells) == 3
+            and any("." in c and re.fullmatch(_TOKEN, c) for c in cells)
         )
         for cell in cells:
             if (marked_field or (inferred and cell.casefold() not in known)) and re.fullmatch(
@@ -270,24 +276,105 @@ def _field_declaration(line, confirmed=()):
     return field.casefold(), table or None, label
 
 
+_ROLE = r"依赖|来源|关联|涉及|引用|筛选|过滤|条件|分组|输出|输入|维度|物理|分区"
+_EN_ROLE = (
+    r"dependency|dependencies|dependent|source|related|relation|association|associated|involved|"
+    r"reference|referenced|filter|filtering|condition|conditional|group|grouping|output|input|"
+    r"dimension|dimensional|physical|partition|partitioning"
+)
+_STRUCTURAL_ROLE = re.compile(
+    rf"(?:(?:{_ROLE})?(?:字段|列)|(?:字段|列)(?:{_ROLE}))(?:名称|名)?"
+    rf"|(?:(?:{_EN_ROLE})?(?:field|column)|(?:field|column)(?:{_EN_ROLE}))(?:name)?"
+)
+_GENERIC_LABEL = re.compile(
+    r"该字段|此字段|业务名称|列名|未知|未提供|未定义|暂无|无|不适用|待确认|待补充|示例|占位符"
+    r"|unknown|none|null|na|tbd|placeholder|undefined",
+    re.I,
+)
+_SQL_CLAUSE = re.compile(
+    r"\b(?:(?:select|from|where|having)\s+\w+|(?:inner|left|right|full|cross)\s+join\s+\w+|"
+    r"join\s+\w+\s+(?:on|using)\b|(?:group|order|partition)\s+by|"
+    r"case\s+when|union\s+(?:all\s+)?select|insert\s+into|delete\s+from|update\s+\w+\s+set|"
+    r"(?:create|drop)\s+(?:table|view|index|schema)|limit\s+\d+|is\s+(?:not\s+)?null|"
+    r"\w+\s+(?:not\s+)?(?:between\s+\w+\s+and\s+\w+|like\s+\w+))\b",
+    re.ASCII,
+)
+_SAFE_LABEL_TEXT = re.compile(
+    r"[^\W_]+(?: +[^\W_]+)*(?:\([^\W_()]+(?: +[^\W_()]+)*\))?"
+)
+_ASCII_FUNC_CALL = re.compile(r"[a-z_][a-z0-9_]*\s*\(", re.ASCII)
+
+
+def _structural_caption(text):
+    return _STRUCTURAL_ROLE.fullmatch(re.sub(r"[\s_-]+", "", _fold(text)))
+
+
+def _ambiguous_token(token):
+    scripts = {unicodedata.name(c, "").split(" ")[0] for c in token if c.isalpha()}
+    return bool(scripts & {"CYRILLIC", "GREEK", "ARMENIAN"}) and (
+        "LATIN" in scripts or bool(re.fullmatch(_NAME, _fold(token)))
+    )
+
+
+def structural_field(rule):
+    if (
+        rule.statement_type != "definition"
+        or rule.conditions
+        or rule.exceptions
+        or rule.effective_from
+        or rule.effective_to
+    ):
+        return None
+    declaration = _field_declaration(rule.assertion)
+    if declaration:
+        field, table, name = declaration
+        if not table and name and _structural_caption(name):
+            return field
+    return None
+
+
 def _safe_label(value, field, source, restricted):
     if not value:
         return None
+    # The general prose SQL detector treats isolated LIKE and BETWEEN as operators.
+    # Labels have a narrower grammar below, with contextual checks after folding.
     prose = project_public_prose(
-        value, source_text=source, restricted_identifiers=(*restricted, field)
+        value, source_text=source, restricted_identifiers=(*restricted, field), strict_sql=False
     )
     if not prose:
         return None
     label = prose.text
     normalized = unicodedata.normalize("NFKC", label)
+    folded = _fold(normalized)
     if (
-        normalized == "该字段"
-        or (re.fullmatch(_NAME, normalized) and not normalized.isalpha())
+        _structural_caption(normalized)
+        or _GENERIC_LABEL.fullmatch("".join(folded.split()))
+        or _SQL_CLAUSE.search(folded)
+        or _ASCII_FUNC_CALL.search(folded)
+        or any(_ambiguous_token(token) for token in normalized.split())
+        or not _SAFE_LABEL_TEXT.fullmatch(normalized)
         or not any(c.isalpha() for c in normalized)
-        or re.search(r"[_|:：;；。!?！？，,]", normalized)
+        or (re.fullmatch(_NAME, normalized) and not normalized.isalpha())
     ):
         return None
     return label
+
+
+def pinned_column_label(metadata, field, restricted):
+    for key in ("column_business_comment", "column_comment", "comment"):
+        value = metadata.get(key)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        value = value.strip()
+        normalized = unicodedata.normalize("NFKC", value)
+        # A single unmarked SQL identifier is insufficient evidence in free-form comments.
+        # The pin contains normalized ASCII identifiers. Intersect once per comment
+        # instead of scanning the table's entire column list for every column.
+        if re.fullmatch(_NAME, _fold(normalized)) or identifier_tokens(value) & restricted:
+            continue
+        if label := _safe_label(value, field, "", ()):
+            return label
+    return None
 
 
 def _claim_labels(claim, raw_lines, document_lines, restricted, confirmed=()):
@@ -297,7 +384,7 @@ def _claim_labels(claim, raw_lines, document_lines, restricted, confirmed=()):
     items = list(_mapping_items(claim))
     if any(item.get("physical_mapping_blocked") for item in items):
         return
-    lines = list(_verified_lines(claim, raw_lines, document_lines))
+    lines = list(_verified_lines(claim, raw_lines, document_lines, public_only=True))
     if not lines:
         return
     key = semantic_fingerprint(rule)
@@ -352,14 +439,88 @@ def verified_field_labels(
     )
 
 
+@dataclass
+class PublicFieldResolver:
+    candidate: Any
+    labels: Sequence[FieldLabelEvidence]
+    document_names: Mapping[str, str]
+    document_lines: Sequence[str]
+    restricted: Collection[str]
+    catalog: Any
+    used: dict[str, str] = field(default_factory=dict)
+
+    def resolve(self, reference: str, *, legacy_fallback=False) -> str | None:
+        qualifier, _, name = reference.replace('"', "").replace("`", "").casefold().rpartition(".")
+        sources = self.candidate.evidence.source_tables
+        if not name or (qualifier and not compatible_tables([*sources, qualifier])):
+            return None
+        if any(item.field.casefold() == name for item in self.labels):
+            item = resolve_public_field(
+                reference,
+                candidate=self.candidate,
+                labels=self.labels,
+                restricted_identifiers=self.restricted,
+            )
+            label = item.label if item else None
+        else:
+            pinned = self._pinned(name, qualifier)
+            if pinned:
+                label = _safe_label(pinned, name, "", self.restricted)
+            elif legacy_fallback and not self._has_pinned_labels():
+                label = _safe_label(
+                    self.document_names.get(name), name, self.document_lines, self.restricted
+                )
+            else:
+                return None
+        if not label:
+            return None
+        key = " ".join(_fold(label).split())
+        return label if self.used.setdefault(key, name) == name else None
+
+    def _has_pinned_labels(self) -> bool:
+        from .sql_variant_admission import PinnedTableProof
+
+        if not self.catalog:
+            return False
+        for source in self.candidate.evidence.source_tables:
+            for table in self.catalog.table_candidates(source):
+                if isinstance(table, PinnedTableProof) and table._labels:
+                    return True
+        return False
+
+    def _pinned(self, name, qualifier):
+        from .sql_variant_admission import PinnedTableProof
+
+        sources = self.candidate.evidence.source_tables
+        if not self.catalog or not sources or not compatible_tables(sources):
+            return None
+        tables = [self.catalog.resolve_table(source) for source in sources]
+        if not all(isinstance(t, PinnedTableProof) for t in tables):
+            return None
+        table = tables[0]
+        if (
+            any(t.table_fqn != table.table_fqn for t in tables)
+            or table.snapshot_ref != self.catalog.b_snapshot_ref
+            or not table.project_id
+            or table.project_id != self.catalog.project_id
+            or (qualifier and not _same_table(qualifier, table.table_fqn))
+            or any(
+                s.anchor.get("project_id") != table.project_id for s in self.candidate.claim.sources
+            )
+        ):
+            return None
+        return table.column_label(name)
+
+
 def resolve_public_field(
-    fact: FilterFact,
+    fact: FilterFact | str,
     *,
     candidate: Any,
     labels: Sequence[FieldLabelEvidence],
     restricted_identifiers: Collection[str] = (),
 ) -> FieldLabelEvidence | None:
-    field = fact.field_name.split(".")[-1].strip('"`').casefold()
+    reference = fact if isinstance(fact, str) else fact.field_name
+    field = reference.split(".")[-1].strip('"`').casefold()
     tables = candidate.evidence.source_tables
     matches = [item for item in labels if item.field.casefold() == field]
     specific = [

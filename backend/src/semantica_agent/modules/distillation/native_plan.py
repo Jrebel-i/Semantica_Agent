@@ -27,7 +27,7 @@ from semantica_agent.modules.semantics.native import (
     validate_tree,
 )
 from semantica_agent.modules.semantics.topics import parse_topic
-from semantica_agent.semantic_audit.grounding import expression_identifiers, validate_public_content
+from semantica_agent.semantic_audit.grounding import validate_public_content
 from semantica_agent.semantic_audit.public_text import (
     has_sensitive_content,
     has_unsafe_source_scalar,
@@ -45,9 +45,11 @@ from .evidence_identity import (
 )
 from .feedback import digest
 from .field_label_evidence import (
-    _safe_label,
+    PublicFieldResolver,
+    _verified_lines,
+    candidate_identifiers,
     has_explicit_mapping,
-    resolve_public_field,
+    structural_field,
     verified_field_labels,
 )
 from .filter_facts import FilterFact, project_fact, public_filter_text, verify_delivered_facts
@@ -55,7 +57,13 @@ from .formula_syntax import aggregate_operands, looks_like_aggregate, split_top_
 from .metric_admission import AdmissionOutcome, evaluate_metric_admission
 from .migration_mappings import BindingOutcome, assess_definition_binding
 from .migration_topics import process_units, route_processes, topic_key
-from .public_projection import _restricted, project_public_prose
+from .public_projection import (
+    _restricted,
+    exposes_identifier,
+    grouping_field,
+    project_grouping,
+    project_public_prose,
+)
 from .sql_variant_admission import (
     AdmissionBlocker,
     PinnedZoneBCatalog,
@@ -290,9 +298,9 @@ def _metric_description(rule, excerpts, restricted):
 def _projected_entry(rule, public, concept_ref):
     entry = dict(
         ref=f"rule:{_domain(rule.business_domain)}__r{digest(rule.model_dump(exclude={'display_label'}))[:24]}",
-        display_name=_public_name(rule),
+        display_name=_public_name(public),
         description=public.assertion,
-        scope=_scope(rule),
+        scope=_scope(public),
         concept_refs=[concept_ref],
         conditions=public.conditions,
         exceptions=public.exceptions,
@@ -361,7 +369,7 @@ def _business_compatible(statement: Statement, *, restricted=(), source_text="")
         if not _public_label_ok(_public_name(statement), restricted):
             return False
         assertion = _project(
-            statement.assertion, source_text, (), allow_expression=True, strict_sql=False
+            statement.assertion, source_text, restricted, allow_expression=True, strict_sql=False
         )
         if assertion is None:
             return False
@@ -559,11 +567,7 @@ def _contains_restricted_or_sensitive(text: str, restricted) -> bool:
     normalized = unicodedata.normalize("NFKC", text)
     if has_sensitive_content(normalized) or has_unsafe_source_scalar(normalized):
         return True
-    folded = normalized.casefold()
-    tokens = (unicodedata.normalize("NFKC", name).casefold() for name in restricted if name)
-    return any(
-        re.search(rf"(?<![a-z0-9_]){re.escape(token)}(?![a-z0-9_])", folded) for token in tokens
-    )
+    return _restricted(normalized, restricted)
 
 
 def _normalize_variant_metric(metric):
@@ -624,6 +628,7 @@ class NativePlan:
         sql_variant_evidence=None,
         excluded_spans=None,
         restricted_identifiers=None,
+        evidence_identifiers=(),
         dropped_filter_lines=None,
         frozen_formula_targets=(),
         dropped_doc_targets=None,
@@ -638,6 +643,10 @@ class NativePlan:
         self.excluded_spans = excluded_spans or {}
         self.dropped_filter_lines = dropped_filter_lines or {}
         self.restricted_identifiers = set(restricted_identifiers or ())
+        self._evidence_identifiers = frozenset(evidence_identifiers)
+        self._derived_identifiers = set()
+        self._public_rules = {}
+        self._executable_lines = defaultdict(dict)
         self.variant_domains = {}
         self.sql_variant_evidence = sql_variant_evidence or {}
         self.review_blockers: list[dict] = []
@@ -936,7 +945,7 @@ class NativePlan:
             text = _project(
                 claim.statement.assertion,
                 self._source_excerpts(claim),
-                (),
+                self.restricted_identifiers,
                 allow_expression=True,
                 strict_sql=False,
             )
@@ -1186,10 +1195,17 @@ class NativePlan:
         return owner, ref
 
     def business(self, claim, mappings):
-        r = _public_rule(claim.statement, self._source_excerpts(claim), self.restricted_identifiers)
+        original = claim.statement
+        r = _public_rule(
+            self._public_rules.get(id(claim), original),
+            self._source_excerpts(claim),
+            self.restricted_identifiers,
+        )
         domain = r.business_domain
         path, owner = self.owner(domain)
-        key = digest(domain, r.target.casefold(), r.object, r.applicable_scope)[:20]
+        key = digest(
+            domain, original.target.casefold(), original.object, original.applicable_scope
+        )[:20]
         concept_ref = f"concept:{_domain(domain)}__c{key}"
         is_labeled = bool(
             r.display_label and r.display_label.strip().casefold() != r.target.strip().casefold()
@@ -1878,6 +1894,149 @@ class NativePlan:
             )
         )
 
+    def _label_line_allowed(self, rule, pair, number):
+        from .synthesis_preview import is_span_excluded
+
+        return number not in self.dropped_filter_lines.get(pair, ()) and not is_span_excluded(
+            (*pair, number, number), self.excluded_spans.get(rule.target.casefold(), ())
+        )
+
+    def _prepare_public_fields(self, verified, variants):
+        # Freeze disclosure restrictions before independently routed claims are checked.
+        self._public_rules.clear()
+        owners = defaultdict(list)
+        for candidate, _, _ in verified:
+            # Keep physical dimension contributions on the variant. Route the
+            # assertion separately so missing ownership or labels fail validation.
+            grouping_peers = {id(p) for p in candidate.peers if grouping_field(p.statement)}
+            variants.difference_update(grouping_peers)
+            candidate.peers[:] = [p for p in candidate.peers if id(p) not in grouping_peers]
+            evidence = candidate.evidence
+            self.restricted_identifiers.update(
+                candidate_identifiers(evidence, candidate.contributions)
+            )
+            if self.zone_b_catalog:
+                for source in evidence.source_tables:
+                    for table in self.zone_b_catalog.table_candidates(source):
+                        self.restricted_identifiers.update(table.table_fqn.split("."))
+                        self.restricted_identifiers.update(table.columns)
+            for pair in source_pairs(candidate.claim):
+                owners[pair].append(candidate)
+
+        resolvers = {}
+        for claim in self.claims:
+            rule = claim.statement
+            if id(claim) in variants:
+                continue
+            role = structural_field(rule)
+            field = role or grouping_field(rule)
+            if not field:
+                continue
+            self.restricted_identifiers.add(field)
+            pairs = source_pairs(claim)
+            if len(pairs) != 1 or has_explicit_mapping(claim):
+                continue
+            pair = next(iter(pairs))
+            matches = []
+            for candidate in owners[pair]:
+                owner = candidate.claim.statement
+                if (
+                    source_pairs(candidate.claim) == pairs
+                    and owner.business_domain == rule.business_domain
+                    and rule.target.casefold() == owner.target.casefold()
+                    and _norm_scope(rule.applicable_scope)
+                    in (_norm_scope(owner.applicable_scope), "全部", "不适用")
+                    and overlaps(
+                        rule.effective_from,
+                        rule.effective_to,
+                        owner.effective_from,
+                        owner.effective_to,
+                    )
+                ):
+                    matches.append(candidate)
+            if len(matches) != 1:
+                continue
+            candidate = matches[0]
+            lines = self.document_texts.get(pair, "").splitlines()
+            if not any(
+                line == rule.assertion.strip()
+                and self._label_line_allowed(rule, pair, span.start_line)
+                for line, span in _verified_lines(
+                    claim, lines, self.document_lines.get(pair, {}), public_only=True
+                )
+            ):
+                continue
+            if role:
+                # A complete, verified role caption identifies a private dependency only.
+                if any(
+                    fact.field_name.split(".")[-1].strip('"`').casefold() == field
+                    for fact in candidate.filter_facts
+                    if fact.predicate
+                ):
+                    candidate.peers.append(claim)
+                    variants.add(id(claim))
+                continue
+            if id(candidate) not in resolvers:
+                resolver = resolvers[id(candidate)] = self._field_resolver(candidate)
+                for fact in candidate.filter_facts:
+                    if fact.predicate:
+                        resolver.resolve(fact.field_name)
+            if label := resolvers[id(candidate)].resolve(field):
+                self._public_rules[id(claim)] = project_grouping(rule, field, label)
+
+    def _field_resolver(self, candidate):
+        rule = candidate.claim.statement
+        pairs = source_pairs(candidate.claim)
+        doc_text = ""
+        names = {}
+        all_labels = candidate.field_labels
+        if len(pairs) == 1:
+            pair = next(iter(pairs))
+            lines = self.document_texts.get(pair, "").splitlines()
+            doc_text = "\n".join(
+                line if self._label_line_allowed(rule, pair, number) else ""
+                for number, line in enumerate(lines, 1)
+            )
+            names = public_field_names(doc_text)
+            all_labels = tuple(
+                item
+                for item in all_labels
+                if all(self._label_line_allowed(rule, pair, s.start_line) for s in item.spans)
+            )
+            explicit = [
+                c
+                for c in self.claims
+                if source_pairs(c) == pairs
+                and has_explicit_mapping(c)
+                and c.statement.business_domain == rule.business_domain
+                and _norm_scope(c.statement.applicable_scope)
+                in (_norm_scope(rule.applicable_scope), "全部", "不适用")
+                and overlaps(
+                    getattr(c.statement, "effective_from", None),
+                    getattr(c.statement, "effective_to", None),
+                    rule.effective_from,
+                    rule.effective_to,
+                )
+            ]
+            # A label can prove a field name without transferring ownership of its claim.
+            all_labels = (
+                *all_labels,
+                *verified_field_labels(
+                    explicit,
+                    document_text=doc_text,
+                    document_lines=self.document_lines.get(pair, {}),
+                    restricted_identifiers=self.restricted_identifiers,
+                ),
+            )
+        return PublicFieldResolver(
+            candidate,
+            all_labels,
+            names,
+            doc_text.splitlines(),
+            self.restricted_identifiers,
+            self.zone_b_catalog,
+        )
+
     def _mount_unbound_variant(self, candidate, ref, filters, blockers, decision):
         rule = candidate.claim.statement
         evidence = candidate.evidence
@@ -1972,21 +2131,10 @@ class NativePlan:
             depends_on_metrics=[],
         )
 
-        restricted = self.restricted_identifiers.union(
-            evidence.grain_columns, evidence.dimension_columns
-        )
-        for table in evidence.source_tables:
-            restricted.update(table.split("."))
+        restricted = self.restricted_identifiers
         facts = candidate.filter_facts
-        for fact in facts:
-            if fact.predicate:
-                restricted.update(expression_identifiers(fact.predicate))
-            if fact.field_name:
-                restricted.update(part.strip('"`') for part in fact.field_name.split("."))
-        for expression in (evidence.formula, *evidence.filter_predicates):
-            restricted.update(expression_identifiers(expression))
 
-        def public_detail(text):
+        def public_detail(text, *, resolved_label=False):
             return (
                 text
                 and not text.startswith(("#", "详见", "参见", "请参阅", "具体计算依据见"))
@@ -1994,7 +2142,9 @@ class NativePlan:
                     r"固定快照|关联专题|审批状态|验证状态|待审批|审批通过|已核验", text
                 )
                 and not _contains_restricted_or_sensitive(text, restricted)
-                and not unsafe_public_text(text)
+                # Resolved labels already passed the narrower field grammar and
+                # contextual SQL checks. Free-form prose still needs the full audit.
+                and (resolved_label or not unsafe_public_text(text))
                 and not any(c in text for c in "\r\n<>")
             )
 
@@ -2122,60 +2272,12 @@ class NativePlan:
                 for note in row.cells:
                     text = _BULLET.sub("", note.strip()).strip().strip("`")
                     supplement("适用条件", text, origins, peer)
-        pairs = source_pairs(candidate.claim)
-        doc_text = ""
-        names = {}
-        all_labels = candidate.field_labels
-        if len(pairs) == 1 and facts:
-            pair = next(iter(pairs))
-            doc_text = self.document_texts.get(pair, "")
-            names = public_field_names(doc_text)
-            explicit = [
-                c
-                for c in self.claims
-                if source_pairs(c) == pairs
-                and has_explicit_mapping(c)
-                and c.statement.business_domain == rule.business_domain
-                and _norm_scope(c.statement.applicable_scope)
-                in (_norm_scope(rule.applicable_scope), "全部", "不适用")
-                and overlaps(
-                    getattr(c.statement, "effective_from", None),
-                    getattr(c.statement, "effective_to", None),
-                    rule.effective_from,
-                    rule.effective_to,
-                )
-            ]
-            # A label can prove a field name without transferring ownership of its claim.
-            explicit_labels = verified_field_labels(
-                explicit,
-                document_text=doc_text,
-                document_lines=self.document_lines.get(pair, {}),
-                restricted_identifiers=restricted,
-            )
-            all_labels = (*all_labels, *explicit_labels)
+        resolver = self._field_resolver(candidate)
         filter_facts = []
-        used_names = {}
         for fact in facts:
             if fact.predicate:
-                key = fact.field_name.split(".")[-1].strip('"`').casefold()
-                resolved = resolve_public_field(
-                    fact, candidate=candidate, labels=all_labels, restricted_identifiers=restricted
-                )
-                if resolved is not None:
-                    label = resolved.label
-                elif any(item.field.casefold() == key for item in all_labels):
-                    label = ""
-                else:
-                    label = (
-                        _safe_label(names.get(key, ""), key, doc_text.splitlines(), restricted)
-                        or ""
-                    )
-                if (
-                    not key
-                    or not public_detail(label)
-                    or label == "该字段"
-                    or used_names.setdefault(label.casefold(), key) != key
-                ):
+                label = resolver.resolve(fact.field_name, legacy_fallback=True)
+                if not public_detail(label, resolved_label=True):
                     raise VariantConflict(
                         "FILTER_FIELD_UNPROVEN",
                         "筛选条件缺少可公开的业务字段名称，请补充确认",
@@ -2322,7 +2424,9 @@ class NativePlan:
                 key = f"{code}:{i}" if code in c.diagnostics else code
                 c.diagnostics[key] = f"[{code}] {diagnostic['message']}"
 
-    def _mount_variant(self, group, admitted, filter_facts):
+    def _mount_variant(self, candidate, admitted, filter_facts):
+        group = candidate.claims
+        resolver = self._field_resolver(candidate)
         path, model, dataset = variant_dataset(self.docs, self.before, admitted)
         dimensions = supported_dimensions(
             self.assets, model["name"], dataset["name"], admitted.proven_dimensions
@@ -2330,9 +2434,21 @@ class NativePlan:
         aliases = admitted.logical_fields | admitted.partition_fields
         facts = []
         for fact in filter_facts:
-            logical_name = aliases.get(fact.field_name.split(".")[-1].casefold())
-            fact = project_fact(fact, self.restricted_identifiers)
-            if logical_name and fact.public_field == "该字段":
+            field = fact.field_name.split(".")[-1].strip('"`')
+            logical_name = aliases.get(field.casefold())
+            # Keep original casing only for an admitted identity alias. Renamed fields
+            # must use their logical alias even if the source spelling was not redacted.
+            identity = logical_name and logical_name.casefold() == field.casefold()
+            fact = project_fact(
+                fact, self._input_restrictions if identity else self.restricted_identifiers
+            )
+            if fact.needs_prose and fact.predicate and (label := resolver.resolve(fact.field_name)):
+                fact = fact.model_copy(update={"public_field": label})
+            elif (
+                logical_name
+                and fact.public_field == "该字段"
+                and not _restricted(logical_name, self._input_restrictions)
+            ):
                 fact = fact.model_copy(update={"public_field": logical_name})
             if fact.executable or fact.operator:
                 try:
@@ -2367,6 +2483,22 @@ class NativePlan:
         except Invalid as exc:
             raise VariantConflict("PUBLIC_TEXT_UNSAFE", "专题内容不安全", "knowledge") from exc
         ref = admitted.metric_ref
+        for fact in facts:
+            field = fact.field_name.split(".")[-1].strip('"`').casefold()
+            if (
+                fact.needs_prose
+                and fact.operator
+                and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,47}", fact.public_field)
+                and fact.public_field.casefold() == aliases.get(field, "").casefold()
+                and not _restricted(fact.public_field, self._input_restrictions)
+            ):
+                destination, owner, text = (
+                    (topic[0], topic[1]["ref"], topic[1]["markdown"])
+                    if fact.spans else (path, ref, metric["description"])
+                )
+                self._executable_lines[destination][owner, text, public_filter_text(fact)] = (
+                    fact.public_field
+                )
         existing = [
             m for m in dataset["metrics"] if m["nonportable_extensions"][0]["data"]["ref"] == ref
         ]
@@ -3071,7 +3203,7 @@ class NativePlan:
                         if ref in self.unbound_variant_refs:
                             raise VariantConflict("METRIC_CONFLICT", "指标标识已占用", "metrics")
                         self._mount_variant(
-                            group,
+                            candidate,
                             proof.admitted.model_copy(update={"metric_ref": ref}),
                             candidate.filter_facts,
                         )
@@ -3214,9 +3346,16 @@ class NativePlan:
             c.unbound_evidence.clear()
             c.delivered_facts = []
             c.other.clear()
+        self.restricted_identifiers.difference_update(self._derived_identifiers)
+        # Extraction also discovers physical names. Only explicit restrictions veto
+        # the exact logical field occurrence in an admitted executable fact.
+        self._input_restrictions = self.restricted_identifiers.copy()
+        self.restricted_identifiers.update(self._evidence_identifiers)
         variants, verified = self._plan_variants() if self.warehouse else (set(), [])
+        self._prepare_public_fields(verified, variants)
+        self._derived_identifiers = self.restricted_identifiers - self._input_restrictions
         for claim in self.claims:
-            rule = claim.statement
+            rule = self._public_rules.get(id(claim), claim.statement)
             if id(claim) in variants:
                 continue
             if self.warehouse and rule.statement_type in ("exception", "filter", "boundary"):
@@ -3231,6 +3370,14 @@ class NativePlan:
                 if published:
                     self._block_claims([claim], published.ref, [_METRIC_COLLISION])
                     continue
+            # Mapping validation owns the physical grain diagnostic. The final disclosure
+            # check still covers the actual emitted scope after mapping settlement.
+            if (
+                rule.statement_type == "definition"
+                and has_explicit_mapping(claim)
+                and _restricted(rule.grain, self._derived_identifiers)
+            ):
+                rule = rule.model_copy(update={"grain": "不适用"})
             if contains_abbreviated_aggregate(rule.assertion):
                 code, message = "AGGREGATE_OWNER_UNPROVEN", "请核对同篇文档中唯一的完整聚合公式依据"
             elif not _business_compatible(
@@ -3275,6 +3422,9 @@ class NativePlan:
                 restricted_identifiers=self.restricted_identifiers,
                 dropped_filter_lines=self.dropped_filter_lines,
             )
+            staged._derived_identifiers = self._derived_identifiers
+            staged._input_restrictions = self._input_restrictions
+            staged._public_rules = self._public_rules
             for path, doc in self.draft_docs.items():
                 staged.include_draft(path, doc)
             staged._materialize_variants(verified)
@@ -3696,6 +3846,17 @@ class NativePlan:
     def _changes(self):
         if any(not c.destination for c in self.claims):
             raise ValueError("必要陈述未完成分流")
+        for path, doc in self.docs.items():
+            if (
+                path.startswith(("ontology/", "semantic_models/", "knowledge/"))
+                and self.before.get(path) != doc
+                and exposes_identifier(
+                    doc,
+                    self.restricted_identifiers,
+                    executable_lines=self._executable_lines.get(path),
+                )
+            ):
+                raise PlanBlocker("PUBLIC_TEXT_UNSAFE", "公开内容包含受限标识，请核对业务名称")
         return [
             BatchFileChangeInput(
                 path,
