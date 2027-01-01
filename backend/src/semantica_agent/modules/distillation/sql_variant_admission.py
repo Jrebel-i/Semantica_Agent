@@ -101,6 +101,22 @@ class PinnedTableProof(_Pinned):
 
     # Snapshot-only evidence. A copied proof with a different pin cannot reuse it.
     _labels: tuple[tuple[str | None, str, str, str, str], ...] = PrivateAttr(default=())
+    _partition_proof: tuple[str, str, str, str] | None = PrivateAttr(default=None)
+    _partition_claims: frozenset[str] = PrivateAttr(default=frozenset())
+
+    def has_column_labels(self) -> bool:
+        return bool(self._labels or self._partition_claims)
+
+    def unique_partition_column(self) -> str | None:
+        if len(self.partition_columns) != 1:
+            return None
+        name = self.partition_columns[0]
+        if self._partition_proof != (self.project_id, self.snapshot_ref, self.table_fqn, name):
+            return None
+        return name if self.columns.count(name) == 1 else None
+
+    def has_partition_label_conflict(self, column_name: str) -> bool:
+        return bool(self._partition_claims - {column_name.casefold()})
 
     def column_label(self, field: str) -> str | None:
         key = (self.project_id, self.snapshot_ref, self.table_fqn, field.casefold())
@@ -1157,9 +1173,10 @@ def _table_from_row(
     *,
     project_id: str | None = None,
 ) -> PinnedTableProof:
-    from .field_label_evidence import pinned_column_label
+    from .field_label_evidence import claims_partition_label, pinned_column_label
 
-    identities = [_row_value(row, key) for key in ("snapshot_ref", "batch_id")]
+    batch_id = _row_value(row, "batch_id")
+    identities = (_row_value(row, "snapshot_ref"), batch_id)
     proven = (
         bool(project_id)
         and _row_value(row, "project_id") == project_id
@@ -1175,6 +1192,10 @@ def _table_from_row(
         proof = row.model_copy(update=updates)
         identity = (project_id, snapshot_ref, proof.table_fqn)
         proof._labels = tuple(item for item in row._labels if proven and item[:3] == identity)
+        if not proven or not row.unique_partition_column():
+            proof._partition_proof = None
+        if not proven:
+            proof._partition_claims = frozenset()
         return proof
     if isinstance(row, ZoneBTableSnapshot) or _row_value(row, "columns_json") is not None:
         try:
@@ -1212,6 +1233,14 @@ def _table_from_row(
     )
     if not proven:
         return proof
+    proof._partition_claims = frozenset(
+        name.casefold() for name, item in metadata.items() if claims_partition_label(item)
+    )
+    # A snapshot_ref alone identifies a catalog view, not the original batch.
+    if project_id and batch_id == snapshot_ref and len(proof.partition_columns) == 1:
+        name = proof.partition_columns[0]
+        if proof.columns.count(name) == 1:
+            proof._partition_proof = (project_id, snapshot_ref, proof.table_fqn, name)
     restricted = {*proof.columns, *proof.table_fqn.split(".")}
     proof._labels = tuple(
         (proof.project_id, snapshot_ref, proof.table_fqn, name.casefold(), label)

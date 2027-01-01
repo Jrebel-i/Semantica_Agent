@@ -204,12 +204,24 @@ def grouping_field(rule, *, include_formula: bool = False):
 
 
 def project_grouping(rule, field, label):
+    # Include ticks in the boundaries so a qualified quoted name cannot match bare.
+    token = re.compile(rf"(?<![\w.`])(`?){re.escape(field)}\1(?![\w.`])", re.I | re.ASCII)
+    def replace(match):
+        left = unicodedata.normalize("NFKC", match.string[:match.start()]).rstrip()
+        right = unicodedata.normalize("NFKC", match.string[match.end():]).lstrip()
+        if left.endswith(".") or right.startswith("."):
+            return match[0]
+        return label
+
     updates = {"assertion": f"可按{label}分组。"}
     for key in ("object", "applicable_scope", "display_label"):
-        if (getattr(rule, key) or "").strip().strip("`").casefold() == field:
-            updates[key] = label
-    if not rule.display_label and rule.target.strip("`").casefold() == field:
-        updates["display_label"] = label
+        value = getattr(rule, key)
+        if key == "display_label" and not value:
+            value = rule.target
+        if value:
+            projected = token.sub(replace, value)
+            if projected != value:
+                updates[key] = re.sub(r" {2,}", " ", projected.strip())
     return rule.model_copy(update=updates)
 
 
