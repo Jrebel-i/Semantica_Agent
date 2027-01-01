@@ -21,6 +21,7 @@ from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.validator import load_zone_c
 from semantica_agent.modules.warehouse.publication import lock_project
 from semantica_agent.semantic_audit.grounding import validate_public_content
+from semantica_agent.semantic_audit.markdown_projection import project_markdown
 
 from . import approved_evidence
 from .business_formula import _SUMMARY_VERB, FormulaClass, analyze_business_formula
@@ -54,7 +55,7 @@ from .native_plan import (
     _scope,
     is_pure_provenance_metadata,
 )
-from .public_projection import _restricted, exposes_identifier
+from .public_projection import _restricted, exposes_identifier, project_public_prose
 from .semantic_reduce import _context, covers_reference
 from .sql_variant_admission import PinnedZoneBCatalog
 from .sql_variant_plan import (
@@ -1721,14 +1722,30 @@ def _component_role(dep, source, lines):
         return True
     if not excerpt.startswith("|") or "\n" in excerpt:
         return False
+    full_line = (
+        lines[source.anchor["start_line"] - 1].strip()
+        if lines
+        and source.anchor.get("start_line") == source.anchor.get("end_line")
+        and 1 <= source.anchor["start_line"] <= len(lines)
+        else excerpt
+    )
+    if "|" in full_line and full_line != excerpt.strip():
+        return False
 
     def cells(line):
-        return [c.strip() for c in line.strip().strip("|").split("|")]
+        return [c.strip() for c in line.strip().removeprefix("|").removesuffix("|").split("|")]
 
     row = cells(excerpt)
-    if len(row) < 2 or row[0] != dep.target or dep.assertion.strip() not in (excerpt, row[1]):
+    assertion = dep.assertion.strip()
+    if len(row) < 2:
         return False
-    if re.fullmatch(declaration, row[1]):
+    if row[0] != dep.target:
+        if not row[0].startswith(f"[{dep.target}](") or not row[0].endswith(")"):
+            return False
+        link = project_public_prose(row[0], source_text=excerpt, strict_sql=False)
+        if not link or link.text != dep.target or len(link.removed_destinations) != 1:
+            return False
+    if len(row) == 2 and assertion in (excerpt, row[1]) and re.fullmatch(declaration, row[1]):
         return True
     # A role may be named by the table header instead of repeated in each row.
     first = source.anchor["start_line"] - 1
@@ -1737,12 +1754,22 @@ def _component_role(dep, source, lines):
     if first + 2 > source.anchor["start_line"] - 1:
         return False
     header, separator = map(cells, lines[first : first + 2])
-    return (
+    if not (
         len(header) == len(separator) == len(row)
         and all(re.fullmatch(r":?-{3,}:?", cell) for cell in separator)
         and header[0] in {"组件", "组成项", "组成部分", "子项", "component"}
-        and header[1] in {"角色", "业务角色", "说明", "role"}
-        and bool(row[1])
+    ):
+        return False
+    role_label = r"(?:业务角色|角色|组件说明|组成项说明|核心定位|定位|说明|role|description)"
+    roles = [row[i] for i, title in enumerate(header[1:], 1) if re.fullmatch(role_label, title)]
+    if len(roles) != 1 or not roles[0]:
+        return False
+    cell = roles[0]
+    return assertion in (excerpt, cell, f"{dep.target}：{cell}") or bool(
+        re.fullmatch(
+            rf"(?:{child}\s*的?\s*)?{role_label}\s*(?:是|为|[:：])\s*{re.escape(cell)}",
+            assertion,
+        )
     )
 
 
@@ -1753,7 +1780,11 @@ def _denies_membership(rule, dep, text=None):
         rf"|{parent}(?:并)?(?:不(?:再)?(?:包含|包括)|排除){child})"
         rf"(?:的(?:组成部分|组成项|组件|子项))?(?!\w)"
     )
-    return re.search(negative, re.sub(r"[ \t]+", "", text or dep.assertion)) is not None
+    raw = text or dep.assertion
+    return any(
+        re.search(negative, re.sub(r"[ \t]+", "", candidate)) is not None
+        for candidate in (raw, project_markdown(raw))
+    )
 
 
 def _active_together(rule, dep):
@@ -1855,12 +1886,21 @@ def _formula_dependencies(
             return False
         for source in route_sources.get(semantic_fingerprint(dep), ()):
             pair = source.anchor.get("doc_id"), source.anchor.get("version_id")
-            # The signed assertion already covers this entire excerpt. A cell
-            # extracted from a larger row needs the full frozen evidence instead.
-            if source.fingerprint == evidence_fingerprint(source.anchor, dep.assertion):
+            if (
+                source.anchor.get("start_offset") is None
+                and source.anchor.get("end_offset") is None
+                and source.fingerprint == evidence_fingerprint(source.anchor, dep.assertion)
+            ):
                 continue
             if all(pair) and source.anchor.get("project_id") == project_id:
-                if _denies_membership(rule, dep, _original(source, document_lines(pair))):
+                lines = document_lines(pair)
+                excerpt = _original(source, lines)
+                if lines and excerpt and source.anchor["start_line"] == source.anchor["end_line"]:
+                    # A signed cell or partial span cannot hide another cell's denial.
+                    line = lines[source.anchor["start_line"] - 1]
+                    if line.lstrip().startswith("|"):
+                        excerpt = line
+                if _denies_membership(rule, dep, excerpt):
                     return True
         return False
 

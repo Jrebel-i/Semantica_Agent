@@ -32,6 +32,7 @@ from . import budget_ledger, semantic_extract, semantic_reduce, synthesis
 from .evidence_identity import Rule, parse_statement
 from .evidence_ledger import Run, invalid
 from .evidence_sources import reauthorize
+from .public_projection import physical_restrictions
 from .semantic_batches import (
     InvalidResponse,
     PolicyRejectionResponse,
@@ -526,7 +527,7 @@ def extract_attempt_restricted_identifiers(attempts, *, strict: bool = True) -> 
                 if strict:
                     raise invalid()
                 continue
-            found.update(raw_ids)
+            found.update(physical_restrictions(raw_ids))
     return found
 
 
@@ -2058,7 +2059,7 @@ class Journal:
             if grounded:
                 attempt_patch["restricted_identifiers"] = sorted(
                     value
-                    for value in grounded
+                    for value in physical_restrictions(grounded)
                     if not self.calls.policy.escalation or self.calls.policy.key not in value
                 )
             if attempt_patch:
@@ -2389,7 +2390,7 @@ class Journal:
                 options["split_capacity"] = True
                 if node_spec.harvest:
                     options["harvest"] = lambda answer, found=attempt_grounded: found.update(
-                        node_spec.harvest(answer)
+                        physical_restrictions(node_spec.harvest(answer))
                     )
             from .synthesis_worker import Paused
 
@@ -2485,6 +2486,7 @@ class Journal:
             except (TypeError, ValueError, KeyError, IndexError, InvalidResponse) as exc:
                 if dispatch and received and node_spec.harvest:
                     attempt_grounded.update(node_spec.harvest(result))
+                attempt_grounded = physical_restrictions(attempt_grounded)
                 is_budget = isinstance(exc, BudgetError)
                 if attempt_grounded and grounded_collector is not None:
                     grounded_collector(attempt_grounded)
@@ -2533,6 +2535,7 @@ class Journal:
                     if _parallel and not is_budget:
                         raise _ParallelValidationFailure(exc) from exc
                 raise
+            attempt_grounded = physical_restrictions(attempt_grounded)
             if attempt_grounded and grounded_collector is not None:
                 grounded_collector(attempt_grounded)
             self._complete(

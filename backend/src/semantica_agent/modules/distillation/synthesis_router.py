@@ -415,7 +415,11 @@ def _formula_restrictions(formula, *, source_text):
 def _run_restricted(db, run_ids, *, catalog=None) -> set[str]:
     from .evidence_identity import parse_statement
     from .field_label_evidence import declared_identifiers
-    from .public_projection import inline_physical_identifiers
+    from .public_projection import (
+        InferredDimension,
+        inline_physical_identifiers,
+        physical_restrictions,
+    )
     from .semantic_verify import (
         BatchSemanticExtractV2,
         _physical_formula_identifiers,
@@ -435,44 +439,54 @@ def _run_restricted(db, run_ids, *, catalog=None) -> set[str]:
     pins = set()
     snapshots = []
     referenced_tables = set()
-    for run in db.scalars(select(Run).where(Run.run_id.in_(run_ids))):
-        # A successful retry acquires a proposal that its blocked parent never had.
-        ancestor = run
-        while ancestor and ancestor.run_id not in all_run_ids:
-            if (
-                ancestor.project_id != run.project_id
-                or ancestor.source != run.source
-                or ancestor.target != run.target
-                or ancestor.frozen != run.frozen
+    inferred = set()
+    catalog_names = set()
+    pending = set(run_ids)
+    while pending:
+        batch_runs = list(db.scalars(select(Run).where(Run.run_id.in_(pending))))
+        pending.clear()
+        new_tasks = set()
+        for run in batch_runs:
+            # A successful retry acquires a proposal that its blocked parent never had.
+            ancestor = run
+            while ancestor and ancestor.run_id not in all_run_ids:
+                if (
+                    ancestor.project_id != run.project_id
+                    or ancestor.source != run.source
+                    or ancestor.target != run.target
+                    or ancestor.frozen != run.frozen
+                ):
+                    break
+                all_run_ids.add(ancestor.run_id)
+                if ancestor.source == "migration":
+                    new_tasks.add((ancestor.project_id, ancestor.task_id))
+                pin = ancestor.frozen.get("b_snapshot_ref")
+                if pin and ancestor.frozen.get("project_type") == "warehouse":
+                    pins.add((ancestor.project_id, pin))
+                ancestor = db.get(Run, ancestor.previous_id) if ancestor.previous_id else None
+        if new_tasks:
+            # Keep evidence from excluded siblings AND their ancestors symmetrically.
+            for sibling_id in db.scalars(
+                select(Run.run_id).where(
+                    Run.source == "migration",
+                    tuple_(Run.project_id, Run.task_id).in_(new_tasks),
+                )
             ):
-                break
-            all_run_ids.add(ancestor.run_id)
-            ancestor = db.get(Run, ancestor.previous_id) if ancestor.previous_id else None
-        pin = run.frozen.get("b_snapshot_ref")
-        if pin and run.frozen.get("project_type") == "warehouse":
-            pins.add((run.project_id, pin))
+                if sibling_id not in all_run_ids:
+                    pending.add(sibling_id)
     for project_id, pin in pins:
         snapshot = catalog
         if not snapshot or (snapshot.project_id, snapshot.b_snapshot_ref) != (project_id, pin):
             snapshot = PinnedZoneBCatalog.from_session(db, project_id, pin)
         snapshots.append(snapshot)
         for table in snapshot.tables:
+            catalog_names.update(table.table_fqn.casefold().split("."))
+            catalog_names.update(table.columns)
             restricted.update(
                 column
                 for column in table.columns
                 if re.fullmatch(r"[a-z][a-z0-9_]*_[a-z0-9]+", column)
             )
-    # Keep evidence from excluded siblings of this task and its frozen ancestors.
-    tasks = select(Run.project_id, Run.task_id).where(
-        Run.run_id.in_(all_run_ids), Run.source == "migration"
-    )
-    all_run_ids.update(
-        db.scalars(
-            select(Run.run_id).where(
-                Run.source == "migration", tuple_(Run.project_id, Run.task_id).in_(tasks)
-            )
-        )
-    )
     if not all_run_ids:
         all_run_ids = set(run_ids)
 
@@ -493,7 +507,18 @@ def _run_restricted(db, run_ids, *, catalog=None) -> set[str]:
             if isinstance(raw, dict):
                 restricted.update(inline_physical_identifiers(raw.get("assertion") or ""))
                 if raw.get("statement_type") == "definition":
-                    restricted.update(declared_identifiers(parse_statement(raw)))
+                    rule = parse_statement(raw)
+                    for line in rule.assertion.splitlines():
+                        single = rule.model_copy(update={"assertion": line})
+                        names = list(declared_identifiers(single))
+                        # Only the unquoted first cell of a dimension flag row is
+                        # tentative. Other declarations retain full protection.
+                        match = re.match(r"\s*\|\s*([A-Za-z][A-Za-z0-9]*)\s*\|\s*[✅❌]", line)
+                        if match and match[1].casefold() in names:
+                            name = match[1].casefold()
+                            inferred.add(name)
+                            names.remove(name)
+                        restricted.update(names)
 
     for rules, mentions in db.execute(
         select(Evidence.rules, Evidence.mentions)
@@ -507,6 +532,7 @@ def _run_restricted(db, run_ids, *, catalog=None) -> set[str]:
                     restricted.add(column)
                 if table := candidate.get("proposed_table_ref"):
                     referenced_tables.add(table)
+                    restricted.update(table.split("."))
     for rec in db.scalars(
         select(BatchRecord)
         .where(
@@ -544,6 +570,12 @@ def _run_restricted(db, run_ids, *, catalog=None) -> set[str]:
             for table in snapshot.table_candidates(source):
                 restricted.update(table.table_fqn.split("."))
                 restricted.update(table.columns)
+    restricted = physical_restrictions(restricted)
+    # Resolve collisions before constructing the set. A stronger receipt from
+    # any sibling or ancestor always wins, independent of database row order.
+    proven = catalog_names | {part.casefold() for name in restricted for part in name.split(".")}
+    for name in inferred:
+        restricted.add(name if name in proven else InferredDimension(name))
     return restricted
 
 
