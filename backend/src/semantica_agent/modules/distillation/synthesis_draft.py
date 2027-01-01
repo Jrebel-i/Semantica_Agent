@@ -28,7 +28,6 @@ from .evidence_identity import (
     equivalent_formula_surfaces,
     parse_statement,
     semantic_fingerprint,
-    split_top_level_assignment,
 )
 from .evidence_ledger import Evidence, Run, _record, coverage, invalid
 from .evidence_sources import reauthorize
@@ -50,8 +49,8 @@ from .native_plan import (
 from .semantic_reduce import _context, covers_reference
 from .sql_variant_admission import PinnedZoneBCatalog
 from .sql_variant_plan import (
-    _matches_aggregate_context,
-    _matches_aggregate_shorthand,
+    _aggregate_metadata_owner,
+    _equivalent_formula_groups,
     aggregate_shorthand,
     document_variants,
     has_physical_context,
@@ -517,35 +516,27 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
         if not all(s_origin):
             raise invalid()
         same_doc_formulas = [
-            (f_row, f_rule, f_ref)
+            (Claim(f_rule, [f_row]), f_ref)
             for f_row, f_rule, f_ref in formula_routes
             if tuple(f_row.anchor.get(k) for k in ("project_id", "doc_id", "version_id"))
             == s_origin
         ]
-        same_ref_formulas = [
-            (f_row, f_rule) for f_row, f_rule, f_ref in same_doc_formulas if f_ref == s_ref
-        ]
-        if not same_ref_formulas or any(
-            not _matches_aggregate_shorthand(s_rule, f_rule, method=s_method)
-            or not _original(
-                f_row, document_lines((f_row.anchor.get("doc_id"), f_row.anchor.get("version_id")))
-            )
-            for f_row, f_rule in same_ref_formulas
-        ):
+        raw_lines = document_lines(s_origin[1:])
+        groups = _equivalent_formula_groups([claim for claim, _ in same_doc_formulas])
+        owner = _aggregate_metadata_owner(
+            Claim(s_rule, [s_row]), groups, method=s_method, raw_lines=raw_lines,
+        )
+        if not owner:
             raise invalid()
-        matching_owners = [
-            (f_rule, f_ref)
-            for _, f_rule, f_ref in same_doc_formulas
-            if _matches_aggregate_context(s_rule, f_rule, s_method)
-        ]
-        first_rule, _ = matching_owners[0]
-        first_rhs = split_top_level_assignment(first_rule.formula or "")[1]
-        if any(
-            f_ref != s_ref
-            or f_rule.target != first_rule.target
-            or split_top_level_assignment(f_rule.formula or "")[1] != first_rhs
-            or not equivalent_formula_surfaces(first_rule, f_rule)
-            for f_rule, f_ref in matching_owners
+        # All and only the proven occurrences must route to this same asset.
+        routed = {id(claim) for claim, ref in same_doc_formulas if ref == s_ref}
+        if routed != {id(c) for c in owner} or any(
+            not _original(c.sources[0], raw_lines)
+            or (
+                c is not owner[0]
+                and not equivalent_formula_surfaces(owner[0].statement, c.statement)
+            )
+            for c in owner
         ):
             raise invalid()
     if _formula_dependencies(
