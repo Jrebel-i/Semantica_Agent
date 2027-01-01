@@ -60,6 +60,7 @@ from .sql_variant_plan import (
     _grain,
     _normalize_exploratory_cell,
     _presentation_peer,
+    _requires_heading_proof,
     _sections,
     _separator,
     _unsettled,
@@ -886,7 +887,8 @@ def verified_contributions(
 
 
 def contribution_owners(
-    contribution, claim, candidates, *, raw_lines=(), headings=None
+    contribution, claim, candidates, *, raw_lines=(), headings=None, aliases=None,
+    dropped=(), excluded=None,
 ) -> tuple[VariantCandidate, ...]:
     """Only a unique compatible owner may consume the contribution."""
     if has_explicit_mapping(claim) or contribution.claim_fingerprint != semantic_fingerprint(
@@ -894,7 +896,7 @@ def contribution_owners(
     ):
         return ()
     wanted = {claim.statement.target.casefold(), getattr(claim.statement, "object", "").casefold()}
-    names = {
+    names = aliases or {
         id(c): {
             name.casefold()
             for name in (c.claim.statement.target, c.claim.statement.display_label)
@@ -905,7 +907,10 @@ def contribution_owners(
     named = wanted & set().union(*names.values())
     possible = [
         c for c in candidates if named <= names[id(c)]
-        and _compatible(claim, c, raw_lines, headings if len(candidates) == 1 else None)
+        and _compatible(
+            claim, c, raw_lines, headings, aliases=names[id(c)], dropped=dropped,
+            excluded=excluded, multiple=len(candidates) > 1,
+        )
     ]
     if len(possible) != 1 or possible[0].ambiguous or possible[0].period_conflict:
         return ()
@@ -925,21 +930,32 @@ def verified_filter_lines(claim, text):
             if row.predicate and _is_required_predicate(row.predicate)}
 
 
-def _compatible(peer, candidate, raw_lines=(), headings=None):
+def _compatible(
+    peer, candidate, raw_lines=(), headings=None, *, aliases=(), dropped=(), excluded=None,
+    multiple=False,
+):
     formula = candidate.claim
     rule, owner = peer.statement, formula.statement
     scope = " ".join((rule.applicable_scope or "").split())
     origin = _document(formula)
-    return (
+    if not (
         origin is not None and _document(peer) == origin
         and rule.business_domain == owner.business_domain
         and overlaps(getattr(rule, "effective_from", None), getattr(rule, "effective_to", None),
                      owner.effective_from, owner.effective_to)
-        and (
-            scope == " ".join(owner.applicable_scope.split()) or scope in ("全部", "不适用")
-            or _presentation_peer(peer, [formula, *candidate.corroborating], raw_lines, headings)
+    ):
+        return False
+    if headings is None and raw_lines:
+        headings = {}
+        _sections("\n".join(raw_lines), headings=headings)
+    ignored = (excluded or {}).get(owner.target.casefold(), ())
+    formulas = [formula, *candidate.corroborating]
+    if _requires_heading_proof(headings, owner.applicable_scope, claims=[peer, *formulas]):
+        return _presentation_peer(
+            peer, formulas, raw_lines, headings, aliases=aliases, dropped=dropped,
+            excluded=ignored, multiple=multiple,
         )
-    )
+    return scope == " ".join(owner.applicable_scope.split()) or scope in ("全部", "不适用")
 
 
 def _filter_coordinates(f, excerpt, first):
@@ -1202,8 +1218,13 @@ def _shared_declaration(text, owners, sources, grains):
 def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, rows, sections,
                   dropped, excluded, cited, project_targets, relationship_rows, lines,
                   restricted_identifiers, filters=None, headings=None):
-    if multiple or len(candidates) != 1:
-        headings = None
+    # A retry can reserve another target or name the very same frozen formula
+    # twice. Only an explicitly named document-wide peer can use that occurrence.
+    occurrences = {
+        (c.statement.formula, getattr(source, "fingerprint", None))
+        for c in claims if c.statement.statement_type == "formula" for source in c.sources
+    } if multiple else set()
+    shared_occurrence = len(occurrences) == 1 and bool(next(iter(occurrences))[1])
     proposed = []
     ownership = defaultdict(set, {n: set(ids) for n, ids in cited.items()})
     filter_claims = defaultdict(set)
@@ -1226,7 +1247,16 @@ def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, ro
         if rule.statement_type in ("formula", "skip", "reference", "scenario"):
             continue
         target, obj = rule.target.casefold(), getattr(rule, "object", "").casefold()
-        possible = [c for c in candidates if _compatible(peer, c, raw_lines, headings)]
+        possible = [
+            c for c in candidates if _compatible(
+                peer, c, raw_lines, headings, aliases=aliases[id(c)],
+                dropped=dropped, excluded=excluded,
+                multiple=multiple and not (
+                    shared_occurrence and target == c.claim.statement.target.casefold()
+                    and rule.applicable_scope == c.claim.statement.applicable_scope == "全部"
+                ),
+            )
+        ]
         named = {target, obj} & reserved
         if named:
             possible = [c for c in possible if named <= aliases[id(c)]]
@@ -1276,7 +1306,10 @@ def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, ro
             continue
         owner = possible[0]
         if any(
-            not contribution_owners(record, peer, [owner], raw_lines=raw_lines, headings=headings)
+            not contribution_owners(
+                record, peer, [owner], raw_lines=raw_lines, headings=headings,
+                aliases=aliases, dropped=dropped, excluded=excluded,
+            )
             for record in part.records if record.table
         ):
             continue

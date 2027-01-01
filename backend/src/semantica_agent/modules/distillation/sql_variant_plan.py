@@ -87,6 +87,10 @@ _SHORTHAND = re.compile(
     rf"- 聚合[:：][ \t]*`(?P<method>{_AGG_METHOD})\({_SHORTHAND_ARGUMENT}\)`",
     re.ASCII | re.I,
 )
+_METHOD_ONLY = re.compile(
+    rf"(?:[-*][ \t]+)?类型[:：][ \t]*(?P<t>`?)(?P<method>{_AGG_METHOD})(?P=t)",
+    re.ASCII | re.I,
+)
 _SHORTHAND_PRESENTATION = re.compile(
     rf"(?:(?:[-*][ \t]+)?类型[:：][ \t]*(?P<t>`?)(?P<kind>{_AGG_METHOD})(?P=t)"
     r"(?:[ \t]*[;；,，][ \t]*|[ \t\r\n]+))?"
@@ -171,7 +175,7 @@ _TABLES = {
 
 
 def contains_abbreviated_aggregate(text: str) -> bool:
-    return _ABBREVIATED_AGGREGATE.search(text) is not None
+    return _ABBREVIATED_AGGREGATE.search(text) is not None or _presentation_parts(text) is not None
 
 
 def _shorthand_parts(match: re.Match | None) -> tuple[str, str, str] | None:
@@ -181,33 +185,67 @@ def _shorthand_parts(match: re.Match | None) -> tuple[str, str, str] | None:
     method = match["method"].upper()
     if kind and kind != method:
         return None
-    return kind, method, match["argument"]
+    if argument := match["argument"]:
+        if argument.upper() == "DISTINCT":
+            return None
+    return kind, method, argument
 
 
-def _presentation_parts(text: str) -> tuple[str, str, str] | None:
+def _presentation_parts(text: str, *, frozen=False) -> tuple[str, str, str] | None:
     heading = _SHORTHAND_HEADING.match(text)
-    body = text[heading.end():] if heading else text
-    return _shorthand_parts(_SHORTHAND_PRESENTATION.fullmatch(body))
+    prefix = heading or re.match(r"([^#\r\n:：]+)(?:[:：][ \t]*|\n)", text)
+    body = text
+    if prefix:
+        title = heading[0].lstrip("#").strip() if heading else prefix[1].strip()
+        if _presentation_title(title):
+            body = text[prefix.end():]
+        elif heading:
+            return None
+    if declared := _METHOD_ONLY.fullmatch(body):
+        method = declared["method"].upper()
+        return method, method, ""
+    # Keep the original bullet grammar for unlabelled frozen excerpts. A collapsed
+    # summary alone cannot replace a source that contained two separate bullets.
+    grammar = _SHORTHAND if frozen and (heading or body == text) else _SHORTHAND_PRESENTATION
+    parts = _shorthand_parts(grammar.fullmatch(body))
+    if heading and parts and not parts[0]:
+        return None
+    return parts
 
 
 def _presentation_title(title: str) -> bool:
     return _STRUCTURAL_TITLE.fullmatch(title) is not None
 
 
-def _verified_shorthand(text: str, assertion: str, parts: tuple[str, str, str]) -> bool:
-    heading = _SHORTHAND_HEADING.match(text)
-    if heading:
-        # Only a pure presentation-only heading can precede a two-bullet declaration.
-        # Never discard conditions, exclusions, or competing expressions in the title.
-        title = heading[0].lstrip("#").strip()
-        if not parts[0] or not _presentation_title(title):
-            return False
-        text = text[heading.end():]
-    elif parts[2] not in ("...", "…"):
-        return False
-    if assertion.startswith("#") and (not heading or not assertion.startswith(heading[0])):
-        return False
-    return _shorthand_parts(_SHORTHAND.fullmatch(text)) == parts
+def _verified_shorthand(assertion: str, sources: Iterable[str | None]) -> tuple[str, str] | None:
+    parts = _presentation_parts(assertion)
+    if not parts:
+        return None
+    _, method, representative = parts
+    argument = representative
+    heading = _SHORTHAND_HEADING.match(assertion)
+    found = False
+    heading_verified = not heading
+    argument_verified = not argument
+    unspecified = ("", "...", "…")
+    for text in sources:
+        if not isinstance(text, str) or not (fact := _presentation_parts(text, frozen=True)):
+            return None
+        if fact[1] != method:
+            return None
+        if fact[2] not in unspecified:
+            if argument not in unspecified and argument != fact[2]:
+                return None
+            argument = fact[2]
+            argument_verified = True
+        elif fact[2] == representative:
+            argument_verified = True
+        if heading and text.startswith(heading[0]):
+            heading_verified = True
+        found = True
+    if not found or not heading_verified or not argument_verified:
+        return None
+    return method, argument
 
 
 def _anchored_excerpts(sources, raw_lines) -> list[str | None] | None:
@@ -220,7 +258,7 @@ def _anchored_excerpts(sources, raw_lines) -> list[str | None] | None:
         and row.anchor.get("end_line") is not None
         and getattr(row, "fingerprint", None)
     ]
-    if not anchored:
+    if not anchored and not any(hasattr(row, "fingerprint") for row in sources):
         return None
     if len(anchored) != len(sources):
         return [None]
@@ -248,33 +286,17 @@ def aggregate_shorthand(
     *,
     require_sources: bool = False,
 ) -> str | None:
-    if (
-        rule.statement_type != "definition"
-        or rule.formula is not None
-        or rule.object != rule.target
-        or rule.conditions
-        or rule.exceptions
-        or rule.effective_from is not None
-        or rule.effective_to is not None
-    ):
+    if not is_aggregate_shorthand_surface(rule):
         return None
     if source_texts is None:
         if require_sources:
             return None
         parts = _shorthand_parts(_SHORTHAND.fullmatch(rule.assertion))
         return parts[1] if parts and parts[2] in ("...", "…") else None
-    parts = _presentation_parts(rule.assertion)
-    if not parts:
-        return None
-    # Every occurrence must independently prove the same clauses and argument.
     if isinstance(source_texts, str):
         source_texts = (source_texts,)
-    found = False
-    for text in source_texts:
-        if not isinstance(text, str) or not _verified_shorthand(text, rule.assertion, parts):
-            return None
-        found = True
-    return parts[1] if found else None
+    fact = _verified_shorthand(rule.assertion, source_texts)
+    return fact[0] if fact else None
 
 
 def _document(claim: Claim):
@@ -332,24 +354,130 @@ def _unsettled(claim):
     )
 
 
-def _presentation_peer(peer, formulas, raw_lines, headings):
+def structural_scope_matches(scope: str, h1_title: str, target: str) -> bool:
+    """Compare whole normalized titles, allowing only exact target qualification."""
+    scope, title, target = (" ".join(value.split()) for value in (scope, h1_title, target))
+    if not scope or not title or not target:
+        return False
+    if scope == title:
+        for separator in re.finditer(r"[:：] ?| - |[（(] ?", title):
+            suffix = title[separator.end():]
+            if separator[0].strip() in ("（", "("):
+                suffix = suffix.removesuffix("）").removesuffix(")").strip()
+            if suffix and suffix != target:
+                return False
+        return True
+    if (
+        scope in ("全部", "不适用")
+        or _DEFAULT_SCOPE_LABEL.fullmatch(scope)
+    ):
+        return False
+    return title in {
+        f"{scope}：{target}", f"{scope}： {target}", f"{scope}:{target}", f"{scope}: {target}",
+        f"{scope} - {target}", f"{scope}（{target}）", f"{scope}({target})",
+    }
+
+
+def _blocked_line(anchor, number, dropped, excluded):
+    from .synthesis_preview import is_span_excluded
+
+    return number in dropped or is_span_excluded(
+        (anchor["doc_id"], anchor["version_id"], number, number), excluded
+    )
+
+
+def _requires_heading_proof(headings, scope, *, claims=()):
+    # Legacy document-wide declarations may have flat H2 sections without an H1,
+    # or reside entirely in a document preamble before the first H1.
+    if not headings:
+        return False
+    if scope not in ("全部", "不适用"):
+        return True
+    h1_lines = [n for n, (level, _) in headings.items() if level == 1]
+    if not h1_lines:
+        return False
+    first_h1 = min(h1_lines)
+    if claims and all(
+        type(source.anchor.get("end_line")) is int and source.anchor["end_line"] < first_h1
+        for claim in claims
+        for source in claim.sources
+    ):
+        return False
+    return True
+
+
+def _blocked_headings(claim, dropped, excluded, headings):
+    if not headings or (not dropped and not excluded):
+        return False
+    for source in claim.sources:
+        anchor = source.anchor
+        start = anchor.get("start_line")
+        if type(start) is not int:
+            return True
+        depth = 7
+        for n in reversed(headings):
+            if n <= start and headings[n][0] < depth:
+                if _blocked_line(anchor, n, dropped, excluded):
+                    return True
+                depth = headings[n][0]
+    return False
+
+
+def _blocked_source(claim, dropped, excluded, headings=None):
+    if not dropped and not excluded:
+        return False
+    for source in claim.sources:
+        anchor = source.anchor
+        start, end = anchor.get("start_line"), anchor.get("end_line")
+        if type(start) is not int or type(end) is not int:
+            return True
+        for n in range(start, end + 1):
+            if _blocked_line(anchor, n, dropped, excluded):
+                return True
+    return _blocked_headings(claim, dropped, excluded, headings)
+
+
+def _presentation_peer(
+    peer, formulas, raw_lines, headings, *, aliases=(), dropped=(), excluded=(), multiple=False,
+):
     """Prove one H1 occurrence and structural ancestry at every frozen span."""
     if not headings or not peer.sources or not formulas:
         return False
-    scope = formulas[0].statement.applicable_scope
-    if any(
-        not f.sources or _unsettled(f) or f.statement.applicable_scope != scope
+    owner = formulas[0].statement
+    scope = owner.applicable_scope
+    origin = _document(peer)
+    if not origin or _unsettled(peer) or any(
+        _document(f) != origin or _unsettled(f) or f.statement.applicable_scope != scope
         for f in formulas
     ):
         return False
-    root = None
+    names = {owner.target.casefold(), *aliases}
+    if owner.display_label:
+        names.add(owner.display_label.casefold())
+    if peer.statement.target.casefold() not in names:
+        return False
+    # A document-wide scope names no title. It still needs one unambiguous H1
+    # and the same verified ancestry for every occurrence.
+    document_wide = scope in ("全部", "不适用") and peer.statement.applicable_scope == scope
+    roots = [
+        n for n, (level, title) in headings.items()
+        if level == 1 and structural_scope_matches(
+            title if document_wide else scope, title, owner.target
+        )
+    ]
+    if len(roots) != 1 or multiple:
+        return False
+    root = roots[0]
     for claim in [*formulas, peer]:
+        if _blocked_source(claim, dropped, excluded):
+            return False
         for source in claim.sources:
             if not _original(source, raw_lines):
                 return False
             start, end = source.anchor["start_line"], source.anchor["end_line"]
             # Walking backwards, only a shallower heading can enclose the current one.
             depth = 7
+            child_scope = False
             for n in reversed(headings):
                 if n > end:
                     continue
@@ -360,17 +488,23 @@ def _presentation_peer(peer, formulas, raw_lines, headings):
                     continue
                 if level >= depth:
                     continue
-                if claim is peer and depth == 7 and (
-                    level < 2 or title != peer.statement.applicable_scope
-                ):
+                if _blocked_line(source.anchor, n, dropped, excluded):
                     return False
                 if level == 1:
-                    if title != scope or (root is not None and root != n):
+                    if root != n:
                         return False
-                    root = n
+                    if (
+                        claim is peer and not (document_wide or child_scope)
+                        and not structural_scope_matches(
+                            peer.statement.applicable_scope, title, owner.target
+                        )
+                    ):
+                        return False
                     break
-                if not _presentation_title(title):
+                if level < 2 or not _presentation_title(title):
                     return False
+                if depth == 7:
+                    child_scope = title == peer.statement.applicable_scope
                 depth = level
             else:
                 return False
@@ -392,7 +526,8 @@ def _matches_aggregate_context(
 
 
 def _matches_aggregate_shorthand(
-    metadata: Rule, formula: Rule, *, method: str | None = None, heading_scope=False
+    metadata: Rule, formula: Rule, *, method: str | None = None, heading_scope=False,
+    source_argument="",
 ) -> bool:
     method = method or aggregate_shorthand(metadata)
     if not method or not _matches_aggregate_context(
@@ -402,34 +537,66 @@ def _matches_aggregate_shorthand(
     parts = _presentation_parts(metadata.assertion)
     if not parts or parts[1] != method:
         return False
-    argument = parts[2]
-    if argument in ("...", "…"):
+    argument = source_argument or parts[2]
+    if argument in ("", "...", "…"):
         return True
     rhs = verified_aggregate_expression(formula)
-    return bool(rhs and re.fullmatch(rf"(?i:{method})\({re.escape(argument)}\)", rhs))
+    if not rhs:
+        return False
+    aggregate = sqlglot.parse_one(rhs, read="doris")
+    return not aggregate.expressions and aggregate.this == exp.column(argument)
 
 
 @lru_cache(maxsize=512)
 def _aggregate_method(rhs: str) -> str | None:
     root = sqlglot.parse_one(rhs, read="doris")
-    return root.sql_name() if isinstance(root, exp.AggFunc) else None
+    if not isinstance(root, exp.AggFunc) or root.find(exp.Distinct) is not None:
+        return None
+    return root.sql_name()
 
 
 def _aggregate_metadata_owner(
-    claim: Claim, groups: list[list[Claim]], *, method: str, raw_lines, headings=None
+    claim: Claim, groups: list[list[Claim]], *, method: str | None = None, raw_lines, headings=None,
+    dropped=(), excluded=(),
 ) -> list[Claim] | None:
-    origin = _document(claim)
-    if not origin:
+    if not is_aggregate_shorthand_surface(claim.statement):
         return None
-    heading_scope = len(groups) == 1 and (
-        claim.statement.applicable_scope != groups[0][0].statement.applicable_scope
-    )
-    if heading_scope:
-        if headings is None:
-            headings = {}
-            _sections("\n".join(raw_lines), headings=headings)
-        if _unsettled(claim) or not _presentation_peer(claim, groups[0], raw_lines, headings):
+    origin = _document(claim)
+    if not origin or _unsettled(claim):
+        return None
+    excerpts = _anchored_excerpts(claim.sources, raw_lines)
+    if excerpts is None:
+        # Legacy in-memory claims have no frozen excerpts and retain the strict grammar.
+        proven, source_argument = aggregate_shorthand(claim.statement), ""
+    else:
+        fact = _verified_shorthand(claim.statement.assertion, excerpts)
+        if not fact:
             return None
+        proven, source_argument = fact
+    if not proven or (method is not None and method != proven):
+        return None
+    method = proven
+    if headings is None:
+        headings = {}
+        _sections("\n".join(raw_lines), headings=headings)
+    owner_scope = (
+        groups[0][0].statement.applicable_scope
+        if len(groups) == 1
+        else claim.statement.applicable_scope
+    )
+    effective_scope = (
+        owner_scope
+        if claim.statement.applicable_scope in ("全部", "不适用")
+        else claim.statement.applicable_scope
+    )
+    heading_scope = _requires_heading_proof(
+        headings, effective_scope, claims=[claim, *(groups[0] if len(groups) == 1 else ())]
+    )
+    if heading_scope and not _presentation_peer(
+        claim, groups[0] if groups else [], raw_lines, headings, dropped=dropped,
+        excluded=excluded, multiple=len(groups) > 1,
+    ):
+        return None
     matches = [
         group for group in groups
         if origin == _document(group[0]) and _matches_aggregate_context(
@@ -437,16 +604,22 @@ def _aggregate_metadata_owner(
         )
     ]
     if len(matches) != 1 or not all(
-        _matches_aggregate_shorthand(
-            claim.statement, member.statement, method=method, heading_scope=heading_scope
+        not _unsettled(member) and _matches_aggregate_shorthand(
+            claim.statement, member.statement, method=method, heading_scope=heading_scope,
+            source_argument=source_argument,
         ) for member in matches[0]
+    ):
+        return None
+    if not heading_scope and any(
+        _blocked_source(member, dropped, excluded, headings) for member in [claim, *matches[0]]
     ):
         return None
     return matches[0]
 
 
 def _attach_aggregate_metadata(
-    claims, formula_groups, candidates, rejected_ids=(), *, text="", headings=None
+    claims, formula_groups, candidates, rejected_ids=(), *, text="", headings=None,
+    excluded_spans=None, dropped_lines=None,
 ):
     """Attach shorthand only to one validated, unambiguous, non-rejected formula group."""
     rejected = set(rejected_ids)
@@ -462,14 +635,12 @@ def _attach_aggregate_metadata(
     }
     raw_lines = text.splitlines()
     for claim in claims:
-        if id(claim) in associated:
+        if id(claim) in associated or has_explicit_mapping(claim):
             continue
-        excerpts = _anchored_excerpts(claim.sources, raw_lines)
-        method = aggregate_shorthand(claim.statement, excerpts)
-        if not method or has_explicit_mapping(claim):
-            continue
+        excluded = (excluded_spans or {}).get(claim.statement.target.casefold(), ())
         group = _aggregate_metadata_owner(
-            claim, formula_groups, method=method, raw_lines=raw_lines, headings=headings
+            claim, formula_groups, raw_lines=raw_lines, headings=headings,
+            dropped=dropped_lines or (), excluded=excluded,
         )
         if group is None or any(id(member) in rejected for member in group):
             continue
@@ -1285,8 +1456,8 @@ def document_variants(
     headings = {}
     sections = _sections(text, headings=headings)
     active = {c.statement.target.casefold() for c in formulas}
-    if any(t.casefold() not in active for t in frozen_formula_targets):
-        headings.clear()
+    if headings and any(t.casefold() not in active for t in frozen_formula_targets):
+        formula_groups = []
     targets = {c.statement.target.casefold() for c in legacy_formulas} | set(all_targets or ())
     legacy_groups = _equivalent_formula_groups(legacy_formulas)
     candidates = []
@@ -1296,7 +1467,8 @@ def document_variants(
             candidates.append(candidate)
     if not candidates:
         _attach_aggregate_metadata(
-            claims, formula_groups, structured, rejected_ids, text=text, headings=headings
+            claims, formula_groups, structured, rejected_ids, text=text, headings=headings,
+            excluded_spans=excluded_spans, dropped_lines=dropped_lines,
         )
         return structured, ambiguous_peers
     if mixed:
@@ -1380,7 +1552,7 @@ def document_variants(
         ))
     _attach_aggregate_metadata(
         claims, formula_groups, [*structured, *candidates], rejected_ids,
-        text=text, headings=headings,
+        text=text, headings=headings, excluded_spans=excluded_spans, dropped_lines=dropped_lines,
     )
     return [*structured, *candidates], ambiguous_peers
 
