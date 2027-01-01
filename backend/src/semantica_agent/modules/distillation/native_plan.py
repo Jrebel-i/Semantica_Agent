@@ -70,8 +70,10 @@ from .public_projection import (
     _unsafe_attributed_text,
     attributed_definition,
     attributed_fields_safe,
+    equivalent_definition,
     exposes_identifier,
     grouping_field,
+    has_physical_attribution,
     project_grouping,
     project_public_prose,
 )
@@ -90,6 +92,7 @@ from .sql_variant_plan import (
     _BULLET,
     _MANDATORY_NOTE_HINT,
     VariantConflict,
+    VariantRow,
     _equivalent_formula_groups,
     contains_abbreviated_aggregate,
     document_variants,
@@ -270,11 +273,11 @@ def _heading_chains(lines):
     return chains
 
 
-def _section_scope(rule, candidate, lines, number, formulas, chains, allowed):
+def _section_scope(rule, candidate, lines, number, formulas, chains, allowed, *, heading=None):
     owner = candidate.claim.statement
     def root_at(n):
         chain = chains[n]
-        return chain[0] if chain and chain[0][0] == 1 else None
+        return chain[0] if chain and chain[0][0] == 1 and chain[0][1] != heading else None
 
     ancestors = chains[number]
     root = root_at(number)
@@ -289,7 +292,8 @@ def _section_scope(rule, candidate, lines, number, formulas, chains, allowed):
         return root_at(number) == root and all(
             allowed(n)
             and (
-                (
+                n == heading
+                or (
                     level == 1
                     and (
                         owner.applicable_scope not in defaults
@@ -317,6 +321,101 @@ def _section_scope(rule, candidate, lines, number, formulas, chains, allowed):
         for claim in formulas if claim is not candidate.claim
         for span in claim.spans()
     )
+
+
+_OBSERVATION = re.compile(
+    r"\|[ \t]*(`?)(?P<field>[a-z_]\w*)\1[ \t]*\|[ \t]*(`?)(?P=field)[ \t]*=[ \t]*"
+    r"(?:'[^'|`\r\n=]+'|-?\d+(?:\.\d+)?)\3[ \t]*\|[ \t]*\d+[ \t]*\|[ \t]*"
+    r"(?:100(?:\.0+)?|\d{1,2}(?:\.\d+)?)%[ \t]*\|", re.I | re.ASCII,
+)
+_DISTRIBUTION_SCOPE = re.compile(
+    r"仅|只|限|若|除外|不含|不包括|须按|必为|应当|一律|不得|禁止|"
+    r"去掉|去除|剔除|排除|过滤|筛选|保留|务必|必须|先|再|后|的|须|应|作废"
+)
+_DISTRIBUTION_NOTE = (
+    r"(?:口径|规则|取值|[\u3400-\u9fff]{1,3})?(?:不固定|非固定|需验证|待核实|仅参考)"
+)
+_DISTRIBUTION_TITLE = re.compile(
+    r"#{1,6}[ \t]+(?P<title>[\u3400-\u9fff]{1,6}(?:分布|频次|频率))"
+    r"(?:\( *(?:(?:多值|[\u3400-\u9fff]{1,2}类)组合 *= *)?"
+    rf"{_DISTRIBUTION_NOTE}(?: *, *{_DISTRIBUTION_NOTE})* *\))?"
+)
+
+
+def _observation_start(lines, heading):
+    first = heading + 1
+    while first <= len(lines) and not lines[first - 1].strip():
+        first += 1
+    if first + 1 <= len(lines) and re.fullmatch(
+        r"\|(?:\s*:?-+:?\s*\|){4}", lines[first].strip()
+    ):
+        return first + 2, first
+    return first, None
+
+
+def _distribution_heading(claim, mapping_lines):
+    rule = claim.statement
+    text = rule.assertion.strip()
+    if rule.statement_type not in ("definition", "filter", "boundary") or not re.fullmatch(
+        r"#{1,6}[ \t]+[^\r\n]+", text
+    ):
+        return False
+    title = unicodedata.normalize("NFKC", text)
+    match = _DISTRIBUTION_TITLE.fullmatch(title)
+    if (
+        not match
+        or _MANDATORY_NOTE_HINT.search(title)
+        or _DISTRIBUTION_SCOPE.search(match["title"])
+    ):
+        return False
+    # Reserve descriptive distribution headings only at an actual observation table.
+    for source in claim.sources:
+        pair = source.anchor.get("doc_id"), source.anchor.get("version_id")
+        lines = mapping_lines(pair)
+        n = source.anchor.get("start_line")
+        if type(n) is not int or not 1 <= n <= len(lines) or lines[n - 1].strip() != text:
+            continue
+        first, _ = _observation_start(lines, n)
+        if first <= len(lines) and _OBSERVATION.fullmatch(lines[first - 1].strip()):
+            return True
+    return False
+
+
+def _distribution_section(lines, chains, number, allowed, restricted):
+    """Require a real heading immediately followed by a four-cell observation table."""
+    if not chains[number]:
+        return None
+    heading = chains[number][-1][1]
+    title = unicodedata.normalize("NFKC", lines[heading - 1].strip())
+    match = _DISTRIBUTION_TITLE.fullmatch(title)
+    if (
+        not match or not allowed(heading)
+        or _restricted(title, restricted) or _MANDATORY_NOTE_HINT.search(title)
+        or _DISTRIBUTION_SCOPE.search(match["title"])
+    ):
+        return None
+    first, header_line = _observation_start(lines, heading)
+    if header_line:
+        header = lines[header_line - 1].strip()
+        if (
+            not re.fullmatch(r"\|(?:[^|=<>]+\|){4}", header)
+            or _MANDATORY_NOTE_HINT.search(header) or _DISTRIBUTION_SCOPE.search(header)
+            or not allowed(header_line) or not allowed(header_line + 1)
+        ):
+            return None
+    if first > len(lines) or (number != heading and number < first):
+        return None
+    last = max(first, number)
+    if number == heading:
+        while last < len(lines) and "|" in lines[last] and lines[last].strip():
+            last += 1
+    fields = set()
+    for n in range(first, last + 1):
+        row = _OBSERVATION.fullmatch(lines[n - 1].strip())
+        if not allowed(n) or not row:
+            return None
+        fields.add(row["field"].casefold())
+    return heading, fields
 
 
 def _declaration_identifiers(rule):
@@ -2146,6 +2245,38 @@ class NativePlan:
             (*pair, number, number), self.excluded_spans.get(rule.target.casefold(), ())
         )
 
+    def _equivalent_excerpts(self, claim):
+        project = claim.sources[0].anchor.get("project_id")
+        if not isinstance(project, str) or not project.strip():
+            return ()
+        excerpts = []
+        for source in claim.sources:
+            if source.anchor.get("project_id") != project:
+                return ()
+            pair = source.anchor.get("doc_id"), source.anchor.get("version_id")
+            lines = self._mapping_lines(pair)
+            if not lines:
+                return ()
+            rows = [
+                text for text, span in _verified_lines(
+                    claim, lines, self.document_lines.get(pair, {}),
+                    public_only=True, source_only=source,
+                ) if text and self._label_line_allowed(claim.statement, pair, span.start_line)
+            ]
+            if len(rows) != 1 or rows[0] != _original(source, lines).strip():
+                return ()
+            excerpts.extend(rows)
+        return excerpts
+
+    def _project_attribution(self, claim, attribution):
+        if has_explicit_mapping(claim) and not mapping_matches_reference(
+            claim, attribution.reference
+        ):
+            return
+        public = claim.statement.model_copy(update={"assertion": attribution.description})
+        if attributed_fields_safe(public, self.restricted_identifiers):
+            self._public_rules[id(claim)] = public
+
     def _prepare_public_fields(self, candidates, variants):
         # Freeze disclosure restrictions before independently routed claims are checked.
         self._public_rules.clear()
@@ -2181,7 +2312,24 @@ class NativePlan:
             if identifiers:
                 declarations.add(id(claim))
                 self.restricted_identifiers.update(identifiers)
-            if attribution := attributed_definition(claim.statement):
+            attribution = attributed_definition(rule)
+            if (
+                rule.statement_type == "definition" and not rule.formula
+                and len(claim.sources) > 1
+            ):
+                if "|" not in rule.assertion and len(rule.assertion.splitlines()) == 1:
+                    attribution = equivalent_definition(rule, self._equivalent_excerpts(claim))
+                # Unverified text can require rejection, never establish provenance.
+                if not attribution and (
+                    _unsafe_attributed_text(rule.assertion)
+                    or any(
+                        has_physical_attribution(self._source_excerpt(source.anchor))
+                        or has_physical_attribution(getattr(source, "text", None) or "")
+                        for source in claim.sources
+                    )
+                ):
+                    declarations.add(id(claim))
+            if attribution:
                 attributions[id(claim)] = attribution
                 self.restricted_identifiers.update(attribution.reference.split("."))
             if claim.statement.statement_type == "formula":
@@ -2197,15 +2345,34 @@ class NativePlan:
             if _unsafe_branch(rule):
                 declarations.add(id(claim))
                 continue
+            observation = None
+            heading_only = _distribution_heading(claim, self._mapping_lines)
+            if rule.statement_type in ("definition", "filter", "boundary"):
+                observation = _OBSERVATION.fullmatch(rule.assertion.strip())
+            metadata = observation is not None or heading_only
+            if metadata:
+                declarations.add(id(claim))
+                cells = [
+                    cell.strip().strip("`") for cell in rule.assertion.strip().strip("|").split("|")
+                ]
+                if (
+                    rule.formula or rule.exceptions or structured_evidence(claim)
+                    or len(claim.sources) != 1
+                    or (rule.conditions and (not observation or rule.conditions != cells))
+                ):
+                    continue
             combined = None
-            if rule.statement_type == "filter" and id(claim) in declarations:
+            if not metadata and rule.statement_type == "filter" and id(claim) in declarations:
                 combined = _combined_filter(rule)
                 if not combined:
                     continue
             role = combined[0] if combined else structural_field(rule)
             field = role or grouping_field(rule)
             attribution = attributions.get(id(claim))
-            if not field and not attribution:
+            if not field and not attribution and not metadata:
+                continue
+            if attribution and "|" not in rule.assertion:
+                self._project_attribution(claim, attribution)
                 continue
             if field:
                 self.restricted_identifiers.add(field)
@@ -2232,16 +2399,23 @@ class NativePlan:
             if not all(self._label_line_allowed(rule, pair, n) for n in numbers):
                 continue
             if attribution:
-                if has_explicit_mapping(claim) and not mapping_matches_reference(
-                    claim, attribution.reference
-                ):
-                    continue
-                public = rule.model_copy(update={"assertion": attribution.description})
-                if attributed_fields_safe(public, self.restricted_identifiers):
-                    self._public_rules[id(claim)] = public
+                self._project_attribution(claim, attribution)
                 continue
             if has_explicit_mapping(claim):
                 continue
+            allowed = partial(self._label_line_allowed, rule, pair)
+            heading = None
+            if metadata:
+                if lines[numbers[-1] - 1].strip() != rule.assertion.strip():
+                    continue
+                section = _distribution_section(
+                    lines, chains, numbers[-1], allowed, self.restricted_identifiers
+                )
+                if not section:
+                    continue
+                heading, observed_fields = section
+                if heading_only and heading != numbers[-1]:
+                    continue
             matches = []
             for candidate in owners[pair]:
                 owner = candidate.claim.statement
@@ -2251,7 +2425,7 @@ class NativePlan:
                     and rule.target.casefold() == owner.target.casefold()
                     and _section_scope(
                         rule, candidate, lines, numbers[-1], formulas[pair], chains,
-                        partial(self._label_line_allowed, rule, pair),
+                        allowed, heading=heading,
                     )
                     and overlaps(
                         rule.effective_from,
@@ -2270,6 +2444,29 @@ class NativePlan:
                     if fact.predicate:
                         resolver.resolve(fact.field_name)
             resolver = resolvers[id(candidate)]
+            if metadata:
+                table = resolver.pinned_table()
+                if (
+                    not table or candidate.ambiguous or structured_evidence(candidate.claim) is None
+                    or claim.sources[0].anchor.get("project_id") != table.project_id
+                    or claim.mapping_evidence
+                    or any(
+                        sum(c.casefold() == name for c in table.columns) != 1
+                        for name in observed_fields
+                    )
+                ):
+                    continue
+                if observation:
+                    # Cell copies in a filter claim are private observations. Do not add
+                    # a filter fact or credit the row towards mandatory coverage.
+                    row = VariantRow(
+                        numbers[-1], cells, predicate=cells[1], notes=[cells[0], *cells[2:]],
+                        filter_kind="exploratory",
+                    )
+                    candidate.rows.append((row, list(claim.spans()), claim))
+                candidate.peers.append(claim)
+                variants.add(id(claim))
+                continue
             if role:
                 # A private dependency needs column proof, never a guessed public label.
                 table = resolver.pinned_table()
@@ -3101,7 +3298,9 @@ class NativePlan:
         structural = {
             id(c)
             for c in self.claims
-            if c.statement.statement_type == "filter" and _declaration_identifiers(c.statement)
+            if _distribution_heading(c, self._mapping_lines) or (
+                c.statement.statement_type == "filter" and _declaration_identifiers(c.statement)
+            )
         }
         all_targets = set()
         owner_aliases = {}

@@ -10,6 +10,7 @@ from urllib.parse import unquote
 from semantica_agent.modules.semantics.extensions import mask_title_separators, rule_has_expression
 from semantica_agent.semantic_audit.grounding import validate_public_content
 from semantica_agent.semantic_audit.public_text import (
+    contains_sql_arithmetic,
     contains_sql_clause_or_operator,
     unsafe_public_text,
 )
@@ -165,12 +166,16 @@ def attributed_definition(rule) -> AttributedDefinition | None:
     cells = [cell.strip() for cell in row.split("|")]
     if len(cells) != 2 or not cells[0] or cells[0] not in (rule.target, rule.object):
         return None
-    if re.search(r"\bselect\b", _fold(_rendered(cells[1])), re.ASCII):
+    return _attributed_body(rule, cells[1])
+
+
+def _attributed_body(rule, body):
+    if re.search(r"\bselect\b", _fold(_rendered(body)), re.ASCII):
         return None
-    match = _ATTRIBUTION.search(cells[1])
+    match = _ATTRIBUTION.search(body)
     if not match or match["close"] != {"(": ")", "（": "）"}.get(match["separator"], ""):
         return None
-    description = cells[1][:match.start()].strip()
+    description = body[:match.start()].strip()
     reference = match["reference"]
     rendered = _fold(_rendered(description)).translate(_INLINE_MARKS).strip()
     if (
@@ -184,6 +189,104 @@ def attributed_definition(rule) -> AttributedDefinition | None:
             description, source_text=rule.assertion, restricted_identifiers=reference.split(".")
         )
     ):
+        return None
+    return AttributedDefinition(description, reference)
+
+
+def has_physical_attribution(text):
+    """Detect evidence requiring proof even if the source cannot be verified."""
+    normalized = _fold(_rendered(text)).replace("`", "")
+    return bool(
+        re.search(
+            r"(?<![A-Za-z0-9_])[a-z_]\w*\s*\.\s*[a-z_]\w*(?![A-Za-z0-9_])",
+            normalized,
+            re.ASCII,
+        )
+    )
+
+
+_INLINE_ATTR_INTRO = re.compile(
+    r"(?:来自|来源于|源自|取自|对应|映射到|位于|存储在|引自|依据|基于|按|由|从|在|字段|表)"
+    r"\s*[(\[「【“\"]?$|[(「【“\"]$"
+)
+_INLINE_ATTR_FOLLOW = re.compile(
+    r"^[)」】”\"]?(?:$|[,，。;；:：、]|的|中|内|上|等|字段|表|列)"
+)
+
+
+def equivalent_definition(rule, excerpts) -> AttributedDefinition | None:
+    """Keep the representative prose. Only a separate attribution can name its source."""
+    assertion = rule.assertion.strip()
+    if (
+        rule.statement_type != "definition" or rule.formula or "|" in assertion
+        or len(assertion.splitlines()) != 1 or assertion not in excerpts
+    ):
+        return None
+    references = set()
+    for line in set(excerpts) - {assertion}:
+        if "|" in line:
+            cells = line.removeprefix("|").removesuffix("|").split("|")
+            if len(cells) != 2 or cells[0].strip() not in (rule.target, rule.object):
+                return None
+            body = cells[1].strip()
+        else:
+            body = line
+        # A bare attribution can corroborate provenance but supplies no public prose.
+        if bare := _ATTRIBUTION.fullmatch("，" + body):
+            if bare["close"]:
+                return None
+            references.add(bare["reference"].casefold())
+        elif attribution := _attributed_body(rule, body):
+            references.add(attribution.reference.casefold())
+        else:
+            return None
+    if len(references) != 1:
+        return None
+    reference = references.pop()
+    table, _, column = reference.rpartition(".")
+    names = {reference, column}
+    if "." in table:
+        names.update((table, reference.partition(".")[2]))
+    qualified_names = [
+        r"\s*[.．]\s*".join(map(re.escape, name.split(".")))
+        for name in sorted(names, key=len, reverse=True)
+    ]
+    token = re.compile(
+        r"(?<![\w.`])(`?)(" + "|".join(qualified_names) + r")\1(?![\w.`])",
+        re.I | re.ASCII,
+    )
+    matches = list(token.finditer(assertion))
+    if len(matches) != 1:
+        return None
+    physical = matches[0]
+    left = _fold(_rendered(assertion[:physical.start()])).rstrip()
+    right = _fold(_rendered(assertion[physical.end():])).lstrip()
+    if re.search(r"[\w.`]$", left, re.ASCII) or re.match(r"^[\w.`]", right, re.ASCII):
+        return None
+    # A terminal attribution may be omitted. Inside a sentence retain the relation,
+    # including any negation and all following qualifications.
+    qualified = assertion[:physical.start()] + reference + assertion[physical.end():]
+    if projected := _attributed_body(rule, qualified):
+        return projected
+    # The clause detector also flags dotted names. Keep the verified operand
+    # and all surrounding syntax, folding only its internal separators.
+    operand = re.sub(r"\s*[.．]\s*", "_", physical[0])
+    original = _fold(_rendered(assertion[:physical.start()] + operand + assertion[physical.end():]))
+    if (
+        not re.search(r"[\u3400-\u9fff]{2}", assertion)
+        or not (_INLINE_ATTR_INTRO.search(left) and _INLINE_ATTR_FOLLOW.match(right))
+        or contains_sql_clause_or_operator(original)
+        or contains_sql_arithmetic(original)
+        or re.search(
+            r"::|[=<>+*/%&|^~\[\]~\-]|\b(?:in|is|between|like|where|and|or|div|mod|cast|xor)\b",
+            original, re.ASCII,
+        )
+    ):
+        return None
+    matched = re.sub(r"\s+", "", _fold(physical[2]))
+    label = "来源表" if matched == table else "来源字段"
+    description = token.sub(label, assertion)
+    if _unsafe_attributed_text(description):
         return None
     return AttributedDefinition(description, reference)
 
