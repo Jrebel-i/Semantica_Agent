@@ -1904,7 +1904,7 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, qua
             document_texts=texts,
             document_lines=lines,
             excluded_spans=excluded,
-            restricted_identifiers=restricted,
+            evidence_identifiers=restricted,
             dropped_filter_lines=dropped_filter_lines,
             dropped_doc_targets=dropped_doc_targets,
         )
