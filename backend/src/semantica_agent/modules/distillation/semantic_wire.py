@@ -3,13 +3,16 @@
 import re
 import unicodedata
 from collections import Counter
+from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 
 from semantica_agent.modules.documents.statements import _MD_TABLE_SEP_RE, table_cells
+from semantica_agent.modules.documents.structural_index import is_physical_document_subject
 from semantica_agent.semantic_audit.contracts import Key, Record, Text
+from semantica_agent.semantic_audit.grounding import validate_public_content
 from semantica_agent.semantic_audit.wire import (
     EvidenceIndex,
     EvidencePointer,
@@ -137,6 +140,70 @@ def _context_fragments(source: dict) -> tuple[str, ...]:
     return (source["text"], *(text for _, text in headings))
 
 
+_DOC_CONTEXT_KINDS = frozenset({"title", "name", "h1"})
+_READONLY_CONTEXT_KEYS = ("heading_path", "table_header")
+_DOC_CONTEXT_USAGE = (
+    "Read-only frontmatter attribution only. Never cite it or derive claims, "
+    "obligations or missing values from it. Leave ambiguous ownership unresolved."
+)
+
+
+def _project_document_context(raw) -> dict | None:
+    """Allowlist strictly safe attribution fields and drop physical or nested payloads."""
+    if not isinstance(raw, Mapping):
+        return None
+    kind = raw.get("kind")
+    line = raw.get("line")
+    subject = raw.get("subject")
+    if (
+        kind not in _DOC_CONTEXT_KINDS
+        or type(line) is not int
+        or line < 1
+        or not isinstance(subject, str)
+        or raw.get("attribution_only") is not True
+    ):
+        return None
+    cleaned = subject.strip()
+    if (
+        not cleaned
+        or not cleaned.isprintable()
+        or len(cleaned.encode()) > 512
+        or is_physical_document_subject(cleaned)
+        or validate_public_content([cleaned])
+    ):
+        return None
+    return dict(
+        kind=kind,
+        line=line,
+        subject=cleaned,
+        attribution_only=True,
+        usage=_DOC_CONTEXT_USAGE,
+    )
+
+
+def _project_readonly_context(raw) -> dict:
+    """Project only bounded line-pair context lists; never forward arbitrary nested fields."""
+    if not isinstance(raw, Mapping):
+        return {}
+    projected = {}
+    for key in _READONLY_CONTEXT_KEYS:
+        rows = raw.get(key)
+        if not isinstance(rows, list | tuple):
+            continue
+        valid_rows = [
+            [row[0], row[1]]
+            for row in rows
+            if isinstance(row, list | tuple)
+            and len(row) == 2
+            and type(row[0]) is int
+            and row[0] >= 1
+            and isinstance(row[1], str)
+        ]
+        if valid_rows:
+            projected[key] = valid_rows
+    return projected
+
+
 class Stage2EvidenceIndex(EvidenceIndex):
     def __init__(self, sources):
         sources = tuple(sources)
@@ -158,8 +225,12 @@ class Stage2EvidenceIndex(EvidenceIndex):
     def source_payload(self, source, *, blind=False):
         key = source["id"]
         data = self.payload(key)
-        if source.get("readonly_context"):
-            data["readonly_context"] = source["readonly_context"]
+        raw_context = source.get("readonly_context") or {}
+        if isinstance(raw_context, Mapping):
+            if subject := _project_document_context(raw_context.get("document_context")):
+                data["document_context"] = subject
+            if context := _project_readonly_context(raw_context):
+                data["readonly_context"] = context
         if not blind:
             data["mentions"] = []
             for alias, mention in zip(self.mentions[key], source["mentions"], strict=True):
@@ -588,7 +659,7 @@ def repair_correction(payload, reason, instruction, *, mention_constraints=False
             for row in payload["sources"]
         },
     )
-    if mention_constraints and reason == "invalid_mention_link":
+    if mention_constraints and reason in {"invalid_mention_link", "empty_mention_list"}:
         constraints = MENTION_CONSTRAINTS.copy()
         allowed = list(correction["allowed_mention_aliases"].values())
         if allowed and all(len(ids) == 1 and ids == allowed[0] for ids in allowed):
@@ -597,13 +668,23 @@ def repair_correction(payload, reason, instruction, *, mention_constraints=False
     return correction
 
 
+_REPAIR_CONSTRAINTS = dict(
+    preserve="Retain all supported claims and COVERED obligations. Change only defective parts, "
+    "even on covered obligations. Never replace supported claims with pending.",
+    separate_claims="One source may have separate reference and substantive claims. Keep both "
+    "when supported, each with its own lines and mention_ids.",
+)
+
+
 def repair_payload(index, group, candidate, decision, *, inventories=None, obligation_map=None):
     rows, aliases, _ = candidate_payload(index, group, candidate, [], None)
     row_by_key = {row["id"]: row for row in rows}
     alias_by_oid = {}
     obligations_by_alias = {}
+    dispositions = (obligation_map or {}).get("dispositions", {})
     if inventories:
         for key, row in row_by_key.items():
+            claim_aliases = {cid: alias for alias, cid in aliases[key].items()}
             seen = {}
             entries = []
             for role, role_rows in sorted(inventories.items()):
@@ -620,25 +701,33 @@ def repair_payload(index, group, candidate, decision, *, inventories=None, oblig
                         obl.applies_to,
                         canonical_bytes(ptr) if ptr else None,
                     )
-                    if sig in seen:
-                        alias_by_oid[(role, key, obl.id)] = seen[sig]
-                        continue
-                    alias = f"o{len(entries) + 1}"
-                    seen[sig] = alias
-                    obligations_by_alias[key, alias] = (obl.kind, obl.polarity)
-                    alias_by_oid[(role, key, obl.id)] = alias
-                    item = dict(
-                        id=alias,
-                        kind=obl.kind,
-                        polarity=obl.polarity,
-                    )
-                    if ptr is not None:
-                        item["evidence"] = ptr
-                    if obl.value_or_operator is not None:
-                        item["value_or_operator"] = obl.value_or_operator
-                    if obl.applies_to is not None:
-                        item["applies_to"] = obl.applies_to
-                    entries.append(item)
+                    ref = (role, key, obl.id)
+                    if sig not in seen:
+                        alias = f"o{len(entries) + 1}"
+                        obligations_by_alias[key, alias] = (obl.kind, obl.polarity)
+                        item = dict(id=alias, kind=obl.kind, polarity=obl.polarity)
+                        if ptr is not None:
+                            item["evidence"] = ptr
+                        if obl.value_or_operator is not None:
+                            item["value_or_operator"] = obl.value_or_operator
+                        if obl.applies_to is not None:
+                            item["applies_to"] = obl.applies_to
+                        entries.append(item)
+                        seen[sig] = item
+                    item = seen[sig]
+                    alias_by_oid[ref] = item["id"]
+                    if vote := dispositions.get(ref):
+                        item.setdefault("assessments", []).append(
+                            dict(
+                                role=role,
+                                disposition=vote.disposition,
+                                claim_ids=[
+                                    claim_aliases[cid]
+                                    for cid in vote.claim_ids
+                                    if cid in claim_aliases
+                                ],
+                            )
+                        )
             if entries:
                 row["obligations"] = entries
                 row["allowed_obligation_aliases"] = [item["id"] for item in entries]
@@ -734,6 +823,7 @@ def repair_payload(index, group, candidate, decision, *, inventories=None, oblig
             defects[key].append(data)
     return dict(
         sources=rows,
+        repair_constraints=_REPAIR_CONSTRAINTS,
         defects=defects,
         repair_hints={key: decision.repair_hints_by_source[key] for key in aliases},
     )
