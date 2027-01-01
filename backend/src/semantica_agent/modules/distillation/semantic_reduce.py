@@ -1,5 +1,6 @@
 """Bound the four S16 Reduce dimensions and assemble only original rule identities."""
 
+import base64
 import json
 import math
 import re
@@ -753,7 +754,7 @@ def _attribute_role(rule):
     return "D"
 
 
-def _facet_signature(rule):
+def _legacy_facet_signature(rule):
     clauses = rule.conditions or [rule.assertion]
     if len(clauses) != 1:
         return None
@@ -765,11 +766,148 @@ def _facet_signature(rule):
     return (match[1], match[2]) if match else None
 
 
-def _comparison_context(part, pairs, rules, origins):
+# Closed grammar: one column compared with an atom or a flat scalar call.
+# Keep qualified operands private and compare exact values, including quoted literals.
+_IDENT = r"(?:`\w+`|[^\W\d]\w*)"
+_ATOM = rf"(?:{_IDENT}|[+-]?\d+(?:\.\d+)?|'(?:[^'\\]|'')*'|<\w+>)"
+_PREDICATE = re.compile(
+    rf"({_IDENT}(?:\.{_IDENT})*)\s*(>=|<=|!=|==|[=<>≥≤≠])\s*"
+    rf"({_ATOM}|{_IDENT}\(\s*{_ATOM}(?:\s*,\s*{_ATOM})*\s*\))"
+)
+_QUALIFIER = re.compile(
+    r"(?:值?仅(?:为|作|供)?示例|示例值?|仅供参考|(?:适用)?范围[：:]\s*\w+|"
+    r"(?:example(?: value)?|illustration)(?: only)?|note|scope:\s*\w+)",
+    re.I,
+)
+_INHERITED = re.compile(
+    r"(?:[-*+]\s+)?(?:继承\s*(?:外层|上级)\s*(?:WHERE\s*)?(?:条件|约束)|"
+    r"inherit(?:ed|s)?\s+(?:the\s+)?outer\s+(?:constraints?|conditions?))[。.]?",
+    re.I,
+)
+
+
+def _row_cells(text):
+    from semantica_agent.modules.documents.statements import table_cells
+
+    if not isinstance(text, str):
+        return []
+    text = text.strip()
+    if text.startswith("|") and text.endswith("|"):
+        cells = table_cells(text, strict=True)
+        if len(cells) >= 2 and any(cells) and not all(re.fullmatch(r":?-+:?", c) for c in cells):
+            return cells
+    return []
+
+
+_LOGICAL = re.compile(r"\b(?:or|and|not|between|in|is|like)\b|或", re.I)
+_COMPARISON_MARK = re.compile(
+    rf"[=<>＝＜＞≥≤≠]|{_LOGICAL.pattern}|\b(?:regexp|rlike|exists)\b|非空|为空", re.I
+)
+
+
+def _qualifier(text):
+    return _QUALIFIER.fullmatch(text) and not _COMPARISON_MARK.search(text)
+
+
+def _predicate(text):
+    text = text.strip()
+    if text.startswith("`") and text.endswith("`") and text.count("`") == 2:
+        text = text[1:-1].strip()
+    match = _PREDICATE.fullmatch(text)
+    if not match or _LOGICAL.search(text):
+        return None
+    return match.groups()
+
+
+def _facet_signature(rule, sources=()):
+    """Accept one complete predicate with independent, non-predicate notes only."""
+    predicate = None
+    for clause in rule.conditions or [rule.assertion]:
+        text = clause.strip()
+        if _qualifier(text):
+            continue
+        cells = _row_cells(text)
+        candidate = _predicate(cells[0] if cells else text)
+        if not candidate or predicate or any(c and not _qualifier(c) for c in cells[1:]):
+            return None
+        predicate = candidate
+    if not predicate:
+        return None
+    grounded = False
+    for text in (rule.assertion, *sources):
+        cells = _row_cells(text)
+        for index, cell in enumerate(cells or [text]):
+            if index and cell and not _qualifier(cell):
+                return None
+            if _predicate(cell) == predicate:
+                grounded = True
+            elif _COMPARISON_MARK.search(cell):
+                return None
+    return predicate[:2] if grounded else None
+
+
+class _ReductionSources(dict):
+    """Verified spans with private table coordinates, never serialized into requests."""
+
+    def __init__(self, texts=()):
+        super().__init__(texts)
+        self.tables = {}
+
+
+def _structural_context(part, pairs, rules, origins, sources):
+    rows, inherited, same, opposite = [], [], [], []
+    groups = defaultdict(list)
+    facets = {}
+    tables = getattr(sources, "tables", {})
+    for i, key in enumerate(part):
+        rule = rules[key]
+        spans = [sources.get(s) or "" for s in origins[key]]
+        facets[key] = _facet_signature(rule, spans)
+        if spans and all(_row_cells(text) for text in spans):
+            rows.append(i)
+            locations = {tables.get(s) for s in origins[key]}
+            if len(locations) == 1 and None not in locations:
+                groups[locations.pop()].append(i)
+        elif (
+            rule.statement_type == "filter"
+            and not rule.exceptions
+            and spans
+            and all(
+                _INHERITED.fullmatch(t.strip()) for t in (rule.assertion, *rule.conditions, *spans)
+            )
+        ):
+            inherited.append(i)
+    idx = {k: i for i, k in enumerate(part)}
+    upper, lower = {"<", "<=", "≤"}, {">", ">=", "≥"}
+    for a, b in pairs:
+        fa, fb = facets[a], facets[b]
+        if fa and fb and fa[0] == fb[0]:
+            pair = sorted((idx[a], idx[b]))
+            same.append(pair)
+            ops = {fa[1], fb[1]}
+            if ops & upper and ops & lower:
+                opposite.append(pair)
+    features = dict(
+        row_indices=rows,
+        same_table_groups=sorted(group for group in groups.values() if len(group) >= 2),
+        same_operand_pairs=sorted(same),
+        opposite_bound_pairs=sorted(opposite),
+        inherited_constraint_indices=inherited,
+    )
+    return facets, {k: v for k, v in features.items() if v}
+
+
+def _comparison_context(part, pairs, rules, origins, sources=None):
     """Emit compact closed role string (C=calc, R=rule, D=desc) and sparse index pairs."""
     idx = {key: pos for pos, key in enumerate(part)}
     roles = "".join(_attribute_role(rules[key]) for key in part)
-    facets = {key: _facet_signature(rules[key]) for key in part}
+    extra = {}
+    facets = {key: _legacy_facet_signature(rules[key]) for key in part}
+    if sources is not None:
+        proved, extra = _structural_context(part, pairs, rules, origins, sources)
+        for key in part:
+            if len(rules[key].conditions) > 1 or rules[key].statement_type == "filter":
+                facets[key] = proved[key]
     shared = []
     distinct_facet = []
     same_op = []
@@ -790,10 +928,10 @@ def _comparison_context(part, pairs, rules, origins):
         ctx["distinct_facet_pairs"] = distinct_facet
     if same_op:
         ctx["same_op_pairs"] = same_op
-    return ctx
+    return ctx | extra
 
 
-def _payload(dimension, part, pairs, rules, origins, *, revision=None, excerpts=None):
+def _payload(dimension, part, pairs, rules, origins, *, revision=None, excerpts=None, sources=None):
     payload = dict(
         dimension=dimension,
         rules={k: statement_data(rules[k]) for k in part},
@@ -805,7 +943,9 @@ def _payload(dimension, part, pairs, rules, origins, *, revision=None, excerpts=
 
         if revision == REDUCER_REVISION:
             payload["relation_definitions"] = _RELATION_DEFINITIONS
-            payload["comparison_context"] = _comparison_context(part, pairs, rules, origins)
+            payload["comparison_context"] = _comparison_context(
+                part, pairs, rules, origins, sources
+            )
         else:
             payload["relation_definitions"] = _V3_RELATION_DEFINITIONS
         if excerpts:
@@ -823,6 +963,22 @@ def _decision(kinds):
     if len(kinds) == 1:
         return next(iter(kinds))
     return "COMPLEMENTARY" if kinds <= _COMPATIBLE else "INSUFFICIENT_EVIDENCE"
+
+
+# BatchRecord.group_digest is a 64-character checkpoint. A version tag plus
+# base64url fits the full 256-bit identity, leaving historical hex keys untouched.
+_CONTEXT_V1 = "ctx1:"
+
+
+def _context_checkpoint(group):
+    return _CONTEXT_V1 + base64.urlsafe_b64encode(bytes.fromhex(group)).decode("ascii")
+
+
+def _restore_checkpoint(group):
+    raw = base64.b64decode(group[len(_CONTEXT_V1) :], altchars=b"-_", validate=True)
+    if len(raw) != 32 or _context_checkpoint(raw.hex()) != group:
+        raise ValueError("Invalid reducer checkpoint")
+    return raw.hex()
 
 
 def _relations(journal, part, pairs, payload, *, group_digest=None):
@@ -991,7 +1147,9 @@ def _largest_pairs(dimension, part, pairs, rules, origins):
         yield max(pairs, key=lambda pair: sizes[pair[0]][index] + sizes[pair[1]][index])
 
 
-def _tiled_relations(journal, dimension, part, pairs, rules, origins, review, revision, excerpts):
+def _tiled_relations(
+    journal, dimension, part, pairs, rules, origins, review, revision, excerpts, sources=None
+):
     from semantica_agent.semantic_audit.contracts import ReduceRelationResponse
 
     from .semantic_verify import _RELATION, request
@@ -1005,7 +1163,14 @@ def _tiled_relations(journal, dimension, part, pairs, rules, origins, review, re
         if len(edges) > max_pairs:
             return None
         payload = _payload(
-            dimension, keys, edges, rules, origins, revision=revision, excerpts=excerpts
+            dimension,
+            keys,
+            edges,
+            rules,
+            origins,
+            revision=revision,
+            excerpts=excerpts,
+            sources=sources,
         )
         if len(encoded(payload)) > payload_limit:
             return None
@@ -1019,9 +1184,19 @@ def _tiled_relations(journal, dimension, part, pairs, rules, origins, review, re
     def fits(keys, edges):
         return prepare(keys, edges) is not None
 
+    def dispatch(keys, edges, payload, checkpoint):
+        if sources is not None:
+            checkpoint = _context_checkpoint(checkpoint)
+        return _relations(journal, keys, edges, payload, group_digest=checkpoint)
+
     payload = prepare(part, pairs)
     if payload is not None:
-        return _relations(journal, part, pairs, payload)
+        return dispatch(part, pairs, payload, digest(part))
+
+    if sources is not None and (
+        len(part) > MAX_REDUCE_SURVIVORS or len(pairs) > max_pairs * MAX_REDUCE_TILES
+    ):
+        raise _ReduceWindowError(_LIMIT)
 
     for largest in _largest_pairs(dimension, part, pairs, rules, origins):
         if not fits(list(largest), [largest]):
@@ -1041,7 +1216,7 @@ def _tiled_relations(journal, dimension, part, pairs, rules, origins, review, re
         payload = prepare(keys, edges)
         if payload is None:
             raise _ReduceWindowError(_LIMIT)
-        votes = _relations(journal, keys, edges, payload, group_digest=checkpoint)
+        votes = dispatch(keys, edges, payload, checkpoint)
         if votes.keys() != set(edges):
             raise ValueError(_REVIEW)
         all_relations.update(votes)
@@ -1064,19 +1239,23 @@ def _tiled_relations(journal, dimension, part, pairs, rules, origins, review, re
     if sum(bool(edges) for _, edges in tiles) > MAX_REDUCE_TILES:
         raise _ReduceWindowError(_LIMIT)
     origin_tile = {}
-    cluster_members = {}
+    retained = set()
     for index, (tile, edges) in enumerate(tiles):
         votes = execute("leaf", [index], tile, edges)
-        cluster_members.update(_clusters(tile, rules, votes, review))
+        clusters = _clusters(tile, rules, votes, review)
+        # Only historical checkpoints project cross-tile edges onto representatives.
+        retained.update(tile if sources is not None else clusters)
         origin_tile.update(dict.fromkeys(tile, index))
-    survivors = [k for k in part if k in cluster_members]
+    survivors = [k for k in part if k in retained]
     if len(survivors) > MAX_REDUCE_SURVIVORS:
         raise _ReduceWindowError(_LIMIT)
     cross_pairs = [
         (a, b)
         for a, b in pairs
-        if a in cluster_members and b in cluster_members and origin_tile[a] != origin_tile[b]
+        if a in retained and b in retained and origin_tile[a] != origin_tile[b]
     ]
+    if sources is not None and all_relations.keys() | set(cross_pairs) != set(pairs):
+        raise _ReduceWindowError(_LIMIT)
     if not cross_pairs:
         return all_relations
     if fits(survivors, cross_pairs):
@@ -1184,6 +1363,46 @@ def _qualification_groups(rules, origins, representatives, review, verified_ment
             yield key, compatible
 
 
+def _has_structural_input(rule, ids, texts):
+    return (
+        rule.statement_type == "filter"
+        or len(rule.conditions) > 1
+        or any(_predicate(c) for c in rule.conditions or [rule.assertion])
+        or any(_row_cells(texts.get(s)) for s in ids)
+    )
+
+
+def _comparison_sources(journal, texts, origins):
+    """Choose once before dispatch, including when a plain group comes first."""
+    from sqlalchemy import select
+
+    from .migration_verification import _reduction_sources
+    from .synthesis_records import BatchRecord
+
+    run = journal.calls.run
+    if not hasattr(journal, "factory") or not hasattr(run, "run_id"):
+        return texts
+    with journal.factory.begin() as db:
+        previous = set(
+            db.scalars(
+                select(BatchRecord.group_digest)
+                .where(BatchRecord.run_id == run.run_id, BatchRecord.stage == "reduce")
+                .distinct()
+            )
+        )
+        # Plain groups also have untagged checkpoints in a context-enabled run.
+        if previous and not any(group.startswith(_CONTEXT_V1) for group in previous):
+            return None
+        sources = _ReductionSources(texts)
+        rows = {s for ids in origins.values() for s in ids if _row_cells(texts.get(s))}
+        if rows:
+            restored = _reduction_sources(db, run, rows, structural=True)
+            if any(restored[s] != texts[s] for s in rows):
+                raise ValueError("Inconsistent reducer source")
+            sources.tables.update(restored.tables)
+        return sources
+
+
 def reduce_rules_v2(
     by_source,
     *,
@@ -1214,6 +1433,12 @@ def reduce_rules_v2(
     if revision in EXCERPT_REVISIONS and source_texts is None:
         source_texts = getattr(journal, "source_texts", None)
     restricted = None
+    comparison_sources = (
+        _comparison_sources(journal, source_texts or {}, origins)
+        if revision == REDUCER_REVISION
+        and any(_has_structural_input(r, origins[k], source_texts or {}) for k, r in rules.items())
+        else None
+    )
     pre_clusters = {}
     comparison_origins = {}
     max_reductions = math.isqrt(2 * MAX_REDUCE_TILES * 128 * MAX_REDUCE_SURVIVORS)
@@ -1260,6 +1485,12 @@ def reduce_rules_v2(
                                 with journal.factory.begin() as db:
                                     restricted = _excerpt_restrictions(db, journal.calls.run)
                         excerpts = _source_excerpts(source_texts, ids, restricted)
+                    sources = None
+                    if comparison_sources is not None and any(
+                        _has_structural_input(rules[k], comparison_origins[k], comparison_sources)
+                        for k in part
+                    ):
+                        sources = comparison_sources
                     relations = _tiled_relations(
                         journal,
                         dimension,
@@ -1270,6 +1501,7 @@ def reduce_rules_v2(
                         review,
                         revision,
                         excerpts,
+                        sources,
                     )
                     for rep, members in _clusters(part, rules, relations, review).items():
                         for key in members:
