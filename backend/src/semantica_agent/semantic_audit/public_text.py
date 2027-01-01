@@ -109,10 +109,12 @@ _SPAN_SPLIT = re.compile(r"[,;:|!?]+")
 _TITLE_WORD = re.compile(r"[A-Z][a-z]{2,}|[A-Z]{2,6}")
 _TITLE_TAG = re.compile(r"[A-Z]{1,4}[0-9]{1,2}")
 _TITLE_DASH = re.compile(r"(?<![ \t])[ \t]+-[ \t]+")
+_METADATA_COUNT = re.compile(r"\d+(?:[ \t]*[次条个])?")
+_METADATA_SEPARATOR = re.compile(r"[;；,，、]")
 _METADATA_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _CJK_PAREN_CHAR = r"[\u4e00-\u9fff\u3001，,\u2460-\u24730-9]"
 _CJK_PAREN = rf"(?:[(（]{_CJK_PAREN_CHAR}*[\u4e00-\u9fff]{_CJK_PAREN_CHAR}*[)）])"
-_CJK_RUN = rf"(?:[\u4e00-\u9fff]+|{_CJK_PAREN})+"
+_CJK_RUN = rf"(?:[\u4e00-\u9fff]++|{_CJK_PAREN})+"
 _CJK_LABEL = re.compile(rf"^{_CJK_RUN}(?:[ \t]*[:：][ \t]*(?:{_CJK_RUN})?)?[ \t]*")
 # Doris tokenizes some clauses as a single multi-word keyword.
 _SQL_TITLE_WORDS = frozenset(
@@ -487,11 +489,29 @@ def _is_metadata_title(title: str, *, masked: bool) -> bool:
 
 
 def _is_metadata_record(line: str, *, masked: bool = False) -> bool:
+    line = line.strip(" \t")
     table = "|" in line
     if table:
-        cells = line.strip(" \t").removeprefix("|").removesuffix("|").split("|")
+        prefix, _, rest = line.partition("|")
+        if prefix and line.endswith("|") and _CJK_LABEL.fullmatch(prefix):
+            line = "|" + rest
+        cells = line.removeprefix("|").removesuffix("|").split("|")
     else:
-        cells = re.split(r"[;；]", line.strip(" \t").removesuffix("。"))
+        # Consume a leading label before splitting commas inside its annotation.
+        line = _CJK_LABEL.sub("", line.removesuffix("。"))
+        if line.endswith((")", "）")):
+            opening = "(" if line.endswith(")") else "（"
+            title, marker, metadata = line[:-1].partition(opening)
+            if not marker or not _is_metadata_title(title.rstrip(" \t"), masked=masked):
+                return False
+            clauses = _METADATA_SEPARATOR.split(metadata)
+            if len(clauses) != 2 or not all(
+                _CJK_LABEL.match(clause.lstrip(" \t")) for clause in clauses
+            ):
+                return False
+            cells = [title, *clauses]
+        else:
+            cells = _METADATA_SEPARATOR.split(line)
     dated = counted = titled = False
     for raw in cells:
         cell = raw.strip(" \t")
@@ -499,7 +519,7 @@ def _is_metadata_record(line: str, *, masked: bool = False) -> bool:
             continue
         if not table:
             cell = _CJK_LABEL.sub("", cell)
-        if cell.isdecimal():
+        if _METADATA_COUNT.fullmatch(cell):
             counted = True
         elif _is_metadata_date(cell):
             dated = True
@@ -510,19 +530,42 @@ def _is_metadata_record(line: str, *, masked: bool = False) -> bool:
     return dated and counted and titled
 
 
+def _has_sql_statement(normalized: str) -> bool:
+    if contains_sql_clause_or_operator(normalized) or _parses_as_physical_sql(normalized):
+        return True
+    if ";" in normalized:
+        return any(
+            _parses_as_physical_sql(part)
+            for part in re.split(r";+", normalized)
+            if part.strip()
+        )
+    return False
+
+
 def mask_metadata_title_dashes(text: str) -> str:
     """Check unmasked SQL first, then validate original cells before normalization."""
     if not _TITLE_DASH.search(text) or not _METADATA_DATE.search(text):
         return text
     normalized = _normalize_subtraction(unicodedata.normalize("NFKC", text))
-    if contains_sql_clause_or_operator(normalized) or _parses_as_physical_sql(normalized):
+    if _has_sql_statement(normalized):
+        return text
+    non_metadata = "\n".join(line for line in text.splitlines() if not _is_metadata_record(line))
+    if non_metadata.strip() and _has_sql_statement(
+        _normalize_subtraction(unicodedata.normalize("NFKC", non_metadata))
+    ):
         return text
 
     def mask_line(match: re.Match[str]) -> str:
         line = match.group()
         if not _is_metadata_record(line):
             return line
-        return re.sub(r"(?<=[ \t])-(?=[ \t])", " ", line)
+        masked = re.sub(r"(?<=[ \t])-(?=[ \t])", " ", line)
+        # Mask balanced metadata suffix parens only when verified on the original
+        # dash-bearing title line so ordinary whitespace cannot fabricate a title.
+        suffix = re.search(r"[(（]([^()（）]*)[)）](。?[ \t]*)$", masked)
+        if suffix and "|" not in masked:
+            masked = masked[: suffix.start()] + ", " + suffix[1] + suffix[2]
+        return masked
 
     return re.sub(r"[^\r\n]+", mask_line, text)
 
@@ -589,11 +632,10 @@ def _contains_sql_expression(text: str, *, allow_titles: bool) -> bool:
     prose = mask_metadata_title_dashes(text) if allow_titles else text
     normalized = _normalize_public_prose(prose)
     if (
-        contains_sql_clause_or_operator(normalized)
+        _has_sql_statement(normalized)
         or bool(_SQL_MARKERS.search(normalized))
         or _contains_binary_arithmetic(normalized, prose)
         or contains_sql_qualified_ref(text)
-        or _parses_as_physical_sql(normalized)
     ):
         return True
     return any(_parses_as_physical_sql(part) for part in _candidate_sql_fragments(normalized))
