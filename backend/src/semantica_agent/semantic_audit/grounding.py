@@ -244,7 +244,7 @@ def _separate_parallel_annotations(text):
     return "".join(chars)
 
 
-def _extract_calls(text, *, include_annotations=False):
+def _extract_calls(text, *, include_annotations=False, outer_only=False):
     text = unicodedata.normalize("NFKC", text)
     if "(" not in text or not _CALL_START.search(text):
         return set()
@@ -261,7 +261,7 @@ def _extract_calls(text, *, include_annotations=False):
             if token[0] == ",":
                 args.append(argument)
                 stack.append((start, args, token.end()))
-            elif start[2]:
+            elif start[2] and (not outer_only or not stack):
                 if argument or args:
                     args.append(argument)
                 calls.add((bool(start[1]), start[2].casefold(), tuple(args)))
@@ -311,8 +311,12 @@ _SQL_AFTER = re.compile(
 
 
 def _expression_operand(text, match, *, operators=_PROSE_OPERATORS):
-    before = text[: match.start()].rstrip()
-    after = text[match.end() :].lstrip()
+    return _operand_boundaries(text[: match.start()], text[match.end() :], operators)
+
+
+def _operand_boundaries(before, after, operators):
+    before = before.rstrip()
+    after = after.lstrip()
     return (
         before[-1:] in operators
         or after[:1] in operators
@@ -469,7 +473,7 @@ def _annotation_clauses(text):
 
 def _annotation_sequence(text):
     clauses = list(_annotation_clauses(text))
-    while clauses and clauses[-1][1] is None and clauses[-1][0] in {"。", "."}:
+    if clauses and clauses[-1][1] is None and clauses[-1][0] in {"。", "."}:
         clauses.pop()
     if not any(key for _, key in clauses):
         return None
@@ -496,7 +500,9 @@ _DESCRIPTIVE_INTRO = re.compile(
 _RESTRICTIVE_INTRO = re.compile(r"[仅只除非不无未每全均皆须必若如当转改视作旧原新限排禁]|否则|允许")
 
 
-def _owned_rendering(label, inner, candidate):
+def _owned_rendering(label, inner, candidate, *, allow_terminal_period=True):
+    if not _CJK_HEAD.fullmatch(label):
+        return False
     intro = re.fullmatch(r"([\u4e00-\u9fff]*[为是])([\u4e00-\u9fff]{2,})", label)
     prefix, head = intro.groups() if intro else ("", label)
     if _TYPE_TOKEN.fullmatch(inner) and re.fullmatch(
@@ -510,8 +516,10 @@ def _owned_rendering(label, inner, candidate):
         candidate = re.sub(r"([<>]=?)[ \t]+(?=\d)", r"\1", candidate)
     if not inner.strip() or (re.search(r"[+*/÷×]", inner) and not _CODE_TUPLE.fullmatch(inner)):
         return False
+    terminal = "[。.]?" if allow_terminal_period else ""
     if re.fullmatch(
-        rf"{re.escape(label)}(?:[ \t]*[,，:：;；。—][ \t]*|\s+){re.escape(inner)}", candidate
+        rf"{re.escape(label)}(?:[ \t]*[,，:：;；。—][ \t]*|\s+){re.escape(inner)}{terminal}",
+        candidate,
     ):
         return True
     note = _PROSE_REGION.fullmatch(candidate)
@@ -531,9 +539,188 @@ def _owned_rendering(label, inner, candidate):
     return 2 <= index <= len(label) - 2 and owner[index:] == "的" + label[index:]
 
 
+_ANNOTATION_TOKEN = re.compile(
+    r"'(?:''|[^'\\]|\\.)*'|\"(?:\"\"|[^\"\\]|\\.)*\"|`[^`\r\n]+`|[()（）'\"`]"
+)
+_ANNOTATION_HEAD = re.compile(r"(?<!\w)([\u4e00-\u9fff]{2,})[ \t]*$")
+_NOTE_PART = re.compile(
+    _ANNOTATION_TOKEN.pattern + r"|[ \t]*(?:<->|->|<-|([,，;；、/]|[<>!=]+))[ \t]*"
+)
+_LIST_GAP = re.compile(r"[ \t]*[,，;；][ \t]*")
+
+
+def _outer_notes(text):
+    """Keep quoted strings and nested expressions inside their enclosing note."""
+    stack = []
+    for token in _ANNOTATION_TOKEN.finditer(text):
+        mark = token[0]
+        if mark in "(（":
+            if not stack:
+                head = _ANNOTATION_HEAD.search(text, 0, token.start())
+                start = token.end()
+            stack.append(")" if mark == "(" else "）")
+        elif mark in ")）":
+            if not stack or stack.pop() != mark:
+                return
+            if not stack and head:
+                yield head, text[start : token.start()], token.end()
+        elif len(mark) == 1:
+            return
+
+
+def _has_top_level_sep(code):
+    depth = 0
+    for token in _NOTE_PART.finditer(code):
+        mark = token[0]
+        if mark in "(（":
+            depth += 1
+        elif mark in ")）":
+            depth -= 1
+            if depth < 0:
+                return True
+        elif not depth and token[1] in (",", "，", ";", "；"):
+            return True
+    return depth != 0
+
+
+def _note_pattern(inner):
+    # Only top-level list separators may vary. A code span may lose its
+    # delimiters, but its contents (including call arguments) stay literal.
+    pieces = []
+    offset = depth = 0
+    for token in _NOTE_PART.finditer(inner):
+        mark = token[0]
+        if mark in "(（":
+            depth += 1
+        elif mark in ")）":
+            depth -= 1
+        elif not depth and (token[1] or mark.startswith("`")):
+            pieces.append(re.escape(inner[offset : token.start()]))
+            if token[1]:
+                delimiter = "[,，;；]" if token[1] in ",，;；" else re.escape(token[1])
+                left_gap = (
+                    "[ \t]++"
+                    if mark[0] in " \t" and inner[: token.start()][-1:] in "-!<>="
+                    else "[ \t]*+"
+                )
+                right_gap = (
+                    "[ \t]++"
+                    if mark[-1] in " \t" and inner[token.end() :][:1] in "-!<>="
+                    else "[ \t]*+"
+                )
+                pieces.append(rf"{left_gap}{delimiter}{right_gap}")
+            elif (
+                inner[: token.start()].rstrip().endswith((".", "．"))
+                or inner[token.end() :].lstrip().startswith((".", "．", "(", "（"))
+                or (token.start() > 0 and re.match(r"[A-Za-z0-9_]", inner[token.start() - 1]))
+                or (token.end() < len(inner) and re.match(r"[A-Za-z0-9_]", inner[token.end()]))
+                or _has_top_level_sep(mark[1:-1])
+            ):
+                # Keep delimiters whenever unwrapping could merge tokens, alter
+                # qualification, or split arguments.
+                pieces.append(re.escape(mark))
+            else:
+                pieces.append(rf"(?:{re.escape(mark)}|{re.escape(mark[1:-1])})")
+            offset = token.end()
+    pieces.append(re.escape(inner[offset:]))
+    return "".join(pieces)
+
+
+def _balanced_code_spans(inner):
+    for token in _ANNOTATION_TOKEN.finditer(inner):
+        if token[0].startswith("`"):
+            depth = 0
+            for ch in token[0][1:-1]:
+                if ch in "(（":
+                    depth += 1
+                elif ch in ")）":
+                    depth -= 1
+                    if depth < 0:
+                        return False
+            if depth != 0:
+                return False
+    return True
+
+
+def _ordered_annotations(source, candidate):
+    """Match the entire line in order. Only outer calls can be discharged."""
+    norm_source = unicodedata.normalize("NFKC", source)
+    norm_candidate = unicodedata.normalize("NFKC", candidate)
+    if _SQL_CONTEXT.search(norm_source) or _SQL_CONTEXT.search(norm_candidate):
+        return False
+    left = right = 0
+    prev_flattened = False
+    boundary_ops = _BOUNDARY_OPERATORS | {"["}
+    for head, raw, end in _outer_notes(source):
+        inner = raw.strip(" \t")
+        gap = source[left : head.start()]
+        if prev_flattened and not gap and not (
+            head[1][:1] in "与和及" and not re.search(r"[A-Za-z_]", inner)
+        ):
+            # Removing a closing parenthesis directly before another note merges tokens
+            # unless a leading conjunction separates the flattened note from a pure prose note.
+            return False
+        if (
+            not inner
+            or "\n" in inner
+            or _operand_boundaries(
+                unicodedata.normalize("NFKC", source[: head.start()]),
+                unicodedata.normalize("NFKC", source[end:]),
+                boundary_ops,
+            )
+        ):
+            return False
+        if left and _LIST_GAP.fullmatch(gap):
+            separator = _LIST_GAP.match(candidate, right)
+            if not separator:
+                return False
+            right = separator.end()
+        elif candidate.startswith(gap, right):
+            right += len(gap)
+        else:
+            return False
+        body = _note_pattern(inner)
+        pattern = rf"(?P<open>[（(])[ \t]*+{body}[ \t]*+[）)]"
+        outside_code = re.sub(r"`[^`\r\n]+`", " ", inner)
+        if (
+            (
+                not re.search(r"[+*/÷×()（）]|(?:^|[ \t])-[ \t]+", outside_code)
+                and _balanced_code_spans(inner)
+            )
+            or _CODE_TUPLE.fullmatch(inner)
+            or re.fullmatch(r"[\u4e00-\u9fff]+(?:[ \t]*/[ \t]*[\u4e00-\u9fff]+)+", inner)
+        ):
+            pattern += rf"|[:：,，][ \t]*+{body}"
+        match = re.compile(rf"{head[1]}[ \t]*+(?:{pattern})").match(candidate, right)
+        if not match or _operand_boundaries(
+            unicodedata.normalize("NFKC", candidate[: match.start()]),
+            unicodedata.normalize("NFKC", candidate[match.end() :]),
+            boundary_ops - {"."},
+        ):
+            return False
+        if match["open"] and (match["open"], match[0][-1]) not in {("(", ")"), ("（", "）")}:
+            return False
+        prev_flattened = not match["open"]
+        left, right = end, match.end()
+    tail = candidate[right:]
+    if prev_flattened and source[left:] and source[left : left + 1] not in " \t,，;；。.、:：":
+        return False
+    return bool(left) and (source[left:] == tail or (left == len(source) and tail in {"。", "."}))
+
+
+def _outer_annotation_calls(text):
+    # A conjunction can become part of the following call head after
+    # flattening. Extract from the complete matched line in either direction.
+    return {call for call in _facts_plain(text, outer_only=True)[1] if _CJK_HEAD.fullmatch(call[1])}
+
+
 def _owned_annotation(source, candidate, *, reverse=False):
-    """Prove one flat rewrite, including all text on either side of it."""
-    if _SQL_CONTEXT.search(source) or _SQL_CONTEXT.search(candidate):
+    """Prove a rendering, including all text on either side of each note."""
+    if _ordered_annotations(source, candidate):
+        return _outer_annotation_calls(candidate if reverse else source)
+    if _SQL_CONTEXT.search(unicodedata.normalize("NFKC", source)) or _SQL_CONTEXT.search(
+        unicodedata.normalize("NFKC", candidate)
+    ):
         return set()
     for clause in _CLAUSE_TOKEN.finditer(source):
         content = clause[0].strip()
@@ -545,7 +732,11 @@ def _owned_annotation(source, candidate, *, reverse=False):
             continue
         before, after = source[: clause.start()], source[clause.end() :]
         if (
-            _expression_operand(source, clause, operators=_BOUNDARY_OPERATORS)
+            _operand_boundaries(
+                unicodedata.normalize("NFKC", before),
+                unicodedata.normalize("NFKC", after),
+                _BOUNDARY_OPERATORS | {"["},
+            )
             or before.count("(") + before.count("（") != before.count(")") + before.count("）")
             or not candidate.startswith(before)
             or not candidate.endswith(after)
@@ -554,7 +745,9 @@ def _owned_annotation(source, candidate, *, reverse=False):
         replacement = candidate[len(before) : len(candidate) - len(after)].strip()
         if replacement.endswith(tail):
             replacement = replacement.removesuffix(tail)
-            if _owned_rendering(*note.groups(), replacement):
+            if _owned_rendering(
+                *note.groups(), replacement, allow_terminal_period=not after and not tail
+            ):
                 return _facts_plain(replacement if reverse else note[0])[1]
     return set()
 
@@ -694,9 +887,17 @@ def prose_parenthetical_preserved(source_fragment: str, candidate: str) -> bool:
 
 
 def _missing_calls_preserved(
-    text, candidate, calls, missing, preserved_annotations, claims=None, *, allow_subset=False
+    text,
+    candidate,
+    calls,
+    missing,
+    preserved_annotations,
+    claims=None,
+    *,
+    allow_subset=False,
+    ordered=False,
 ):
-    if allow_subset:
+    if allow_subset or ordered:
         return all((False, name, args) in preserved_annotations for name, args in missing)
     required = set()
     # Only an omitted note can be independent of the SQL obligation. A claim
@@ -746,7 +947,7 @@ def _facts(text):
     return _facts_plain(project_markdown(text))
 
 
-def _facts_plain(text):
+def _facts_plain(text, *, outer_only=False):
     text = _normalize_comparisons(text)
     comparisons = {
         (op, Decimal(value), unit or "") for op, value, unit in _COMPARISON.findall(text)
@@ -755,7 +956,7 @@ def _facts_plain(text):
         return comparisons, set()
     calls = {
         (neg, name, tuple(parse_formula_ast(arg) or ("raw", arg) for arg in args))
-        for neg, name, args in _extract_calls(text, include_annotations=True)
+        for neg, name, args in _extract_calls(text, include_annotations=True, outer_only=outer_only)
     }
     return comparisons, calls
 
@@ -803,9 +1004,8 @@ def _local_qualification(source, claims):
 
 
 def _compound_prose(text):
-    # Stage 1 projects full-width separators in a local obligation. Preserve
-    # identifier spelling and normalize only list punctuation and operator spacing.
-    return re.sub(r"\s*([=<>])\s*", r"\1", text.replace("，", ","))
+    # Preserve quoted literals when comparing projected punctuation and spacing.
+    return _predicate_spacing(text.replace("，", ","))
 
 
 def _unpacked_note_drift(source, candidate, claims, *, allow_subset):
@@ -815,6 +1015,19 @@ def _unpacked_note_drift(source, candidate, claims, *, allow_subset):
         candidate = _complete_claim(claims[0])
     if source == candidate or "|" in source:
         return False
+    end = 0
+    standalone = True
+    sql_ctx = bool(_SQL_CONTEXT.search(unicodedata.normalize("NFKC", source)))
+    for head, inner, stop in _outer_notes(source):
+        if "(" in inner or "（" in inner:
+            if not sql_ctx:
+                return True
+            standalone = False
+            break
+        if source[end : head.start()].strip(" \t,，、;；"):
+            standalone = False
+        end = stop
+    standalone = standalone and end and source[end:] in {"", "。", "."}
     for note in _PROSE_REGION.finditer(source):
         label, inner = note.groups()
         if not _CJK_HEAD.fullmatch(label.rsplit(".", 1)[-1]):
@@ -835,6 +1048,13 @@ def _unpacked_note_drift(source, candidate, claims, *, allow_subset):
         if norm_source_note in norm_candidate or re.search(
             rf"(?<![\w.]){re.escape(label)}\s*[（(]{re.escape(norm_inner)}[）)]", norm_candidate
         ):
+            # A repeated substring alone cannot prove order or scope when
+            # the entire evidence consists of annotations.
+            if standalone and (not claims or len(claims) == 1):
+                if norm_source_note == norm_candidate:
+                    continue
+                key = _annotation_sequence(source)
+                return not key or key != _annotation_sequence(candidate)
             continue
         if claims and len(claims) != 1:
             # A shared span may link an independent predicate and a complete
@@ -857,7 +1077,11 @@ def _unpacked_note_drift(source, candidate, claims, *, allow_subset):
             if _CJK_HEAD.fullmatch(candidate) and candidate != label and inner not in candidate:
                 continue
         # Compound qualifications can vary spacing around comparison operators.
-        if note[0] == source and re.search(r"[,，]", inner):
+        if (
+            note[0] == source
+            and re.search(r"[,，]", inner)
+            and not re.search(r"['\"`]|->|<-|-[ \t]+[<>]|![ \t]+=", inner)
+        ):
             # Only Chinese lists can render circled ordinals as list numbers.
             if re.fullmatch(r"[\u4e00-\u9fff①-⑳,，]+", inner):
                 inner = re.sub(r"[①-⑳]", lambda m: str(int(unicodedata.numeric(m[0]))), inner)
@@ -914,6 +1138,7 @@ def plain_structured_defects(
     raw_source=None,
 ):
     codes = []
+    annotations = False
     before, calls = source_facts or _facts_plain(text)
     after, expressions = candidate_facts or _facts_plain(candidate)
     if before and after and not after <= before:
@@ -926,11 +1151,17 @@ def plain_structured_defects(
             if any(name.isascii() for _, name, _ in expressions - calls):
                 codes.append("FORMULA_OR_UNIT_DRIFT")
         row = _qualified_row(original, claims or [candidate])
+        if not local and row is None and (not claims or len(claims) == 1):
+            rendered = _complete_claim(claims[0]) if claims else candidate
+            if original != rendered:
+                annotations = _ordered_annotations(original, rendered)
         if row is not None:
             if not row:
                 codes.append("FORMULA_OR_UNIT_DRIFT")
-        elif not local and _unpacked_note_drift(
-            original, candidate, claims, allow_subset=allow_subset
+        elif (
+            not local
+            and not annotations
+            and _unpacked_note_drift(original, candidate, claims, allow_subset=allow_subset)
         ):
             codes.append("FORMULA_OR_UNIT_DRIFT")
     # A separator before a note can leave one side with no extracted call.
@@ -950,6 +1181,7 @@ def plain_structured_defects(
         missing = actual - expected if allow_subset else expected - actual
         if (
             not missing
+            and not annotations
             and text != candidate
             and (calls == expressions or not (calls and expressions))
         ):
@@ -971,14 +1203,23 @@ def plain_structured_defects(
                     ):
                         codes.append("FORMULA_OR_UNIT_DRIFT")
         if missing and allow_prose_parenthetical:
-            if allow_subset or not claims:
+            if annotations:
+                preserved = _outer_annotation_calls(rendered if allow_subset else original)
+            elif allow_subset or not claims:
                 preserved = _boundary_annotations(
                     text, claims or [candidate], reverse=allow_subset, raw_source=raw_source
                 )
             else:
                 preserved = claim_local_prose_annotations(text, claims, raw_source=raw_source)
             if _missing_calls_preserved(
-                text, candidate, calls, missing, preserved, claims=claims, allow_subset=allow_subset
+                text,
+                candidate,
+                calls,
+                missing,
+                preserved,
+                claims=claims,
+                allow_subset=allow_subset,
+                ordered=annotations,
             ):
                 missing = set()
         if missing:
