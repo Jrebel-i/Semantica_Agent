@@ -73,7 +73,7 @@ S04 在 #34 按原行号解析 Markdown 并独立核验提及，#39 核对只读
 
 部署开关 `SEMANTICA_ZONE_A_PARTIAL_QUARANTINE_ENABLED` 默认关闭，沿用整篇阻断规则和原计划摘要、快照字节。开启时，v3 计划摘要和 `_execution` 冻结 `partial_quarantine_enabled=true`。Stage 2 由独立开关 `SEMANTICA_STAGE2_PARTIAL_QUARANTINE_ENABLED` 控制，默认关闭。
 
-全部必要核验完成后，只有绑定单一 `source_id` 且所有缺陷码均在 K1 白名单内的来源可隔离。白名单涵盖 `SubstantiveDefectCode` 除 `PHYSICAL_LEAK` 外的十项局部语义缺陷（`MISSING_OBLIGATION`、`UNSUPPORTED_CLAIM`、`NEGATION_INVERSION`、`CONDITION_OMISSION`、`EXCEPTION_OMISSION`、`TEMPORAL_DRIFT`、`SCOPE_DRIFT`、`FORMULA_OR_UNIT_DRIFT`、`CLASSIFICATION_LOSS` 和 `UNRESOLVED_REFERENCE`）。过滤前的任何业务问题、解析警告、跨片缺陷、编造映射 `FABRICATED_MAPPING_BLOCKED`、安全问题及核验不完整均阻断整篇。提及或候选跨越隔离边界，或剥离后没有通过 `all_required` 的提及，也不得暂存。
+全部必要核验完成后，只有绑定单一 `source_id` 且所有缺陷码均在 K1 白名单内的来源可隔离。白名单涵盖 `SubstantiveDefectCode` 除 `PHYSICAL_LEAK` 外的十项局部语义缺陷（`MISSING_OBLIGATION`、`UNSUPPORTED_CLAIM`、`NEGATION_INVERSION`、`CONDITION_OMISSION`、`EXCEPTION_OMISSION`、`TEMPORAL_DRIFT`、`SCOPE_DRIFT`、`FORMULA_OR_UNIT_DRIFT`、`CLASSIFICATION_LOSS` 和 `UNRESOLVED_REFERENCE`）。仅当每个业务问题的两条证据行均能唯一定位到经核验可隔离的来源，且原始问题通过 S17 披露检查时，问题才随来源一并剥离。任何涉及已通过或已失效来源（含混合归属）、归属不完整、含脱敏占位符或未通过 S17 检查的问题均阻断整篇。解析警告、跨片缺陷、编造映射 `FABRICATED_MAPPING_BLOCKED`、安全问题及核验不完整也阻断整篇。提及或候选跨越隔离边界，或剥离后没有通过 `all_required` 的提及，也不得暂存。
 
 差异和待核实项保留 `quarantined=true`。原文不变，生成结果、完整提及和快照候选剥离隔离来源的提及与候选。快照复查坐标不相交，写入 `partial_coverage=true` 和 `quarantined_sources`，仍经清单交付和确认才同步。树列表、任务及版本详情从核验记录派生 `partial_quarantine`、`quarantined_count` 和 `quarantined_sources`（来源编号、章节、行号、偏移、缺陷码和消息），以区分部分同步与完整同步。
 
