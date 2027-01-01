@@ -142,6 +142,37 @@ def _extract(batch, target, calls):
     return verified, issues
 
 
+def _verified_mentions(sources, metadata, issues):
+    """Bind each accepted rule to one unambiguous mention in its frozen source."""
+    bindings = {}
+    for source in sources:
+        key = source["id"]
+        if key in issues:
+            continue
+        counts = Counter(m.get("mention_id") for m in source["mentions"])
+        for fingerprint, link in metadata.get(key, {}).items():
+            ids = link.get("mention_ids")
+            if isinstance(ids, list) and len(ids) == 1:
+                mid = ids[0]
+                if isinstance(mid, str) and mid.strip() and counts[mid] == 1:
+                    bindings[key, fingerprint] = mid
+    return bindings
+
+
+def _reduce_verified_rules(structured, journal, sources, metadata, issues, run):
+    return semantic_reduce.reduce_rules_v2(
+        structured,
+        journal=journal,
+        verified_mentions=_verified_mentions(sources, metadata, issues),
+        # Only this path has a fenced, task-wide check before routing.
+        defer_cross_target_refs=(
+            run.source == "migration"
+            and run.frozen.get("project_type") == "warehouse"
+            and bool(run.task_id)
+        ),
+    )
+
+
 def _links(rules, status, reason, metadata=None):
     return {
         key: [
@@ -656,15 +687,8 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                         for key, text in (all_source_texts or {}).items()
                         if isinstance(text, str)
                     }
-                representatives, review = semantic_reduce.reduce_rules_v2(
-                    structured,
-                    journal=journal,
-                    # Only this path has a fenced, task-wide check before routing.
-                    defer_cross_target_refs=(
-                        run.source == "migration"
-                        and run.frozen.get("project_type") == "warehouse"
-                        and bool(run.task_id)
-                    ),
+                representatives, review = _reduce_verified_rules(
+                    structured, journal, sources, metadata, issues, run
                 )
                 merged = representatives
             elif not v2:
