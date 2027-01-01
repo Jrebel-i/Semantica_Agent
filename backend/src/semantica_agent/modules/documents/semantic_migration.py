@@ -4674,7 +4674,9 @@ def run_stage1_semantic_v3(
         )
 
 
-def _apply_quarantine(audited, generated, pieces, owners, verified, warnings):
+def _apply_quarantine(
+    audited, generated, pieces, owners, verified, warnings, question_sources=frozenset()
+):
     receipt = audited["semantic_audit"]
     diffs = audited["verification_diffs"]
     pending = audited["pending_verification_items"]
@@ -4755,6 +4757,12 @@ def _apply_quarantine(audited, generated, pieces, owners, verified, warnings):
             remaining.append(row)
     if not remaining:
         return deny("no_remaining_mentions")
+    # Only now do the validated diffs identify the exact sources we will remove,
+    # including exhausted repairable sources outside blocking_source_ids.
+    if generated.get("business_questions") and (
+        not question_sources or not question_sources.issubset(codes)
+    ):
+        return deny("business_questions_present")
     sources = []
     for key in sorted(codes):
         source = spans[key].wire()
@@ -4763,7 +4771,7 @@ def _apply_quarantine(audited, generated, pieces, owners, verified, warnings):
         sources.append(source)
     for entry in chain(diffs, pending):
         entry["quarantined"] = True
-    generated.update(kept)
+    generated.update(kept, business_questions=[])
     receipt["mentions_full"] = kept["mentions"]
     audited.update(
         partial_quarantine=True,
@@ -4812,6 +4820,7 @@ def finish_semantic(
     generated_owners = []
     questions = {}
     generated_questions = []
+    question_block = False
     rejected_question_owners = set()
     blocking_sources = set()
     warnings = set()
@@ -5173,11 +5182,22 @@ def finish_semantic(
             blocked_ids = {d.get("source_id") for d in blocked}
             rejected = set(blocked_ids)
             for q in result.business_questions:
-                owners = frozenset(s.source_id for s in spans if _question_touches(s, q))
+                line_owners = [
+                    [s.source_id for s in spans if s.contains(line, line)]
+                    for line in (q.left_line, q.right_line)
+                ]
+                owners = frozenset(chain.from_iterable(line_owners))
+                complete = q.left_line != q.right_line and all(len(ids) == 1 for ids in line_owners)
+                if partial_quarantine_enabled and (
+                    not complete or not owners or owners & decision.accepted_source_ids
+                ):
+                    question_block = True
                 generated_questions.append((owners, q.model_dump()))
                 if owners & rejected or not owners <= decision.accepted_source_ids:
                     rejected_question_owners.update(owners & rejected)
                     rejected_question_owners.update(owners - decision.accepted_source_ids)
+                    continue
+                if partial_quarantine_enabled and not complete:
                     continue
                 item_pub = q.public()
                 q_key = tuple(
@@ -5318,8 +5338,6 @@ def finish_semantic(
         error.batch_number = runner.number
         error.call_id = getattr(checkpoints, "last_success_id", None)
         raise error from exc
-    question_block = partial_quarantine_enabled and bool(generated_questions)
-
     if "repair" in receipt:
         receipt["repair"]["blocking_sources"] = sorted(blocking_sources)
     receipt.update(
@@ -5336,9 +5354,13 @@ def finish_semantic(
     def accepted_question(owners, item):
         return not owners.intersection(blocking_sources) and safe_internal_question(owners, item)
 
-    generated["business_questions"] = [
-        q for owners, q in generated_questions if safe_internal_question(owners, q)
-    ]
+    question_sources = set()
+    for owners, item in generated_questions:
+        if safe_internal_question(owners, item):
+            generated["business_questions"].append(item)
+            question_sources.update(owners)
+        elif partial_quarantine_enabled:
+            question_block = True
     questions = {k: q for k, (owners, q) in questions.items() if accepted_question(owners, q)}
     rejected_question_owners.update(blocking_sources)
     blocked_owner = sum(
@@ -5387,7 +5409,13 @@ def finish_semantic(
             receipt["quarantine_denial_reason"] = "invalidated_sources"
         else:
             _apply_quarantine(
-                audited, generated, audited_pieces, generated_owners, verified, warnings
+                audited,
+                generated,
+                audited_pieces,
+                generated_owners,
+                verified,
+                warnings,
+                question_sources,
             )
     if (
         stage1_profile() is Stage1Profile.WAVE10

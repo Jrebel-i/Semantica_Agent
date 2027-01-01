@@ -161,17 +161,52 @@ def _validate_partial(task, audited, mentions, lines, *, verify_batches: bool = 
         or not dual_receipt_models(task, receipt)
         or not isinstance(votes, dict)
         or set(votes) != {f"verifier_{i}" for i in range(1, quorum + 1)}
+        or not all(isinstance(rows, dict) for rows in votes.values())
     ):
         raise _invalid()
-    for rows in votes.values():
-        if not isinstance(rows, dict) or rows.keys() != by_id.keys():
+    vote_key_sets = {frozenset(rows) for rows in votes.values()}
+    if len(vote_key_sets) != 1:
+        raise _invalid()
+    all_vote_keys = set(next(iter(vote_key_sets)))
+    if not by_id.keys() <= all_vote_keys:
+        raise _invalid()
+    cross = all_vote_keys - by_id.keys()
+    if verify_batches and len(task.batches) > 1:
+        try:
+            ledger = json.loads(task.batches[0].verified_json)["_restriction_ledger"]
+            calls = [
+                stage
+                for stage, kind, *_ in ledger.values()
+                if kind == "success" and stage.startswith("cross_piece_audit")
+            ]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise _invalid() from exc
+        waves = len(set(calls))
+        expected = (
+            {"doc_cross_piece"}
+            if waves == 1
+            else {f"doc_cross_piece_w{i}" for i in range(1, waves + 1)}
+        )
+        if not waves or len(calls) != quorum * waves or cross != expected:
             raise _invalid()
+    elif verify_batches and cross:
+        raise _invalid()
+    for rows in votes.values():
         for key, vote in rows.items():
-            allowed = ("PASS", "FAIL_BLOCKING", "FAIL_REPAIRABLE") if key in codes else ("PASS",)
-            if (
+            if key in by_id:
+                allowed = (
+                    ("PASS", "FAIL_BLOCKING", "FAIL_REPAIRABLE") if key in codes else ("PASS",)
+                )
+                if (
+                    not isinstance(vote, dict)
+                    or vote.get("source_id") != key
+                    or vote.get("verdict") not in allowed
+                ):
+                    raise _invalid()
+            elif (
                 not isinstance(vote, dict)
-                or vote.get("source_id") != key
-                or vote.get("verdict") not in allowed
+                or not key.startswith("doc_cross_piece")
+                or vote.get("verdict") != "PASS"
             ):
                 raise _invalid()
     for source in sources:
