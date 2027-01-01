@@ -316,9 +316,11 @@ def test_component_proof_rejects_contradictions_and_active_rivals(warehouse, sou
         assert runs[0].blocker_code == "UNRESOLVED_REFERENCE"
 
 
-def test_physical_type_mismatch_isolated_before_routing(warehouse, sources):
+def test_physical_type_mismatch_isolated_before_routing(warehouse, sources, monkeypatch):
     rules = [statement(n, assertion=f"{n}表示属性{n}。") for n in "甲乙"]
     context = release(warehouse, *rules)
+    # Simulate a legacy catalog without B1 type inference so physical.analyze() rejects col_t.
+    monkeypatch.setattr(draft.NativePlan, "_apply_mapping_types", lambda self, mappings: None)
     with warehouse[2].begin() as db:
         bad = merged(db, context, "batch", rules[0], "col_t")
         good = merged(db, context, "batch", rules[1], "col_b")
@@ -466,6 +468,7 @@ def test_physical_failure_follows_transitive_dependents_before_writing(
         return assets
 
     monkeypatch.setattr(draft.NativePlan, "build", with_owners)
+    monkeypatch.setattr(draft.NativePlan, "_apply_mapping_types", lambda self, mappings: None)
     monkeypatch.setattr(draft, "analyze", with_dependencies)
     with warehouse[2].begin() as db:
         runs = [
@@ -511,9 +514,10 @@ def test_active_contradiction_cannot_be_hidden_by_a_positive_component():
     assert draft._formula_dependencies([PARENT, *PARTS, negative], set("甲乙丙丁戊"), {}) == {"甲"}
 
 
-def test_no_surviving_physical_target_creates_no_proposal(warehouse, sources):
+def test_no_surviving_physical_target_creates_no_proposal(warehouse, sources, monkeypatch):
     rule = statement("甲", assertion="甲表示属性甲。")
     context = release(warehouse, rule)
+    monkeypatch.setattr(draft.NativePlan, "_apply_mapping_types", lambda self, mappings: None)
     with warehouse[2].begin() as db:
         run = merged(db, context, "batch", rule, "col_t")
         plan(warehouse, db, run)

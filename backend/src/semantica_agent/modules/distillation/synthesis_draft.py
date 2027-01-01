@@ -39,16 +39,20 @@ from .feedback import digest
 from .field_label_evidence import _original
 from .filter_facts import FilterFact, public_filter_text, verify_delivered_facts
 from .mapping_evidence import receipts_for
+from .migration_topics import is_explanatory_note_rule
 from .models import DistillationProposal, DistillationRevision
 from .native_plan import (
     Claim,
     NativePlan,
     PlanBlocker,
     _aliases,
+    _contains_provenance,
+    _has_provenance_assignment,
     _norm_operand,
     _operands,
     _parse_scope,
     _scope,
+    is_pure_provenance_metadata,
 )
 from .public_projection import _restricted, exposes_identifier
 from .semantic_reduce import _context, covers_reference
@@ -405,6 +409,8 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
         return text.splitlines() if text else []
 
     route_sources = defaultdict(list)
+    provenance_skips = []
+    substantive_owners = set()
     executable_lines = {}
     physical_refs = set()
     routed_rules = {}
@@ -575,10 +581,64 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                     for span in source["spans"]
                 ):
                     raise invalid()
-            elif destination in ("skip", "unassigned"):
+            elif destination == "skip":
+                if rule.statement_type != "skip":
+                    pair = (row.anchor.get("doc_id"), row.anchor.get("version_id"))
+                    excerpt = (
+                        _original(row, document_lines(pair))
+                        if all(pair) and row.anchor.get("project_id") == proposal.project_id
+                        else ""
+                    )
+                    if (
+                        link.get("target_ref")
+                        or link.get("mapping_refs")
+                        or link.get("topic_owners")
+                        or not is_pure_provenance_metadata(rule, excerpt)
+                    ):
+                        raise invalid()
+                    provenance_skips.append(
+                        (
+                            rule.business_domain,
+                            rule.target.casefold(),
+                            row.anchor.get("project_id"),
+                            row.anchor.get("release_id"),
+                            pair[0],
+                            pair[1],
+                        )
+                    )
                 continue
+            elif destination == "unassigned":
+                continue
+            if (
+                destination not in ("review_blocker",)
+                and rule.statement_type not in ("skip", "reference")
+                and not _contains_provenance(rule)
+            ):
+                substantive_owners.add(
+                    (
+                        rule.business_domain,
+                        rule.target.casefold(),
+                        row.anchor.get("project_id"),
+                        row.anchor.get("release_id"),
+                        row.anchor.get("doc_id"),
+                        row.anchor.get("version_id"),
+                    )
+                )
             if not asset or asset_identity(asset) != link.get("asset_identity"):
                 raise invalid()
+            if asset.kind == "knowledge" and rule.statement_type == "boundary":
+                pair = (row.anchor.get("doc_id"), row.anchor.get("version_id"))
+                excerpt = (
+                    _original(row, document_lines(pair)).strip()
+                    if all(pair) and row.anchor.get("project_id") == proposal.project_id
+                    else ""
+                )
+                if (
+                    not link.get("topic_owners")
+                    or not is_explanatory_note_rule(rule)
+                    or excerpt != rule.assertion
+                ):
+                    raise invalid()
             for cref, expected_identity in (link.get("concept_identities") or {}).items():
                 concept = assets.get(cref)
                 if not concept or asset_identity(concept) != expected_identity:
@@ -608,6 +668,8 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                         raise invalid()
                 elif link.get("topic_binding_required"):
                     raise invalid()
+    if any(owner not in substantive_owners for owner in provenance_skips):
+        raise invalid()
     if any(getattr(run, "frozen", {}).get("project_type") == "warehouse" for run in runs):
         from .synthesis_router import _run_restricted
 
@@ -619,7 +681,10 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
             if (
                 path.startswith(("ontology/", "semantic_models/", "knowledge/"))
                 and baseline_docs.get(path) != doc
-                and exposes_identifier(doc, restricted, executable_lines=executable_lines)
+                and (
+                    _has_provenance_assignment(doc)
+                    or exposes_identifier(doc, restricted, executable_lines=executable_lines)
+                )
             ):
                 raise invalid()
     occurrences = defaultdict(list)

@@ -125,6 +125,35 @@ def create(db, *, user_id, task_id, frozen, target, source):
     return run
 
 
+def _is_provenance_skip_link(link) -> bool:
+    from .evidence_identity import Rule, parse_statement
+    from .native_plan import is_pure_provenance_metadata
+
+    try:
+        rule = parse_statement(link.get("rule"))
+    except (KeyError, TypeError, ValueError):
+        return False
+    return isinstance(rule, Rule) and is_pure_provenance_metadata(rule, rule.assertion)
+
+
+def _is_explanatory_topic_link(link) -> bool:
+    from .evidence_identity import Rule, parse_statement
+    from .migration_topics import is_explanatory_note_rule
+
+    if not (
+        link.get("target_ref")
+        and link.get("paragraph")
+        and link.get("paragraph_sha256")
+        and link.get("topic_owners")
+    ):
+        return False
+    try:
+        rule = parse_statement(link.get("rule"))
+    except (KeyError, TypeError, ValueError):
+        return False
+    return isinstance(rule, Rule) and is_explanatory_note_rule(rule)
+
+
 def coverage(db, run_id, *, before_routing=False):
     db.flush()
     counts = Counter(dict.fromkeys(STATES, 0))
@@ -192,7 +221,15 @@ def coverage(db, run_id, *, before_routing=False):
                 if not kind:
                     blocked = True
                     continue
-                substantive_merged |= required and kind != "skip"
+                is_provenance_skip = (
+                    kind == "definition"
+                    and destination == "skip"
+                    and not link.get("target_ref")
+                    and not link.get("mapping_refs")
+                    and not link.get("topic_owners")
+                    and _is_provenance_skip_link(link)
+                )
+                substantive_merged |= required and kind != "skip" and not is_provenance_skip
                 allowed = {
                     "process": {"process", "topic", "reuse"},
                     "scenario": {"scenario", "reuse"},
@@ -212,6 +249,12 @@ def coverage(db, run_id, *, before_routing=False):
                 allowed.add("review_blocker")
                 if kind in ("filter", "definition", "boundary"):
                     allowed.add("metric")
+                if is_provenance_skip:
+                    allowed.add("skip")
+                if kind == "boundary" and destination == "topic" and _is_explanatory_topic_link(
+                    link
+                ):
+                    allowed.add("topic")
                 variant = link.get("unbound_variant")
                 if (
                     isinstance(variant, dict)

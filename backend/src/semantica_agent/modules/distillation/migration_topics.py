@@ -126,14 +126,19 @@ def process_units(path, title, blocks):
             yield signature(section), claims
 
 
-def explanatory_note(plan, claim):
-    """Only explicit, non-normative captions may leave the ordinary rule path."""
-    rule = claim.statement
+def is_explanatory_note_rule(rule) -> bool:
+    """Rule-level classifier for explicit non-normative explanatory notes."""
     if (
-        rule.statement_type != "boundary" or rule.conditions or rule.exceptions
-        or rule.formula or rule.effective_from or rule.effective_to or claim.mapping_evidence
-        or rule.precision != "不适用" or rule.grain != "不适用" or not claim.sources
-        or _EXCLUSION_CUE.search(rule.assertion) or _MANDATORY_NOTE_HINT.search(rule.assertion)
+        rule.statement_type != "boundary"
+        or rule.conditions
+        or rule.exceptions
+        or rule.formula
+        or rule.effective_from
+        or rule.effective_to
+        or rule.precision != "不适用"
+        or rule.grain != "不适用"
+        or _EXCLUSION_CUE.search(rule.assertion)
+        or _MANDATORY_NOTE_HINT.search(rule.assertion)
     ):
         return False
     # Only recognize complete descriptive clauses. Additional instructions stay structured.
@@ -143,7 +148,15 @@ def explanatory_note(plan, claim):
         r"(?P<rest>[^。\n]*)。?",
         rule.assertion,
     )
-    if not description or is_substantive_note_condition(description["rest"], standalone=True):
+    return bool(
+        description and not is_substantive_note_condition(description["rest"], standalone=True)
+    )
+
+
+def explanatory_note(plan, claim):
+    """Only explicit, non-normative captions may leave the ordinary rule path."""
+    rule = claim.statement
+    if claim.mapping_evidence or not claim.sources or not is_explanatory_note_rule(rule):
         return False
     excerpts = plan._equivalent_excerpts(claim)
     return bool(excerpts) and all(text == rule.assertion for text in excerpts)

@@ -3,11 +3,20 @@
 import json
 
 import pytest
+from sqlalchemy import select
 from test_sql_variant_admission import SNAPSHOT, _batch, _committed, _config, _table
+from test_sql_variant_integration import _new_run, _publish_release, add_document
+from test_sql_variant_integration import sources as sources
+from test_sql_variant_integration import warehouse as warehouse
 from test_wave6e_settlement import item, narrative
 from test_wave19g_native_projection import HEADER, PAIR, ROOT, ROW, SQL, build, claim
+from test_wave20e_draft_and_composite import statement
 from test_wave20g_native_projection import standalone
 
+from semantica_agent.core.errors import AppError
+from semantica_agent.modules.distillation import evidence_ledger as ledger
+from semantica_agent.modules.distillation import synthesis_draft as draft
+from semantica_agent.modules.distillation.evidence_identity import semantic_fingerprint
 from semantica_agent.modules.distillation.native_plan import NativePlan, PlanBlocker
 from semantica_agent.modules.distillation.sql_variant_admission import PinnedZoneBCatalog
 from semantica_agent.modules.semantics.native import validate_tree
@@ -455,3 +464,83 @@ def test_associated_note_keeps_enforceable_boundary_structured(caption):
     assert plan.bindings[0].source_evidence_refs == list(note.spans())
     assert note.ref in str(next(d for d in plan.docs.values() if "ontology" in d))
     assert not list(validate_tree(plan.docs, "warehouse"))
+
+
+def _merged_run(db, context, task, target, *rules):
+    frozen, user, version = context
+    run = _new_run(db, user, task, frozen, target=target)
+    run.phase = "merged"
+    for rule in rules:
+        add_document(db, run, version, rule.assertion, formula_only=True)
+    rows = sorted(
+        db.scalars(select(draft.Evidence).filter_by(run_id=run.run_id)),
+        key=lambda row: row.anchor["start_line"],
+    )
+    for row, rule in zip(rows, rules, strict=True):
+        row.rules = [
+            dict(
+                row.rules[0],
+                rule=rule.model_dump(),
+                fingerprint=semantic_fingerprint(rule),
+                destination="rule",
+            )
+        ]
+    db.flush()
+    return run
+
+
+def test_provenance_skip_and_explanatory_topic_pass_coverage_and_approval(warehouse, sources):
+    owner = statement("甲", assertion="甲项属性")
+    prov = statement("甲", assertion="- fingerprint: `fp_abc123`")
+    note = statement("甲", statement_type="boundary", assertion="变体说明：用于解释名称沿革。")
+    other = statement("甲", assertion="甲项另一属性")
+    enforce = statement("甲", statement_type="boundary", assertion="变体说明：仅限甲项。")
+    body = "\n".join(r.assertion for r in (owner, prov, note, other, enforce))
+    context = _publish_release(warehouse, body, owner.assertion)
+    with warehouse[2].begin() as db:
+        run = _merged_run(db, context, "w21g-e2e", "甲", owner, prov, note)
+        draft.materialize(db, run, settings=warehouse[0].app.state.settings, user_id=run.user_id)
+        db.flush()
+        assert run.proposal_id, run.blocker
+        stats = ledger.coverage(db, run.run_id)
+        assert not stats["blocked"], stats
+        assert stats["routed_statements"] == stats["required_statements"] == 3
+        proposal = db.get(draft.DistillationProposal, run.proposal_id)
+        assert ledger.reviewed_runs(db, proposal) == [run]
+        draft.check_routes(db, proposal, [run])
+
+        rows = sorted(
+            db.scalars(select(draft.Evidence).filter_by(run_id=run.run_id)),
+            key=lambda row: row.anchor["start_line"],
+        )
+        # Tampering a non-provenance definition to skip fails both coverage and approval.
+        orig_prov = rows[1].rules
+        rows[1].rules = [
+            dict(
+                orig_prov[0],
+                rule=other.model_dump(),
+                fingerprint=semantic_fingerprint(other),
+                destination="skip",
+                target_ref="",
+            )
+        ]
+        db.flush()
+        assert ledger.coverage(db, run.run_id)["blocked"]
+        with pytest.raises(AppError):
+            draft.check_routes(db, proposal, [run])
+        rows[1].rules = orig_prov
+
+        # Tampering an enforceable boundary to topic fails both coverage and approval.
+        orig_note = rows[2].rules
+        rows[2].rules = [
+            dict(
+                orig_note[0],
+                rule=enforce.model_dump(),
+                fingerprint=semantic_fingerprint(enforce),
+                destination="topic",
+            )
+        ]
+        db.flush()
+        assert ledger.coverage(db, run.run_id)["blocked"]
+        with pytest.raises(AppError):
+            draft.check_routes(db, proposal, [run])

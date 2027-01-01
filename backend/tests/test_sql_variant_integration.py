@@ -823,7 +823,7 @@ def add_document(db, run, version, formula=FORMULA, *, formula_only=False, extra
 
 @pytest.mark.parametrize(
     "business,isolated",
-    [(None, False), ("Net = Sales - Refunds", True), ("Net = SUM(Amount)", False)],
+    [(None, False), ("Net = Base * 0.9", True), ("Net = SUM(Amount)", False)],
     ids=["eligible", "single_blocker", "all_blocked"],
 )
 def test_same_formula_fingerprint_remains_scoped_to_its_document(
@@ -2441,9 +2441,9 @@ def test_ineligible_variant_fails_closed(warehouse, sources):
     context = setup_release(warehouse, formula=formula)
     with warehouse[2]() as db:
         run = merged_run(db, context, formula=formula)
-        with pytest.raises(AppError) as error:
-            materialize(db, run, settings=warehouse[0].app.state.settings, user_id=run.user_id)
-        assert error.value.status_code == 409
+        materialize(db, run, settings=warehouse[0].app.state.settings, user_id=run.user_id)
+        assert run.phase == "blocked" and run.blocker_code == "PHYSICAL_INELIGIBLE"
+        assert run.proposal_id is None
         assert db.scalar(select(DistillationProposal)) is None
         assert db.scalar(select(ZoneCFile)) is None
 

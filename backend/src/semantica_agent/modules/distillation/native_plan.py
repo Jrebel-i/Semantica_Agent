@@ -2766,7 +2766,7 @@ class NativePlan:
             (*pair, number, number), self.excluded_spans.get(rule.target.casefold(), ())
         )
 
-    def _equivalent_excerpts(self, claim):
+    def _equivalent_excerpts(self, claim, *, check_excluded=True):
         project = claim.sources[0].anchor.get("project_id")
         if not isinstance(project, str) or not project.strip():
             return ()
@@ -2782,7 +2782,11 @@ class NativePlan:
                 text for text, span in _verified_lines(
                     claim, lines, self.document_lines.get(pair, {}),
                     public_only=True, source_only=source,
-                ) if text and self._label_line_allowed(claim.statement, pair, span.start_line)
+                ) if text and (
+                    self._label_line_allowed(claim.statement, pair, span.start_line)
+                    if check_excluded
+                    else span.start_line not in self.dropped_filter_lines.get(pair, ())
+                )
             ]
             if len(rows) != 1 or rows[0] != _original(source, lines).strip():
                 return ()
@@ -4851,7 +4855,7 @@ class NativePlan:
             if (claim.sources and identities(claim) <= owners
                     and not has_explicit_mapping(claim) and not claim.mapping_evidence
                     and is_pure_provenance_metadata(
-                        claim.statement, self._equivalent_excerpts(claim)
+                        claim.statement, self._equivalent_excerpts(claim, check_excluded=False)
                     )):
                 claim.route("skip", "", "技术溯源元数据，保留溯源证据，无需生成业务规则")
                 variants.add(id(claim))
