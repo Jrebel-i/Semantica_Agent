@@ -378,14 +378,17 @@ class Stage1ExtractResponse(Record):
         candidates, blocked, private = [], [], set()
         for c in self.candidates:
             span = _owner(c, spans)
-            text = _fold(_anchored(c, span))
+            evidence = _anchored(c, span)
+            text = _fold(evidence)
             data = c.model_dump(exclude_none=True)
+            invalid_binding = not legacy and not _valid_definition_rows(c, evidence, span)
             ungrounded = [
                 k
                 for k in MAPPING_FIELDS
                 if k in data
                 and (
                     project_type == "knowledge_only"
+                    or invalid_binding
                     or not data[k].strip()
                     or not _matches_mapping(
                         data[k], text, identifier=k != "proposed_predicate", legacy=legacy
@@ -537,6 +540,67 @@ _QUOTED_PATH = re.compile(
 
 def _unquote_identifier(value):
     return _QUOTED_IDENTIFIER.sub(r"\1", _QUOTED_PATH.sub(r"\1", value))
+
+
+_DEFINITION_KEYS = {
+    "term": re.compile(r"(?:指标|概念)?名称|name", re.I),
+    "proposed_table_ref": re.compile(r"(?:数据|物理)?表名?|table", re.I),
+    "proposed_column": re.compile(r"(?:指标|物理)?(?:字段|列)名?|column", re.I),
+}
+
+
+def _valid_definition_rows(candidate, evidence, span):
+    """A metadata binding must cite the whole declaration, in either field order."""
+    if not (candidate.proposed_table_ref or candidate.proposed_column):
+        return True
+    lines = span.text.splitlines()
+    start = candidate.start_line - span.start_line
+    end = candidate.end_line - span.start_line
+    if not any("|" in line for line in lines[start : end + 1]):
+        return True
+    first, last = start, end
+    while first and len(table_cells(lines[first - 1], strict=True)) == 2:
+        first -= 1
+    while last + 1 < len(lines) and len(table_cells(lines[last + 1], strict=True)) == 2:
+        last += 1
+    roles = {}
+    for index in range(first, last + 1):
+        cells = table_cells(lines[index], strict=True)
+        if len(cells) != 2 or (
+            index < last and _is_delimiter_cells(table_cells(lines[index + 1], strict=True))
+        ):
+            continue
+        key, value = map(_cell_content, cells)
+        for role, pattern in _DEFINITION_KEYS.items():
+            if pattern.fullmatch(key):
+                roles.setdefault(role, []).append((index, value))
+    if not roles:
+        return True
+    if (
+        end - start != 2
+        or evidence != "\n".join(lines[start : end + 1])
+        or candidate.proposed_predicate
+        or _line_in_fence(lines, start)
+        or any(len(roles.get(role, ())) != 1 for role in _DEFINITION_KEYS)
+    ):
+        return False
+    for role, ((index, value),) in roles.items():
+        proposed = getattr(candidate, role)
+        if not start <= index <= end or not proposed:
+            return False
+        if re.search(r"[+=<>!≠≤≥]", value) or _COMPARISON.search(value):
+            return False
+        if role == "term":
+            if proposed != value:
+                return False
+        else:
+            identifier = _unquote_identifier(_fold(value))
+            if (
+                not _IDENTIFIER.fullmatch(identifier)
+                or identifier != _unquote_identifier(_fold(proposed))
+            ):
+                return False
+    return True
 
 
 def _matches_mapping(value, text, *, identifier, legacy=False):
@@ -897,7 +961,11 @@ def _condition_omitted(original: str, local_text: str, related_text: str, linked
     )
 
 
-_QUOTED_TEXT = re.compile(r"('(?:''|[^'\n])*'|\"(?:\"\"|[^\"\n])*\"|“[^”\n]*”)")
+_QUOTE_PATTERN = (
+    r"'(?:''|[^'\n])*'|\"(?:\"\"|[^\"\n])*\"|“[^”\n]*”|"
+    r"‘[^’\n]*’|「[^」\n]*」|『[^』\n]*』"
+)
+_QUOTED_TEXT = re.compile(f"({_QUOTE_PATTERN})")
 
 
 def _outside_quotes(text, transform):
@@ -985,6 +1053,33 @@ _SLASH_CHOICE_SUFFIX = re.compile(
 )
 
 
+def _prerequisite_rendering(raw, summary):
+    """Only an ordered list of explicitly named conditions can lose its plus signs."""
+    cells = table_cells(raw, strict=True)
+    if not cells or not all(cells):
+        return False
+    if len(cells) > 1 and re.search(r"总分|合计|总计|求和|计算|公式", cells[0]):
+        return False
+    changed = False
+    for i, cell in enumerate(cells):
+        if "+" not in cell:
+            continue
+        parts = re.split(r"\s*\+\s*", cell)
+        if not all(
+            re.fullmatch(r"条件[甲乙丙丁一二三四0-9A-Z]?|[\u3400-\u9fff]{1,6}条件", part)
+            and not re.search(r"条件.*(?:得分|分数|分|金额|额|值|数|量|率|比|合计|总分)", part)
+            for part in parts
+        ):
+            return False
+        cells[i] = "和".join(parts)
+        changed = True
+    if not changed:
+        return False
+    if table_cells(summary, strict=True) == cells:
+        return True
+    return bool(re.fullmatch(r"\s*[:：,，;；]\s*".join(map(re.escape, cells)) + r"[。.]?", summary))
+
+
 def _slash_prose(raw, candidate):
     """Require an exact ordered restatement before treating a slash as punctuation."""
     synonym = re.fullmatch(r"([A-Za-z_]\w*\s*=\s*\d+(?:\.\d+)?)\s*/\s*([A-Za-z_]\w*)", raw)
@@ -1007,8 +1102,7 @@ def _slash_prose(raw, candidate):
 
 
 _INLINE_TOKEN = re.compile(
-    r"'(?:(?:'')|[^'\n])*'|\"(?:\"\"|[^\"\n])*\"|“[^”\n]*”|"
-    r"(?<![\\`])(`+)([^`\n]+)\1(?!`)"
+    _QUOTE_PATTERN + r"|(?<![\\`])(`+)([^`\n]+)\1(?!`)"
 )
 
 
@@ -1152,7 +1246,7 @@ _CLAUSE_SCOPE = re.compile(
     r"(?:仅|只|限|若|如果|当|在|未|不).+?时$|(?:仅|只|限)(?!.*(?:不得|不能|禁止)).+"
 )
 _ASSERTION_TOKEN = re.compile(
-    r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`[^`]*`|“[^”]*”|[()]|[，,；;。\n|：:]|但是?|并且|而且|且|而|并(?=可|应|不得|不能)"
+    _INLINE_TOKEN.pattern + r"|[()]|[，,；;。\n|：:]|但是?|并且|而且|且|而|并(?=可|应|不得|不能)"
 )
 
 
@@ -1160,9 +1254,24 @@ def _negative_continuation(part):
     return _NEGATION.match(part.removeprefix("也").removeprefix("并"))
 
 
+def _outside_inline(text, transform):
+    tokens = []
+
+    def stash(match):
+        tokens.append(match[0])
+        return f"\x00{len(tokens) - 1}\x00"
+
+    masked = _INLINE_TOKEN.sub(stash, text)
+    transformed = transform(masked)
+    return re.sub(r"\x00(\d+)\x00", lambda match: tokens[int(match[1])], transformed)
+
+
 def _assertion_parts(text, *, sentences=False):
-    if not sentences:
-        text = re.sub(r"((?:不得|不能)(纳入|计入)[^，,；;。|或]+)或", r"\1且不得\2", text)
+    if not sentences and "或" in text:
+        text = _outside_inline(
+            text,
+            lambda s: re.sub(r"((?:不得|不能)(纳入|计入)[^，,；;。|或]+)或", r"\1且不得\2", s),
+        )
     start = depth = 0
     for match in _ASSERTION_TOKEN.finditer(text):
         token = match[0]
@@ -1170,7 +1279,7 @@ def _assertion_parts(text, *, sentences=False):
             depth += 1
         elif token == ")":
             depth = max(0, depth - 1)
-        elif not depth and token[0] not in "'\"`“":
+        elif not depth and token[0] not in "'\"`“‘「『":
             if sentences and (
                 token != "。" or _negative_continuation(text[match.end() :].lstrip())
             ):
@@ -1206,20 +1315,54 @@ def _inline_originals(source):
 
 
 def _assertion_form(part):
-    # Normalize only known equivalent constructions, retaining argument order.
-    part = re.sub(r"^禁止将(.+?)(纳入|计入)", r"\1不得\2", part)
-    if not re.search(r"['\"`“”]", part):
-        part = (
-            part.replace("不能把", "不能将")
-            .replace("并非", "不是")
+    def normalize_clause(text):
+        text = re.sub(r"并不是|并非", "不是", text)
+        text = re.sub(r"不能|不可(?!能)", "不得", text)
+        text = re.sub(r"请勿", "不要", text)
+        return (
+            text.replace("不得再次", "不得再")
+            .replace("不得把", "不得将")
+            .replace("可能非空", "可能不为空")
             .replace("并不代表", "不代表")
-            .replace("不能再次", "不能再")
             .replace("不把", "不将")
             .replace("而非", "而不是")
             .replace("不要使用", "不要用")
+            .replace("计入", "纳入")
         )
-    part = _outside_quotes(part, lambda s: s.replace("不能", "不得").replace("计入", "纳入"))
-    return part.removeprefix("也")
+
+    # Locate the verb outside the argument, even if the argument quotes a verb.
+    if part.startswith("禁止将"):
+        for match in re.finditer(_INLINE_TOKEN.pattern + r"|纳入|计入", part):
+            if match[0] in ("纳入", "计入") and match.start() > 3:
+                part = part[3 : match.start()] + "不得纳入" + part[match.end() :]
+                break
+    return _outside_inline(part, normalize_clause).removeprefix("也")
+
+
+def _same_assertion_context(clauses, sentence, conditions, sentences, originals, raw_line=""):
+    """A synonym may change the wording, but must preserve its owning clauses."""
+    def sentence_form(text):
+        return tuple(_assertion_form(part) for part in _assertion_parts(text))
+
+    expected = tuple(_assertion_form(part) for part in clauses)
+    rendered = sentence_form(sentence)
+    label_prefix = (
+        len(clauses) == 2
+        and bool(re.match(rf"\s*{re.escape(clauses[0])}\s*[：:]", raw_line))
+        and not re.search(
+            r"若|如果|当|仅|只|限|除|除非|否则|不|非|未|无|禁止|条件|成立|满足|时$", clauses[0]
+        )
+    )
+    if (
+        rendered != expected
+        and not ((clauses[0] in conditions or label_prefix) and rendered == expected[1:])
+    ):
+        return False
+    extra = [other for other in sentences if other != sentence and other not in originals]
+    if not extra:
+        return True
+    allowed = {sentence_form(original) for original in originals}
+    return all(sentence_form(other) in allowed for other in extra)
 
 
 _COMPARATIVE = re.compile(r"([^与和跟]+)[与和跟]([^与和跟]+?)(?:完全)?(不同|相同)")
@@ -1400,7 +1543,16 @@ def _assertion_polarity(assertion, src, linked, anchor, span, proved_rows, fence
         targets = [entry for entry in negatives if entry[:2] == owners[0]]
         if not targets:
             return False
-    source_negatives = {_assertion_form(part) for _, _, _, part in negatives}
+    ordered_negatives = [_assertion_form(part) for _, _, _, part in negatives]
+    source_negatives = set(ordered_negatives)
+    if len(source_negatives) > 1:
+        for claim in linked:
+            remaining = iter(ordered_negatives)
+            summary = _restore_inline(claim.summary_claim, originals)
+            for part in _assertion_parts(_normalize_bounds(project_markdown(summary))):
+                actual = _assertion_form(part)
+                if actual in source_negatives and actual not in remaining:
+                    return False
     for index, line, pos, raw_target in targets:
         context, titles = _qualification_context(
             line, first + index, anchor, span, fenced_lines, sections
@@ -1500,6 +1652,7 @@ def _assertion_polarity(assertion, src, linked, anchor, span, proved_rows, fence
                         )
                     ):
                         return False
+            conditions = substantive[1 : 1 + len(claim.conditions)]
             for field_index, field in enumerate(substantive):
                 sentences = list(_assertion_parts(field, sentences=True))
                 candidates = [
@@ -1524,15 +1677,31 @@ def _assertion_polarity(assertion, src, linked, anchor, span, proved_rows, fence
                         )
                     ):
                         return False
-                    if (
+                    table_cond = (
                         actual == target + "时"
                         and _table_conditional(cells, field)
                         and cells[0].endswith(raw_target)
-                    ):
+                    )
+                    if table_cond:
                         actual = target
                     if main and not _NEGATION.search(main) and _competes(actual, main, ""):
                         return False
                     if actual in {target, _assertion_form(raw_target)}:
+                        if (
+                            owns
+                            and not table_cond
+                            and part != raw_target
+                            and actual == _assertion_form(raw_target)
+                            and not _same_assertion_context(
+                                clauses,
+                                sentence,
+                                conditions if field_index == 0 else (),
+                                sentences,
+                                all_sentences,
+                                line,
+                            )
+                        ):
+                            return False
                         bound = offset > 0 and candidates[offset - 1] == (sentence, governing)
                         other_line_bound = not owns and (
                             (offset > 0 and sentence in all_sentences)
@@ -1541,7 +1710,7 @@ def _assertion_polarity(assertion, src, linked, anchor, span, proved_rows, fence
                                 and any(
                                     list(_assertion_parts(other)) == [cond, part]
                                     for other in all_sentences
-                                    for cond in substantive[1 : 1 + len(claim.conditions)]
+                                    for cond in conditions
                                 )
                             )
                         )
@@ -1549,10 +1718,7 @@ def _assertion_polarity(assertion, src, linked, anchor, span, proved_rows, fence
                             governing
                             and not bound
                             and not other_line_bound
-                            and not (
-                                field_index == 0
-                                and governing in substantive[1 : 1 + len(claim.conditions)]
-                            )
+                            and not (field_index == 0 and governing in conditions)
                         ):
                             return False
                         if main and not structured and parts[offset + 1 : offset + 2] != [main]:
@@ -2025,6 +2191,16 @@ def _matches_header_prose(field, cells, header, *, allow_flat) -> bool:
                 if (end := _value_end(field, pos, value)) is not None:
                     positions.append((end, False))
                 continue
+            # The first value can stand alone before a labeled suffix. Keep
+            # this distinct from the all-flat parse, including its separators.
+            if (
+                index == 0
+                and len(cells) in (2, 4)
+                and all(re.fullmatch(r"[\u3400-\u9fff]+", name) for name in header[1:])
+                and (end := _value_end(field, pos, value)) is not None
+                and re.match(r"[ \t]*[，；：的]", field[end:])
+            ):
+                positions.append((end, True))
             if field.startswith(label, pos):
                 boundary = pos + len(label)
                 if field.startswith(value, boundary):
@@ -2611,6 +2787,22 @@ def _operator_diagnosis(source, linked, anchor, span=None):
     return None
 
 
+_HEADING_PREFIX = re.compile(r"^ {0,3}#{1,6}[ \t]+")
+_CIRCLED_ORDINAL = re.compile(r"[①-⑳]")
+
+
+def _heading_ordinal_preserved(source, summary):
+    body = _HEADING_PREFIX.sub("", source).strip()
+    rendered = _HEADING_PREFIX.sub("", summary).strip()
+    if body == rendered:
+        return True
+    if re.search(r"[①-⑳]{2}", body) or any(
+        _CIRCLED_ORDINAL.search(token[0]) for token in _INLINE_TOKEN.finditer(body)
+    ):
+        return False
+    return rendered == _CIRCLED_ORDINAL.sub(lambda m: normalize("NFKC", m[0]), body)
+
+
 # Keep the Stage 1 comparison entry point while avoiding a second Markdown projection.
 structured_defects = plain_structured_defects
 
@@ -2654,6 +2846,7 @@ def trace_defects(
 
     structured_cache = {}
     neighbor_cache = {}
+    authenticated_headings = set()
     covered_headings = set()
     if not legacy and span is not None and evidence_by_id is not None:
         for disposition in vote.dispositions:
@@ -2674,6 +2867,14 @@ def trace_defects(
                     and ev.end_offset is None
                 ):
                     covered_headings.add((ev.start_line, claim.summary_claim.strip()))
+                    if (
+                        _HEADING_PREFIX.match(ev.text)
+                        and ev.start_line not in (fenced_lines or ())
+                        and span.start_offset is None
+                        and span.end_offset is None
+                        and _anchored(claim, span) == ev.text
+                    ):
+                        authenticated_headings.add((disposition.obligation_id, id(claim), ev.text))
 
     section_index = None
 
@@ -2872,10 +3073,17 @@ def trace_defects(
         if (
             not legacy
             and o.kind == "FORMULA"
-            and "/" in original
             and len(linked) == 1
             and local_text == text
-            and _slash_prose(o.source_span.strip(), local_text)
+            and (
+                ("/" in original and _slash_prose(o.source_span.strip(), local_text))
+                or (
+                    "+" in original
+                    and not table_predicate
+                    and _prerequisite_rendering(o.source_span, linked[0].summary_claim)
+                    and local_text == _normalize_bounds(project_markdown(linked[0].summary_claim))
+                )
+            )
         ):
             structured_source = expression = local_text
         if o.kind == "FORMULA" and (
@@ -3005,6 +3213,13 @@ def trace_defects(
                 if structured_source == original:
                     raw_src = visible_source
                 expected = structured_source
+            heading_lines = None
+            if (
+                raw_src is not None
+                and len(claim_scope) == 1
+                and (o.id, id(claim_scope[0]), o.source_span) in authenticated_headings
+            ):
+                heading_lines = (o.source_span, claim_scope[0].summary_claim)
             scope_key = tuple(getattr(c, "mention_id", None) or id(c) for c in claim_scope)
             key = (
                 role,
@@ -3013,6 +3228,7 @@ def trace_defects(
                 rel_key,
                 expected,
                 raw_src,
+                heading_lines,
                 actual,
                 call_intervals,
                 scope_key,
@@ -3026,8 +3242,16 @@ def trace_defects(
                         intervals=call_intervals,
                         claims=claim_scope,
                         raw_source=raw_src,
+                        heading_lines=heading_lines,
                     )
                 )
+                if (
+                    raw_src is not None
+                    and _HEADING_PREFIX.match(o.source_span)
+                    and _CIRCLED_ORDINAL.search(o.source_span)
+                    and (not heading_lines or not _heading_ordinal_preserved(*heading_lines))
+                ):
+                    results += (defect("FORMULA_OR_UNIT_DRIFT", quote=o.source_span),)
                 structured_cache[key] = results
             for item in results:
                 sig = (item.code, item.quote, item.detail, item.claim_id)
