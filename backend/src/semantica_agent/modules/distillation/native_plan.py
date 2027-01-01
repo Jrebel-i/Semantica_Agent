@@ -15,7 +15,7 @@ from itertools import product
 from urllib.parse import unquote
 
 from pydantic import ValidationError
-from sqlglot import exp
+from sqlglot import Tokenizer, exp
 
 from semantica_agent.modules.semantics.batch_validator import BatchFileChangeInput
 from semantica_agent.modules.semantics.extensions import rule_has_expression
@@ -49,6 +49,7 @@ from .evidence_identity import (
 )
 from .feedback import digest
 from .field_label_evidence import (
+    _DIMENSION_HEADER,
     _OBSERVATION,
     PublicFieldResolver,
     _original,
@@ -73,7 +74,13 @@ from .filter_facts import FilterFact, project_fact, public_filter_text, verify_d
 from .formula_syntax import aggregate_operands, looks_like_aggregate, split_top_level_assignment
 from .metric_admission import AdmissionOutcome, evaluate_metric_admission
 from .migration_mappings import BindingOutcome, assess_definition_binding
-from .migration_topics import explanatory_note, process_units, route_processes, topic_key
+from .migration_topics import (
+    explanatory_note,
+    has_obligation,
+    process_units,
+    route_processes,
+    topic_key,
+)
 from .public_projection import (
     _rendered,
     _restricted,
@@ -289,26 +296,35 @@ def _heading_chains(lines):
     return chains
 
 
-def _dictionary_scope(rule, chains, number, allowed, formulas):
+_TABLE_TITLE = re.compile(r"(?:表\s*[:：]\s*)?([a-z_]\w*(?:\.[a-z_]\w*){1,2})", re.I | re.ASCII)
+
+
+def _table_title(title):
+    match = _TABLE_TITLE.fullmatch(title or "")
+    return match[1] if match else None
+
+
+def _dictionary_scope(rule, chains, number, allowed, formulas, physical=None):
     chain = chains[number]
     root = chain[0] if chain and chain[0][0] == 1 else None
     if root:
         title = root[2]
-        if not title or not (title == rule.target or structural_scope_matches(
+        if not title or not (physical or title == rule.target or structural_scope_matches(
             rule.applicable_scope, title, rule.target
         )):
             return False
-        if any(
-            n == other[0][1] and other[0][0] == 1 and other[0] != root
-            and (other[0][2] == rule.target or structural_scope_matches(
-                rule.applicable_scope, other[0][2] or "", rule.target
-            ))
-            for n, other in chains.items() if other
-        ):
-            return False
+        for n, other in chains.items():
+            if not other or other[0][:2] != (1, n) or other[0] == root:
+                continue
+            name = other[0][2] or ""
+            if (name == rule.target
+                    or structural_scope_matches(rule.applicable_scope, name, rule.target)
+                    or (physical and (_table_title(name) or "").casefold() == physical.casefold())):
+                return False
     if not allowed(number) or any(
         not allowed(n) or (level != 1 and not re.fullmatch(
-            r"(?:字段|数据|分类|列)(?:字典|说明|定义|分类)|字典", title or ""
+            r"(?:字段|数据|分类|列)(?:字典|说明|定义|分类|速查|清单|列表|总览)|字典|字段分类速查",
+            title or "",
         )) for level, n, title in chain
     ):
         return False
@@ -317,9 +333,27 @@ def _dictionary_scope(rule, chains, number, allowed, formulas):
         for span in formula.spans():
             ancestors = chains.get(span.start_line, ())
             other = ancestors[0] if ancestors and ancestors[0][0] == 1 else None
-            if root == other and _dictionary_subject(formula.statement) != subject:
+            peer = _dictionary_subject(formula.statement)
+            if root == other and peer != subject:
                 return False
     return True
+
+
+def _dictionary_public_scope(rule, table_name, chain):
+    scope = rule.applicable_scope
+    if not table_name:
+        return scope
+    if len(chain) < 2:
+        return None
+    heading = chain[-1][2]
+    if scope == chain[0][2] or scope.casefold() == table_name.casefold():
+        return heading
+    if scope.casefold().startswith(table_name.casefold()):
+        suffix = scope[len(table_name):]
+        return heading if suffix[0].isspace() and suffix.strip() == heading else None
+    if scope == rule.target or any(scope == title for _, _, title in chain[1:]):
+        return scope
+    return None
 
 
 def _dictionary_subject(rule):
@@ -478,9 +512,6 @@ def _distribution_heading(rule, raw, restricted):
     )
 
 
-_DIMENSION_HEADER = re.compile(r"\|\s*维度\s*\|\s*可拆\s*\|\s*来源\s*\|\s*限制\s*\|")
-
-
 def _inferred_dimension(rule):
     if rule.statement_type != "definition":
         return None
@@ -628,7 +659,7 @@ def _unique_field_label(resolver, reference, *, require_pinned=False):
 
 
 def _grouping_explanation_matches(declaration, label, field):
-    if not declaration:
+    if not declaration or declaration[2] is None:
         return True
     explanation = declaration[2].removesuffix("。")
     return any(
@@ -734,16 +765,22 @@ def _project(text, source_text, restricted, *, allow_expression=False, strict_sq
     return prose.text if prose else None
 
 
+_PROVENANCE_LABEL = re.compile(
+    r"命名来源|解析方式|生成方式|来源看板|extraction[ _-]?origin|confidence|置信度", re.I,
+)
 _PROVENANCE_KEY = re.compile(
     r"(?:来源|源|原文|文档|内容|SQL)?指纹|变体[ _-]?(?:标识符?|编号|ID)|"
     r"(?:提取|抽取|采集|提炼|来源|生成|导出)(?:来源|日期|时间|次数|数量|使用次数|使用频次|统计|使用统计)|"
-    r"(?:解析|生成)方式|命名来源|来源看板|"
+    rf"{_PROVENANCE_LABEL.pattern}|"
     r"(?:source[ _-]?)?fingerprint|variant[ _-]?id|"
     r"(?:extraction|generated|exported)[ _-]?(?:origin|date|time|at|count)|"
     r"source[ _-]?usage(?:[ _-]?(?:count|stats|date))?", re.I,
 )
 
 
+_PROVENANCE_TOKEN = re.compile(
+    rf"(?<![a-z0-9_])(?!置信度)(?:{_PROVENANCE_KEY.pattern})(?![a-z0-9_])", re.I | re.ASCII,
+)
 _PROVENANCE_ASSIGNMENT = re.compile(
     rf"(?:{_PROVENANCE_KEY.pattern})[ \t`*]*(?:[:：=]|为|是)", re.I,
 )
@@ -768,7 +805,7 @@ def _contains_provenance(rule):
 
 
 def _provenance_text(text):
-    if _has_provenance_assignment(text):
+    if _has_provenance_assignment(text) or _PROVENANCE_TOKEN.search(text):
         return True
     for cell in re.split(r"[|\r\n；;（()），,]", text):
         key = re.split(r"[:：=]|(?:为|是)", cell.strip(" \t`*-#"), maxsplit=1)[0]
@@ -815,9 +852,21 @@ def _technical_assignment(text):
                     datetime.fromisoformat(value)
                 except ValueError:
                     return None
+    elif _PROVENANCE_LABEL.fullmatch(key):
+        valid = (
+            1 <= len(value) <= 24
+            and re.fullmatch(r"[a-zA-Z0-9\u3400-\u9fff ]+|[0-9]+\.[0-9]+", value)
+            and not re.search(r"在|为|执行|属于|包含|统计|范围|空|起|止", value)
+            and not has_obligation(value)
+            and not unsafe_public_text(value)
+            and not rule_has_expression(value)
+            and not any(
+                word.upper() in Tokenizer.KEYWORDS for word in re.findall(r"[a-zA-Z]+", value)
+            )
+        )
     else:
         valid = key.endswith(("次数", "数量", "count")) and value.isdecimal()
-    return (key, value) if valid else None
+    return (match[2], value) if valid else None
 
 
 def is_pure_provenance_metadata(rule, source_excerpts):
@@ -825,13 +874,18 @@ def is_pure_provenance_metadata(rule, source_excerpts):
     if isinstance(source_excerpts, str):
         source_excerpts = (source_excerpts,)
     if (rule.statement_type != "definition" or rule.conditions or rule.exceptions or rule.formula
-            or any(_provenance_text(v) for v in rule.model_dump(exclude={"assertion"}).values()
-                   if isinstance(v, str))
             or rule.effective_from or rule.effective_to or not source_excerpts
             or rule.precision != "不适用" or rule.grain != "不适用"):
         return False
     assignment = _technical_assignment(rule.assertion)
-    return bool(assignment and all(_technical_assignment(s) == assignment for s in source_excerpts))
+    if not assignment:
+        return False
+    for key, value in rule.model_dump(exclude={"assertion"}).items():
+        if key == "object" and value.strip() == assignment[0]:
+            continue
+        if isinstance(value, str) and _provenance_text(value):
+            return False
+    return all(_technical_assignment(s) == assignment for s in source_excerpts)
 
 
 def _public_rule(rule, source_text, restricted):
@@ -1160,7 +1214,7 @@ def _propagate_formula_route(primary: Claim, corroborating: list[Claim]) -> None
 
 def _definition_owner(rule, candidates, mappings):
     refs = {item["annotations"]["semantica"]["ref"] for item in candidates}
-    contextual, canonical = set(), set()
+    contextual, canonical, objects = set(), set(), set()
     for peer, _, ref in mappings:
         definition = peer.statement
         if (
@@ -1171,12 +1225,16 @@ def _definition_owner(rule, candidates, mappings):
                             definition.effective_from, definition.effective_to)
         ):
             continue
-        if (definition.object.casefold() == rule.object.casefold()
-                or definition.applicable_scope.casefold() == rule.applicable_scope.casefold()):
+        if definition.object.casefold() == rule.object.casefold():
+            objects.add(ref)
+        if definition.applicable_scope.casefold() == rule.applicable_scope.casefold():
             contextual.add(ref)
         if definition.object.casefold() == rule.target.casefold():
             canonical.add(ref)
-    matches = contextual or canonical
+    matches = (objects | contextual) or canonical
+    # A shared scope alone can tie complementary definitions. Never override an object conflict.
+    if len(contextual) > 1 and not objects and len(contextual & canonical) == 1:
+        matches = contextual & canonical
     if len(matches) != 1:
         raise PlanBlocker("OWNER_AMBIGUOUS", "目标归属概念不唯一，请核对定义与适用范围")
     return matches.pop()
@@ -1634,8 +1692,8 @@ class NativePlan:
                             for variant in {key, key.upper(), key.title(), key.capitalize()}
                         ):
                             return True
-                        # Separator-free alphanumeric names (e.g. camelCase `OrderGrossValue` vs
-                        # `ORDERGROSSVALUE`) have no space-vs-underscore ambiguity on exact stems.
+                        # Separator-free alphanumeric names have no space-vs-underscore
+                        # ambiguity on exact stems.
                         if re.fullmatch(r"[a-z0-9]+", key) and len(ascii_slug) <= stem_limit:
                             if (
                                 asset.name
@@ -2082,6 +2140,18 @@ class NativePlan:
                     and a.ref.startswith(f"concept:{dom_prefix}__c")
                     and belongs(a)
                 ]
+        if len(concepts) > 1 and all(c.ref in self._concept_scopes for c in concepts):
+            # On replay several generated concepts can share a display name. Recompute
+            # ownership, then require the exact published rule including its concept link.
+            refs = {c.ref for c in concepts}
+            expected_ref = concept_ref
+            if r.statement_type != "definition" and concept_ref not in refs:
+                expected_ref = _definition_owner(original, [c.payload for c in concepts], mappings)
+            expected_entry = _projected_entry(original, r, expected_ref)
+            published = self.assets.get(expected_entry["ref"])
+            if (expected_ref in refs and published and published.kind == "rule"
+                    and rule_identity(published.payload) == rule_identity(expected_entry)):
+                concepts = [c for c in concepts if c.ref == expected_ref]
         if len(concepts) > 1:
             return claim.conflict(concepts, restricted=self.restricted_identifiers)
         if concepts and concepts[0].ref != concept_ref:
@@ -2898,6 +2968,8 @@ class NativePlan:
         resolvers = {}
         dictionary_labels = defaultdict(lambda: defaultdict(set))
         verified_rows = {}
+        verified_groups = []
+        table_targets = defaultdict(set)
         for claim in self.claims:
             members = dictionaries.get(id(claim))
             if not members or len(claim.sources) != 1 or has_explicit_mapping(claim):
@@ -2920,17 +2992,43 @@ class NativePlan:
                 if pair not in documents:
                     documents[pair] = lines, _heading_chains(lines)
                 number = locations[0][0]
+                chains = documents[pair][1]
+                chain = chains[number]
+                title = chain[0][2] if chain and chain[0][0] == 1 else None
+                table_name = _table_title(title)
+                if table_name:
+                    table_targets[pair, chain[0]].add(_dictionary_subject(rule)[:2])
+                    if not self.zone_b_catalog:
+                        continue
+                    table = self.zone_b_catalog.resolve_table(table_name)
+                    if (isinstance(table, AdmissionBlocker)
+                            or claim.sources[0].anchor.get("project_id") != table.project_id):
+                        continue
+                    self.restricted_identifiers.update(table.table_fqn.split("."))
+                    self.restricted_identifiers.update(table.columns)
+                    if not group[1] <= {c.casefold() for c in table.columns}:
+                        continue
                 if len(group_subjects[pair, number]) != 1 or not _dictionary_scope(
-                    rule, documents[pair][1], number, allowed, formulas[pair]
+                    rule, chains, number, allowed, formulas[pair], table_name
                 ):
                     continue
-                if public := project_dictionary_group(rule, group, lines, locations[0][0], allowed):
-                    self._public_rules[id(claim)] = public
+                scope = _dictionary_public_scope(rule, table_name, chain)
+                if not scope:
+                    continue
+                if public := project_dictionary_group(rule, group, lines, number, allowed):
+                    public = public.model_copy(update={"applicable_scope": scope})
+                    if table_name:
+                        verified_groups.append((id(claim), public, (pair, chain[0])))
+                    else:
+                        self._public_rules[id(claim)] = public
                 continue
             labels = dictionary_labels[dictionary_context(claim, pair)]
             for column, names in members.items():
                 labels[column].update(names)
             verified_rows[id(claim)] = labels
+        for claim_id, public, root in verified_groups:
+            if len(table_targets[root]) == 1:
+                self._public_rules[claim_id] = public
         for claim in self.claims:
             rule = claim.statement
             if id(claim) in variants or _contains_provenance(rule):
@@ -2976,6 +3074,11 @@ class NativePlan:
                     continue
             role = combined[0] if combined else structural_field(rule)
             declaration = grouping_declaration(rule)
+            multiline_group = declaration is not None and declaration[2] is None
+            if multiline_group:
+                declarations.add(id(claim))
+                if not self.zone_b_catalog:
+                    continue
             field = role or grouping_field(rule) or (declaration and declaration[0])
             if field and not role and (rule.exceptions or (declaration and rule.conditions)):
                 declarations.add(id(claim))
@@ -3053,6 +3156,8 @@ class NativePlan:
                 if heading_only and heading != numbers[-1]:
                     continue
             if field and not role and not formulas[pair] and len(claim.sources) == 1:
+                if multiline_group:
+                    continue
                 labels = dictionary_labels[dictionary_context(claim, pair)]
                 label = unique_dictionary_label(labels, field, self.restricted_identifiers)
                 if label and _grouping_explanation_matches(declaration, label, field):
@@ -3179,7 +3284,7 @@ class NativePlan:
                     candidate.peers.append(claim)
                     variants.add(id(claim))
                 continue
-            label = _unique_field_label(resolver, field)
+            label = _unique_field_label(resolver, field, require_pinned=multiline_group)
             if label and _grouping_explanation_matches(declaration, label, field):
                 self._public_rules[id(claim)] = project_grouping(rule, field, label)
 
@@ -5349,6 +5454,21 @@ class NativePlan:
             and required
             and all(any(covers(src.anchor, anchor) for src in other.sources) for anchor in required)
         }
+        if len(companions) > 1:
+            owners = set()
+            for ref in companions:
+                asset = self.assets[ref]
+                refs = asset.payload.get("concept_refs", ())
+                if asset.kind == "concept":
+                    owners.add(ref)
+                elif (asset.kind == "rule" and len(refs) == 1 and refs[0] in self.assets
+                      and self.assets[refs[0]].kind == "concept"):
+                    owners.add(refs[0])
+                else:
+                    break
+            else:
+                if len(owners) == 1:
+                    companions = owners
         if len(companions) == 1:
             return (
                 ReferenceResolution.RESOLVED,

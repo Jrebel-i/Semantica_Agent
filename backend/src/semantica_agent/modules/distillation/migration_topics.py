@@ -1,15 +1,17 @@
 """Place process evidence in its own scope and attach it only to evidenced owners."""
 
 import re
+import unicodedata
 from collections import defaultdict
 
+from semantica_agent.modules.semantics.extensions import rule_has_expression
 from semantica_agent.modules.semantics.topics import parse_topic
+from semantica_agent.semantic_audit.public_text import unsafe_public_text
 
 from .feedback import digest
 from .sql_variant_plan import (
     _EXCLUSION_CUE,
     _MANDATORY_NOTE_HINT,
-    is_substantive_note_condition,
     source_pairs,
 )
 from .topic_evidence import signature
@@ -126,6 +128,30 @@ def process_units(path, title, blocks):
             yield signature(section), claims
 
 
+_OBLIGATION = re.compile(
+    r"仅|只|限于|限用|须|(?<!对)应|需|务必|一律|强制|禁止|严禁|不可|不许|不准|不得|请|"
+    r"若|如果|当|除非|否则|例外|条件|满足|适用|生效|失效|截至|起算|默认|指定|"
+    r"筛选|过滤|排除|剔除|去重|保留|计入|纳入|不含|不计|不参与|不允许|先.+再|"
+    r"不在|不属|范围内|之外|统计范围|为空|非空|(?<!规)则|改用|替代|使用|采用|回退|"
+    r"自\d{4}|\d{4}年|起执行|开始执行|截止|起止|"
+    r"除以|相除|乘以|相乘|加上|减去|相加|相减|求和|求差|比值|比率|占比|公式|计算|"
+    r"四舍五入|小数|精度|取整|进位|截断|取最大|取最小|最大值|最小值|平均值|均值|汇总|聚合|累计|按[年月日周天季时]|"
+    r"排掉|排斥|剔去|舍弃|丢弃|删去|删除|移除|不取|除.+外|\d{4}[-年/]\d|"
+    r"不(?:用|展示|显示|采用|考虑|选择|执行|支持|得|能|应|再|允许)|停用|作废|遵循|遵守|"
+    r"\b(?:must|shall|should|required?|requires|mandatory|only|always|if|unless|when|"
+    r"otherwise|include\w*|filter\w*|effective|until|before|after)\b", re.I | re.ASCII,
+)
+
+
+def has_obligation(text: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", text)
+    compact = re.sub(r"\s+", "", normalized)
+    return any(
+        pattern.search(normalized) or pattern.search(compact)
+        for pattern in (_EXCLUSION_CUE, _MANDATORY_NOTE_HINT, _OBLIGATION)
+    )
+
+
 def is_explanatory_note_rule(rule) -> bool:
     """Rule-level classifier for explicit non-normative explanatory notes."""
     if (
@@ -137,20 +163,16 @@ def is_explanatory_note_rule(rule) -> bool:
         or rule.effective_to
         or rule.precision != "不适用"
         or rule.grain != "不适用"
-        or _EXCLUSION_CUE.search(rule.assertion)
-        or _MANDATORY_NOTE_HINT.search(rule.assertion)
+        or unsafe_public_text(rule.assertion)
+        or rule_has_expression(rule.assertion)
     ):
         return False
-    # Only recognize complete descriptive clauses. Additional instructions stay structured.
-    description = re.fullmatch(
-        r"(?:治理|变体|口径|命名|背景|使用|解读)说明[：:]\s*(?:用于)?(?:解释|介绍|描述|记录)"
-        r"(?:名称|命名|术语|概念|口径|变体|指标|业务|历史)?(?:沿革|背景|由来|含义|命名方式|含义说明)"
-        r"(?P<rest>[^。\n]*)。?",
+    caption = re.fullmatch(
+        r"(?:治理|变体|口径|命名|背景|使用|解读|展示|补充)说明[：:][ \t]*"
+        r"(?=[^。\r\n]*[a-zA-Z\u3400-\u9fff])([^。\r\n；;`_=<>+*/]+)。?",
         rule.assertion,
     )
-    return bool(
-        description and not is_substantive_note_condition(description["rest"], standalone=True)
-    )
+    return caption is not None and not has_obligation(caption[1])
 
 
 def explanatory_note(plan, claim):

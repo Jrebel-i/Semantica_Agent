@@ -426,9 +426,19 @@ def _competing_row(line, expected, *, table_row, grouping):
     )
 
 
+_DIMENSION_HEADER = re.compile(r"\|\s*维度\s*\|\s*可拆\s*\|\s*来源\s*\|\s*限制\s*\|")
+
+
 def grouping_declaration(rule):
     """Keep the original statement for provenance, isolate the typed row for proof."""
     if rule.statement_type != "definition" or rule.formula:
+        return None
+    parts = rule.assertion.strip().splitlines()
+    if len(parts) > 1:
+        if (len(parts) == 3 and _DIMENSION_HEADER.fullmatch(parts[0].strip())
+                and re.fullmatch(r"\|(?:\s*:?-{3,}:?\s*\|){4}", parts[1].strip())
+                and (match := _GROUPING.fullmatch(parts[2].strip())) and match[3]):
+            return match[2].casefold(), parts[2].strip(), None
         return None
     row, sep, explanation = rule.assertion.strip().rpartition("|")
     if not sep or not explanation.strip():
@@ -623,6 +633,26 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
     """Match the complete assertion within one frozen source, never across excerpts."""
     expected = [s.strip() for s in claim.statement.assertion.splitlines() if s.strip()]
     if grouping and (declaration := grouping_declaration(claim.statement)):
+        if declaration[2] is None:
+            # A header-inclusive declaration must cover exactly one complete frozen table span.
+            if len(claim.sources) != 1:
+                return
+            source = claim.sources[0]
+            rows = list(_verified_lines(
+                claim, raw_lines, document_lines, public_only=True, source_only=source,
+            ))
+            if (raw_lines and len(rows) == 3
+                    and _original(source, raw_lines) == claim.statement.assertion
+                    and [line for line, _ in rows] == expected):
+                before = rows[0][1].start_line - 2
+                after = rows[-1][1].start_line
+                if any(
+                    0 <= index < len(raw_lines) and "|" in raw_lines[index].strip().strip("|")
+                    for index in (before, after)
+                ):
+                    return
+                yield tuple(span.start_line for _, span in rows)
+            return
         expected = [declaration[1]]
     if not expected or not raw_lines:
         return
