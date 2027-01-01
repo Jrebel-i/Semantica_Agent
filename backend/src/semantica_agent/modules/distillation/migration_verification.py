@@ -1,6 +1,7 @@
 """Bind both stages of migration to their frozen receipts before automatic approval."""
 
 import json
+import posixpath
 from collections import defaultdict
 from itertools import groupby
 from operator import attrgetter
@@ -9,12 +10,14 @@ from sqlalchemy import select
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.builds.models import Build
+from semantica_agent.modules.builds.policy import digest as manifest_digest
 from semantica_agent.modules.documents.checkpoints import _decode_node, _ledger_entry
 from semantica_agent.modules.documents.models import (
     ZoneADocumentVersion,
     ZoneAMigrationCall,
     ZoneAMigrationTask,
 )
+from semantica_agent.modules.documents.parser import validate_filename
 from semantica_agent.modules.documents.snapshots import (
     _validate_staged_receipt,
     dual_receipt_models,
@@ -30,6 +33,7 @@ from semantica_agent.semantic_audit.contracts import (
 from semantica_agent.semantic_audit.coverage import index_sources, validate_dispositions
 
 from . import semantic_reduce as reducer
+from . import synthesis_records
 from .budget_ledger import _Reservation
 from .evidence_identity import Narrative, evidence_fingerprint, semantic_fingerprint
 from .evidence_ledger import Evidence
@@ -40,7 +44,7 @@ from .semantic_verify import (
     BatchSemanticExtractV2,
     _merge_extract_batches,
 )
-from .synthesis_records import BatchRecord, digest, verified_request_ids
+from .synthesis_records import BatchRecord, Operation, _execution_config, digest
 
 _ROLES = ("primary", "verifier_1", "verifier_2")
 _REDUCTION_ROLES = dict(zip(("reduce", "red_audit_1", "red_audit_2"), _ROLES, strict=True))
@@ -321,8 +325,41 @@ def has_dual_verification(db, runs, verified):
         return False
 
 
-def _reduction_sources(db, run, source_ids):
+def _frozen_documents(db, run):
+    frozen = run.frozen
+    if not frozen.get("release_id") or not frozen.get("manifest_digest"):
+        return {}
+    raw = db.scalar(
+        select(Build.manifest).filter_by(
+            project_id=run.project_id,
+            release_id=frozen["release_id"],
+            stage="published",
+            a_version=frozen["a_snapshot_ref"],
+            published_digest=frozen["manifest_digest"],
+        )
+    )
+    if not raw or manifest_digest(raw) != frozen["manifest_digest"]:
+        return {}
+    try:
+        return json.loads(raw)["documents"]
+    except (ValueError, KeyError, TypeError):
+        return {}
+
+
+def _document_format(documents, doc_id, version_id, checksum):
+    try:
+        meta = documents[doc_id]
+        if (meta["version_id"], meta["snapshot_sha256"]) == (version_id, checksum):
+            return validate_filename(posixpath.basename(meta["file_path"]))[1]
+    except (AppError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def _reduction_sources(db, run, source_ids, *, structural=False):
     """Restore the original spans from the pinned snapshot, never from a live document."""
+    from semantica_agent.modules.documents.structural_index import build_structural_index
+
     from .evidence_sources import _original
 
     catalog = snapshot_catalog(db, run.project_id, run.frozen["a_snapshot_ref"])
@@ -332,10 +369,13 @@ def _reduction_sources(db, run, source_ids):
     ):
         if key in source_ids:
             by_document[anchor["doc_id"]].append((key, anchor))
-    texts = {}
+    texts = reducer._ReductionSources() if structural else {}
+    documents = _frozen_documents(db, run) if structural else {}
     for doc_id, rows in by_document.items():
         version_id, checksum = catalog[doc_id]
         data = verified_payload(db, run.project_id, doc_id, version_id, checksum)
+        file_format = _document_format(documents, doc_id, version_id, checksum)
+        table_rows = None
         for key, anchor in rows:
             if (anchor["project_id"], anchor["version_id"]) != (run.project_id, version_id):
                 raise ValueError
@@ -343,6 +383,21 @@ def _reduction_sources(db, run, source_ids):
             if evidence_fingerprint(anchor, text) != key:
                 raise ValueError
             texts[key] = text
+            if file_format != "markdown":
+                continue
+            line = anchor["start_line"]
+            if (
+                line == anchor["end_line"]
+                and text == data["lines"][line - 1]["text"]
+                and reducer._row_cells(text)
+            ):
+                if table_rows is None:
+                    index = build_structural_index(
+                        data["lines"], data.get("sections", []), file_format
+                    )
+                    table_rows = {n: t.header_line for t in index.tables for n in t.row_lines}
+                if line in table_rows:
+                    texts.tables[key] = (doc_id, version_id, anchor["section_id"], table_rows[line])
     if texts.keys() != source_ids:
         raise ValueError
     return texts
@@ -386,7 +441,7 @@ def _verified_matrix(keys, origin, edges, remaining, checkpoint):
     return True
 
 
-def _verified_tiles(revision, dimension, part, pairs, rules, tiles):
+def _verified_tiles(revision, dimension, part, pairs, rules, tiles, *, enriched=False):
     if not tiles or len(tiles) > reducer.MAX_REDUCE_TILES:
         return False
 
@@ -394,6 +449,8 @@ def _verified_tiles(revision, dimension, part, pairs, rules, tiles):
         all_votes = {}
         for _, votes in tiles.values():
             all_votes.update(votes)
+        if enriched and all_votes.keys() != set(pairs):
+            return False
         final_review = {}
         reducer._clusters(part, rules, all_votes, final_review)
         return not final_review
@@ -442,7 +499,9 @@ def _verified_tiles(revision, dimension, part, pairs, rules, tiles):
             if list(votes) != sorted((a, b) for a, b in pairs if a in members and b in members):
                 return False
             origin.update(dict.fromkeys(inputs, group))
-            survivors.update(reducer._clusters(inputs, rules, votes, review))
+            survivors.update(
+                inputs if enriched else reducer._clusters(inputs, rules, votes, review)
+            )
             first_index = last_index = index + 1
             stop = ""
             del remaining[group]
@@ -525,6 +584,15 @@ def _complete_reductions(
             source_texts, restricted = load_sources(ids)
         excerpts = reducer._source_excerpts(source_texts or {}, ids, restricted)
 
+    eligible = set()
+    if revision == reducer.REDUCER_REVISION:
+        for _, part, _, _ in parts:
+            if any(
+                reducer._has_structural_input(rules[k], origins[k], source_texts or {})
+                for k in part
+            ):
+                eligible.update(part)
+    run_enriched = None
     for (group, checksum, inputs, edges), role_votes in reductions.items():
         if not inputs or not edges or len(edges) > 128 or set(role_votes) != set(_ROLES):
             return False
@@ -542,12 +610,33 @@ def _complete_reductions(
         if inputs[0] not in expected:
             return False
         dimension, tiles = expected[inputs[0]]
+        if not isinstance(group, str):
+            return False
+        enriched = group.startswith(reducer._CONTEXT_V1)
+        if inputs[0] in eligible:
+            if run_enriched is not None and run_enriched != enriched:
+                return False
+            run_enriched = enriched
+        elif enriched:
+            return False
+        if enriched:
+            try:
+                group = reducer._restore_checkpoint(group)
+            except ValueError:
+                return False
         if group in tiles or any(k not in expected or expected[k][1] is not tiles for k in inputs):
             return False
         if any(a not in inputs or b not in inputs for a, b in edges):
             return False
         payload = reducer._payload(
-            dimension, inputs, list(edges), rules, origins, revision=revision, excerpts=excerpts
+            dimension,
+            inputs,
+            list(edges),
+            rules,
+            origins,
+            revision=revision,
+            excerpts=excerpts,
+            sources=(source_texts or {}) if enriched else None,
         )
         if not _matches_payload(config, payload, checksum):
             return False
@@ -559,9 +648,53 @@ def _complete_reductions(
             },
         )
     return all(
-        _verified_tiles(revision, dimension, part, pairs, rules, tiles)
+        _verified_tiles(
+            revision,
+            dimension,
+            part,
+            pairs,
+            rules,
+            tiles,
+            enriched=bool(run_enriched and not eligible.isdisjoint(part)),
+        )
         for dimension, part, pairs, tiles in parts
     )
+
+
+def verified_request_ids(db, run, row, model, supplement_id=None):
+    """Bind local dispatch evidence to the reducer checkpoint before reading its tag."""
+    ids = synthesis_records.verified_request_ids(db, run, row, model)
+    if row.stage not in _REDUCTION_ROLES:
+        return ids
+    # Journal.run_call keys the original wire request, even after a protocol fallback.
+    wire_hash = row.attempts[0].get("request_sha256")
+    if row.run_id != run.run_id or row.repair_round != 0 or not wire_hash:
+        return None
+    version = None
+    expected = wire_hash
+    for attempt in row.attempts:
+        if attempt.get("version") != version:
+            version = attempt.get("version")
+            expected = wire_hash
+        if attempt.get("request_sha256") != expected:
+            return None
+        if attempt.get("outcome") == "protocol_rejected":
+            expected = attempt["fallback_sha256"]
+    checkpoint = digest(
+        [
+            run.frozen,
+            _execution_config(run.config),
+            row.stage,
+            row.protocol_version,
+            row.role,
+            row.repair_round,
+            row.group_digest,
+            row.candidate_digest,
+            wire_hash,
+            *([supplement_id] if supplement_id else []),
+        ]
+    )
+    return ids if row.digest == checkpoint else None
 
 
 def _match_receipts(db, run, rows, verified, models, *, dispatched=None, counts=None):
@@ -572,6 +705,14 @@ def _match_receipts(db, run, rows, verified, models, *, dispatched=None, counts=
                     project_id=run.project_id, task_id=run.task_id, concept_id=run.run_id
                 )
             )
+        )
+    supplement_id = None
+    if getattr(run, "source", None) == "migration":
+        supplement_id = db.scalar(
+            select(Operation.id)
+            .filter_by(run_id=run.run_id, action="supplement")
+            .order_by(Operation.expected_version.desc())
+            .limit(1)
         )
     candidates, inventories, votes = {}, {}, {}
     reductions = defaultdict(dict)
@@ -584,7 +725,10 @@ def _match_receipts(db, run, rows, verified, models, *, dispatched=None, counts=
             or not row.inputs
         ):
             return False
-        for key in verified_request_ids(db, run, row, models[row.role]):
+        request_ids = verified_request_ids(db, run, row, models[row.role], supplement_id)
+        if request_ids is None:
+            return False
+        for key in request_ids:
             dispatched.remove((key, f"{key}/model/1"))
         if row.stage in _REDUCTION_ROLES:
             if not row.group_digest or not row.candidate_digest:
@@ -675,7 +819,11 @@ def _match_receipts(db, run, rows, verified, models, *, dispatched=None, counts=
         return False
 
     def load_sources(ids):
-        return _reduction_sources(db, run, ids), reducer._excerpt_restrictions(db, run)
+        if any(group.startswith(reducer._CONTEXT_V1) for group, *_ in reductions):
+            texts = _reduction_sources(db, run, ids, structural=True)
+        else:
+            texts = _reduction_sources(db, run, ids)
+        return texts, reducer._excerpt_restrictions(db, run)
 
     return _complete_reductions(
         run.config, originals, origins, reductions, load_sources=load_sources
