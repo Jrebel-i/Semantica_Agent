@@ -72,11 +72,43 @@ def inline_physical_identifiers(text: str) -> set[str]:
     return set(re.findall(r"`\s*([a-z_][a-z0-9_]*_[a-z0-9]+)\s*`", _fold(_rendered(text))))
 
 
-def _restricted(text: str, identifiers: Collection[str]) -> bool:
-    if ("`" in text or "&" in text or "｀" in text) and inline_physical_identifiers(text):
-        return True
-    if not identifiers:
-        return False
+class InferredDimension(str):
+    """Unconfirmed declaration. Preserve origin through the planner's set copies."""
+
+
+_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+_PHYSICAL_REF = re.compile(rf"{_NAME}(?:\.{_NAME})*")
+_QUOTED_PART = re.compile(rf'([`"\'])({_NAME})\1')
+_QUOTED_REF = re.compile(rf'([`"\'])({_PHYSICAL_REF.pattern})\1')
+_QUOTED_SPECIAL = re.compile(r'([`"\'])([A-Za-z0-9_]*[A-Za-z][A-Za-z0-9_ -]*)\1')
+_SPECIAL_IDENT = re.compile(r"[A-Za-z0-9_]*[A-Za-z][A-Za-z0-9_]*(?:[ -][A-Za-z0-9_]+){1,2}")
+_DOCUMENT_CODE = re.compile(
+    r"(?<![A-Za-z0-9_.`\"'-])[A-Z]+(?:-[A-Z0-9]+)+-[0-9]+(?![A-Za-z0-9_`\"'-]|\.[A-Za-z_])"
+)
+
+
+def physical_restrictions(values: Collection[str]) -> set[str]:
+    """Retain complete SQL names and ASCII hyphen/space identifiers, never non-ASCII prose."""
+    names = set()
+    for value in values:
+        name = value.strip()
+        if quoted := _QUOTED_REF.fullmatch(name):
+            name = quoted[2]
+        elif "." in name:
+            name = ".".join(
+                match[2] if (match := _QUOTED_PART.fullmatch(part)) else part
+                for part in name.split(".")
+            )
+        if _PHYSICAL_REF.fullmatch(name):
+            names.add(name)
+        elif special := _QUOTED_SPECIAL.fullmatch(name):
+            names.add(special[2])
+        elif _SPECIAL_IDENT.fullmatch(name):
+            names.add(name)
+    return names
+
+
+def _identifier_forms(text: str) -> set[str]:
     raw = _fold(text)
     forms = {raw}
     if any(mark in raw for mark in "&*`_\\"):
@@ -85,15 +117,47 @@ def _restricted(text: str, identifiers: Collection[str]) -> bool:
         # Preserve literal underscores as well as the visible emphasized words.
         unwrapped = re.sub(r"[a-z0-9_]+", lambda match: match[0].strip("_"), visible)
         forms.update((decoded, visible, unwrapped))
-    tokens = {token for form in forms for token in re.findall(r"[a-z0-9_]+", form)}
+    return forms
+
+
+def _tokens(forms: Collection[str]) -> set[str]:
+    return {token for form in forms for token in re.findall(r"[a-z0-9_]+", form)}
+
+
+def _restricted(text: str, identifiers: Collection[str]) -> bool:
+    if ("`" in text or "&" in text or "｀" in text) and inline_physical_identifiers(text):
+        return True
+    if not identifiers:
+        return False
+    forms = _identifier_forms(text)
+    tokens = _tokens(forms)
+    outside_codes = None
     for identifier in identifiers:
-        if not identifier:
+        special = _QUOTED_SPECIAL.fullmatch(identifier)
+        is_special = bool(special or _SPECIAL_IDENT.fullmatch(identifier))
+        if not is_special and not _PHYSICAL_REF.fullmatch(identifier):
             continue
-        name = identifier.casefold() if identifier.isascii() else _fold(identifier)
+        name = (special[2] if special else identifier).casefold()
+        if is_special:
+            if any(
+                re.search(rf"(?<!\w){re.escape(name)}(?!\w)", form.replace('"', ""), re.ASCII)
+                for form in forms
+            ):
+                return True
+            continue
         if name in tokens:
-            return True
-        if not re.fullmatch(r"[a-z0-9_]+", name) and any(
-            re.search(rf"(?<!\w){re.escape(name)}(?!\w)", form, re.ASCII) for form in forms
+            if not isinstance(identifier, InferredDimension):
+                return True
+            if outside_codes is None:
+                # Decode HTML entities and compatibility forms before excising doc codes
+                # so encoded backticks or dots (&#96;, &#46;) cannot hide an identifier.
+                decoded_text = unicodedata.normalize("NFKC", _rendered(text))
+                outside_codes = _tokens(_identifier_forms(_DOCUMENT_CODE.sub(" ", decoded_text)))
+            if name in outside_codes:
+                return True
+        if "." in name and any(
+            re.search(rf"(?<!\w){re.escape(name)}(?!\w)", form.replace('"', ''), re.ASCII)
+            for form in forms
         ):
             return True
     return False
