@@ -238,7 +238,7 @@ _FALLBACK_PROSE = (
     r"(?:(?i:WHEN)\s+)?(?:(?P<subject>\w*?)"
     rf"(?:{_FALSE_PROSE}或{_UNKNOWN_PROSE}|{_UNKNOWN_PROSE}或{_FALSE_PROSE})时"
     r"|不满足(?:上述|该|此)?条件或(?:为)?未知时"
-    r"|(?P<label>\w*?)条件(?:未判定为真|不为真)时)"
+    r"|(?P<label>\w*?)条件(?:未判定为真|不为真|(?P<needs_else>未成立))时)"
 )
 _FALLBACK_SUBJECTS = frozenset(
     "条件 该条件 上述条件 此条件 判断条件 筛选条件 某条件 该 上述 此 WHEN条件".split()
@@ -320,11 +320,29 @@ def prove_case_fallback(
     item = item.strip()
     if re.fullmatch(rf"(?i:ELSE)\s+{value}", item):
         return "complete"
-    outcome = rf"(?:(?i:WHEN)\s+{re.escape(predicate)}\s*(?:的结果为|IS)\s*)?{_OUTCOME}"
+    outcome = (
+        rf"(?:(?:(?i:WHEN)\s+)?{re.escape(predicate)}\s*(?:的(?P<pred_word>谓词)?结果为|IS)\s*)?"
+        rf"{_OUTCOME}"
+    )
     match = re.match(rf"(?:(?P<outcome>{outcome})|(?:{_FALLBACK_PROSE}|否则)\s*[,，]?\s*)", item)
     if not match or not _grounded_subject(match, test, allowed_subjects):
         return None
     result = item[match.end() :]
+    # 未成立 alone says nothing about UNKNOWN. Only the matching ELSE
+    # clause can complete this trigger, and the action must prove its own value.
+    if match["needs_else"]:
+        clause = rf"(?i:ELSE)\s+{value}"
+        if (
+            agg_kind == "SUM"
+            and not quoted
+            and fallback.upper() != "NULL"
+            and re.fullmatch(
+                rf"每行以\s*{value}\s*参与求和\s*(?:（{clause}）|\({clause}\)|[,，]\s*{clause})。?",
+                result,
+            )
+        ):
+            return "complete"
+        return None
     coverage = "partial" if match["single"] else "complete"
     if match["outcome"] and re.fullmatch(rf"(?:(?i:ELSE)\s+)?{value}", result):
         return coverage
@@ -340,6 +358,8 @@ def prove_case_fallback(
     # including outcome shorthand, separately from literal branch returns.
     if agg_kind not in (None, "SUM"):
         return None
+    if match["pred_word"] and (agg_kind != "SUM" or quoted or fallback.upper() == "NULL"):
+        return None
     if match["outcome"] and re.fullmatch(rf"(?:该行)?贡献\s*{value}", result):
         return coverage
     prose = re.fullmatch(
@@ -350,6 +370,10 @@ def prove_case_fallback(
     if not prose:
         return None
     if prose["owner"] is not None:
+        if any(noun in prose["owner"] for noun in _AGGREGATE_NOUNS["SUM"]) and (
+            agg_kind != "SUM" or quoted or fallback.upper() == "NULL"
+        ):
+            return None
         if not any(
             prose["owner"] == owner + noun
             for owner in ("", target or "", object_name or "")
@@ -402,7 +426,7 @@ def _conditions_consistent(conditions, test, fallback, case) -> bool:
 def _looks_like_fallback(item):
     return re.match(
         rf"(?:{_FALLBACK_PROSE}|否则|\w*条件(?:不为真|为假|未成立|不成立)时|ELSE\b|"
-        rf"(?:WHEN\s+.+?(?:的结果为|IS)\s*)?{_OUTCOME})",
+        rf"(?:.+?(?:的(?:谓词)?结果为|IS)\s*)?{_OUTCOME})",
         item.strip(),
         re.I | re.S,
     )
