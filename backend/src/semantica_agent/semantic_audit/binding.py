@@ -16,7 +16,10 @@ from .contracts import AuditDefect, ObligationItem
 from .grounding import (
     _CALENDAR_PARTS,
     _COMPARISON,
+    _QUOTED_LIT,
     _extract_calls,
+    _filter_note_preserved,
+    _outside_quotes,
     _sql_annotations,
     _strip_assignment,
     plain_structured_defects,
@@ -136,7 +139,6 @@ _SYMBOLIC_COMPARATORS = (
 )
 # All verbal comparators above require a Latin letter or one of these characters.
 _COMPARATOR_HINT = re.compile(r"[A-Za-z≥≤不至大小高低晚早超]")
-_QUOTED_LIT = re.compile(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"")
 _SYMBOLIC_OP = re.compile(r">=|<=|(?<![<>!])>(?!=)|(?<![<>!])<(?!=)")
 _PLAIN_NUMBER = re.compile(r"[ \t]*[+-]?\d+(?:\.\d+)?%?(?=$|[，,；;。\r\n])")
 _SUBJECT_COMPARISON = re.compile(r"(?<![\w.])([\w.]+)[^\S\n]*(?=" + _COMPARISON.pattern + ")")
@@ -208,25 +210,35 @@ def _condition_links_preserved(source, fields):
 def _visible_condition(text, *, line_start=True):
     """Remove only proven link masks at prose boundaries, retaining authored spaces."""
     visible = project_markdown(text, line_start=line_start)
-    if "](" not in text:
+    if visible == text:
         return visible
     out = list(visible)
     for quoted in _QUOTED_LIT.finditer(text):
         out[quoted.start():quoted.end()] = quoted[0]
+    masks = []
     for match, end, _ in _markdown_links(text):
         left, right = match.start(), match.end(1)
-        if out[left] != " " or visible[right:end + 1].strip():
+        if out[left] == " " and not visible[right:end + 1].strip():
+            masks.extend(((left, left + 1), (right, end + 1)))
+    masks.extend(m.span() for m in re.finditer(r"[*_~]+", text))
+    for start, stop in masks:
+        if any(ch != " " for ch in out[start:stop]):
             continue
-        for start, stop in ((left, left + 1), (right, end + 1)):
-            adjacent = visible[max(0, start - 1):start] + visible[stop:stop + 1]
-            if re.search(r"[\u4e00-\u9fff]", adjacent) and not re.search(r"[+*/=<>!-]", adjacent):
-                out[start:stop] = [""] * (stop - start)
+        # Only remove characters introduced by projection. A space next to
+        # a Latin label can separate it from prose on the other side.
+        adjacent = text[max(0, start - 1):start] + text[stop:stop + 1]
+        if re.search(r"[\u4e00-\u9fff \t]", adjacent) and not re.search(r"[+*/=<>!-]", adjacent):
+            out[start:stop] = [""] * (stop - start)
     return "".join(out)
 
 
 def _normalize(text, comparators=_COMPARATORS):
     if not text:
         return text
+    return _outside_quotes(text, lambda part: _normalize_unquoted(part, comparators))
+
+
+def _normalize_unquoted(text, comparators):
     text = text.replace("＞", ">").replace("＜", "<").replace("＝", "=")
     if not _COMPARATOR_HINT.search(text):
         return text
@@ -387,14 +399,13 @@ def _split_top_level_clauses(
     sentences=False,
     split_commas=True,
     split_cells=True,
-    extra_separators="",
+    extra_separators=None,
     split_semicolons=True,
 ):
     separators = (
         ("；;" if split_semicolons else "")
         + "。\n"
         + ("，," if split_commas else "")
-        + extra_separators
     )
     if sentences:
         separators += "！？?" + ("|" if split_cells else "")
@@ -403,6 +414,8 @@ def _split_top_level_clauses(
     depth = 0
     quote = None
     for idx, ch in enumerate(text):
+        if idx < start:
+            continue
         if quote:
             if ch == quote:
                 quote = None
@@ -418,7 +431,10 @@ def _split_top_level_clauses(
         elif sentences and ch in "“‘`「":
             quote = {"“": "”", "‘": "’", "`": "`", "「": "」"}[ch]
         elif depth == 0:
-            if sentences and ch == ".":
+            separator = ch
+            if extra_separators and (match := extra_separators.match(text, idx)):
+                separator = match[0]
+            elif sentences and ch == ".":
                 # Keep decimal points (including .5) and qualified identifiers intact.
                 if idx + 1 < len(text) and (
                     text[idx + 1].isdigit()
@@ -432,7 +448,7 @@ def _split_top_level_clauses(
             part = text[start:idx].strip()
             if part:
                 clauses.append(part)
-            start = idx + 1
+            start = idx + len(separator)
     tail = text[start:].strip()
     if tail:
         clauses.append(tail)
@@ -710,35 +726,48 @@ def _clean_phrase(text):
     return _PHRASE_PUNCT.sub("", text).casefold()
 
 
-def _reference_preserved(original, literal, text, *, line_start):
+def _reference_preserved(original, literal, text, *, line_start, target=""):
     src = literal or original
-    links = _extract_md_links(src)
+    def visible_link(link):
+        label, url = link
+        return project_markdown(label).strip(), url.strip()
+
+    links = [visible_link(link) for link in _extract_md_links(src)]
     visible_src = project_markdown(src, line_start=line_start and original.startswith(src))
     src_nums = extract_numeric_facts(visible_src)
     if src_nums and not src_nums <= extract_numeric_facts(project_markdown(text)):
         return False
-    all_links = _extract_md_links(original)
+    visible_original = project_markdown(original, line_start=line_start)
+    all_links = [
+        visible_link((mark[1], url)) for mark, end, url in _markdown_links(original)
+        if visible_original[mark.start()] == " "
+        and not visible_original[mark.end(1):end + 1].strip()
+    ]
     if links and any(link not in all_links for link in links):
         return False
     if not links and all_links:
         # Locate the pointer in visible prose, never in a masked destination.
-        visible = project_markdown(original, line_start=line_start)
+        visible = visible_original
         pointer = visible_src.strip()
-        if not pointer or visible.count(pointer) != 1:
+        matches = [link for link in all_links if link[0] == pointer]
+        if matches:
+            links = matches
+        elif not pointer or visible.count(pointer) != 1:
             return False
-        start = visible.index(pointer)
-        stop = start + len(pointer)
-        for mark, _, url in _markdown_links(original):
-            if mark.start(1) < stop and start < mark.end(1):
-                if start > mark.start(1) or stop < mark.end(1):
-                    return False
-                links.append((mark[1], url))
+        else:
+            start = visible.index(pointer)
+            stop = start + len(pointer)
+            for mark, _, url in _markdown_links(original):
+                if mark.start(1) < stop and start < mark.end(1):
+                    if start > mark.start(1) or stop < mark.end(1):
+                        return False
+                    links.append(visible_link((mark[1], url)))
         if not links and (
             _extract_md_links(text) or re.search(r"https?://|\S+\.md\b", text)
             or _NEGATIVE.search(text) and not _NEGATIVE.search(pointer)
         ):
             return False
-    if any(len({u for name, u in all_links if name == label}) > 1 for label, _ in links):
+    if any(sum(name == label for name, _ in all_links) != 1 for label, _ in links):
         return False
     if not links:
         if _extract_md_links(text):
@@ -751,14 +780,13 @@ def _reference_preserved(original, literal, text, *, line_start):
         return _contains_term(_clean_phrase(cleaned), _clean_phrase(text))
 
     # Explicit targets take precedence over paths, filenames and prose labels.
-    linked = [(label.strip(), url.strip()) for label, url in links]
+    linked = links
     visible_text = project_markdown(text)
-    visible_original = project_markdown(original, line_start=line_start)
     if (_NEGATIVE.search(visible_text) and not _NEGATIVE.search(visible_src)) or not (
         extract_numeric_facts(visible_text) <= extract_numeric_facts(visible_original)
     ):
         return False
-    candidates = {(label.strip(), url.strip()) for label, url in _extract_md_links(text)}
+    candidates = {visible_link(link) for link in _extract_md_links(text)}
     if candidates and candidates != set(linked):
         return False
     # Check bare destinations even when the assertion also contains a valid link.
@@ -777,10 +805,15 @@ def _reference_preserved(original, literal, text, *, line_start):
             if token not in basenames:
                 return False
             explicit.update(path for path in targets if path.rsplit("/", 1)[-1] == token)
-    if candidates or explicit:
-        return (bool(candidates) or explicit == targets) and not any(
-            label in visible_text and (label, url) not in linked for label, url in all_links
-        )
+    if (candidates or explicit) and (
+        (not candidates and explicit != targets)
+        or any(label in visible_text and (label, url) not in linked for label, url in all_links)
+    ):
+        return False
+    if explicit:
+        for token in tokens:
+            if token in basenames or _LEADING_DOT_SLASH.sub("", token) in targets:
+                stripped = stripped.replace(token, " ")
 
     lowered = text.casefold()
 
@@ -791,15 +824,20 @@ def _reference_preserved(original, literal, text, *, line_start):
             and (not term.isascii() or _contains_term(term, text))
         )
 
-    check_words = False
-    for label, url in linked:
-        stem = url.rsplit("/", 1)[-1].strip().rsplit(".", 1)[0].strip()
-        if not named(stem):
-            if not named(label) or label not in text:
+    if len(linked) == 1 and (frame := re.fullmatch(
+        rf"(.+?)\s*(?:使用|参考|详见)文档\s*{re.escape(linked[0][0])}\s*[。.]?",
+        visible_text.strip(),
+    )):
+        subject = frame[1].strip()
+        return subject == target if target else subject in visible_original
+    if not candidates and not explicit:
+        for label, url in linked:
+            stem = url.rsplit("/", 1)[-1].strip().rsplit(".", 1)[0].strip()
+            if named(label) and label in text:
+                continue
+            if not named(stem) or stem == label:
                 return False
-            check_words = True
-    if not check_words:
-        return True
+            stripped = stripped.replace(stem, " ")
     # Resolve the complete label first, then check only its framing. A
     # destination can never supply prose or facts for the surrounding claim.
     for label, _ in linked:
@@ -807,12 +845,10 @@ def _reference_preserved(original, literal, text, *, line_start):
     stripped = re.sub(
         r"(?:用户)?需求为|文档|资料|参阅|\b(?:document|documentation)\b", " ", stripped, flags=re.I
     )
-    original_words = {tok.casefold() for tok in _PHRASE_PUNCT.split(visible_original)}
-    original_clean = _clean_phrase(visible_original)
+    # Additional facts must occur together with their subject, in source order.
     return all(
-        not word or word in {"时", "的"} or word in original_words or word in original_clean
-        for word in map(str.casefold, _PHRASE_PUNCT.split(stripped))
-    )
+        not word or word in {"时", "的"} for word in _PHRASE_PUNCT.split(stripped)
+    ) or visible_text.strip(" 。.") in visible_original
 
 
 _ALPHANUM_CODE_LITERAL = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_./-]+$")
@@ -1008,6 +1044,37 @@ def _preserves_trigger(claim, original, trigger):
     core = trigger.removesuffix("时")
     predicate = _EXC_COND_PREFIX.sub("", core, count=1)
     allowed_scope = {trigger, core, predicate, predicate + "时"}
+    if claim.statement_type == "exception" and (_NEGATIVE.search(trigger) or "缺失" in trigger):
+        branch = _trigger_result(original)
+        if not branch or branch[0] != trigger or claim.filters or claim.formula:
+            return False
+        result = branch[1]
+        actions = tuple(_split_top_level_clauses(result, sentences=True))
+        joined_actions = tuple(
+            _split_top_level_clauses(result, sentences=True, extra_separators=re.compile(r"并且"))
+        )
+        and_actions = tuple(
+            _split_top_level_clauses(result, sentences=True, extra_separators=re.compile(r"且"))
+        )
+        valid_splits = [
+            (result,),
+            actions,
+            (original.strip(" 。."),),
+            *(
+                split
+                for split in (joined_actions, and_actions)
+                if all(len(part) >= 2 for part in split)
+            ),
+        ]
+        exceptions = tuple(_normalize(e).strip(" 。.") for e in claim.exceptions)
+        assertion = _normalize(claim.assertion).strip(" 。.")
+        return (
+            len(claim.conditions) == 1
+            and _normalize(claim.conditions[0]).strip() in allowed_scope
+            and claim.scope.strip() in (_SAFE_NEGATIVE_SCOPES | allowed_scope | {"全局"})
+            and assertion in {original.strip(" 。."), result}
+            and exceptions in valid_splits
+        )
     return (
         claim.statement_type in {"definition", "filter", "boundary", "rule"}
         and not (claim.exceptions or claim.filters or claim.formula)
@@ -1645,7 +1712,7 @@ class _PairProof(Enum):
 
 def _time_branch(branch):
     parts = _split_top_level_clauses(
-        branch, sentences=True, split_commas=False, extra_separators="时"
+        branch, sentences=True, split_commas=False, extra_separators=re.compile("时")
     )
     if len(parts) != 2 or not branch.startswith(parts[0] + "时"):
         return None
@@ -1677,11 +1744,14 @@ def _paired_alternative(original, claim):
     ):
         return _PairProof.UNRELATED
     triggers = {first[0], second[0]}
-    conditions = {_normalize(c).strip() for c in claim.conditions}
+    conditions = {_normalize(c).strip(" 。.") for c in claim.conditions}
     if (
         len(triggers) == 2 and first[1] != second[1]
-        and second[0] in conditions
-        and conditions <= triggers
+        and _scope_safe(claim)
+        and not claim.scope.strip().startswith(("仅", "只", "限于"))
+        and conditions.intersection({first[0], branches[0]})
+        and conditions.intersection({second[0], branches[1]})
+        and conditions <= triggers.union(branches)
         and branches == _split_top_level_clauses(
             _normalize(claim.assertion), sentences=True, split_commas=False
         )
@@ -1959,6 +2029,44 @@ def _filter_call_preserved(original, linked):
             if not all(any(expr == req for expr in seen_exprs) for req in extra_predicates):
                 return False
     return preserved
+
+
+def _filter_formula_preserved(original, claim, literal):
+    """Bind a populated filter formula to a call node in its structured predicate."""
+    row = _table_cells(original) if "|" in original else None
+    predicate, note = row or (original.strip(), "")
+    expected = _sql_expression(predicate)
+    formula = claim.formula.strip()
+    actual = _sql_expression(formula)
+    if isinstance(expected, exp.Paren):
+        expected = expected.unnest()
+    if not isinstance(expected, (exp.Predicate, exp.Connector, exp.Not)):
+        return False
+    if literal and literal != formula:
+        required = _sql_expression(literal)
+        if (
+            actual is None or required is None
+            or not any(node == required for node in actual.walk())
+            or not re.search(rf"(?<![\w.]){re.escape(literal)}(?!\w)", formula)
+        ):
+            return False
+    if formula != predicate and (
+        not isinstance(actual, exp.Func) or not any(node == actual for node in expected.walk())
+    ):
+        return False
+    # SQL parsers can canonicalize function aliases and literal formats.
+    if not re.search(rf"(?<![\w.]){re.escape(formula)}(?!\w)", predicate):
+        return False
+    if claim.exceptions or any(field != predicate for field in claim.filters):
+        return False
+    if predicate not in (*claim.conditions, *claim.filters):
+        return False
+    if note:
+        return _filter_note_preserved(note, predicate, claim)
+    return (
+        all(field == predicate for field in claim.conditions)
+        and claim.assertion.strip(" 。.") in {"", predicate}
+    )
 
 
 def _formula_preserved(original, literal, linked, related, tree, facts):
@@ -3015,25 +3123,48 @@ def _exclusive_member(original, claim, obligation, items, companion):
     match = re.fullmatch(
         rf"(\w+)\s*[；;]\s*(({_IDENT_TOKEN})\s*仅代表(\w+))", meaning.strip(" 。.")
     )
-    if not match or claim.exceptions != (match[2],) or _NEGATIVE.search(meaning):
+    if not match or _NEGATIVE.search(meaning):
         return False
     general, exception, name, alternative = match.groups()
     member = name.strip("`")
+    member_token = rf"(?:`{re.escape(member)}`|{re.escape(member)})"
+    explicit = re.compile(rf"{member_token}\s*仅代表\s*{re.escape(alternative)}")
+    if len(claim.exceptions) != 1 or not explicit.fullmatch(claim.exceptions[0].strip(" 。.")):
+        return False
     if member not in _identifiers(names) or general == alternative:
         return False
-    subjects = {name, member, claim.target + "的 " + name, claim.target + "的" + name}
+    subject = re.compile(
+        rf"(?:{re.escape(claim.target)}\s*(?:的|[.：:])?\s*)?"
+        rf"(?:字段\s*)?{member_token}(?:\s*字段|的含义)?"
+    )
+
+    def owned(item):
+        return item.source_span == obligation.source_span and subject.fullmatch(
+            (item.applies_to or "").strip()
+        )
+
+    def excludes(item, category):
+        if item.kind not in {"NEGATION", "EXCEPTION"} or item.polarity != "EXCLUDED":
+            return False
+        return re.fullmatch(
+            rf"(?:{member_token}\s*)?"
+            rf"(?:(?:不属于|不代表|不是|排除|非)\s*)?{re.escape(category)}",
+            item.value_or_operator or "",
+        )
+
     if any(
-        o.applies_to in subjects
-        and o.source_span == obligation.source_span
-        and o.kind in {"FACT", "DEFINITION"}
-        and o.polarity in {"REQUIRED", "NEUTRAL"}
-        and o.value_or_operator == general
+        owned(o) and (
+            excludes(o, alternative)
+            or (
+                o.kind in {"FACT", "DEFINITION"}
+                and o.polarity in {"REQUIRED", "NEUTRAL"}
+                and o.value_or_operator == general
+            )
+        )
         for o in companion
     ):
         return False
-    local = [
-        o for o in items if o.applies_to in subjects and o.source_span == obligation.source_span
-    ]
+    local = [o for o in items if owned(o)]
     definitions = [
         o
         for o in local
@@ -3050,7 +3181,7 @@ def _exclusive_member(original, claim, obligation, items, companion):
             o.value_or_operator in {alternative, "仅代表" + alternative, exception}
             for o in definitions
         )
-        and all(o.value_or_operator == general for o in exclusions)
+        and all(excludes(o, general) for o in exclusions)
     )
 
 
@@ -3266,7 +3397,8 @@ def validate_semantic_binding(
         for claim in linked_claims:
             if claim.statement_type == "reference" and (
                 not _reference_preserved(
-                    evidence.text, raw_literal, claim.assertion, line_start=line_start
+                    evidence.text, raw_literal, claim.assertion, line_start=line_start,
+                    target=claim.target,
                 )
                 or (
                     claim.scope
@@ -3329,8 +3461,7 @@ def validate_semantic_binding(
         ):
             return []
         return defect("EXCEPTION_OMISSION")
-    # Compare the raw expression before projection can drop a unary sign or
-    # comparator normalization can rewrite the contents of a quoted operand.
+    # Compare the raw expression before projection can drop a unary sign.
     aggregate_scope = (
         kind == "SCOPE" and not excluded and len(linked_claims) == 1
         and _scope_with_aggregate(evidence.text, raw_literal.strip(), linked_claims[0])
@@ -3339,7 +3470,7 @@ def validate_semantic_binding(
     # would discard a leading number or arithmetic operator.
     visible_source = (
         _visible_condition(evidence.text, line_start=line_start)
-        if kind in {"CONDITION", "FILTER"} and "](" in evidence.text
+        if kind in {"CONDITION", "FILTER"}
         else project_markdown(evidence.text, line_start=line_start)
     )
     original = _normalize(visible_source)
@@ -3350,6 +3481,18 @@ def validate_semantic_binding(
     )
     linked_claims = [_visible_claim(c, evidence.text, visible_source) for c in linked_claims]
     related_claims = [_visible_claim(c, evidence.text, visible_source) for c in related_claims]
+    if kind in {"CONDITION", "FILTER"}:
+        # A verbatim assertion cannot vouch for whitespace lost in another field.
+        masked = visible_source != evidence.text
+        compact = "".join(original.split())
+        for claim in linked_claims:
+            for field in (*claim.conditions, *claim.filters):
+                value = _normalize(field).strip()
+                if value not in original and (masked or "".join(value.split()) in compact):
+                    return defect("CONDITION_OMISSION")
+            assertion = _normalize(claim.assertion).strip()
+            if assertion not in original and "".join(assertion.split()) == compact:
+                return defect("CONDITION_OMISSION")
     alternative = _PairProof.UNRELATED
     if kind == "CONDITION" and excluded:
         if len(linked_claims) == 1 and _affirmative_trigger(
@@ -3389,9 +3532,16 @@ def validate_semantic_binding(
         if same_claim and "仅代表" in original:
             if _exclusive_member(original, claim, obligation, same_claim, companion):
                 linked_claims = [replace(claim, exceptions=(literal,) if excluded else ())]
-            elif excluded and any("仅代表" in e for e in claim.exceptions):
+            elif (excluded or obligation in same_claim) and any(
+                "仅代表" in e for e in claim.exceptions
+            ):
                 return defect("EXCEPTION_OMISSION")
         if kind in {"EXCEPTION", "SCOPE", "CONDITION"}:
+            if (
+                (claim.exceptions or (claim.statement_type == "boundary" and "仅" in original))
+                and _paired_alternative(original, claim) is _PairProof.INVALID
+            ):
+                return defect("EXCEPTION_OMISSION" if excluded else "NEGATION_INVERSION")
             alternative = _scoped_alternative(original, literal, claim, related_claims)
             if alternative is _PairProof.INVALID:
                 return defect("EXCEPTION_OMISSION" if excluded else "NEGATION_INVERSION")
@@ -3602,6 +3752,15 @@ def validate_semantic_binding(
     }
     cells = _table_cells(original) if "|" in original else None
     branch = _trigger_result(cells[1] if cells else original)
+    if (
+        excluded and branch and not cells and (_NEGATIVE.search(branch[0]) or "缺失" in branch[0])
+        and not _NEGATIVE.search(branch[1])
+        and any(
+            c.statement_type == "exception" and not _preserves_trigger(c, original, branch[0])
+            for c in linked_claims
+        )
+    ):
+        return defect("EXCEPTION_OMISSION")
     if not excluded and (required or check_symbolic):
         affirmative = _claims_affirmative(linked_claims)
         statements = text if affirmative == raw_claims else _normalize(affirmative)
@@ -3686,14 +3845,31 @@ def validate_semantic_binding(
     )
     if errors:
         return [d.model_copy(update={"quote": obligation.source_span}) for d in errors]
+    populated_filter = (
+        kind in {"FORMULA", "FILTER", "CONDITION"}
+        and any(c.statement_type == "filter" and c.formula for c in linked_claims)
+        and any(name.isascii() for _, name, _ in _extract_calls(original))
+    )
+    if populated_filter and not all(
+        c.statement_type == "filter"
+        and _filter_formula_preserved(original, c, literal if kind == "FORMULA" else "")
+        for c in linked_claims
+    ):
+        return defect("FORMULA_OR_UNIT_DRIFT")
     if kind == "FORMULA":
-        if not _formula_preserved(
+        if not populated_filter and not _formula_preserved(
             original, literal, linked_claims, related_claims or linked_claims, formula_ast, facts
         ):
             return defect("FORMULA_OR_UNIT_DRIFT")
         formulas = "\n".join(c.formula for c in linked_claims if c.formula)
         if formulas:
             text = _normalize(formulas)
+    # A proven predicate and its explicitly structured note already establish
+    # both cells. The definition-row fallback expects a different relationship.
+    filter_note = bool(
+        populated_filter and cells and literal and literal in cells[1]
+        and all(literal in c.conditions for c in linked_claims)
+    )
     selection = trigger_proved = False
     if kind in {"CONDITION", "FILTER"} and not excluded:
         if cells and _SELECTION_CELL.fullmatch(cells[0]):
@@ -3731,7 +3907,7 @@ def validate_semantic_binding(
                 trigger_proved = True
     if (
         kind == "CONDITION"
-        and not (selection or trigger_proved)
+        and not (selection or trigger_proved or filter_note)
         and not excluded
         and literal
         and "|" in original

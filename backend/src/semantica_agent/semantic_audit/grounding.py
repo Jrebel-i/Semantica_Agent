@@ -22,6 +22,21 @@ _COMPARISON = re.compile(
 _INTERVAL = re.compile(
     r"(\d{4}-\d\d-\d\d)\s*(?:至|到|through|to|and|\.{2,}|[-—–~,/])\s*(\d{4}-\d\d-\d\d)", re.I
 )
+_QUOTED_LIT = re.compile(r"'(?:''|\\.|[^'\\])*'|\"(?:\"\"|\\.|[^\"\\])*\"")
+
+
+def _outside_quotes(text, transform):
+    if "'" not in text and '"' not in text:
+        return transform(text)
+    pieces = []
+    start = 0
+    for match in _QUOTED_LIT.finditer(text):
+        pieces.extend((transform(text[start:match.start()]), match[0]))
+        start = match.end()
+    pieces.append(transform(text[start:]))
+    return "".join(pieces)
+
+
 _CALL_TOKEN = re.compile(
     r"(?<![\w.])(?:(not)\s+)?((?:[^\W\d_]|_)[\w.]*)\s*\(|[(),]",
     re.I,
@@ -184,6 +199,10 @@ def parse_plain_formula_ast(text, *, allow_assignment=False):
 
 
 def _canonical_arg(value):
+    return _outside_quotes(value.strip(), _canonical_unquoted_arg)
+
+
+def _canonical_unquoted_arg(value):
     return re.sub(r"\s*([(),+\-*/÷×=<>!]+)\s*", r"\1", " ".join(value.split())).casefold()
 
 
@@ -246,15 +265,17 @@ def _separate_parallel_annotations(text):
 
 def _extract_calls(text, *, include_annotations=False, outer_only=False, raw=False):
     if raw:
-        text = text.translate(str.maketrans("（），", "(),"))
+        text = _outside_quotes(text, lambda part: part.translate(str.maketrans("（），", "(),")))
     else:
-        text = unicodedata.normalize("NFKC", text)
+        text = _outside_quotes(text, lambda part: unicodedata.normalize("NFKC", part))
     if "(" not in text or not _CALL_START.search(text):
         return set()
     text = _separate_parallel_annotations(text)
     calls = set()
     stack = []
-    for token in _CALL_TOKEN.finditer(text):
+    # Keep offsets into the original arguments while hiding quoted delimiters.
+    syntax = _QUOTED_LIT.sub(lambda match: "\0" * len(match[0]), text)
+    for token in _CALL_TOKEN.finditer(syntax):
         if token[0].endswith("("):
             stack.append((token, [], token.end()))
         elif stack:
@@ -289,6 +310,10 @@ def validate_quote(source, quote):
 
 
 def _normalize_comparisons(text: str) -> str:
+    return _outside_quotes(text, _normalize_unquoted_comparisons)
+
+
+def _normalize_unquoted_comparisons(text):
     return unicodedata.normalize("NFKC", text).replace("≥", ">=").replace("≤", "<=")
 
 
@@ -714,6 +739,10 @@ def _ordered_annotations(source, candidate):
             or re.fullmatch(r"[\u4e00-\u9fff]+(?:[ \t]*/[ \t]*[\u4e00-\u9fff]+)+", inner)
         ):
             pattern += rf"|[:：,，][ \t]*+{body}"
+            # An explicit gloss can introduce a token, example or directed pair.
+            # Keep its exact spelling and direction, including case and units.
+            if re.fullmatch(r"(?:如[ \t]+)?\w+(?:[ \t]*[→←↔][ \t]*\w+)?", inner):
+                pattern += rf"|[,，]?[ \t]*即[ \t]*+{re.escape(inner)}"
         match = re.compile(rf"{head[1]}[ \t]*+(?:{pattern})").match(candidate, right)
         if not match or _operand_boundaries(
             unicodedata.normalize("NFKC", candidate[: match.start()]),
@@ -1146,29 +1175,77 @@ def _predicate_spacing(text):
     )
 
 
+def _filter_note_preserved(note, predicate, claim):
+    """Prove the complete prose cell independently of the executable formula."""
+    fields = _claim_fields(claim)
+    assertion = fields[0].strip(" 。.")
+    cells = assertion.strip("|").split("|")
+    if len(cells) == 2 and cells[0].strip() == predicate:
+        assertion = cells[1].strip()
+    elif assertion.startswith(predicate):
+        assertion = assertion[len(predicate):].lstrip(" ,，;；\n")
+    match = _PROSE_REGION.fullmatch(note)
+    if not match or not _CJK_HEAD.fullmatch(match[1]):
+        return False
+    owner, content = match.groups()
+    if not re.fullmatch(r"[\w \t→←↔]+", content):
+        return False
+    notes = [field for field in fields[1:] if field != predicate]
+    if any(field != content and not _ordered_annotations(note, field) for field in notes):
+        return False
+    if assertion == owner:
+        return content in notes
+    if not assertion:
+        return any(field != content for field in notes)
+    return _ordered_annotations(note, assertion)
+
+
 def _qualified_row(source, claims):
     """Recognize a predicate and qualification, optionally headed by its field."""
-    if not claims or "|" not in source or "%" not in source:
+    if not claims or "|" not in source:
         return None
-    cells = [cell.strip() for cell in source.strip().split("|")]
-    if len(cells) != 4 or cells[0] or cells[3] or not cells[1]:
+    def row_cells(text):
+        row = text.strip().removeprefix("|").removesuffix("|")
+        return [cell.strip() for cell in row.split("|")]
+
+    cells = row_cells(source)
+    if len(cells) != 2 or not cells[0]:
         return None
-    note = _PROSE_REGION.fullmatch(cells[2])
+    predicate, qualification = cells
+    if (
+        len(claims) == 1 and getattr(claims[0], "statement_type", None) == "filter"
+        and claims[0].formula and _extract_calls(predicate)
+        and _filter_note_preserved(qualification, predicate, claims[0])
+    ):
+        return _facts_plain(qualification)[1]
+    if (
+        len(claims) == 1 and isinstance(claims[0], str) and source != claims[0]
+        and _extract_calls(predicate)
+        and _PROSE_REGION.fullmatch(qualification) and _outer_annotation_calls(qualification)
+        and "|" in claims[0]
+    ):
+        rendered = row_cells(claims[0])
+        if len(rendered) != 2 or rendered[0] != predicate or not _ordered_annotations(
+            qualification, rendered[1]
+        ):
+            return set()
+        return _facts_plain(qualification)[1]
+    note = _PROSE_REGION.fullmatch(qualification)
     if not note or not _CJK_HEAD.fullmatch(note[1]) or not _PERCENT_NOTE.fullmatch(note[2]):
         return None
     fields = _complete_claim(claims[0]).splitlines()
-    if len(fields) == 3 and re.match(rf"{re.escape(fields[0])}\b", cells[1]):
+    if len(fields) == 3 and re.match(rf"{re.escape(fields[0])}\b", predicate):
         fields = fields[1:]
     if len(fields) != 2:
-        return set() if fields == [cells[1]] else None
-    if len(claims) != 1 or _predicate_spacing(fields[0]) != _predicate_spacing(cells[1]):
+        return set() if fields == [predicate] else None
+    if len(claims) != 1 or _predicate_spacing(fields[0]) != _predicate_spacing(predicate):
         return set()
     condition = fields[1]
     # Stage 2 normalizes comparison symbols in the evidence before binding.
     if hasattr(claims[0], "assertion"):
         condition = condition.replace("≥", ">=").replace("≤", "<=")
-    if condition == cells[2] or _owned_rendering(*note.groups(), condition):
-        return _facts_plain(cells[2])[1]
+    if condition == qualification or _owned_rendering(*note.groups(), condition):
+        return _facts_plain(qualification)[1]
     return set()
 
 
@@ -1272,6 +1349,17 @@ def plain_structured_defects(
         row = _qualified_row(original, claims or [candidate])
         if not local and row is None and (not claims or len(claims) == 1):
             rendered = _complete_claim(claims[0]) if claims else candidate
+            if claims and hasattr(claims[0], "assertion"):
+                claim = claims[0]
+                # Default metadata cannot supply a missing qualifier. For a
+                # standalone gloss, prove the entire assertion on its own.
+                if (
+                    not (claim.conditions or claim.exceptions or claim.filters or claim.formula)
+                    and not any(claim.interval)
+                    and (not claim.unit or "unit" in claim.defaulted_fields)
+                    and claim.scope.strip() in {"", "全部", "全局", "不适用", claim.target}
+                ):
+                    rendered = project_markdown(claim.assertion)
             if original != rendered:
                 left, right = heading_lines or (original, rendered)
                 annotations = (
