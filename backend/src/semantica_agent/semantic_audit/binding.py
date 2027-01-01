@@ -2039,7 +2039,28 @@ def _structural_unit(original, claim, subject, literal, related):
     return literal if valid and claim.unit == literal else ""
 
 
-def _unit_evidence(clauses, name, literal, subject, original):
+_COUNT_INTRO = re.compile(r"^(?:引用|内部|外部|共|共计|总计|合计|含|包含|有|为|[：:\s])*$")
+
+
+def _unit_evidence(clauses, name, literal, subject, original, *, count_cell=None):
+    if count_cell is not None:
+        body, unit = count_cell
+        count = _TABLE_COUNT.search(body)
+        if not count:
+            return False
+        count_clause = next(
+            (c for c in _split_top_level_clauses(body, sentences=True) if count.group(0) in c),
+            "",
+        )
+        # Reject any competing subject noun (e.g., "乙类有/乙类包含 14 项") before the count.
+        before_in_clause = count_clause[: count_clause.find(count.group(0))].strip()
+        prefix_tail = before_in_clause.removeprefix(name).strip() if name else before_in_clause
+        if not _COUNT_INTRO.fullmatch(before_in_clause) and not (
+            name and before_in_clause.startswith(name) and _COUNT_INTRO.fullmatch(prefix_tail)
+        ):
+            return False
+        return _count_unit_matches(count, literal) and _count_unit_matches(count, unit)
+
     # Check the whole span before selecting the requested value. Peer claims
     # are optional and cannot establish absence of competing measurements.
     assignments = []
@@ -2088,7 +2109,7 @@ def _unit_evidence(clauses, name, literal, subject, original):
     return bool(re.fullmatch(rf"{re.escape(name)}\s*{re.escape(literal)}", part, re.I))
 
 
-def _described_owner(original, subject, linked, related, literal):
+def _described_owner(original, subject, linked, related, literal, *, count_row=None):
     """Resolve a descriptive subject only with independent, local field evidence."""
     names = {
         name.strip().casefold()
@@ -2125,6 +2146,20 @@ def _described_owner(original, subject, linked, related, literal):
         for part in clauses
     ):
         return None
+    if count_row:
+        claim = candidates[0]
+        body = count_row[1]
+        assertion = _normalize(claim.assertion).strip()
+        if (
+            (assertion != body and _table_cells(assertion) != count_row)
+            or "unit" in claim.defaulted_fields
+            or not claim.unit
+            or not _unit_evidence(
+                clauses, name, literal, subject, original, count_cell=(body, claim.unit)
+            )
+        ):
+            return None
+        return name
     named = _contains_term(name, original)
     # A frozen target can be implicit in a field row. Require the owning
     # assertion itself to preserve that evidence, including its qualifiers.
@@ -2162,7 +2197,27 @@ def _grain_matches(value, match):
     return operand == _grain_value(match)
 
 
-def _measurement_owners(original, subject, claims, unit):
+def _measurement_owners(original, subject, claims, unit, *, count_row=None):
+    if count_row:
+        owner, body = count_row
+        # Only the entire first cell can introduce a description. A list is
+        # one collective owner, never a set of independently selectable names.
+        label = (subject or "").strip()
+        suffix = label.removeprefix(owner).strip()
+        body_clauses = {
+            c.strip() for c in _split_top_level_clauses(body, sentences=True) if c.strip()
+        }
+        if (
+            not label.startswith(owner)
+            or re.search(r"[和与及或、]", suffix)
+            or (suffix and suffix.removeprefix("的") not in body_clauses)
+        ):
+            return []
+        return [
+            c
+            for c in claims
+            if {v.strip() for v in (c.object_name, c.target) if v} == {owner}
+        ]
     if not subject and unit and len(claims) > 1:
         annotated = {
             match["subject"]
@@ -2346,7 +2401,71 @@ def _visible_claim(claim: SemanticClaimView, source: str, visible: str) -> Seman
     )
 
 
-def _descriptive_count(original, literal, claims, subject):
+_COUNT_UNIT = r"[项个条种组类次份件位笔]"
+_TABLE_COUNT = re.compile(
+    rf"(?<![A-Za-z0-9_.<>=+\-/])(?P<number>\d+)[ \t]*(?P<unit>{_COUNT_UNIT})"
+    r"(?![A-Za-z0-9_/%\u4e00-\u9fff])"
+)
+_CJK_NUM_COUNT = re.compile(rf"[一二两三四五六七八九十百千万零〇]+[ \t]*{_COUNT_UNIT}")
+
+
+def _count_unit_matches(count, value):
+    # A qualifier can only consume complete adjacent words to the left of this
+    # exact quantity. Ellipses stand for the quantity alone.
+    match = re.fullmatch(
+        rf"(?P<prefix>[\u4e00-\u9fff]{{0,4}})\s*(?P<number>\d+|\.\.\.|…)?\s*{count['unit']}",
+        value.strip(),
+    )
+    if not match:
+        return False
+    before = re.sub(r"[为：:]\s*$", "", count.string[: count.start()].rstrip())
+    prefix = match["prefix"]
+    if prefix:
+        if not before.endswith(prefix):
+            return False
+        head = before[: len(before) - len(prefix)]
+        if head and not re.search(r"(?:[\s，,；;：:、。|]|引用|包含|共计|合计)$", head):
+            return False
+    return match["number"] in {None, count["number"]} or (
+        bool(prefix) and match["number"] in {"...", "…"}
+    )
+
+
+def _descriptive_count(original, literal, claims, subject, related):
+    # Failed row proofs must not fall through to scalar unit matching, which
+    # cannot establish ownership of the quantity or preserve the other clauses.
+    if (
+        "|" in original
+        and "/" not in literal
+        and re.search(rf"{_COUNT_UNIT}$", literal)
+        and re.search(rf"\d[\s\W_]*{_COUNT_UNIT}", original)
+    ):
+        row = _table_cells(original)
+        if not row:
+            return None
+        owner, body = row
+        count_match = _TABLE_COUNT.search(body)
+        other_clauses = [
+            c
+            for c in _split_top_level_clauses(body, sentences=True)
+            if not (count_match and count_match.group(0) in c)
+        ]
+        if (
+            not count_match
+            or len(claims) != 1
+            or len(re.findall(r"\d+", original)) != 1
+            or _CJK_NUM_COUNT.search(original)
+            or _MEASUREMENT.search(original)
+            or (other_clauses and _competing_unit((owner, "，".join(other_clauses))))
+            or any(
+                peer != claims[0] and (peer.unit or _TABLE_COUNT.search(peer.assertion))
+                for peer in related
+            )
+            or not _measurement_owners(original, subject, claims, literal, count_row=row)
+            or not _described_owner(original, subject, claims, related, literal, count_row=row)
+        ):
+            return None
+        return True
     if not re.fullmatch(r"(?:\d+\s*)?[项个条种组类次份件位]", literal):
         return False
     number = literal[:-1].strip() or r"\d+"
@@ -2702,8 +2821,12 @@ def validate_semantic_binding(
     classifier = (
         kind == "UNIT"
         and not wildcard
-        and _descriptive_count(original, literal, linked_claims, obligation.applies_to)
+        and _descriptive_count(
+            original, literal, linked_claims, obligation.applies_to, related_claims
+        )
     )
+    if classifier is None:
+        return defect("FORMULA_OR_UNIT_DRIFT")
     measurement = _MEASUREMENT.search(original) if kind in {"FACT", "DEFINITION", "SCOPE"} else None
     if (
         measurement
