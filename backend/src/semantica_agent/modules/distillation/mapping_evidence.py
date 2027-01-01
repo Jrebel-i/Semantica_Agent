@@ -33,6 +33,131 @@ def _term(value):
 _BINDING_TYPES = {"definition", "concept", "dimension", "enum", "enumeration"}
 
 
+_DEFINITION_KEYS = {
+    "名称": "name",
+    "指标名称": "name",
+    "概念名称": "name",
+    "数据表": "table",
+    "来源表": "table",
+    "物理字段": "column",
+    "指标字段": "column",
+    "字段": "column",
+}
+
+
+_EXPRESSION = re.compile(
+    r"[+*/=×÷−<>]|\w\s*-\s*\w|公式|操作数|引用|例外|\b(?:sum|avg|min|max|count)\s*\(", re.I
+)
+
+
+def binding_expression(text):
+    return bool(_EXPRESSION.search(text))
+
+
+def definition_rows(text, *, full_lines=None, end_line=None, section_id=None):
+    """Parse one complete binding block. Never select an operand from a longer declaration."""
+    rows = []
+    for line in text.splitlines():
+        cells = line.strip().removeprefix("|").removesuffix("|").split("|")
+        key = _DEFINITION_KEYS.get(cells[0].strip()) if len(cells) >= 2 else None
+        rows.append((key, cells[1].strip() if len(cells) == 2 else ""))
+    keys = {key for key, _ in rows}
+    if len(keys & {"name", "table", "column"}) < 2:
+        return None
+    if len(rows) != 3 or rows[0][0] != "name" or keys != {"name", "table", "column"}:
+        raise ValueError("定义映射行不完整或有歧义")
+    # Any further row makes this longer than the supported three-row grammar.
+    if full_lines and end_line and end_line < len(full_lines):
+        following = full_lines[end_line]
+        if isinstance(following, dict):
+            following = (
+                following.get("text")
+                if following.get("section_id", section_id) == section_id
+                else ""
+            )
+        if not isinstance(following, str) or "|" in following:
+            raise ValueError("定义映射包含额外行")
+    values = dict(rows)
+    name = values["name"]
+    if re.fullmatch(r"`[^`]+`", name):
+        name = name[1:-1]
+    table = _unquote_identifier(values["table"])
+    column = _unquote_identifier(values["column"])
+    if (
+        not name
+        or binding_expression(name)
+        or not _table_parts(table)
+        or not _IDENTIFIER.fullmatch(column)
+    ):
+        raise ValueError("定义需要唯一来源表与单一物理列")
+    return name, table, column
+
+
+def direct_mapping(text, names, table, column, *, condition=None, allow_fragment=False):
+    """Require a complete, affirmative declaration, including its owning subject."""
+    text = _unquote_identifier(_term(text)).rstrip("。.")
+    subject = "|".join(re.escape(_term(name)) for name in names if name)
+    table = re.escape(_term(table))
+    column = re.escape(_term(column).split(".")[-1])
+    physical = rf"{table}\s*(?:\.|的\s*(?:字段|列)?|,\s*(?:字段|列))\s*{column}"
+    if allow_fragment and re.fullmatch(
+        rf"(?:{subject})?\s*(?:{physical}|{table}\s+/\s+{column})", text
+    ):
+        return True
+    if condition:
+        suffix = rf"[,;。]\s*(?:条件|筛选|过滤|where)\s*:?\s*{re.escape(_term(condition))}$"
+        text, count = re.subn(suffix, "", text)
+        if not count:
+            return False
+        text = text.rstrip()
+    if binding_expression(text) or re.search(r"或|条件|筛选|过滤", text):
+        return False
+    return bool(
+        re.fullmatch(
+            rf"(?:{subject})\s*(?:对应|映射到|绑定到|使用|为|:|(?:指|是)[^。;\n]+。来源表)\s*{physical}",
+            text,
+        )
+    )
+
+
+def grounded_identifiers(excerpts, table, columns):
+    """A verified receipt must still have one source containing all its identifiers."""
+    return any(
+        all(_matches_mapping(value, folded, identifier=True) for value in (table, *columns))
+        for folded in map(_fold, excerpts)
+    )
+
+
+def _definition_span(mention, item, text, full_lines):
+    """A verified candidate may cover the two metadata rows after its name mention."""
+    first, last = item["start_line"], item["end_line"]
+    if (
+        not full_lines
+        or last > len(full_lines)
+        or last != first + 2
+        or first != mention["start_line"]
+        or mention["end_line"] != first
+        or mention.get("start_offset") is not None
+        or not all(mention.get(k) for k in ("doc_id", "version_id", "section_id"))
+    ):
+        return None
+    rows = []
+    for number, row in enumerate(full_lines[first - 1 : last], first):
+        if isinstance(row, dict):
+            if (
+                row.get("line_no", number) != number
+                or row.get("section_id", mention["section_id"]) != mention["section_id"]
+            ):
+                return None
+            row = row.get("text")
+        if not isinstance(row, str):
+            return None
+        rows.append(row)
+    if rows[0] != text:
+        return None
+    return "\n".join(rows)
+
+
 def _interval(item):
     """Half-open coordinates. A whole line ends at the next line's start."""
     first, last = item["start_line"], item["end_line"]
@@ -312,7 +437,7 @@ class CandidateIndex:
                 tables.pop(name[-2:], None)
         return tables
 
-    def _project(self, item, text, mention_text, *, prefix_text=""):
+    def _project(self, item, text, mention_text, *, prefix_text="", full_lines=None):
         blocked = {"physical_mapping_blocked": True}
         if not self.recall_index.in_scope(item) or item.get("role_verified") is False:
             return blocked
@@ -353,6 +478,48 @@ class CandidateIndex:
             and fields["proposed_column"] != columns[0]
         ):
             return blocked
+        try:
+            binding = definition_rows(
+                text,
+                full_lines=full_lines,
+                end_line=item["end_line"],
+                section_id=item["section_id"],
+            )
+        except ValueError:
+            return blocked
+        if binding:
+            name, table, column = binding
+            if (
+                (
+                    _term(name) != _term(item["term"])
+                    and not _term(name).startswith(_term(item["term"]) + " ")
+                )
+                or _term(table) != _term(fields["proposed_table_ref"])
+                or [_term(column)] != [_term(c) for c in columns]
+            ):
+                return blocked
+        elif not any(
+            k in fields for k in ("proposed_columns", "proposed_predicate", "proposed_role_alias")
+        ):
+            direct_target = text
+            if (
+                full_lines
+                and item.get("start_offset") is not None
+                and item.get("start_line") == item.get("end_line")
+                and 1 <= item["start_line"] <= len(full_lines)
+            ):
+                frozen_row = full_lines[item["start_line"] - 1]
+                row_text = frozen_row.get("text") if isinstance(frozen_row, dict) else frozen_row
+                if isinstance(row_text, str):
+                    direct_target = row_text
+            if not direct_mapping(
+                direct_target,
+                [item["term"]],
+                fields["proposed_table_ref"],
+                columns[0],
+                allow_fragment=True,
+            ):
+                return blocked
         matches = self.tables.get(_table_parts(fields["proposed_table_ref"]), ())
         if len(matches) != 1:
             return blocked
@@ -380,15 +547,27 @@ class CandidateIndex:
                 if owner is not None and owner != (span, mention.get("mention_id")):
                     continue
                 if not span[0] <= anchor[0] < anchor[1] <= span[1]:
-                    continue
-                if item.get("physical_mapping_blocked"):
+                    if owner is None or kind != "definition" or anchor[0] != span[0]:
+                        continue
+                    excerpt = _definition_span(mention, item, text, full_lines)
+                    evidence = {"physical_mapping_blocked": True}
+                    if excerpt and not item.get("physical_mapping_blocked"):
+                        evidence = self._project(item, excerpt, text, full_lines=full_lines)
+                    if evidence.get("b_column_verified"):
+                        evidence["definition_anchor"] = {
+                            k: mention[k]
+                            for k in ("doc_id", "version_id", "section_id", "start_line")
+                        } | {"end_line": item["end_line"]}
+                elif item.get("physical_mapping_blocked"):
                     evidence = {"physical_mapping_blocked": True}
                 else:
                     excerpt = _candidate_text(mention, item, text, full_lines)
                     if excerpt is None:
                         continue
                     prefix = _candidate_prefix(mention, item, text) if anchor != span else ""
-                    evidence = self._project(item, excerpt, text, prefix_text=prefix)
+                    evidence = self._project(
+                        item, excerpt, text, prefix_text=prefix, full_lines=full_lines
+                    )
                     if owner is None and anchor != span and evidence.get("b_column_verified"):
                         continue
                 if evidence not in candidates:
