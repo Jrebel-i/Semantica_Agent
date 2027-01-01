@@ -129,11 +129,17 @@ class ReferenceResolution(StrEnum):
 
 class PlanBlocker(ValueError):
     def __init__(
-        self, code: str, message: str, *, reference_resolution: ReferenceResolution | None = None
+        self,
+        code: str,
+        message: str,
+        *,
+        reference_resolution: ReferenceResolution | None = None,
+        target: str | None = None,
     ):
         super().__init__(message)
         self.code = code
         self.reference_resolution = reference_resolution
+        self.target = target
 
 
 @dataclass
@@ -1607,12 +1613,16 @@ class NativePlan:
         r = claim.statement
         _, owner = self.owner(r.business_domain)
         if not owner:
-            raise PlanBlocker("DEPENDENCY_UNPROVEN", "场景须有真实归属本体")
+            raise PlanBlocker("DEPENDENCY_UNPROVEN", "场景须有真实归属本体", target=r.target)
+        if not r.metric_names:
+            raise PlanBlocker("DEPENDENCY_UNPROVEN", "场景缺少可核验的指标成员", target=r.target)
         members = []
         for name in r.metric_names:
             refs = self._resolve_metric_refs(name, r, metrics)
             if len(refs) != 1 or refs & self.unassigned.keys():
-                raise PlanBlocker("DEPENDENCY_AMBIGUOUS", "场景指标缺失、歧义或尚未归属本体")
+                raise PlanBlocker(
+                    "DEPENDENCY_AMBIGUOUS", "场景指标缺失、歧义或尚未归属本体", target=r.target
+                )
             members.extend(refs)
         ref = f"scenario:{_domain(r.business_domain)}__s{digest(r.target)[:20]}"
         description = _project(
@@ -1625,7 +1635,7 @@ class NativePlan:
         if description is None or not _public_label_ok(
             _public_name(r), self.restricted_identifiers
         ):
-            raise PlanBlocker("PUBLIC_TEXT_UNSAFE", "场景包含受限内容")
+            raise PlanBlocker("PUBLIC_TEXT_UNSAFE", "场景包含受限内容", target=r.target)
         entry = dict(
             ref=ref,
             display_name=_public_name(r),
