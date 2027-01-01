@@ -42,6 +42,7 @@ def _stage2(source, *assertions):
         ("样本甲项(tag)。仅乙项", "样本甲项(tag)。仅 乙项"),
         ("样本甲项(tag)", "样本甲项(tag)。"),
         ("样本甲项(tag)；SUM(col_a)", "样本甲项(tag)；SUM( col_a )"),
+        ("样本甲项(x2)", "样本 甲项(x2)"),
         ("样本甲项（tag）；fn_a(col_a)", "样本 甲项 (tag)；fn_a(col_a)"),
         ("样本甲项(tag)；col_a / col_b", "样本 甲项（tag）；col_a / col_b"),
         ("样本甲项(tag)；fn_a(123)", "样本 甲项(tag)；fn_a(123)"),
@@ -97,6 +98,10 @@ def test_label_spacing(check, source, candidate):
             "样本 甲项(tag)；STR_TO_TIME('；')；STR_TO_TIME('；')",
         ),
         ("样本甲项(x²)", "样本 甲项(x2)"),
+        ("样本甲项(xⁿ)", "样本 甲项(xn)"),
+        ("样本甲项(ｔａｇ)", "样本 甲项(tag)"),
+        ("样本甲项(tag)；乙项(ｂ)", "样本 甲项(tag)；乙项(b)"),
+        ("样本甲项(tag)；col_a / col_b²", "样本 甲项(tag)；col_a / col_b2"),
     ],
 )
 def test_mutations_veto_coverage(check, source, candidate):

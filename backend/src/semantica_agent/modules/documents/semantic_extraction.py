@@ -2245,7 +2245,10 @@ def trace_defects(
         rel_key = tuple(sorted(related_ids or d.claim_ids))
         emitted = set()
         for expected, actual, call_intervals, claim_scope in calls:
+            raw_src = None
             if expected == original:
+                if structured_source == original:
+                    raw_src = visible_source
                 expected = structured_source
             scope_key = tuple(getattr(c, "mention_id", None) or id(c) for c in claim_scope)
             key = (
@@ -2254,6 +2257,7 @@ def trace_defects(
                 ev_key,
                 rel_key,
                 expected,
+                raw_src,
                 actual,
                 call_intervals,
                 scope_key,
@@ -2266,6 +2270,7 @@ def trace_defects(
                         actual,
                         intervals=call_intervals,
                         claims=claim_scope,
+                        raw_source=raw_src,
                     )
                 )
                 structured_cache[key] = results

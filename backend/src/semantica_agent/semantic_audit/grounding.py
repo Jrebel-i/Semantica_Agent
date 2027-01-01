@@ -677,6 +677,7 @@ def structured_defects(
     allow_subset=False,
     allow_prose_parenthetical=True,
     claims=None,
+    raw_source=None,
 ):
     return plain_structured_defects(
         project_markdown(text),
@@ -685,6 +686,7 @@ def structured_defects(
         allow_subset=allow_subset,
         allow_prose_parenthetical=allow_prose_parenthetical,
         claims=claims,
+        raw_source=project_markdown(raw_source) if raw_source is not None else None,
     )
 
 
@@ -732,7 +734,12 @@ def plain_structured_defects(
                 if claims and len(claims) > 1 and not (calls and expressions):
                     codes.append("FORMULA_OR_UNIT_DRIFT")
                 else:
-                    candidate_key = _annotation_sequence(candidate)
+                    seq_candidate = (
+                        "\n".join(_claim_fields(claims[0]))
+                        if claims and len(claims) == 1
+                        else candidate
+                    )
+                    candidate_key = _annotation_sequence(seq_candidate)
                     if (candidate_key and source_key != candidate_key) or (
                         candidate_key is None and not (calls and expressions) and not allow_subset
                     ):
