@@ -2,10 +2,12 @@
 
 import re
 import unicodedata
+from datetime import date
 from urllib.parse import unquote
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.doris import Doris
 
 _IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
 _DEFAULT_SCOPE_LABEL = re.compile(
@@ -104,6 +106,41 @@ _NON_CJK_SPAN = re.compile(
     r"[A-Za-z0-9_\"\[\]().+\-*/%^&|~!<>=,:;\s]){3,}"
 )
 _SPAN_SPLIT = re.compile(r"[,;:|!?]+")
+_TITLE_WORD = re.compile(r"[A-Z][a-z]{2,}|[A-Z]{2,6}")
+_TITLE_TAG = re.compile(r"[A-Z]{1,4}[0-9]{1,2}")
+_TITLE_DASH = re.compile(r"(?<![ \t])[ \t]+-[ \t]+")
+_METADATA_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_CJK_PAREN_CHAR = r"[\u4e00-\u9fff\u3001，,\u2460-\u24730-9]"
+_CJK_PAREN = rf"(?:[(（]{_CJK_PAREN_CHAR}*[\u4e00-\u9fff]{_CJK_PAREN_CHAR}*[)）])"
+_CJK_RUN = rf"(?:[\u4e00-\u9fff]+|{_CJK_PAREN})+"
+_CJK_LABEL = re.compile(rf"^{_CJK_RUN}(?:[ \t]*[:：][ \t]*(?:{_CJK_RUN})?)?[ \t]*")
+# Doris tokenizes some clauses as a single multi-word keyword.
+_SQL_TITLE_WORDS = frozenset(
+    word.upper()
+    for registry in (
+        Doris.Tokenizer.KEYWORDS,
+        Doris.Parser.FUNCTIONS,
+        Doris.Parser.FUNCTION_PARSERS,
+    )
+    for keyword in registry
+    for word in keyword.split()
+)
+_INVISIBLE = re.compile(r"[\u200b-\u200d\u2060\ufeff]")
+_TRAILING_MINUS = re.compile(
+    r"(?<=[A-Za-z0-9_'\"`\])])[ \t]*-[ \t]*[\r\n][ \t\r\n]*(?=[A-Za-z0-9_'\"`(\[])"
+)
+_LEADING_MINUS = re.compile(
+    rf"(?m)^(?![ \t]*(?:#+|[-*+][ \t]+|\d+\.[ \t]+))"
+    rf"([ \t]*(?:{_ARITH_OPERAND}|{_SQL_STRING_LIT.pattern})[ \t]*)"
+    rf"[\r\n]+[ \t]*-[ \t\r\n]+"
+    rf"(?=(?:{_ARITH_OPERAND}|{_SQL_STRING_LIT.pattern})[ \t]*(?:[\r\n]|$))",
+    re.ASCII,
+)
+_QUOTED_SUBTRACTION = re.compile(
+    rf"(?:{_ARITH_OPERAND}|{_SQL_STRING_LIT.pattern})[ \t]*-[ \t]*{_SQL_STRING_LIT.pattern}"
+    rf"|{_SQL_STRING_LIT.pattern}[ \t]*-[ \t]*{_ARITH_OPERAND}",
+    re.ASCII,
+)
 _ABBREV_SLASH = re.compile(r"^[A-Z]/[A-Z]$")
 _ABBREV_SLASH_TOKEN = re.compile(r"(?<![A-Za-z0-9_])[A-Z]/[A-Z](?![A-Za-z0-9_])")
 _HYPHEN_CODE = re.compile(
@@ -176,17 +213,17 @@ def unsafe_business_formula(text: str) -> bool:
         "" if unicodedata.category(ch) in ("Cf", "Cc") and not ch.isspace() else ch
         for ch in unicodedata.normalize("NFKC", text)
     )
-    normalized = re.sub(r"\s+", " ", cleaned)
+    normalized = re.sub(r"\s+", " ", _normalize_subtraction(cleaned))
     if bool(_BUSINESS_FORMULA_UNSAFE.search(normalized)) or contains_sql_qualified_ref(text):
         return True
     if "'" in normalized or '"' in normalized:
-        return contains_sql_predicate_or_expression(text)
+        return _contains_sql_expression(normalized, allow_titles=False)
     parts = (
         [part.strip() for part in normalized.split("=", 1)]
         if normalized.count("=") == 1
         else [normalized]
     )
-    return any(contains_sql_predicate_or_expression(part) for part in parts if part)
+    return any(_contains_sql_expression(part, allow_titles=False) for part in parts if part)
 
 
 def contains_sql_qualified_ref(text: str, *, allow_md_links: bool = False) -> bool:
@@ -395,7 +432,11 @@ def _markdown_table_lines(text: str) -> set[int]:
             active = cols if cols >= 2 and _is_md_table_delim(line) else 0
             if active and previous == cols:
                 table_lines.add(idx - 1)
-        if active or _is_md_framed_row(line):
+        if (
+            active
+            or _is_md_framed_row(line)
+            or (cols >= 3 and _is_metadata_record(line, masked=True))
+        ):
             table_lines.add(idx)
         previous = cols
     return table_lines
@@ -413,8 +454,87 @@ def _mask_markdown_table_pipes(text: str) -> str:
     )
 
 
+def _is_metadata_date(value: str) -> bool:
+    if not _METADATA_DATE.fullmatch(value):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_metadata_title(title: str, *, masked: bool) -> bool:
+    # Pipe detection runs after projection may have blanked the separators.
+    if masked:
+        segments = [title]
+    else:
+        segments = _TITLE_DASH.split(title)
+        if len(segments) < 2:
+            return False
+    for index, segment in enumerate(segments):
+        words = re.split(r"[ \t]+", segment)
+        if index == 0 and len(words) < (3 if masked else 2):
+            return False
+        for pos, word in enumerate(words):
+            allow_tag = pos >= 2 if masked else index > 0
+            valid = bool(_TITLE_WORD.fullmatch(word)) or (
+                allow_tag and bool(_TITLE_TAG.fullmatch(word))
+            )
+            if not valid or word.upper() in _SQL_TITLE_WORDS:
+                return False
+    return True
+
+
+def _is_metadata_record(line: str, *, masked: bool = False) -> bool:
+    table = "|" in line
+    if table:
+        cells = line.strip(" \t").removeprefix("|").removesuffix("|").split("|")
+    else:
+        cells = re.split(r"[;；]", line.strip(" \t").removesuffix("。"))
+    dated = counted = titled = False
+    for raw in cells:
+        cell = raw.strip(" \t")
+        if table and cell in ("", "—", "-"):
+            continue
+        if not table:
+            cell = _CJK_LABEL.sub("", cell)
+        if cell.isdecimal():
+            counted = True
+        elif _is_metadata_date(cell):
+            dated = True
+        elif not titled and _is_metadata_title(cell, masked=masked):
+            titled = True
+        else:
+            return False
+    return dated and counted and titled
+
+
+def mask_metadata_title_dashes(text: str) -> str:
+    """Check unmasked SQL first, then validate original cells before normalization."""
+    if not _TITLE_DASH.search(text) or not _METADATA_DATE.search(text):
+        return text
+    normalized = _normalize_subtraction(unicodedata.normalize("NFKC", text))
+    if contains_sql_clause_or_operator(normalized) or _parses_as_physical_sql(normalized):
+        return text
+
+    def mask_line(match: re.Match[str]) -> str:
+        line = match.group()
+        if not _is_metadata_record(line):
+            return line
+        return re.sub(r"(?<=[ \t])-(?=[ \t])", " ", line)
+
+    return re.sub(r"[^\r\n]+", mask_line, text)
+
+
+def _normalize_subtraction(text: str) -> str:
+    cleaned = _INVISIBLE.sub("", text)
+    cleaned = _TRAILING_MINUS.sub(" - ", cleaned)
+    return _LEADING_MINUS.sub(r"\1 - ", cleaned)
+
+
 def _normalize_public_prose(text: str) -> str:
-    normalized = unicodedata.normalize("NFKC", text)
+    normalized = _normalize_subtraction(unicodedata.normalize("NFKC", text))
     if any(chr(code) in normalized for code in _UNICODE_SQL_OPS):
         normalized = normalized.translate(_UNICODE_SQL_OPS)
     if "-" in normalized or "/" in normalized:
@@ -424,10 +544,19 @@ def _normalize_public_prose(text: str) -> str:
     return normalized
 
 
-def _contains_binary_arithmetic(normalized: str, *, arithmetic_only: bool = False) -> bool:
-    scanned = _mask_markdown_table_pipes(normalized)
+def _contains_binary_arithmetic(
+    normalized: str, original: str, *, arithmetic_only: bool = False
+) -> bool:
+    # Detect table columns before date removal or line folding changes their boundaries.
+    scanned = (
+        _normalize_public_prose(_mask_markdown_table_pipes(original))
+        if "|" in normalized
+        else normalized
+    )
     if not any(op in scanned for op in "+*/^&|<>~-"):
         return False
+    if "'" in scanned and "-" in scanned and _QUOTED_SUBTRACTION.search(scanned):
+        return True
     pattern = _BINARY_ARITHMETIC_ONLY if arithmetic_only else _BINARY_ARITHMETIC
     for match in pattern.finditer(scanned):
         operator = match.group("op")
@@ -453,11 +582,16 @@ def contains_sql_clause_or_operator(normalized: str) -> bool:
 
 
 def contains_sql_predicate_or_expression(text: str) -> bool:
-    normalized = _normalize_public_prose(text)
+    return _contains_sql_expression(text, allow_titles=True)
+
+
+def _contains_sql_expression(text: str, *, allow_titles: bool) -> bool:
+    prose = mask_metadata_title_dashes(text) if allow_titles else text
+    normalized = _normalize_public_prose(prose)
     if (
         contains_sql_clause_or_operator(normalized)
         or bool(_SQL_MARKERS.search(normalized))
-        or _contains_binary_arithmetic(normalized)
+        or _contains_binary_arithmetic(normalized, prose)
         or contains_sql_qualified_ref(text)
         or _parses_as_physical_sql(normalized)
     ):
@@ -466,9 +600,10 @@ def contains_sql_predicate_or_expression(text: str) -> bool:
 
 
 def contains_sql_arithmetic(text: str) -> bool:
-    normalized = _normalize_public_prose(text)
+    prose = mask_metadata_title_dashes(text)
+    normalized = _normalize_public_prose(prose)
     return bool(_FILTER_ARITH_SQL.search(normalized)) or _contains_binary_arithmetic(
-        normalized, arithmetic_only=True
+        normalized, prose, arithmetic_only=True
     )
 
 
