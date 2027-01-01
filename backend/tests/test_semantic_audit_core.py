@@ -499,7 +499,10 @@ def test_semantic_binding_detects_structured_drift(kind, original, literal, chan
 
 def test_semantic_binding_checks_only_the_linked_quantity_on_a_shared_line():
     linked = SemanticClaimView("filter", "x >= 10%")
-    assert not _binding_codes("CONDITION", "x >= 10% and y < 30", [linked], literal="10")
+    source = "x >= 10% and y < 30"
+    assert _binding_codes("CONDITION", source, [linked], literal="10") == [_DRIFT]
+    structured = SemanticClaimView("filter", "x >= 10%", conditions=("x >= 10%",))
+    assert not _binding_codes("CONDITION", source, [structured], literal="10")
 
 
 _TEMPORAL = "TEMPORAL_DRIFT"
@@ -727,8 +730,12 @@ def _period(original, assertion=None, *, expected=None, literal=None, interval=N
         _condition("金额至少10", "排除金额至少10", expected=_INVERTED),
         _condition("金额至少10", "数量至少10", expected=_DRIFT),
         _condition("金额至少10", "订单金额 >= 10"),
-        _condition("金额至少10，数量小于10", "金额不低于10", literal="金额至少10"),
-        _condition("金额至少10，数量小于10", "数量小于10", literal="10"),
+        _condition("金额至少10，数量小于10", "金额不低于10", literal="金额至少10", expected=_DRIFT),
+        _condition("金额至少10，数量小于10", "数量小于10", literal="10", expected=_DRIFT),
+        _condition(
+            "甲至少10，乙小于10", "甲不低于10", literal="甲至少10", conditions=("甲不低于10",)
+        ),
+        _condition("甲至少10，乙小于10", "乙小于10", literal="10", conditions=("乙小于10",)),
         _condition("金额至少10，数量小于10", "金额小于10，数量至少10", expected=_DRIFT),
         _condition("金额至少10，数量小于20", "金额小于10，数量至少20", expected=_DRIFT),
         _condition("金额至少10，排除退款", "排除金额至少10", expected=_INVERTED),
