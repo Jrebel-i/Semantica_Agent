@@ -758,6 +758,38 @@ def _valid_qualified_aggregate_rhs(rhs: str) -> bool:
     return True
 
 
+def _is_qualification(line: str) -> bool:
+    if "${" in line or "`" in line:
+        return False
+    if re.fullmatch(r"[\u3400-\u9fff]{1,16}(?:/[\u3400-\u9fff]{1,12})?(?:条件|要求|范围)", line):
+        if re.search(r"计算|公式|比值|比率|除以|相除|加上|减去|乘以|求和", line):
+            return False
+        if "/" in line:
+            stem = re.sub(r"(?:条件|要求|范围)$", "", line)
+            left, right = stem.split("/", 1)
+            if re.search(r"[值额数率量]$", left) or re.search(r"[值额数率量]$", right):
+                return False
+        return True
+    if not re.search(r"[=<>]|\bIN\b", line, re.I) or re.search(r"[;#]|--|/\*", line):
+        return False
+    unquoted = _QUOTED_SQL_LITERAL.sub(" '' ", line)
+    if re.search(r"\(\s*,|,\s*,|,\s*\)", unquoted):
+        return False
+    try:
+        test = sqlglot.parse_one(line, read="doris")
+    except (sqlglot.errors.SqlglotError, RecursionError):
+        return False
+    if not isinstance(test.this, exp.Column) or any(
+        n.comments or isinstance(n, exp.Star) for n in test.walk()
+    ):
+        return False
+    if isinstance(test, exp.In):
+        return bool(test.expressions) and all(isinstance(n, exp.Literal) for n in test.expressions)
+    return isinstance(test, (exp.EQ, exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE)) and isinstance(
+        test.expression, (exp.Column, exp.Literal)
+    )
+
+
 def analyze_business_formula(
     rule: Rule, *, verified_siblings: tuple[Rule, ...] = ()
 ) -> FormulaAnalysis:
@@ -769,6 +801,8 @@ def analyze_business_formula(
         return _INVALID
     normalized = _normalize_formula_outside_quotes(text)
     unquoted = _QUOTED_SQL_LITERAL.sub(" '' ", normalized)
+    if re.search(r"\bIN\s*\(\s*,|\bIN\s*\([^)]*(?:,\s*,|,\s*\))", unquoted, re.I):
+        return _INVALID
     for match in _DOT_TOKEN.finditer(unquoted):
         token = match[0]
         if "." in token and not (
@@ -794,6 +828,25 @@ def analyze_business_formula(
     remainder = _REF.sub("", normalized)
     if "${" in remainder or re.search(r"[{}]", _QUOTED_SQL_LITERAL.sub("", remainder)):
         return _INVALID
+
+    # Only project a complete, verbatim list locally. Mixed lists cannot be
+    # parsed as SQL arithmetic on boolean results or lose an operand.
+    base, *lines = re.split(r"\r?\n[ \t]*\+[ \t]*", text)
+    if lines:
+        qualifications = [_is_qualification(line.strip()) for line in lines]
+        if any(qualifications):
+            if (
+                not all(qualifications)
+                or not base.strip()
+                or rule.statement_type != "formula"
+                or text.strip() != rule.assertion.strip()
+                or any("\n" in line.strip() for line in lines)
+            ):
+                return _INVALID
+            return analyze_business_formula(
+                rule.model_copy(update={"formula": base, "assertion": base}),
+                verified_siblings=verified_siblings,
+            )
 
     lhs, rhs = split_top_level_assignment(normalized)
     if lhs is not None:

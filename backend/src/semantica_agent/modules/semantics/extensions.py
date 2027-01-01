@@ -3,6 +3,8 @@
 import re
 import unicodedata
 
+from sqlglot.dialects.doris import Doris
+
 from semantica_agent.semantic_audit.public_text import (
     _QUOTED_SUBTRACTION,
     _normalize_subtraction,
@@ -36,7 +38,19 @@ _PROSE_SLASH_TITLE = re.compile(
     r"[\u3400-\u9fff]{1,6}[A-Za-z]?/[\u3400-\u9fff]{1,6}[A-Za-z]?"
     r"(?:维度|分组|分类|类别|标题)(?:说明)?[：:]?"
 )
-_CALC_HINT = re.compile(r"(?:计算|公式|除以|比值|比率)")
+_CALC_HINT = re.compile(r"(?:计算|公式|除以|比值|比率|相除)")
+_MEASURE_SUFFIX = re.compile(r"[值额数率量]$")
+_LABEL = r"[\u3400-\u9fff]{1,8}[A-Za-z]?"
+_LABEL_PAIR = re.compile(rf"({_LABEL}|[A-Z]{{2,6}})\s*/\s*({_LABEL}|[A-Z]{{2,6}})")
+_PROSE_SLASH_CONTEXT = re.compile(
+    rf"(?:按|根据|仅按)?(?P<left>{_LABEL})/(?P<right>{_LABEL})"
+    r"(?:范围(?:统计|内)?|条件|类字段(?:说明)?|字段说明|类别说明)[。,:;，；]?"
+)
+_SQL_LABELS = frozenset(
+    token
+    for key in (Doris.Tokenizer.KEYWORDS.keys() | Doris.Parser.FUNCTIONS.keys())
+    for token in re.findall(r"[A-Za-z_]+", key.upper())
+)
 
 
 def _segment_for_match(text: str, pos: int) -> tuple[str, bool]:
@@ -44,10 +58,18 @@ def _segment_for_match(text: str, pos: int) -> tuple[str, bool]:
     line_start = text.rfind("\n", 0, pos) + 1
     line_end = text.find("\n", pos)
     line = text[line_start : len(text) if line_end == -1 else line_end].strip()
+    if _CALC_HINT.search(line):
+        return line, False
     is_table_row = line.startswith("|") and line.endswith("|") and line.count("|") >= 2
     is_scope_chain = " · " in line
     if not (is_table_row or is_scope_chain):
-        return line, False
+        # Check each slash in its own clause. Keep calculation framing visible
+        # even when separated from the operands by punctuation.
+        start = max(text.rfind(sep, line_start, pos) for sep in "。；，;,:：") + 1
+        end = len(text) if line_end == -1 else line_end
+        return re.split(r"[。；，;,:：]", text[max(start, line_start) : end], maxsplit=1)[
+            0
+        ].strip(), False
     start = line_start
     for sep in (("|",) if is_table_row else ()) + ((" · ",) if is_scope_chain else ()):
         idx = text.rfind(sep, line_start, pos)
@@ -61,16 +83,42 @@ def _segment_for_match(text: str, pos: int) -> tuple[str, bool]:
     return text[start:end].strip(), True
 
 
-def _is_prose_slash_label(segment: str) -> bool:
+def _is_prose_slash_label(segment: str, structured: bool) -> bool:
     if _CALC_HINT.search(segment):
         return False
-    return bool(
-        _PROSE_SLASH_HEADING.fullmatch(segment) or _PROSE_SLASH_TITLE.fullmatch(segment)
+    compact = re.sub(r"[ \t]*/[ \t]*", "/", segment)
+    if _PROSE_SLASH_HEADING.fullmatch(compact) or _PROSE_SLASH_TITLE.fullmatch(compact):
+        return True
+    if ctx := _PROSE_SLASH_CONTEXT.fullmatch(compact):
+        return not (
+            _MEASURE_SUFFIX.search(ctx["left"]) or _MEASURE_SUFFIX.search(ctx["right"])
+        )
+    # Flattened labels need structural evidence even without table delimiters.
+    if structured:
+        compact = re.sub(rf"^{_LABEL}-", "", compact)
+    pair = _LABEL_PAIR.fullmatch(compact)
+    if not pair or any(word.upper() in _SQL_LABELS for word in pair.groups()):
+        return False
+    left, right = pair.groups()
+    if _MEASURE_SUFFIX.search(left) or _MEASURE_SUFFIX.search(right):
+        return False
+    has_label_hint = bool(
+        re.search(r"类别|分类|类型|维度|分组|字段|说明|标识|属性|标题", compact)
+        or left.endswith("类")
+        or right.endswith("类")
+    )
+    return (
+        (left.startswith(("分类", "类别", "类型")) and right.startswith(left[:2]))
+        or (left.isascii() != right.isascii() and (structured or has_label_hint))
+        or (structured and (len(left) == len(right) == 1 or has_label_hint))
     )
 
 
 def _is_arithmetic(match: re.Match) -> bool:
     left, operator, right = match.groups()
+    operator = operator.strip()
+    if operator == "-" and match[2] != operator:
+        return True
     if operator not in ("-", "/") or not (left.isalpha() and right.isalpha()):
         return True
     if _SQL_ALIAS.match(match.string, match.end(3)):
@@ -79,9 +127,7 @@ def _is_arithmetic(match: re.Match) -> bool:
     segment, structured_context = _segment_for_match(text, match.start())
     if not (left.isascii() and right.isascii()):
         if operator == "/":
-            if structured_context and not _CALC_HINT.search(segment):
-                return False
-            return not _is_prose_slash_label(segment)
+            return not _is_prose_slash_label(segment, structured_context)
         return False
     return not (
         structured_context and (left, operator, right) in {("Y", "/", "N"), ("T", "/", "F")}
