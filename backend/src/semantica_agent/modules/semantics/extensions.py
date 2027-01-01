@@ -27,6 +27,46 @@ _RULE_SQL = re.compile(
 # Leave the right operand available for the next operator in a chain.
 _RULE_BINARY = re.compile(r"(\b\w+|\))(\s*[-−+*/×÷^]\s*)(?=(\w+|\())")
 _SQL_ALIAS = re.compile(r"[ \t]+as[ \t]+[^\s,;|()]+", re.I)
+# Require a compact pair of structural labels (no calculation/formula phrasing).
+_PROSE_SLASH_HEADING = re.compile(
+    r"#{1,6}[ \t]+[\u3400-\u9fff]{1,6}[A-Za-z]?/[\u3400-\u9fff]{1,6}[A-Za-z]?"
+    r"(?:维度|分组|分类|类别|标题|说明){1,2}[：:]?"
+)
+_PROSE_SLASH_TITLE = re.compile(
+    r"[\u3400-\u9fff]{1,6}[A-Za-z]?/[\u3400-\u9fff]{1,6}[A-Za-z]?"
+    r"(?:维度|分组|分类|类别|标题)(?:说明)?[：:]?"
+)
+_CALC_HINT = re.compile(r"(?:计算|公式|除以|比值|比率)")
+
+
+def _segment_for_match(text: str, pos: int) -> tuple[str, bool]:
+    """Return the enclosing structured segment and whether it is a table cell or scope label."""
+    line_start = text.rfind("\n", 0, pos) + 1
+    line_end = text.find("\n", pos)
+    line = text[line_start : len(text) if line_end == -1 else line_end].strip()
+    is_table_row = line.startswith("|") and line.endswith("|") and line.count("|") >= 2
+    is_scope_chain = " · " in line
+    if not (is_table_row or is_scope_chain):
+        return line, False
+    start = line_start
+    for sep in (("|",) if is_table_row else ()) + ((" · ",) if is_scope_chain else ()):
+        idx = text.rfind(sep, line_start, pos)
+        if idx != -1:
+            start = max(start, idx + len(sep))
+    end = len(text) if line_end == -1 else line_end
+    for sep in (("|",) if is_table_row else ()) + ((" · ",) if is_scope_chain else ()):
+        idx = text.find(sep, pos, end)
+        if idx != -1:
+            end = min(end, idx)
+    return text[start:end].strip(), True
+
+
+def _is_prose_slash_label(segment: str) -> bool:
+    if _CALC_HINT.search(segment):
+        return False
+    return bool(
+        _PROSE_SLASH_HEADING.fullmatch(segment) or _PROSE_SLASH_TITLE.fullmatch(segment)
+    )
 
 
 def _is_arithmetic(match: re.Match) -> bool:
@@ -36,10 +76,12 @@ def _is_arithmetic(match: re.Match) -> bool:
     if _SQL_ALIAS.match(match.string, match.end(3)):
         return True
     text = match.string
-    structured_context = "|" in text or " · " in text
+    segment, structured_context = _segment_for_match(text, match.start())
     if not (left.isascii() and right.isascii()):
-        if operator == "/" and not structured_context:
-            return True
+        if operator == "/":
+            if structured_context and not _CALC_HINT.search(segment):
+                return False
+            return not _is_prose_slash_label(segment)
         return False
     return not (
         structured_context and (left, operator, right) in {("Y", "/", "N"), ("T", "/", "F")}
