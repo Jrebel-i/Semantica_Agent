@@ -8,6 +8,8 @@ from itertools import chain, combinations, product
 from math import ceil
 from typing import Any, Literal
 
+from pydantic import ValidationError
+
 from semantica_agent.core.structured_output import ProtocolErrorInfo
 from semantica_agent.modules.operations.model_policy import (
     ModelSpec,
@@ -1120,6 +1122,8 @@ def _clean_reply(
 ):
     cleaned = deepcopy(reply)
     blocked = []
+    unknown_owner = False
+    conflict_candidate_locs: set[tuple[Any, ...]] = set()
     private = set()
     predicates = set()
     by_id = {s.source_id: s for s in spans}
@@ -1164,9 +1168,30 @@ def _clean_reply(
             if not knowledge and k == "proposed_predicate" and isinstance(candidate[k], str):
                 predicates.add(candidate[k].strip())
         if i is not None:
-            blocked.append(
-                [index if patch else key, i, [k.removeprefix("proposed_") for k in fields]]
-            )
+            # Keep harvesting restrictions even when no receipt can name this owner.
+            # Patch positions come from enumerate(), independent of source ownership.
+            if not patch and (not isinstance(key, str) or (by_id and key not in by_id)):
+                unknown_owner = True
+                sources_list = reply.get("sources") if isinstance(reply, dict) else None
+                parent_id = (
+                    sources_list[index].get("source_id")
+                    if isinstance(sources_list, list)
+                    and 0 <= index < len(sources_list)
+                    and isinstance(sources_list[index], dict)
+                    else None
+                )
+                cand_sid = candidate.get("source_id")
+                if (
+                    isinstance(parent_id, str)
+                    and parent_id in by_id
+                    and isinstance(cand_sid, str)
+                    and cand_sid != parent_id
+                ):
+                    conflict_candidate_locs.add(("sources", index, "candidates", i, "source_id"))
+            else:
+                blocked.append(
+                    [index if patch else key, i, [k.removeprefix("proposed_") for k in fields]]
+                )
             for name in MAPPING_FIELDS:
                 candidate.pop(name, None)
     rejected_values.update(private)
@@ -1174,10 +1199,19 @@ def _clean_reply(
         raise ValueError("INVALID_PATCH" if patch else "INVALID_SOURCE")
     if knowledge:
         schema = KnowledgeRepairWireV3 if patch else KnowledgeExtractWireV3
-        schema.model_validate(cleaned)
     else:
         schema = Stage1RepairWireV3 if patch else Stage1ExtractWireV3
-        schema.model_validate(reply)
+    try:
+        schema.model_validate(cleaned if knowledge else reply)
+    except ValidationError as exc:
+        # Only translate extra_forbidden errors at exact conflicting string-owner candidate slots.
+        if not conflict_candidate_locs or not all(
+            error["type"] == "extra_forbidden" and tuple(error["loc"]) in conflict_candidate_locs
+            for error in exc.errors(include_input=False)
+        ):
+            raise
+    if unknown_owner:
+        raise ValueError("UNKNOWN_SOURCE")
     tokens = rejected_tokens if rejected_tokens is not None else []
     if private:
         salt = (
