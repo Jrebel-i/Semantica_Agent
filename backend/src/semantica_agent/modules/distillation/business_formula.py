@@ -770,6 +770,23 @@ def _is_qualification(line: str) -> bool:
             if re.search(r"[值额数率量]$", left) or re.search(r"[值额数率量]$", right):
                 return False
         return True
+    if line.startswith("按") and not re.search(r"[=<>]|\bIN\b", line, re.I) and re.search(
+        r"筛选|分组", line
+    ):
+        match = re.fullmatch(r"按(已确认的)?(.{1,128}?)筛选(?:或|/)分组", line)
+        if not match or not (match[1] or match[2].endswith(("字段", "维度"))):
+            return False
+        labels = re.split(r"[、或]", match[2])
+        return all(
+            re.fullmatch(r"[\u3400-\u9fff]{1,24}", label)
+            and label not in {"字段", "已确认的"}
+            and not re.search(
+                r"计算|公式|比值|比率|比例|除以|相除|相乘|相加|相减|乘以|加上|减去|"
+                r"求和|合计|总计|平均|均值|差值|差额|筛选|分组|[加减乘除与和及]",
+                label,
+            )
+            for label in labels
+        )
     if not re.search(r"[=<>]|\bIN\b", line, re.I) or re.search(r"[;#]|--|/\*", line):
         return False
     unquoted = _QUOTED_SQL_LITERAL.sub(" '' ", line)
@@ -834,7 +851,12 @@ def analyze_business_formula(
     base, *lines = re.split(r"\r?\n[ \t]*\+[ \t]*", text)
     if lines:
         qualifications = [_is_qualification(line.strip()) for line in lines]
-        if any(qualifications):
+        # A malformed filter clause can otherwise parse as an arithmetic identifier.
+        if any(qualifications) or any(
+            not re.search(r"[=<>]|\bIN\b", line, re.I)
+            and re.match(r"按.*(?:筛选|分组)", line.strip())
+            for line in lines
+        ):
             if (
                 not all(qualifications)
                 or not base.strip()

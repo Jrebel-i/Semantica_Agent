@@ -204,6 +204,7 @@ class _BranchBinding:
     stripped_numeric_fallback: str | None = None
     then_operand: str | None = None
     excluded_membership: tuple[str, tuple[str, ...]] | None = None
+    excluded_operand: str | None = None
     col_name: str = ""
     identifiers: frozenset[str] = frozenset()
     complete_fallback: bool = False
@@ -280,6 +281,10 @@ def _grounded_subject(match, test, allowed_subjects):
     )
 
 
+_TAKE = re.compile(r"(?:当\s*)?(.+?)\s*时取\s*(.+)")
+_NON_TRUE = re.compile(
+    r"(?:当\s*|(?i:WHEN)\s+)(.+?)\s*(?:未判定?为真|不为真|未成立或为未知)时\s*[,，]\s*(.+)"
+)
 _OUTCOME = (
     r"(?i:FALSE\s*(?:或|OR|/)\s*UNKNOWN|UNKNOWN\s*(?:或|OR|/)\s*FALSE|(?P<single>FALSE|UNKNOWN))"
     r"\s*(?:时\s*[,，]?|->|→|=>)\s*"
@@ -320,6 +325,18 @@ def prove_case_fallback(
     item = item.strip()
     if re.fullmatch(rf"(?i:ELSE)\s+{value}", item):
         return "complete"
+    explicit = _NON_TRUE.fullmatch(item)
+    if explicit and _matches_sql_expression(explicit[1], test):
+        if re.fullmatch(rf"(?i:ELSE)\s+{value}。?", explicit[2]):
+            return "complete"
+        if (
+            agg_kind == "SUM"
+            and not quoted
+            and fallback.upper() != "NULL"
+            and re.fullmatch(rf"该行对求和的贡献为\s*{value}\s*。?", explicit[2])
+        ):
+            return "complete"
+        return None
     outcome = (
         rf"(?:(?:(?i:WHEN)\s+)?{re.escape(predicate)}\s*(?:的(?P<pred_word>谓词)?结果为|IS)\s*)?"
         rf"{_OUTCOME}"
@@ -411,9 +428,20 @@ def _conditions_consistent(conditions, test, fallback, case) -> bool:
             parsed.append(test)
             continue
         expr = _sql_expression(item)
-        if expr is None or any(node.comments for node in expr.walk()):
-            return False
-        parsed.append(expr.unnest())
+        if expr is not None:
+            if any(node.comments for node in expr.walk()):
+                return False
+            parsed.append(expr.unnest())
+            continue
+        take = _TAKE.fullmatch(item.strip())
+        if take:
+            if not _matches_sql_expression(take[1], test) or not _matches_sql_expression(
+                take[2], case.args["ifs"][0].args["true"]
+            ):
+                return False
+            parsed.append(test)
+            continue
+        return False
     if not parsed:
         return False
     if all(expr == test and expr.sql() == test.sql() for expr in parsed):
@@ -432,15 +460,15 @@ def _looks_like_fallback(item):
     )
 
 
-def _matches_case_inverse(text, inverse_expr):
-    if inverse_expr is None or not _clean_sql_tokens(text):
+def _matches_sql_expression(text, expected):
+    if expected is None or not _clean_sql_tokens(text):
         return False
     parsed = _sql_expression(text)
-    return (
-        parsed == inverse_expr
-        and parsed.sql() == inverse_expr.sql()
-        and not any(node.comments for node in parsed.walk())
-    )
+    if parsed is None or any(node.comments for node in parsed.walk()):
+        return False
+    parsed_u = parsed.unnest()
+    expected_u = expected.unnest()
+    return parsed_u == expected_u and parsed_u.sql() == expected_u.sql()
 
 
 def prove_case_complementary_prose(
@@ -453,7 +481,7 @@ def prove_case_complementary_prose(
         return False
     operand = then_expr.sql(dialect="doris")
     match = re.fullmatch(rf"(.+?)\s*时不计入\s*{re.escape(operand)}", item.strip(), re.S)
-    return bool(match and _matches_case_inverse(match[1], inverse_expr))
+    return bool(match and _matches_sql_expression(match[1], inverse_expr))
 
 
 def _conditional_view(text, claim, allowed_subjects=frozenset()):
@@ -465,7 +493,10 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
     branch = _conditional(text)
     if not branch:
         if re.search(r"\bcase\b[\s\S]*\bwhen\b", text, re.I) and any(
-            _looks_like_fallback(e) for e in (*claim.exceptions, *claim.conditions)
+            _looks_like_fallback(e)
+            or _NON_TRUE.fullmatch(e.strip())
+            or (_sql_expression(e) is None and _TAKE.fullmatch(e.strip()))
+            for e in (*claim.exceptions, *claim.conditions)
         ):
             return _BranchBinding(claim, drift=True)
         return unchanged
@@ -541,13 +572,19 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
             and re.fullmatch(r"(?i:else)\s+-?\d+(?:\.\d+)?", expression)
         ):
             return _BranchBinding(claim, drift=True, inverted=True, legacy_else_mismatch=True)
-        if not _matches_case_inverse(expression, inverse):
+        if not _matches_sql_expression(expression, inverse):
             return _BranchBinding(claim, drift=True, inverted=True)
         complements += 1
-    if complements > 1:
+    if complements > 1 or (
+        complements and negated and not complete_fallback and conditions == claim.conditions
+    ):
         return _BranchBinding(claim, drift=True, inverted=True)
-    has_then = any(_has_then(c) for c in conditions)
-    then_operand = case.args["ifs"][0].args["true"].sql(dialect="doris") if has_then else None
+    has_then = any(
+        _has_then(c) or (_sql_expression(c) is None and _TAKE.fullmatch(c.strip()))
+        for c in conditions
+    )
+    then = case.args["ifs"][0].args["true"]
+    then_operand = then.sql(dialect="doris") if has_then else None
     view = replace(
         claim, conditions=conditions, exceptions=(predicate,) if complements and negated else ()
     )
@@ -570,6 +607,7 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
         view,
         fallback if complements and exclusive_fallback else None,
         excluded_membership=excluded_membership,
+        excluded_operand=then.sql(dialect="doris") if isinstance(then, exp.Column) else None,
         col_name=col_name,
         identifiers=identifiers,
         complete_fallback=complete_fallback,
@@ -719,6 +757,31 @@ def _matches_membership(target, predicate, members, identifiers):
     return bool(re.fullmatch(rf"(?:{complete}|\(\s*{complete}\s*\))", target))
 
 
+def _owns_excluded_list(scope, value, members, branch, claim, peers):
+    # The full-span CASE proves the operand even for predicate-only conditions.
+    if not claim.target or not branch.excluded_operand or not branch.col_name:
+        return False
+    if any(peer is not claim and peer.statement_type == "formula" for peer in peers):
+        return False
+    operand = re.escape(branch.excluded_operand)
+    match = re.fullmatch(
+        rf"{re.escape(claim.target)}中(?:不[计纳]入\s*{operand}|排除于\s*{operand}\s*之外)"
+        r"\s*的([\u4e00-\u9fff]{0,6}(?:类型|类别|分类|状态|渠道|维度|字段|代码|编码|标识|"
+        r"枚举值?|取值|选项|分组|标签|属性|项|值)[\u4e00-\u9fff]{0,1})",
+        scope,
+    )
+    if (
+        not match
+        or len(match[1]) > 8
+        or re.search(
+            r"[和与或及跟暨并另含且的中不]|排除|计入|纳入|归属|属于|包含|包括|指标|规则",
+            match[1],
+        )
+    ):
+        return False
+    return bool(re.fullmatch(r"\s*,\s*".join(map(re.escape, members)), value))
+
+
 def _inventory_labels(scope, claim):
     # Remove only a known owner and a grammatical connector, never arbitrary prefixes.
     for match in re.finditer(r"[\u4e00-\u9fff]+?(?=条件)", scope or ""):
@@ -743,16 +806,48 @@ def _validate_binding(
     companion=(),
     allowed_subjects=frozenset(),
 ):
-    if len(linked) != 1:
-        return validate_semantic_binding(obl, linked, anchor, related_claims=peers)
-    claim = linked[0]
     full_text = source_text if source_text is not None else anchor.text
+    operand_scope = (
+        (obl.kind == "EXCEPTION" or obl.polarity == "EXCLUDED")
+        and re.search(r"中(?:不[计纳]入|排除于).+的", obl.applies_to or "")
+        and re.search(r"\bCASE\s+WHEN\b", full_text, re.I)
+        and any(item.statement_type == "formula" for item in linked)
+    )
+    if len(linked) != 1:
+        bound = validate_semantic_binding(obl, linked, anchor, related_claims=peers)
+        if operand_scope and not any(d.code == "EXCEPTION_OMISSION" for d in bound):
+            bound.append(
+                AuditDefect(code="EXCEPTION_OMISSION", severity="SUBSTANTIVE", quote=anchor.text)
+            )
+        return bound
+    claim = linked[0]
     full_span = anchor.text == obl.source_span and full_text == anchor.text
     if claim.statement_type != "formula":
         return validate_semantic_binding(
             obl, linked, anchor, related_claims=peers, same_claim=same_claim, companion=companion
         )
     branch = conditional_view(full_text, claim, allowed_subjects)
+    proved_membership = (
+        full_span
+        and not branch.drift
+        and not branch.inverted
+        and branch.complete_fallback
+        and branch.unique_fallback
+        and branch.fallback_exception is not None
+        and branch.excluded_membership
+    )
+    if operand_scope and not branch.drift and not (
+        proved_membership
+        and _owns_excluded_list(
+            obl.applies_to.strip(),
+            (obl.value_or_operator or "").strip(),
+            branch.excluded_membership[1],
+            branch,
+            claim,
+            peers,
+        )
+    ):
+        return [AuditDefect(code="EXCEPTION_OMISSION", severity="SUBSTANTIVE", quote=anchor.text)]
     if not full_span:
         if obl.kind != "EXCEPTION":
             # Preserve an independently proved partial-span defect on replay.
@@ -820,18 +915,14 @@ def _validate_binding(
     if (
         obl.polarity == "EXCLUDED"
         and obl.kind in {"NEGATION", "FILTER", "EXCEPTION"}
-        and not branch.drift
-        and not branch.inverted
-        and branch.excluded_membership
-        and branch.complete_fallback
-        and branch.unique_fallback
-        and branch.fallback_exception is not None
+        and proved_membership
     ):
         predicate, members = branch.excluded_membership
         target = (obl.value_or_operator or "").strip()
         applies_to = (obl.applies_to or "").strip()
         owned = (
             not applies_to
+            or operand_scope
             or applies_to in {branch.col_name, predicate, claim.target, claim.object_name}
             or any(
                 owner
