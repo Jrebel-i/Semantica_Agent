@@ -186,6 +186,10 @@ class _BranchBinding:
     unique_fallback: bool = False
     stripped_numeric_fallback: str | None = None
     then_operand: str | None = None
+    excluded_membership: tuple[str, tuple[str, ...]] | None = None
+    col_name: str = ""
+    identifiers: frozenset[str] = frozenset()
+    complete_fallback: bool = False
 
 
 def _conjuncts(node):
@@ -195,25 +199,67 @@ def _conjuncts(node):
     return [node]
 
 
+_FALLBACK_PROSE = (
+    r"(?:(?P<subject>\w*?)(?:为假|不成立)或(?:为)?未知时"
+    r"|不满足上述条件或为未知时|否则)(?:\s*[,，])?\s*"
+    r"(?:取值为|取|计为|记为|返回)\s*"
+)
+_FALLBACK_SUBJECTS = frozenset(
+    "条件 该条件 上述条件 此条件 判断条件 筛选条件 某条件 该 上述 此".split()
+)
+_OUTCOME = (
+    r"(?i:FALSE\s*(?:或|OR|/)\s*UNKNOWN|UNKNOWN\s*(?:或|OR|/)\s*FALSE|(?P<single>FALSE|UNKNOWN))"
+    r"\s*(?:时[,，]|->|→|=>)\s*"
+)
+
+
 def _fallback_annotation(item, predicate, fallback, test):
+    return _fallback_coverage(item, predicate, fallback, test) is not None
+
+
+def _fallback_coverage(item, predicate, fallback, test):
     value = re.escape(fallback)
+    quoted = re.fullmatch(r"'(?:[^'\\]|\\.|'')*'", fallback)
+    outside = item.replace(fallback, " ") if fallback else item
+    if re.search(r"[^\S \t\r\n]", item) or re.search(r"/\*|\*/|--|;", outside):
+        return None
+    if quoted or re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?|(?i:NULL)", fallback):
+        prose = re.fullmatch(rf"{_FALLBACK_PROSE}{value}\s*。?", item.strip())
+        if prose:
+            subject = prose["subject"] or ""
+            if not subject or subject in _FALLBACK_SUBJECTS:
+                return "complete"
+            if {c.name for c in test.find_all(exp.Column)} == {subject}:
+                return "complete"
+            return None
     outcome = rf"(?:(?i:WHEN)\s+{re.escape(predicate)}\s*(?:的结果为|IS)\s*)?"
-    outcome += r"(?i:FALSE(?:\s*(?:或|OR|/)\s*UNKNOWN)?|UNKNOWN(?:\s*(?:或|OR|/)\s*FALSE)?)"
+    outcome += _OUTCOME
     result = rf"(?:(?i:ELSE)\s+|(?:该行)?(?:贡献|取|返回)\s*)?{value}"
     match = re.fullmatch(
-        rf"(?:{outcome}\s*(?:时[,，]|->|→|=>)\s*{result}|(?i:ELSE)\s+{value}"
+        rf"(?:{outcome}{result}|(?i:ELSE)\s+{value}"
         rf"|(?P<label>\w*?)条件不为真时[,，]\s*(?:该行)?取\s*{value}"
         rf"\s*(?:（(?i:ELSE)\s+{value}）|\((?i:ELSE)\s+{value}\)))",
         item.strip(),
     )
     if not match:
-        return False
+        return None
     label = match["label"]
-    if not label or label in {"该", "上述", "此"}:
-        return True
-    return not (_NEGATIVE.search(label) or "除" in label) and {
-        c.name for c in test.find_all(exp.Column)
-    } == {label}
+    if label and label not in {"该", "上述", "此"} and (
+        _NEGATIVE.search(label)
+        or "除" in label
+        or {c.name for c in test.find_all(exp.Column)} != {label}
+    ):
+        return None
+    return "partial" if match["single"] else "complete"
+
+
+def _has_then(text):
+    if not re.search(r"\bTHEN\b", text, re.I):
+        return False
+    try:
+        return any(t.token_type == TokenType.THEN for t in sqlglot.tokenize(text, read="doris"))
+    except sqlglot.errors.TokenError:
+        return False
 
 
 def _conditions_consistent(conditions, test, predicate, fallback, case) -> bool:
@@ -221,11 +267,11 @@ def _conditions_consistent(conditions, test, predicate, fallback, case) -> bool:
         return True
     parsed = []
     for item in conditions:
-        if ";" in item or "--" in item or "/*" in item:
-            return False
         if _fallback_annotation(item, predicate, fallback, test):
             continue
-        if re.search(r"\bTHEN\b", item, re.I):
+        if ";" in item or "--" in item or "/*" in item:
+            return False
+        if _has_then(item):
             fragment = _sql_expression(f"CASE WHEN {item} ELSE {fallback} END")
             if (
                 fragment != case
@@ -248,14 +294,13 @@ def _conditions_consistent(conditions, test, predicate, fallback, case) -> bool:
     return len(expected) > 1 and sorted(map(repr, actual)) == sorted(map(repr, expected))
 
 
-def _has_case_without_else(text: str) -> bool:
-    if not re.search(r"\bcase\s+when\b", text, re.I):
-        return False
-    tree = _sql_expression(text)
-    if tree is None:
-        return False
-    cases = list(tree.find_all(exp.Case))
-    return bool(cases) and all(case.args.get("default") is None for case in cases)
+def _looks_like_fallback(item):
+    return re.match(
+        rf"(?:{_FALLBACK_PROSE}|\w*条件(?:不为真|为假)时|ELSE\b|"
+        rf"(?:WHEN\s+.+?(?:的结果为|IS)\s*)?{_OUTCOME})",
+        item.strip(),
+        re.I | re.S,
+    )
 
 
 def _conditional_view(text, claim):
@@ -266,8 +311,8 @@ def _conditional_view(text, claim):
     text = unwrap_markdown_sql(text)
     branch = _conditional(text)
     if not branch:
-        if any(re.match(r"(?i:else)\b", e.strip()) for e in claim.exceptions) and (
-            _has_case_without_else(text)
+        if re.search(r"\bcase\b[\s\S]*\bwhen\b", text, re.I) and any(
+            _looks_like_fallback(e) for e in (*claim.exceptions, *claim.conditions)
         ):
             return _BranchBinding(claim, drift=True)
         return unchanged
@@ -294,8 +339,11 @@ def _conditional_view(text, claim):
     elif isinstance(test, (exp.In, exp.EQ)):
         inverse = exp.Not(this=test.copy())
     fallbacks = complements = 0
+    complete_fallback = False
     for item in claim.exceptions:
-        if _fallback_annotation(item, predicate, fallback, test):
+        coverage = _fallback_coverage(item, predicate, fallback, test)
+        if coverage:
+            complete_fallback = coverage == "complete"
             fallbacks += 1
             continue
         # A complementary predicate describes FALSE only. UNKNOWN still takes ELSE.
@@ -322,14 +370,33 @@ def _conditional_view(text, claim):
     conditions = tuple(
         c for c in claim.conditions if not _fallback_annotation(c, predicate, fallback, test)
     )
-    has_then = any(re.search(r"\bTHEN\b", c, re.I) for c in conditions)
+    has_then = any(_has_then(c) for c in conditions)
     then_operand = case.args["ifs"][0].args["true"].sql(dialect="doris") if has_then else None
     view = replace(
         claim, conditions=conditions, exceptions=(predicate,) if complements and negated else ()
     )
+    excluded_membership = None
+    col_name = ""
+    identifiers = frozenset()
+    if (
+        isinstance(inverse, exp.In)
+        and isinstance(inverse.this, exp.Column)
+        and inverse.expressions
+        and all(isinstance(member, exp.Literal) for member in inverse.expressions)
+    ):
+        col_name = inverse.this.name
+        identifiers = frozenset(i.name.casefold() for i in case.find_all(exp.Identifier))
+        excluded_membership = (
+            predicate,
+            tuple(member.sql(dialect="doris") for member in inverse.expressions),
+        )
     return _BranchBinding(
         view,
         fallback if complements and exclusive_fallback else None,
+        excluded_membership=excluded_membership,
+        col_name=col_name,
+        identifiers=identifiers,
+        complete_fallback=complete_fallback,
         fallback_exception=fallback if fallbacks == 1 and claim.conditions else None,
         unique_fallback=unique_fallback,
         stripped_numeric_fallback=(
@@ -416,6 +483,66 @@ def _matches_fallback(value, fallback, *, unique_fallback, applies_to, claim, so
     return stripped == fallback
 
 
+_RESERVED_MEMBERS = _SQL_KEYWORDS | {
+    "true",
+    "false",
+    "unknown",
+    "select",
+    "from",
+    "where",
+    "order",
+    "group",
+    "by",
+    "having",
+    "limit",
+    "offset",
+    "distinct",
+    "exists",
+    "asc",
+    "desc",
+    "union",
+    "intersect",
+    "except",
+    "join",
+    "inner",
+    "left",
+    "right",
+    "full",
+    "outer",
+    "cross",
+    "on",
+    "using",
+    "as",
+    "cast",
+    "over",
+    "partition",
+}
+
+
+def _is_plain_identifier_token(target: str) -> bool:
+    try:
+        tokens = sqlglot.tokenize(target, read="doris")
+    except sqlglot.errors.TokenError:
+        return False
+    return len(tokens) == 1 and tokens[0].token_type == TokenType.VAR
+
+
+def _matches_membership(target, predicate, members, identifiers):
+    if target == predicate or target in members:
+        return True
+    # Inventories may name a single string member without its SQL quotes.
+    if (
+        re.fullmatch(r"[^\W\d]\w*", target)
+        and target.casefold() not in _RESERVED_MEMBERS
+        and target.casefold() not in identifiers
+        and _is_plain_identifier_token(target)
+        and f"'{target}'" in members
+    ):
+        return True
+    complete = r"\s*,\s*".join(map(re.escape, members))
+    return bool(re.fullmatch(rf"(?:{complete}|\(\s*{complete}\s*\))", target))
+
+
 def _validate_binding(
     obl, linked, anchor, peers, conditional_view, *, source_text=None, same_claim=(), companion=()
 ):
@@ -490,6 +617,32 @@ def _validate_binding(
     ):
         fallback_view = replace(branch.view, exceptions=(f"ELSE {branch.fallback_exception}",))
         return validate_semantic_binding(obl, [fallback_view], anchor, related_claims=peers)
+    if (
+        obl.polarity == "EXCLUDED"
+        and obl.kind in {"NEGATION", "FILTER", "EXCEPTION"}
+        and not branch.drift
+        and not branch.inverted
+        and branch.excluded_membership
+        and branch.complete_fallback
+        and branch.unique_fallback
+        and branch.fallback_exception is not None
+    ):
+        predicate, members = branch.excluded_membership
+        target = (obl.value_or_operator or "").strip()
+        applies_to = (obl.applies_to or "").strip()
+        owned = (
+            not applies_to
+            or applies_to in {branch.col_name, predicate, claim.target, claim.object_name}
+            or any(
+                owner
+                and applies_to.startswith(f"{owner}的")
+                and bool(re.fullmatch(r"[\u4e00-\u9fff]+", applies_to[len(owner) + 1 :]))
+                for owner in (claim.target, branch.col_name)
+            )
+        )
+        if owned and _matches_membership(target, predicate, members, branch.identifiers):
+            view = replace(branch.view, exceptions=(predicate, f"ELSE {branch.fallback_exception}"))
+            return validate_semantic_binding(obl, [view], anchor, related_claims=peers)
     bound = validate_semantic_binding(obl, [branch.view], anchor, related_claims=peers)
     if (
         branch.stripped_numeric_fallback
