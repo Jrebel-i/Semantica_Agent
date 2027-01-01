@@ -16,9 +16,9 @@ from sqlglot.dialects.doris import Doris
 from semantica_agent.semantic_audit.grounding import validate_public_content
 from semantica_agent.semantic_audit.public_text import unsafe_business_formula
 
-from .evidence_identity import Rule, verified_aggregate_expression
+from .evidence_identity import Rule, _specific, verified_aggregate_expression
 from .formula_syntax import split_top_level_assignment
-from .sql_variant_admission import is_sql_metric_expression
+from .sql_variant_admission import _prepare_formula, is_sql_metric_expression
 
 
 class FormulaClass(StrEnum):
@@ -401,7 +401,10 @@ _MULTIWORD = re.compile(
 
 def _operand(match: re.Match[str]) -> str:
     words = match[1].split()
-    if _SQL_CLAUSE.search(match[1]) or any(
+    # A non-ASCII description followed by an ASCII physical identifier isn't an arithmetic operand.
+    has_non_ascii = any(not word.isascii() for word in words)
+    has_ascii_ident = any("_" in word and word.isascii() for word in words)
+    if _SQL_CLAUSE.search(match[1]) or (has_non_ascii and has_ascii_ident) or any(
         not _VALID_VAR_NAME.fullmatch(word)
         or (
             word.upper() in _SQL_VALUE_KEYWORDS
@@ -425,6 +428,11 @@ def _arithmetic(rhs: str) -> bool:
                 return False
         elif char == ")":
             depth -= 1
+    # A sign attached to a described physical identifier is ambiguous with subtraction.
+    if "_" in expr and re.search(
+        r"[^\W\d_A-Za-z][^\W_]* [+-][A-Za-z_][A-Za-z0-9_]*", expr
+    ):
+        return False
     if re.search(r"[+\-]\s*[+\-]|[*/]\s*\+", expr):
         return False
     if re.search(r"[+*/^%-]", expr):
@@ -443,11 +451,122 @@ _SQL_CLAUSE = re.compile(
     r"else|end|into|as|except|intersect|returning|values|qualify|window|table)\b",
     re.IGNORECASE,
 )
+_SQL_COMMAND_KEYWORDS = frozenset(
+    {
+        "ALTER",
+        "ANALYZE",
+        "BEGIN",
+        "CALL",
+        "CLOSE",
+        "COMMIT",
+        "COPY",
+        "CREATE",
+        "DEALLOCATE",
+        "DECLARE",
+        "DELETE",
+        "DESC",
+        "DESCRIBE",
+        "DO",
+        "DROP",
+        "EXEC",
+        "EXECUTE",
+        "EXPLAIN",
+        "FETCH",
+        "GRANT",
+        "INSERT",
+        "LOAD",
+        "LOCK",
+        "MERGE",
+        "OPEN",
+        "PRAGMA",
+        "PREPARE",
+        "RELEASE",
+        "REPLACE",
+        "REVOKE",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "SET",
+        "SHOW",
+        "TRUNCATE",
+        "UNLOCK",
+        "UPDATE",
+        "USE",
+        "VACUUM",
+    }
+)
+_PROSE_NEGATION_BEFORE = re.compile(
+    r"(?:不|非|未|无|勿|莫|否|不得|不可|不能|不应|无需|"
+    r"\b(?:not|no|never|without|except|exclude)\b)\s*$",
+    re.IGNORECASE,
+)
+_PROSE_TRAILING_CONTINUATION = re.compile(
+    r"^(?:[\w.`．]|[ \t]*(?:[+\-*/=<>!≠≤≥]|\b(?:AND|OR|IN|IS|LIKE|BETWEEN)\b))",
+    re.IGNORECASE,
+)
+_PROSE_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]{0,127}"
+_IDENTIFIER_PROSE = re.compile(
+    rf"(?P<words>(?:{_PROSE_WORD}[ \t]+){{1,8}})"
+    rf"(?P<operand>{_PROSE_IDENTIFIER}|`{_PROSE_IDENTIFIER}(?:\.{_PROSE_IDENTIFIER})?`)"
+)
+_PLACEHOLDER_UNITS = frozenset(
+    {"none", "na", "null", "unknown", "tbd", "暂无", "待定", "无", "空", "未知", "待补充", "待确认"}
+)
+_AGGREGATE_CALL = re.compile(r"\b(?:SUM|AVG|MIN|MAX|COUNT)\s*\(", re.IGNORECASE)
+_AGGREGATE_NAMES = frozenset({"SUM", "AVG", "MIN", "MAX", "COUNT"})
+
+
+def _grounded_identifier_prose(rule: Rule, text: str) -> bool:
+    # Only the final, explicitly delimited identifier may contain SQL punctuation.
+    phrase = text.strip()
+    match = _IDENTIFIER_PROSE.fullmatch(phrase)
+    if not match or _SQL_CLAUSE.search(phrase):
+        return False
+    words = match["words"]
+    parts = match["operand"].strip("`").split(".")
+    tokens = (*words.split(), *parts)
+    if unsafe_business_formula(words) or any(
+        word.upper() in _SQL_VALUE_KEYWORDS or word.upper() in _SQL_COMMAND_KEYWORDS
+        for word in tokens
+    ):
+        return False
+    plain_phrase = phrase.replace("`", "")
+    if plain_phrase.isascii():
+        try:
+            statement = sqlglot.parse_one(plain_phrase, read="doris")
+        except (sqlglot.errors.SqlglotError, RecursionError):
+            pass
+        else:
+            if isinstance(statement, (exp.Command, exp.Query, exp.DML, exp.DDL)):
+                return False
+    left = r"(?<![A-Za-z0-9_])" if phrase[0].isascii() else ""
+    structured = tuple(
+        item.strip() for item in (*rule.conditions, *rule.exceptions) if item.strip()
+    )
+    if any(item not in rule.assertion for item in structured):
+        return False
+    for found in re.finditer(left + re.escape(phrase), rule.assertion):
+        before = rule.assertion[: found.start()]
+        after = rule.assertion[found.end() :]
+        if _PROSE_NEGATION_BEFORE.search(before):
+            continue
+        if _PROSE_TRAILING_CONTINUATION.match(after):
+            continue
+        trailing = [
+            part.strip()
+            for part in re.split(r"[,，;；。.]+", after)
+            if part.strip()
+        ]
+        if trailing and not all(any(clause in item for item in structured) for clause in trailing):
+            continue
+        return True
+    return False
 
 
 def _grounded_prose(rule: Rule, text: str, normalized: str) -> bool:
-    if rule.statement_type != "formula" or not _PROSE.fullmatch(normalized.strip()):
+    if rule.statement_type != "formula":
         return False
+    if not _PROSE.fullmatch(normalized.strip()):
+        return text == normalized and _grounded_identifier_prose(rule, text)
     if _SQL_CLAUSE.search(normalized) or unsafe_business_formula(text):
         return False
     if normalized.isascii():
@@ -463,6 +582,43 @@ def _grounded_prose(rule: Rule, text: str, normalized: str) -> bool:
     left = r"(?<![A-Za-z0-9_])" if phrase[0].isascii() else ""
     right = r"(?![A-Za-z0-9_])" if phrase[-1].isascii() else ""
     return bool(re.search(left + re.escape(phrase) + right, evidence))
+
+
+def _unit_qualified_label(rule: Rule, lhs: str, labels: set[str]) -> bool:
+    if "unit" in (getattr(rule, "defaulted_fields", None) or ()):
+        return False
+    unit = _normalize_formula_outside_quotes(rule.unit or "").strip()
+    if (
+        not _specific(unit)
+        or unit.casefold() in _PLACEHOLDER_UNITS
+        or not re.fullmatch(r"\w+|%", unit)
+        or set(unit) <= {"_"}
+    ):
+        return False
+    base_labels = {
+        label
+        for label in labels
+        if not re.search(rf"(?:\s+{re.escape(unit)}|\({re.escape(unit)}\))$", label, re.I)
+    }
+    if not any(lhs in (f"{label} {unit}", f"{label}({unit})") for label in base_labels):
+        return False
+    assertion = " ".join(_normalize_formula_outside_quotes(rule.assertion or "").split())
+    return bool(re.search(rf"(?<!\w){re.escape(lhs)}\s*=", assertion))
+
+
+def _valid_qualified_aggregate_rhs(rhs: str) -> bool:
+    probe = _REF.sub("__dep__", rhs)
+    try:
+        _, node = _prepare_formula(probe)
+    except ValueError:
+        return False
+    for func in node.find_all(exp.Anonymous):
+        if func.name.upper() in _AGGREGATE_NAMES:
+            return False
+    for agg in node.find_all((exp.Sum, exp.Avg, exp.Min, exp.Max)):
+        if agg.args.get("expressions"):
+            return False
+    return True
 
 
 def analyze_business_formula(rule: Rule) -> FormulaAnalysis:
@@ -501,12 +657,21 @@ def analyze_business_formula(rule: Rule) -> FormulaAnalysis:
         return _INVALID
 
     lhs, rhs = split_top_level_assignment(normalized)
-    if lhs is not None and " ".join(lhs.split()) not in {
-        " ".join(_normalize_formula_outside_quotes(label).split())
-        for label in (rule.target, rule.object, rule.display_label)
-        if label
-    }:
-        return _INVALID
+    if lhs is not None:
+        lhs = " ".join(lhs.split())
+        labels = {
+            " ".join(_normalize_formula_outside_quotes(label).split())
+            for label in (rule.target, rule.object, rule.display_label)
+            if label
+        }
+        if lhs not in labels:
+            if not _unit_qualified_label(rule, lhs, labels):
+                return _INVALID
+            if _AGGREGATE_CALL.search(_QUOTED_SQL_LITERAL.sub("''", rhs)):
+                if not _valid_qualified_aggregate_rhs(rhs):
+                    return _INVALID
+            elif re.search(r"\(\s*[,)]|,\s*[,)]", _QUOTED_SQL_LITERAL.sub("''", rhs)):
+                return _INVALID
     # The aggregate verifier accepts only the exact target as an assignment label.
     # After validating aliases above, verify the unchanged RHS independently.
     aggregate = verified_aggregate_expression(
