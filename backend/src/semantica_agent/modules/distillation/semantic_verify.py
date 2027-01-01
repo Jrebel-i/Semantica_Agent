@@ -30,6 +30,7 @@ from semantica_agent.semantic_audit.coverage import (
     validate_coverage,
     validate_dispositions,
 )
+from semantica_agent.semantic_audit.diagnostics import classify_validation_error
 from semantica_agent.semantic_audit.grounding import (
     _SQL_KEYWORDS,
     _strings,
@@ -73,6 +74,7 @@ from .semantic_batches import Batch
 from .semantic_decision import evaluate_sources
 from .semantic_wire import (
     UNRESOLVED_CONTEXT_REASON,
+    MentionValidationError,
     Stage2EvidenceIndex,
     Stage2ExtractWireV3,
     candidate_payload,
@@ -772,8 +774,60 @@ def _assignment_rhs(text: str) -> str:
     )
 
 
-def _grounded_formula_expression(formula: str, span: str) -> bool:
-    return _grounded_sql(formula, span, predicate=False)
+_QUALIFICATION_PROSE = re.compile(
+    r"[\u3400-\u9fff]{2,}(?:/[\u3400-\u9fff]{2,})*(?:条件|要求|限制|约束)"
+)
+
+
+def _qualification_predicate(body: str) -> bool:
+    if not re.search(r"[=<>]", body):
+        return False
+    tree = _parse_doris(body)
+    return (
+        isinstance(tree, (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE))
+        and isinstance(tree.this, exp.Column)
+        and isinstance(tree.expression, (exp.Column, exp.Literal))
+        and not any(node.comments for node in tree.walk())
+    )
+
+
+def _grounded_formula_expression(formula: str, span: str, *, qualifications=None) -> bool:
+    if _grounded_sql(formula, span, predicate=False):
+        return True
+    # The arithmetic occurrence guard remains authoritative outside this exact
+    # block shape. Prove the entire RHS and every subsequent line independently.
+    if "\n" not in span or "+" not in span:
+        return False
+    lines = [line.strip() for line in span.strip().splitlines()]
+    start = next((i for i, line in enumerate(lines) if line.startswith("+")), 0)
+    if start not in (1, 2):
+        return False
+    prefix = "\n".join(lines[:start])
+    lhs, rhs = split_top_level_assignment(prefix)
+    if start == 2 and not lines[1].startswith("="):
+        return False
+    if lhs is None or not lhs.strip() or not re.fullmatch(r"[\w \t]+", lhs):
+        return False
+    # A suffix alone cannot distinguish prose from a column or a ratio. Require
+    # an independent comparison and account for every line on the owning claim.
+    retained = None if qualifications is None else {q.strip() for q in qualifications}
+    has_predicate = False
+    for line in lines[start:]:
+        if not line.startswith("+"):
+            return False
+        body = line[1:].strip()
+        if retained is not None and body not in retained:
+            return False
+        if _qualification_predicate(body):
+            has_predicate = True
+        elif not _QUALIFICATION_PROSE.fullmatch(body):
+            return False
+    return (
+        has_predicate
+        and rhs == formula.strip()
+        and is_bare_aggregate(_parse_doris(rhs))
+        and _grounded_sql(formula, prefix, predicate=False)
+    )
 
 
 def _grounded_filter_expression(expression: str, span: str) -> bool:
@@ -877,6 +931,9 @@ _FORMULA_PROSE = re.compile(
     r"""`(?:``|[^`])*`|'(?:''|[^'])*'|"[^"]*"|[()]|"""
     r"(?P<prose>(?<![\w.])[\u3400-\u9fff]+(?![\w.])|[，。；：、]+)"
 )
+_SUMMARY_ALIAS = re.compile(
+    r"[\u3400-\u9fff]{2,}[ \t]+([A-Za-z_][A-Za-z0-9_]*|`(?:``|[^`])+`)[，。；：、！？]*"
+)
 _INLINE_OPERAND = re.compile(r"[\u3400-\u9fff]+([A-Za-z_][A-Za-z0-9_]*)[\u3400-\u9fff]+")
 
 
@@ -914,6 +971,23 @@ def _physical_formula_identifiers(
         return set()
     found = set()
     for candidate in _formula_candidates(formula):
+        # A fragment may have lost its SELECT prefix. Compare the parsed projection
+        # before treating an implicit alias as a prose-wrapped operand.
+        if match := _SUMMARY_ALIAS.fullmatch(candidate):
+            tree = _parse_doris(candidate[: match.end(1)])
+            if isinstance(tree, exp.Alias) and isinstance(tree.this, exp.Column):
+                source = (
+                    _parse_doris(unwrap_markdown_sql(source_text) or source_text)
+                    if source_text and re.search(r"\bSELECT\b", source_text, re.I)
+                    else None
+                )
+                if source is not None and any(
+                    tree in query.expressions for query in source.find_all(exp.Select)
+                ):
+                    found.update(parse_identifiers(tree.this.sql(dialect="doris")))
+                else:
+                    found.update(_grounded_expression(match[1], source_text, parse_identifiers))
+                continue
         if (
             looks_like_aggregate(candidate)
             or unsafe_business_formula(candidate)
@@ -1605,7 +1679,25 @@ def validate_primary_v2(
         discovered.update(_harvest_grounded_physical(indexed, answer))
     batch = BatchSemanticExtractV2.model_validate(answer)
     claims = batch.grouped()
-    validate_coverage(indexed, claims, batch.source_coverage)
+    try:
+        validate_coverage(indexed, claims, batch.source_coverage)
+    except ValueError as exc:
+        reason = classify_validation_error(exc)
+        if reason == "incomplete_mention_coverage":
+            raise MentionValidationError(str(exc), "incomplete_mention_union") from exc
+        if reason == "invalid_mention_link":
+            # Follow coverage order after singleton defaults and wire alias resolution.
+            for key, source in indexed.items():
+                mentions = {m["mention_id"] for m in source["mentions"]}
+                for claim in claims[key]:
+                    ids = claim.mention_ids
+                    if not ids:
+                        raise MentionValidationError(str(exc), "empty_mention_list") from exc
+                    if len(ids) != len(set(ids)):
+                        raise MentionValidationError(str(exc), "duplicate_mention_alias") from exc
+                    if not mentions.issuperset(ids):
+                        raise MentionValidationError(str(exc), "unknown_mention_alias") from exc
+        raise
     by_id = {c.id: c for group in claims.values() for c in group}
     if any(r.source_id not in indexed for r in batch.unresolved_subterms) or any(
         r.left_id not in by_id or r.right_id not in by_id or r.left_id == r.right_id
@@ -1633,7 +1725,11 @@ def validate_primary_v2(
         seen.add(claim.id)
         source = indexed[claim.source_id]
         validate_quote(source, item.formula_span)
-        if not _grounded_formula_expression(item.formula, item.formula_span):
+        if not _grounded_formula_expression(
+            item.formula,
+            item.formula_span,
+            qualifications=(*claim.rule.conditions, *(f.expression for f in item.filters)),
+        ):
             raise ValueError("物理公式不符")
         # A lone aggregate over a column cannot establish an extra filter.
         # Leave conditional expressions and prose to the independent verifiers.
@@ -1993,21 +2089,42 @@ _EXTRACT_CORRECTIONS = {
 
 
 _REPAIR_CORRECTIONS = _EXTRACT_CORRECTIONS.copy()
+_EXTRACT_FORMULA_CORRECTIONS = {
+    "physical_formula_mismatch": (
+        "Use only the claim's source within source_line_bounds. Point formula evidence at "
+        "the complete verbatim expression or assignment, including every arithmetic operand. "
+        "Keep all qualifications and boundaries in conditions or separately evidenced filters."
+    ),
+}
 
 
-def _repair_retry(payload, model, reason):
+def _repair_retry(payload, model, reason, *, mention_constraints=False):
     instruction = _REPAIR_CORRECTIONS.get(reason)
     if not instruction:
         return None
-    corrected = dict(payload, correction=repair_correction(payload, reason, instruction))
+    correction = repair_correction(
+        payload, reason, instruction, mention_constraints=mention_constraints
+    )
+    corrected = dict(payload, correction=correction)
     return request(model, _REPAIR, corrected, Stage2ExtractWireV3)
 
 
-def _extract_retry(target, group, review_hint, model, reason, *, guidance=False):
-    instruction = _EXTRACT_CORRECTIONS.get(reason)
+def _extract_retry(
+    target, group, review_hint, model, reason, *, guidance=False, formula_corrections=False
+):
+    corrections = (
+        _EXTRACT_FORMULA_CORRECTIONS
+        if formula_corrections and reason == "physical_formula_mismatch"
+        else _EXTRACT_CORRECTIONS
+    )
+    instruction = corrections.get(reason)
     if not instruction:
         return None
     correction = dict(failure_code=reason, instruction=instruction)
+    if reason == "physical_formula_mismatch":
+        correction["source_line_bounds"] = {
+            s["id"]: [s["anchor"]["start_line"], s["anchor"]["end_line"]] for s in group
+        }
     return extract_batch(
         target, group, model, review_hint=review_hint, correction=correction, guidance=guidance
     ).generate
@@ -2507,12 +2624,23 @@ def _primary_tree(
                 payload["guidance"] = _TARGET_GUIDANCE + _MENTION_GUIDANCE
             packet = request(primary, _REPAIR, payload, Stage2ExtractWireV3)
             if config.get("repair_corrections"):
-                retry_request = partial(_repair_retry, payload)
+                retry_request = partial(
+                    _repair_retry,
+                    payload,
+                    mention_constraints=bool(config.get("repair_mention_constraints")),
+                )
         else:
             # Preserve the frozen partition. The new packet digest fences cached extraction.
             hint = getattr(journal, "review_hint", None)
             if config.get("extract_corrections"):
-                retry_request = partial(_extract_retry, target, group, hint, guidance=guidance)
+                retry_request = partial(
+                    _extract_retry,
+                    target,
+                    group,
+                    hint,
+                    guidance=guidance,
+                    formula_corrections=bool(config.get("extract_formula_corrections")),
+                )
             packet = (
                 packed.generate
                 if parent is None and not hint

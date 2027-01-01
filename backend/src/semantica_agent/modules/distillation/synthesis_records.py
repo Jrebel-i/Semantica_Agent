@@ -186,7 +186,7 @@ def _validate_repair_parents(row, attempts, *, enabled):
             raise invalid()
 
 
-def _validate_protocol_chain(attempts, stage):
+def _validate_protocol_chain(attempts, stage, *, formula_corrections=False):
     parent = None
     for index, entry in enumerate(attempts):
         if not isinstance(entry, dict):
@@ -228,6 +228,10 @@ def _validate_protocol_chain(attempts, stage):
                 raise invalid()
         elif parent and checksum != parent["fallback_sha256"]:
             raise invalid()
+        elif stage == "extract" and formula_corrections:
+            validation = _validation_parent(attempts, index)
+            if validation and validation.get("error_reason") == "physical_formula_mismatch":
+                raise invalid()
         elif stage == "repair" and index and "tier" not in entry:
             validation = _validation_parent(attempts, index)
             if validation:
@@ -626,7 +630,11 @@ def _validate_record_receipts(
         return 0
     if not isinstance(attempts, list) or not isinstance(request_ids, list):
         raise invalid()
-    _validate_protocol_chain(attempts, stage)
+    _validate_protocol_chain(
+        attempts,
+        stage,
+        formula_corrections=bool((run.config or {}).get("extract_formula_corrections")),
+    )
     if stage == "repair":
         row = db.get(BatchRecord, (run.run_id, stage, record_digest))
         _validate_repair_parents(
@@ -665,6 +673,13 @@ def _validate_record_receipts(
                     parent, checksum, record_digest, row.candidate_digest
                 )
             else:
+                if parent.get("error_reason") == "physical_formula_mismatch":
+                    from .semantic_verify import _EXTRACT_FORMULA_CORRECTIONS
+
+                    if run.config.get("extract_formula_corrections") != digest(
+                        _EXTRACT_FORMULA_CORRECTIONS
+                    ) or checksum == parent.get("request_sha256"):
+                        raise invalid()
                 expected = _extract_validation_digest(parent, checksum)
             if attempt["validation_digest"] != expected:
                 raise invalid()
@@ -1059,7 +1074,7 @@ def configuration(
     if modern:
         from semantica_agent.semantic_audit.wire import GROUNDING_VERSION
 
-        from . import semantic_verify
+        from . import semantic_verify, semantic_wire
 
         prompts = tuple(semantic_verify.PROMPTS)
         if any(semantic_verify.inventory_prompt(m) != prompts[1] for m in models[1:]):
@@ -1108,6 +1123,9 @@ def configuration(
         config.update(
             inventory_corrections=digest(semantic_verify._INVENTORY_CORRECTIONS),
             repair_corrections=digest(semantic_verify._REPAIR_CORRECTIONS),
+            repair_mention_constraints=digest(
+                [semantic_wire.MENTION_CONSTRAINTS, "singleton_valid_example"]
+            ),
             behavior_revision=semantic_verify.STAGE2_BEHAVIOR_REVISION,
             planner=planning.PLANNER_VERSION,
             calibration={
@@ -1124,6 +1142,9 @@ def configuration(
         corrections = getattr(semantic_verify, "_EXTRACT_CORRECTIONS", None)
         if corrections is not None:
             config["extract_corrections"] = digest(corrections)
+            config["extract_formula_corrections"] = digest(
+                semantic_verify._EXTRACT_FORMULA_CORRECTIONS
+            )
             config["target_guidance"] = digest(
                 [semantic_verify._TARGET_GUIDANCE, semantic_verify._MENTION_GUIDANCE]
             )
@@ -1305,6 +1326,12 @@ class Journal:
                             )
                             if "target_guidance" not in existing_config:
                                 self.config.pop("target_guidance", None)
+                            for capability in (
+                                "repair_mention_constraints",
+                                "extract_formula_corrections",
+                            ):
+                                if capability not in existing_config:
+                                    self.config.pop(capability, None)
                             if "repair_corrections" not in existing_config:
                                 self.config.pop("repair_corrections", None)
                             if "extract_corrections" not in existing_config:
@@ -1929,6 +1956,7 @@ class Journal:
         allow_retry=True,
         grounded=None,
         error_reason=None,
+        error_subtype=None,
         metrics=None,
         node_spec=None,
         capacity_reason=None,
@@ -2023,6 +2051,8 @@ class Journal:
                 attempt_patch["usage"] = dict(metrics)
             if not valid and error_reason is not None:
                 attempt_patch["error_reason"] = error_reason
+                if error_subtype:
+                    attempt_patch["error_subtype"] = error_subtype
             if not valid and not allow_retry:
                 attempt_patch["budget_error"] = True
             if grounded:
@@ -2165,13 +2195,20 @@ class Journal:
         # Older unconfigured inventory receipts could include an ID without a wire hash.
         legacy_inventory = stage in ("inv_1", "inv_2") and not synthesis.configured(model_spec)
 
+        formula_corrections = stage == "extract" and bool(
+            self.config.get("extract_formula_corrections")
+        )
+
         def corrected_body(model, previous):
             if not retry_request or not previous:
                 return None
             try:
                 return retry_request(model, previous.get("error_reason", ""))
             except BudgetError:
-                if stage == "repair":
+                if stage == "repair" or (
+                    formula_corrections
+                    and previous.get("error_reason") == "physical_formula_mismatch"
+                ):
                     raise
                 return None
 
@@ -2195,7 +2232,9 @@ class Journal:
             attempts = row.attempts if row else []
             if stage == "repair":
                 _validate_repair_parents(row, attempts, enabled=bool(retry_request))
-            parent = _validate_protocol_chain(attempts, stage)
+            parent = _validate_protocol_chain(
+                attempts, stage, formula_corrections=formula_corrections
+            )
             # The original request identifies the node. Each send binds its own wire bytes.
             expected = original_hash
             replay_model, replay_body = model_spec, request_bytes
@@ -2450,7 +2489,10 @@ class Journal:
                 if attempt_grounded and grounded_collector is not None:
                     grounded_collector(attempt_grounded)
                 if received or isinstance(exc, InvalidResponse):
+                    from .semantic_wire import MentionValidationError
+
                     error_reason = classify_validation_error(exc)
+                    error_subtype = exc.subtype if isinstance(exc, MentionValidationError) else None
                     payload = dict(
                         run_id=run.run_id,
                         stage=stage,
@@ -2470,6 +2512,7 @@ class Journal:
                         {},
                         valid=False,
                         error_reason=error_reason,
+                        error_subtype=error_subtype,
                         pause=not _parallel and not is_budget,
                         allow_retry=not is_budget,
                         grounded=attempt_grounded or None,
