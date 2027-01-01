@@ -101,11 +101,15 @@ class PinnedTableProof(_Pinned):
 
     # Snapshot-only evidence. A copied proof with a different pin cannot reuse it.
     _labels: tuple[tuple[str | None, str, str, str, str], ...] = PrivateAttr(default=())
+    _column_types: tuple[tuple[str | None, str, str, str, str], ...] = PrivateAttr(default=())
     _partition_proof: tuple[str, str, str, str] | None = PrivateAttr(default=None)
     _partition_claims: frozenset[str] = PrivateAttr(default=frozenset())
 
     def has_column_labels(self) -> bool:
-        return bool(self._labels or self._partition_claims)
+        pin = (self.project_id, self.snapshot_ref, self.table_fqn)
+        return any(
+            entry[:3] == pin and self._lookup.get(entry[3]) is not None for entry in self._labels
+        )
 
     def unique_partition_column(self) -> str | None:
         if len(self.partition_columns) != 1:
@@ -119,10 +123,16 @@ class PinnedTableProof(_Pinned):
         return bool(self._partition_claims - {column_name.casefold()})
 
     def column_label(self, field: str) -> str | None:
+        return self._column_value(field, self._labels)
+
+    def column_type(self, field: str) -> str | None:
+        return self._column_value(field, self._column_types)
+
+    def _column_value(self, field, entries) -> str | None:
         key = (self.project_id, self.snapshot_ref, self.table_fqn, field.casefold())
         if self._lookup.get(key[-1]) is None:
             return None
-        return next((item[-1] for item in self._labels if item[:-1] == key), None)
+        return next((item[-1] for item in entries if item[:-1] == key), None)
 
     table_fqn: str = Field(min_length=1)
     raw_table_fqn: str = Field(min_length=1)
@@ -1192,6 +1202,9 @@ def _table_from_row(
         proof = row.model_copy(update=updates)
         identity = (project_id, snapshot_ref, proof.table_fqn)
         proof._labels = tuple(item for item in row._labels if proven and item[:3] == identity)
+        proof._column_types = tuple(
+            item for item in row._column_types if proven and item[:3] == identity
+        )
         if not proven or not row.unique_partition_column():
             proof._partition_proof = None
         if not proven:
@@ -1242,6 +1255,14 @@ def _table_from_row(
         if proof.columns.count(name) == 1:
             proof._partition_proof = (project_id, snapshot_ref, proof.table_fqn, name)
     restricted = {*proof.columns, *proof.table_fqn.split(".")}
+    # Missing type evidence is distinct from an explicitly malformed type.
+    types = []
+    for name, item in metadata.items():
+        if "data_type" in item:
+            physical = item["data_type"]
+            value = physical.strip().casefold() if isinstance(physical, str) else ""
+            types.append((proof.project_id, snapshot_ref, proof.table_fqn, name.casefold(), value))
+    proof._column_types = tuple(types)
     proof._labels = tuple(
         (proof.project_id, snapshot_ref, proof.table_fqn, name.casefold(), label)
         for name, item in metadata.items()

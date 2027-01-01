@@ -125,6 +125,11 @@ _NOTES = {_normalize_exploratory_cell(value) for _, value in _EXPLORATORY_FILTER
 _SCOPE_VERB = (
     r"(?:统计|计入|包含|包括|纳入|计算|保留|含|参与|归入|算入|列入|针对|适用|限(?!文字说明))"
 )
+_EXCLUSION_CUE = re.compile(
+    r"排除|除外|剔除|不计入|不纳入|不算|不含|不包括|不包含|去除|去掉|过滤掉|忽略|"
+    r"禁止|禁用|不得|不要|勿|\b(?:except|exclud\w*|without|never|not|omit\w*|drop\w*|ignore\w*)\b",
+    re.I | re.ASCII,
+)
 _MANDATORY_NOTE_HINT = re.compile(
     rf"(?:必须执行|必需执行|必须|必需|必选|必填|强制|默认筛选|默认范围|固定筛选|固定条件|"
     rf"(?:不得|不能|不可|不应|不允许|不予|不会|不再|不要|不必|不宜|不准|不许|绝不|决不|不|未|勿|"
@@ -996,6 +1001,28 @@ class VariantRow:
     filter_kind: FilterKind = "note_only"
     unrecoverable: bool = False
 
+    @property
+    def annotations(self):
+        """Keep a filter role and its parenthesized explanation together."""
+        values = set(self.notes)
+        for note in self.notes:
+            if match := re.fullmatch(r"[^()（）]*[(（]([^()（）]+)[)）]", note):
+                if is_filter_role_label(match[1]) and filter_role([match[1]]) == "example":
+                    values.update((match[1], f"({match[1]})", f"（{match[1]}）"))
+                else:
+                    values.add(match[1])
+        return values
+
+    @property
+    def projected_notes(self):
+        if self.filter_kind != "example":
+            return self.notes
+        return set(self.notes) | {
+            text for text in self.annotations
+            if is_filter_role_label(text.strip("()（）"))
+            and filter_role([text.strip("()（）")]) == "example"
+        }
+
 
 def _filter_row(number, header, cells):
     result = VariantRow(number, cells)
@@ -1140,6 +1167,7 @@ class VariantCandidate:
     restrictions: list[Claim] = field(default_factory=list)
     # Independently routed mappings still constrain execution.
     external_restrictions: list[Claim] = field(default_factory=list)
+    temporal_dependencies: set[str] = field(default_factory=set)
     metadata: list[Claim] = field(default_factory=list)
     corroborating: list[Claim] = field(default_factory=list)
     ambiguous: bool = False

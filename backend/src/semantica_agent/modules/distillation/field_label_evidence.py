@@ -505,6 +505,60 @@ def dictionary_fields(rule):
     return fields
 
 
+def dictionary_group(rule):
+    """Identify a possible collective row. Only a frozen header can authorize it."""
+    if rule.statement_type != "definition" or rule.formula:
+        return None
+    row = re.fullmatch(r"\|([^|\r\n]+)\|([^|\r\n]+)\|([^|\r\n]+)\|", rule.assertion.strip())
+    if not row:
+        return None
+    category, fields, detail = (s.strip() for s in row.groups())
+    members = [part.strip() for part in re.split(r"[、,，;/；]", fields)]
+    if not all(re.fullmatch(rf"(`?){_NAME}\1", member) for member in members):
+        return None
+    return category, {m.strip("`").casefold() for m in members}, detail
+
+
+def project_dictionary_group(rule, group, lines, number, allowed):
+    category, _, detail = group
+    if (not category or not detail or rule.conditions or rule.exceptions
+            or re.search(r"[`=<>]|[a-zA-Z]+_\w+", category + detail)):
+        return None
+    # Fenced Markdown examples cannot supply structural dictionary rows.
+    fence = ""
+    for raw in lines[:number]:
+        stripped = raw.strip()
+        if fence:
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = ""
+        elif marker := re.match(r"`{3,}|~{3,}", stripped):
+            fence = marker[0]
+    if fence:
+        return None
+    # Stay in the same contiguous table. Do not borrow a heading across a gap.
+    while number > 1:
+        number -= 1
+        line = lines[number - 1].strip()
+        if not allowed(number):
+            return None
+        if re.fullmatch(r"\|\s*分类\s*\|\s*代表字段\s*\|\s*说明\s*\|", line):
+            break
+        if re.fullmatch(r"\|(?:\s*:?-+:?\s*\|){3}", line):
+            if number < 2 or not re.fullmatch(
+                r"\|\s*分类\s*\|\s*代表字段\s*\|\s*说明\s*\|", lines[number - 2].strip()
+            ):
+                return None
+        if not re.fullmatch(r"\|(?:[^|]+\|){3}", line):
+            return None
+    else:
+        return None
+    # The middle cell enumerates members only. Public cells retain their operators.
+    assertion = f"{category}：{detail}"
+    if rule_has_expression(assertion):
+        return None
+    return rule.model_copy(update={"assertion": assertion})
+
+
 def dictionary_context(claim, pair):
     rule = claim.statement
     return (
@@ -705,7 +759,7 @@ def _flattened_declaration(line):
     # Bound role scanning to the trailing caption window to avoid quadratic work.
     head = pair[1]
     start = max(0, len(head) - 64)
-    for separator in re.finditer(r"[ \t]*[:：—|\-][ \t]*|[ \t]+", head[start:]):
+    for separator in re.finditer(r"[ \t]*[:：;；—|\-][ \t]*|[ \t]+|(?=依赖字段$)", head[start:]):
         sep_start = start + separator.start()
         sep_end = start + separator.end()
         role = _BULLET.sub("", head[sep_end:].strip())

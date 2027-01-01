@@ -7,6 +7,7 @@ import unicodedata
 from collections import defaultdict, deque
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from functools import cache, partial
 from graphlib import CycleError, TopologicalSorter
@@ -27,6 +28,7 @@ from semantica_agent.modules.semantics.native import (
     check_scalars,
     validate_tree,
 )
+from semantica_agent.modules.semantics.physical import matches_value_type
 from semantica_agent.modules.semantics.topics import parse_topic
 from semantica_agent.semantic_audit.binding import _sql_expression
 from semantica_agent.semantic_audit.grounding import unwrap_markdown_sql, validate_public_content
@@ -55,11 +57,13 @@ from .field_label_evidence import (
     declared_identifiers,
     dictionary_context,
     dictionary_fields,
+    dictionary_group,
     grouping_declaration,
     has_explicit_mapping,
     mapping_matches_reference,
     presentation_heading,
     project_dictionary,
+    project_dictionary_group,
     structural_field,
     unique_dictionary_label,
     verified_declaration_lines,
@@ -69,7 +73,7 @@ from .filter_facts import FilterFact, project_fact, public_filter_text, verify_d
 from .formula_syntax import aggregate_operands, looks_like_aggregate, split_top_level_assignment
 from .metric_admission import AdmissionOutcome, evaluate_metric_admission
 from .migration_mappings import BindingOutcome, assess_definition_binding
-from .migration_topics import process_units, route_processes, topic_key
+from .migration_topics import explanatory_note, process_units, route_processes, topic_key
 from .public_projection import (
     _rendered,
     _restricted,
@@ -285,6 +289,44 @@ def _heading_chains(lines):
     return chains
 
 
+def _dictionary_scope(rule, chains, number, allowed, formulas):
+    chain = chains[number]
+    root = chain[0] if chain and chain[0][0] == 1 else None
+    if root:
+        title = root[2]
+        if not title or not (title == rule.target or structural_scope_matches(
+            rule.applicable_scope, title, rule.target
+        )):
+            return False
+        if any(
+            n == other[0][1] and other[0][0] == 1 and other[0] != root
+            and (other[0][2] == rule.target or structural_scope_matches(
+                rule.applicable_scope, other[0][2] or "", rule.target
+            ))
+            for n, other in chains.items() if other
+        ):
+            return False
+    if not allowed(number) or any(
+        not allowed(n) or (level != 1 and not re.fullmatch(
+            r"(?:字段|数据|分类|列)(?:字典|说明|定义|分类)|字典", title or ""
+        )) for level, n, title in chain
+    ):
+        return False
+    subject = _dictionary_subject(rule)
+    for formula in formulas:
+        for span in formula.spans():
+            ancestors = chains.get(span.start_line, ())
+            other = ancestors[0] if ancestors and ancestors[0][0] == 1 else None
+            if root == other and _dictionary_subject(formula.statement) != subject:
+                return False
+    return True
+
+
+def _dictionary_subject(rule):
+    return (rule.business_domain, rule.target.casefold(), rule.object.casefold(),
+            rule.applicable_scope)
+
+
 def _section_scope(rule, candidate, lines, number, formulas, chains, allowed, *, heading=None):
     owner = candidate.claim.statement
     def root_at(n):
@@ -312,7 +354,13 @@ def _section_scope(rule, candidate, lines, number, formulas, chains, allowed, *,
     ):
         return False
     if rule.applicable_scope not in (scope, *defaults, root[2] if root else None):
-        if not ancestors or ancestors[-1][2] != rule.applicable_scope:
+        parts = re.split(r"\s*(?:[>/＞、；;·]|→|::)\s*", rule.applicable_scope)
+        titles = [title for _, _, title in ancestors]
+        if root and structural_scope_matches(parts[0], root[2], owner.target):
+            parts[0] = root[2]
+        if not parts or not all(parts) or sum(
+            titles[i:i + len(parts)] == parts for i in range(len(titles))
+        ) != 1:
             return False
 
     def governed(number):
@@ -430,6 +478,9 @@ def _distribution_heading(rule, raw, restricted):
     )
 
 
+_DIMENSION_HEADER = re.compile(r"\|\s*维度\s*\|\s*可拆\s*\|\s*来源\s*\|\s*限制\s*\|")
+
+
 def _inferred_dimension(rule):
     if rule.statement_type != "definition":
         return None
@@ -438,13 +489,16 @@ def _inferred_dimension(rule):
         parts = parts[1:]
     if len(parts) == 3 and re.fullmatch(r"\|(?:\s*:?-+:?\s*\|){4}", parts[1].strip()):
         del parts[1]
-    if len(parts) != 2 or not re.fullmatch(
-        r"\|\s*维度\s*\|\s*可拆\s*\|\s*来源\s*\|\s*限制\s*\|", parts[0].strip()
-    ):
+    if len(parts) == 2 and _DIMENSION_HEADER.fullmatch(parts[0].strip()):
+        parts = parts[1:]
+    elif len(rule.assertion.strip().splitlines()) != 1:
+        return None
+    # A bare row is only a candidate. _private_lines must prove its header.
+    if len(parts) != 1:
         return None
     return re.fullmatch(
         r"\|\s*(`?)([a-z_]\w*)\1\s*\|\s*✅\s*\|\s*(?:字段)?推断\s*\|\s*[—-]\s*\|",
-        parts[1].strip(),
+        parts[0].strip(),
         re.I | re.ASCII,
     )
 
@@ -464,6 +518,14 @@ def _private_lines(claim, lines, document_lines, heading_only, restricted):
         return
     expected = [s.strip() for s in claim.statement.assertion.strip().splitlines()]
     actual = [s for s, _ in rows]
+    if len(expected) == 1 and _inferred_dimension(claim.statement):
+        if actual and presentation_heading(actual[0], structural=True):
+            actual = actual[1:]
+        if len(actual) == 3 and re.fullmatch(r"\|(?:\s*:?-+:?\s*\|){4}", actual[1]):
+            del actual[1]
+        if len(actual) != 2 or not _DIMENSION_HEADER.fullmatch(actual[0]):
+            return
+        actual = actual[1:]
     if len(actual) == len(expected) + 1 and re.fullmatch(r"\|(?:\s*:?-+:?\s*\|){4}", actual[-2]):
         del actual[-2]
     if actual == expected:
@@ -601,6 +663,23 @@ def _complete_filter_locations(claim, lines, document_lines):
             yield numbers
 
 
+def _inherited_time(line):
+    text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", _rendered(_BULLET.sub("", line))))
+    match = re.fullmatch(
+        r"(?:时间过滤:)?((?:继承|沿用)(?:外层(?:查询|WHERE)?|\w段指定)的(?:时间范围条件|区间))。?",
+        text, re.I,
+    )
+    return match[1].casefold() if match else None
+
+
+def _inheritance_lines(text):
+    obligations = {}
+    for line in text.splitlines():
+        if key := _inherited_time(line.strip()):
+            obligations.setdefault(key, line.strip())
+    return obligations
+
+
 def _requires_filter_proof(public):
     if public.exceptions:
         return True
@@ -608,11 +687,7 @@ def _requires_filter_proof(public):
         text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", _rendered(line)))
         if _MANDATORY_NOTE_HINT.search(text):
             return True
-        if re.fullmatch(
-            r"(?:时间过滤:)?(?:继承|沿用)(?:外层(?:查询|WHERE)?|\w段指定)的(?:时间范围条件|区间)。?",
-            text,
-            re.I,
-        ):
+        if _inherited_time(line):
             continue
         if is_substantive_note_condition(line):
             return True
@@ -661,35 +736,106 @@ def _project(text, source_text, restricted, *, allow_expression=False, strict_sq
 
 _PROVENANCE_KEY = re.compile(
     r"(?:来源|源|原文|文档|内容|SQL)?指纹|变体[ _-]?(?:标识符?|编号|ID)|"
-    r"(?:提取|抽取|采集|提炼|来源)(?:来源|日期|时间|使用次数|使用频次|统计|使用统计)|"
-    r"(?:source[ _-]?)?fingerprint|variant[ _-]?id|extraction[ _-]?(?:origin|date|time)|"
+    r"(?:提取|抽取|采集|提炼|来源|生成|导出)(?:来源|日期|时间|次数|数量|使用次数|使用频次|统计|使用统计)|"
+    r"(?:解析|生成)方式|命名来源|来源看板|"
+    r"(?:source[ _-]?)?fingerprint|variant[ _-]?id|"
+    r"(?:extraction|generated|exported)[ _-]?(?:origin|date|time|at|count)|"
     r"source[ _-]?usage(?:[ _-]?(?:count|stats|date))?", re.I,
 )
 
 
 _PROVENANCE_ASSIGNMENT = re.compile(
-    rf"(?:{_PROVENANCE_KEY.pattern})[ `*]*[:：=]", re.I,
+    rf"(?:{_PROVENANCE_KEY.pattern})[ \t`*]*(?:[:：=]|为|是)", re.I,
 )
 
 
-def _provenance_only(rule):
-    if rule.statement_type != "definition":
-        return False
-    for text in (
-        rule.target, rule.object, rule.display_label, rule.applicable_scope,
-        rule.assertion, *rule.conditions, *rule.exceptions,
-    ):
-        if _PROVENANCE_ASSIGNMENT.search(text or ""):
-            return True
-        for cell in re.split(r"[|\r\n；;（()），,]", text or ""):
-            key = re.split(r"[:：=]|(?:为|是)", cell.strip(" \t`*-#"), maxsplit=1)[0]
-            if _PROVENANCE_KEY.fullmatch(key.strip(" `*")):
+def _has_provenance_assignment(value):
+    if isinstance(value, dict):
+        return any(map(_has_provenance_assignment, value.values()))
+    if isinstance(value, (list, tuple)):
+        return any(map(_has_provenance_assignment, value))
+    return isinstance(value, str) and bool(
+        _PROVENANCE_ASSIGNMENT.search(unicodedata.normalize("NFKC", _rendered(value)))
+    )
+
+
+def _contains_provenance(rule):
+    for value in rule.model_dump().values():
+        for text in value if isinstance(value, list) else (value,):
+            if isinstance(text, str) and _provenance_text(text):
                 return True
     return False
 
 
+def _provenance_text(text):
+    if _has_provenance_assignment(text):
+        return True
+    for cell in re.split(r"[|\r\n；;（()），,]", text):
+        key = re.split(r"[:：=]|(?:为|是)", cell.strip(" \t`*-#"), maxsplit=1)[0]
+        if _PROVENANCE_KEY.fullmatch(key.strip(" `*")):
+            return True
+    return False
+
+
+def _technical_assignment(text):
+    match = re.fullmatch(
+        rf"(`?)({_PROVENANCE_KEY.pattern})\1[ \t]*[:：=][ \t]*(`?)([^`\r\n]+)\3",
+        _BULLET.sub("", text.strip()), re.I,
+    )
+    if not match:
+        return None
+    key, value = match[2].casefold(), match[4].strip()
+    if key.endswith(("fingerprint", "指纹")):
+        valid = re.fullmatch(r"(?:fp_[a-z0-9_-]+|[a-f0-9]{8,})", value, re.I | re.ASCII)
+    elif key.startswith(("variant", "变体")):
+        valid = re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", value)
+    elif key.endswith(("日期", "时间", "date", "time", "_at", " at", "-at")):
+        valid = re.fullmatch(
+            r"\d{4}(?:-\d{2}-\d{2}|年\d{1,2}月\d{1,2}日)"
+            r"(?:[ T]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?",
+            value,
+        )
+        if valid:
+            if "年" in value:
+                suffix = (
+                    " %H:%M:%S"
+                    if value.count(":") == 2
+                    else " %H:%M"
+                    if ":" in value
+                    else ""
+                )
+                try:
+                    datetime.strptime(
+                        value.removesuffix("Z").replace("T", " "), "%Y年%m月%d日" + suffix
+                    )
+                except ValueError:
+                    return None
+            else:
+                try:
+                    datetime.fromisoformat(value)
+                except ValueError:
+                    return None
+    else:
+        valid = key.endswith(("次数", "数量", "count")) and value.isdecimal()
+    return (key, value) if valid else None
+
+
+def is_pure_provenance_metadata(rule, source_excerpts):
+    """Classify one verified assignment. NativePlan additionally requires a sibling owner."""
+    if isinstance(source_excerpts, str):
+        source_excerpts = (source_excerpts,)
+    if (rule.statement_type != "definition" or rule.conditions or rule.exceptions or rule.formula
+            or any(_provenance_text(v) for v in rule.model_dump(exclude={"assertion"}).values()
+                   if isinstance(v, str))
+            or rule.effective_from or rule.effective_to or not source_excerpts
+            or rule.precision != "不适用" or rule.grain != "不适用"):
+        return False
+    assignment = _technical_assignment(rule.assertion)
+    return bool(assignment and all(_technical_assignment(s) == assignment for s in source_excerpts))
+
+
 def _public_rule(rule, source_text, restricted):
-    if _provenance_only(rule):
+    if _contains_provenance(rule):
         return None
     description = rule.assertion
     if rule.statement_type == "definition" and rule.object in ("数据范围", "数据快照"):
@@ -797,7 +943,11 @@ def _complete_fallback(item, rule, branch, allowed_subjects, agg_kind=None):
         return coverage == "complete"
     # Compatibility with the older grammar. Only rewrite trigger synonyms
     # and SUM row wording, never parse the result or infer its owner here.
-    normalized = re.sub(r"^(\w*?)(?<!条件)不为真时", r"\1条件不为真时", text)
+    normalized = re.sub(
+        r"^((?i:WHEN)[ \t]+)?谓词(?=为假|不成立|未成立|未满足|为?未知|不为真|未判定)",
+        r"\1条件", text,
+    )
+    normalized = re.sub(r"^(\w*?)(?<!条件)不为真时", r"\1条件不为真时", normalized)
     if agg_kind == "SUM":
         normalized = re.sub(
             r"^(WHEN[ \t]+)?条件未成立或为未知时[ \t]*[，,]?[ \t]*该行贡献为",
@@ -1216,13 +1366,30 @@ def _contains_restricted_or_sensitive(text: str, restricted) -> bool:
     return _restricted(normalized, restricted)
 
 
+def _strip_background_refs(data):
+    if isinstance(data, dict) and "knowledge_refs" in data:
+        kept = [
+            item
+            for item in (data.get("knowledge_refs") or ())
+            if not (isinstance(item, dict) and item.get("purpose") == "background")
+        ]
+        if kept:
+            data["knowledge_refs"] = kept
+        else:
+            data.pop("knowledge_refs", None)
+
+
 def _normalize_variant_metric(metric):
     copied = deepcopy({k: v for k, v in metric.items() if k not in ("display_name", "description")})
     exts = copied.get("nonportable_extensions")
     if isinstance(exts, list) and exts and isinstance(exts[0], dict):
         data = exts[0].get("data")
-        if isinstance(data, dict) and "required_filters" in data:
-            data["required_filters"] = list(_canonical_filter_list(data.get("required_filters")))
+        if isinstance(data, dict):
+            if "required_filters" in data:
+                data["required_filters"] = list(
+                    _canonical_filter_list(data.get("required_filters"))
+                )
+            _strip_background_refs(data)
     return copied
 
 
@@ -1716,6 +1883,47 @@ class NativePlan:
             if ref not in claim.mapping_refs:
                 claim.mapping_refs.append(ref)
 
+    def _apply_mapping_types(self, mappings):
+        """Follow settled bindings through their actual logical fields, including aliases."""
+        mapped = {ref for claim, _, ref in mappings if claim.mapping_refs}
+        if not mapped:
+            return
+        assets = build_assets(self.docs, include_yaml=False)
+        # Integer is also Decimal-compatible. Determine exact families before widening.
+        bases = ("Integer", "Decimal", "Timestamp", "Date", "Boolean", "String")
+        inferred = defaultdict(set)
+        physical_types = defaultdict(set)
+        for binding in assets.values():
+            if binding.kind != "binding" or binding.payload["concept_ref"] not in mapped:
+                continue
+            concept_ref = binding.payload["concept_ref"]
+            concept_asset = assets[concept_ref]
+            if concept_asset.payload["type"] != "ValueType":
+                continue
+            field = assets[f"field:{binding.dataset}.{binding.field}"]
+            table = self.zone_b_catalog.resolve_table(field.table_ref)
+            if isinstance(table, AdmissionBlocker):
+                raise PlanBlocker("MAPPING_UNPROVEN", "无法核实映射字段所属的固定快照")
+            physical = table.column_type(field.column)
+            if physical is None:
+                continue  # Legacy catalogs supply names only. S17 still verifies the overlay.
+            base = next((kind for kind in bases if matches_value_type(physical, kind)), None)
+            inferred[concept_ref].add(base)
+            physical_types[concept_ref].add(physical)
+        for ref, families in inferred.items():
+            if len(families) != 1 or None in families:
+                raise PlanBlocker("MAPPING_TYPE_CONFLICT", "固定快照列类型不一致或无法识别")
+            if ref not in self._concept_targets and not all(
+                matches_value_type(physical, assets[ref].payload["extends"][0])
+                for physical in physical_types[ref]
+            ):
+                raise PlanBlocker("MAPPING_TYPE_CONFLICT", "固定快照列类型与概念值类型不一致")
+        for owner in self.owners.values():
+            for concept in owner["ontology"]:
+                ref = concept["annotations"]["semantica"]["ref"]
+                if ref in inferred and ref in self._concept_targets:
+                    concept["extends"] = list(inferred[ref])
+
     def include_draft(self, path, doc):
         # Index uncommitted draft concepts only; drafts are never proof of a published definition.
         self.draft_docs[path] = doc
@@ -1832,7 +2040,9 @@ class NativePlan:
             r.statement_type != "definition"
             or concept["description"].strip() != r.assertion.strip()
             or concept["type"] != "ValueType"
-            or concept.get("extends") != ["String"]
+            or concept.get("extends") not in (
+                ["String"], ["Integer"], ["Decimal"], ["Timestamp"], ["Date"], ["Boolean"]
+            )
         ):
             raise PlanBlocker(
                 "RULE_CONFLICT", "业务分歧 · 人工稿与跨篇定义不一致，请核对原文后重新分析"
@@ -2541,6 +2751,14 @@ class NativePlan:
             )
         )
 
+    def _structural_line_allowed(self, rule, pair, number):
+        index = self.document_lines.get(pair)
+        if index and index.get(number) != SourceSpan(
+            doc_id=pair[0], version_id=pair[1], start_line=number, end_line=number
+        ):
+            return False
+        return self._label_line_allowed(rule, pair, number)
+
     def _label_line_allowed(self, rule, pair, number):
         from .synthesis_preview import is_span_excluded
 
@@ -2625,6 +2843,8 @@ class NativePlan:
 
         formulas = defaultdict(list)
         attributions = {}
+        dictionary_groups = {}
+        group_subjects = defaultdict(set)
         dictionaries = {}
         declarations = set()
         for claim in self.claims:
@@ -2650,7 +2870,16 @@ class NativePlan:
                     )
                 ):
                     declarations.add(id(claim))
-            if not attribution and (members := dictionary_fields(rule)):
+            if group := dictionary_group(rule):
+                declarations.add(id(claim))
+                self.restricted_identifiers.update(group[1])
+                dictionary_groups[id(claim)] = group
+                for span in claim.spans():
+                    key = (span.doc_id, span.version_id), span.start_line
+                    group_subjects[key].add(_dictionary_subject(rule))
+                dictionaries[id(claim)] = {field: set() for field in group[1]}
+                attribution = None
+            elif not attribution and (members := dictionary_fields(rule)):
                 declarations.add(id(claim))
                 self.restricted_identifiers.update(members)
                 dictionaries[id(claim)] = members
@@ -2671,7 +2900,7 @@ class NativePlan:
                 continue
             rule = claim.statement
             pairs = source_pairs(claim)
-            if len(pairs) != 1 or _provenance_only(rule) or _unsafe_branch(rule):
+            if len(pairs) != 1 or _contains_provenance(rule) or _unsafe_branch(rule):
                 continue
             pair = next(iter(pairs))
             lines = self._mapping_lines(pair)
@@ -2682,13 +2911,25 @@ class NativePlan:
                 self._label_line_allowed(rule, pair, n) for n in locations[0]
             ):
                 continue
+            if group := dictionary_groups.get(id(claim)):
+                allowed = partial(self._structural_line_allowed, rule, pair)
+                if pair not in documents:
+                    documents[pair] = lines, _heading_chains(lines)
+                number = locations[0][0]
+                if len(group_subjects[pair, number]) != 1 or not _dictionary_scope(
+                    rule, documents[pair][1], number, allowed, formulas[pair]
+                ):
+                    continue
+                if public := project_dictionary_group(rule, group, lines, locations[0][0], allowed):
+                    self._public_rules[id(claim)] = public
+                continue
             labels = dictionary_labels[dictionary_context(claim, pair)]
             for column, names in members.items():
                 labels[column].update(names)
             verified_rows[id(claim)] = labels
         for claim in self.claims:
             rule = claim.statement
-            if id(claim) in variants:
+            if id(claim) in variants or _contains_provenance(rule):
                 continue
             if _unsafe_branch(rule):
                 declarations.add(id(claim))
@@ -2697,7 +2938,7 @@ class NativePlan:
                 if id(claim) in verified_rows and (public := project_dictionary(
                     rule, dictionaries[id(claim)], verified_rows[id(claim)],
                     self.restricted_identifiers,
-                )) and not _provenance_only(public):
+                )) and not _contains_provenance(public):
                     self._public_rules[id(claim)] = public
                 continue
             observation = None
@@ -2777,7 +3018,10 @@ class NativePlan:
                 continue
             if has_explicit_mapping(claim):
                 continue
-            allowed = partial(self._label_line_allowed, rule, pair)
+            allowed = partial(
+                self._structural_line_allowed if role or inferred else self._label_line_allowed,
+                rule, pair,
+            )
             heading = None
             observed_fields = set()
             chain = chains[numbers[-1]]
@@ -2854,7 +3098,10 @@ class NativePlan:
                     continue
                 if inferred or heading_only:
                     row = VariantRow(
-                        numbers[-1], rule.assertion.splitlines(), notes=list(rule.conditions),
+                        numbers[-1],
+                        [lines[n - 1].strip() for n in numbers] if inferred
+                        else rule.assertion.splitlines(),
+                        notes=list(rule.conditions),
                         filter_kind="exploratory",
                     )
                     candidate.rows.append((row, list(claim.spans()), claim))
@@ -2873,6 +3120,18 @@ class NativePlan:
                 # A private dependency needs column proof, never a guessed public label.
                 table = resolver.pinned_table()
                 count = sum(1 for c in table.columns if c.casefold() == field) if table else 0
+                temporal = ("时间语义", "日期语义", "time semantics", "temporal semantics")
+                if (
+                    count == 1
+                    and rule.object.casefold() == candidate.claim.statement.object.casefold()
+                    and chain and chain[-1][2].casefold() in temporal
+                    and any(
+                        re.match(r"(?:依赖字段|dependency field)\s*[:：]",
+                                 _BULLET.sub("", lines[n - 1].strip()), re.I)
+                        for n in numbers
+                    )
+                ):
+                    candidate.temporal_dependencies.add(field)
                 if combined:
                     public = combined[1]
                     values = (public.assertion, *public.conditions, *public.exceptions)
@@ -3249,8 +3508,8 @@ class NativePlan:
                 or text == entry["business_formula"].rstrip("。")
             ):
                 return
-            key = (label, text)
-            paragraphs[key] = f"{label}为{text}。"
+            key = (label, _inherited_time(text) or text)
+            paragraphs.setdefault(key, f"{label}为{text}。")
             spans[key].extend(origins)
 
         for claim in candidate.external_restrictions:
@@ -3261,7 +3520,9 @@ class NativePlan:
         for claim in candidate.restrictions:
             label = "业务例外" if claim.statement.statement_type == "exception" else "适用条件"
             roles[id(claim)] = claim.statement.statement_type
-            supplement(label, claim.statement.assertion, list(claim.spans()), claim)
+            text = claim.statement.assertion
+            for line in text.splitlines() if _inheritance_lines(text) else (text,):
+                supplement(label, line, list(claim.spans()), claim)
         for claim in group:
             statement = claim.statement
             if not isinstance(statement, Rule):
@@ -3274,8 +3535,12 @@ class NativePlan:
                 if statement is None:
                     raise VariantConflict(_RESTRICTIONS.code, _RESTRICTIONS.message, "restrictions")
             for condition in statement.conditions:
+                if self._repeated_inheritance(claim, condition):
+                    continue
                 if any(
-                    owner is claim and condition.strip().strip("`") in (row.predicate, *row.notes)
+                    owner is claim and condition.strip().strip("`") in (
+                        row.predicate, *row.projected_notes
+                    )
                     for row, _, owner in candidate.rows
                 ):
                     continue
@@ -3364,13 +3629,17 @@ class NativePlan:
             raise VariantConflict("METRIC_CONFLICT", "指标标识已占用", "metrics")
         owner = self._ensure_unbound_owner(rule)
         pending = _extension(owner).setdefault("pending_metrics", [])
+        def _pending_key(item):
+            normalized = deepcopy({k: v for k, v in item.items() if k != "display_name"})
+            _strip_background_refs(normalized)
+            return normalized
+
         existing = next((item for item in pending if item["ref"] == ref), None)
         existing_same = existing is not None and (
             existing == entry
             or (
                 (ref in self.assets or ref in self.unbound_variant_refs)
-                and {k: v for k, v in existing.items() if k != "display_name"}
-                == {k: v for k, v in entry.items() if k != "display_name"}
+                and _pending_key(existing) == _pending_key(entry)
             )
         )
         if ref in self.unbound_variant_refs and any(
@@ -3609,23 +3878,156 @@ class NativePlan:
                 "已核实冻结快照的物理来源、粒度和逻辑字段，待人工审校",
             )
 
+    def _grounded_inheritance(self, claim):
+        rule = claim.statement
+        if rule.statement_type != "filter" or not claim.sources or rule.exceptions:
+            return set()
+        keys = set(_inheritance_lines(rule.assertion))
+        if not keys:
+            return set()
+        if id(claim) in self._public_rules:
+            # Combined declarations already passed complete frozen-line verification.
+            return keys & _inheritance_lines(self._public_rules[id(claim)].assertion).keys()
+        if len(rule.assertion.splitlines()) == 1:
+            sources = self._equivalent_excerpts(claim)
+            if sources and all(set(_inheritance_lines(text)) == keys for text in sources):
+                return keys
+        elif len(pairs := source_pairs(claim)) == 1:
+            pair, = pairs
+            locations = list(_complete_filter_locations(
+                claim, self._mapping_lines(pair), self.document_lines.get(pair, {})
+            ))
+            if len(locations) == len(claim.sources) and all(
+                self._structural_line_allowed(rule, pair, n) for rows in locations for n in rows
+            ):
+                return keys
+        return set()
+
+    def _repeated_inheritance(self, claim, condition):
+        key = _inherited_time(condition)
+        return key and key in self._grounded_inheritance(claim)
+
+    def _proved_time_range(self, candidate, claim, key):
+        owner = candidate.claim.statement
+        pairs = source_pairs(claim)
+        if (len(candidate.temporal_dependencies) != 1 or len(pairs) != 1
+                or pairs != source_pairs(candidate.claim)
+                or claim.statement.object.casefold() != owner.object.casefold()
+                or claim.statement.target.casefold() != owner.target.casefold()):
+            return False
+        pair, = pairs
+        chains = _heading_chains(self._mapping_lines(pair))
+        # Named intervals require their own governing section. Outer WHERE ranges
+        # must come from a single verified WHERE section in this formula's scope.
+        named = re.fullmatch(r"(?:继承|沿用)(\w段)指定的(?:时间范围条件|区间)", key)
+
+        def governs(title):
+            if named:
+                return title == named[1]
+            return re.fullmatch(r"where\s*(?:过滤条件|conditions)?", title or "", re.I)
+
+        headings = [
+            heading for n, chain in chains.items() if chain
+            and (heading := chain[-1])[1] == n and governs(heading[2])
+        ]
+        if len(headings) != 1 or not self._structural_line_allowed(owner, pair, headings[0][1]):
+            return False
+        heading = headings[0]
+        root = chains[heading[1]][:1]
+        if not root or root[0][0] != 1 or any(
+            chains.get(span.start_line, ())[:1] != root
+            for peer in (candidate.claim, claim) for span in peer.spans()
+        ):
+            return False
+        table = self._field_resolver(candidate).pinned_table()
+        field, = candidate.temporal_dependencies
+        if (not table or field in table.partition_columns
+                or candidate.ambiguous or claim.statement.exceptions
+                or any(s.anchor.get("project_id") != table.project_id for s in claim.sources)
+                or not any(matches_value_type(table.column_type(field) or "", t)
+                           for t in ("Date", "Timestamp"))):
+            return False
+        # A time role alone cannot prove a range, nor can an example or a snapshot key.
+        bounds = {}
+        for fact in candidate.filter_facts:
+            if (fact.kind != "required" or not fact.spans
+                    or fact.predicate not in candidate.evidence.required_filters):
+                continue
+            node = _sql_expression(fact.predicate)
+            if (isinstance(node, (exp.LT, exp.LTE, exp.GT, exp.GTE))
+                    and isinstance(node.this, exp.Column) and node.this.name.casefold() == field
+                    and isinstance(node.expression, exp.Literal) and node.expression.is_string):
+                fact_spans = {
+                    (s.doc_id, s.version_id, s.start_line, s.end_line) for s in fact.spans
+                }
+                if any(
+                    (
+                        row.predicate == fact.predicate
+                        or any(
+                            (s.doc_id, s.version_id, s.start_line, s.end_line) in fact_spans
+                            for s in row_spans
+                        )
+                    )
+                    and peer is not None
+                    and getattr(peer.statement, "object", "").casefold() != owner.object.casefold()
+                    for row, row_spans, peer in candidate.rows
+                ):
+                    return False
+                if any(
+                    (span.doc_id, span.version_id) != pair
+                    or heading not in chains.get(n, ())
+                    or not self._structural_line_allowed(owner, pair, n)
+                    for span in fact.spans for n in range(span.start_line, span.end_line + 1)
+                ):
+                    return False
+                side = "upper" if isinstance(node, (exp.LT, exp.LTE)) else "lower"
+                try:
+                    value = datetime.fromisoformat(node.expression.this)
+                except ValueError:
+                    return False
+                if value.tzinfo or side in bounds:
+                    return False
+                bounds[side] = value
+        return len(bounds) == 2 and bounds["lower"] < bounds["upper"]
+
     def _admission(self, candidate, proof):
         evidence = candidate.evidence
         conditions = []
         structured = structured_evidence(candidate.claim) is not None
         exceptions = candidate.unresolved_exclusions.copy()
+        inheritance = set()
+
+        def covered(claim, text):
+            key = _inherited_time(text)
+            if not key or not claim or key not in self._grounded_inheritance(claim):
+                return False
+            if proof.admitted and self._proved_time_range(candidate, claim, key):
+                return True
+            if key not in inheritance:
+                conditions.append(text)
+                inheritance.add(key)
+            return True
+
         for restriction in candidate.restrictions:
             rule = restriction.statement
             bucket = exceptions if rule.statement_type == "exception" else conditions
-            bucket.append(rule.assertion)
+            text = rule.assertion
+            lines = text.splitlines() if _inheritance_lines(text) else [text]
+            bucket.extend(line for line in lines if not covered(restriction, line))
         for restriction in candidate.external_restrictions:
             rule = self._public_rules.get(id(restriction), restriction.statement)
-            if rule is not restriction.statement and not _requires_filter_proof(rule):
-                continue
+            if rule is not restriction.statement:
+                for line in _inheritance_lines(rule.assertion).values():
+                    if not covered(restriction, line):
+                        conditions.append(line)
+                if not _requires_filter_proof(rule):
+                    continue
             bucket = exceptions if rule.statement_type == "exception" else conditions
             bucket.append(rule.assertion)
             exceptions.extend(rule.exceptions)
-            conditions.extend(rule.conditions)
+            conditions.extend(
+                c for c in rule.conditions if not self._repeated_inheritance(restriction, c)
+            )
         precision = set()
         start = end = None
         unsafe = bool(
@@ -3724,6 +4126,8 @@ class NativePlan:
                 )
                 if optional:
                     excluded.add(row.predicate)
+                if row.filter_kind == "example":
+                    excluded.update(row.projected_notes)
                 excluded.update(
                     note.strip().strip("`")
                     for note in row.notes
@@ -3731,7 +4135,7 @@ class NativePlan:
                 )
             for condition in rule.conditions:
                 value = condition.strip().strip("`")
-                if value in excluded:
+                if value in excluded or self._repeated_inheritance(claim, condition):
                     continue
                 if proof.admitted and value in evidence.filter_predicates:
                     continue
@@ -3742,11 +4146,13 @@ class NativePlan:
                     unsafe |= _project(condition, source_text, self.restricted_identifiers) is None
                 conditions.append(condition)
         seen_conditions = {c.strip().strip("`") for c in conditions}
-        for row, _, _ in candidate.rows:
+        for row, _, owner in candidate.rows:
             if row.filter_kind not in ("required", "note_only"):
                 continue
             for note in row.notes:
                 cleaned = note.strip().strip("`")
+                if covered(owner, cleaned):
+                    continue
                 if (
                     cleaned
                     and cleaned not in seen_conditions
@@ -3775,7 +4181,9 @@ class NativePlan:
         structural = {
             id(c)
             for c in self.claims
-            if _distribution_candidate(c, self._mapping_lines)
+            if _contains_provenance(c.statement)
+            or explanatory_note(self, c)
+            or _distribution_candidate(c, self._mapping_lines)
             or _inferred_dimension(c.statement)
             or (c.statement.statement_type == "filter" and _declaration_identifiers(c.statement))
         }
@@ -4411,6 +4819,43 @@ class NativePlan:
                 c.route("", "", "")
             raise
 
+    def _provenance_routes(self, variants):
+        technical = [c for c in self.claims if _contains_provenance(c.statement)]
+        if not technical:
+            return
+
+        def identities(claim):
+            rule = claim.statement
+            keys = ("project_id", "release_id", "doc_id", "version_id")
+            return {
+                (rule.business_domain, rule.target.casefold(), *(s.anchor.get(k) for k in keys))
+                for s in claim.sources
+            }
+
+        owners = set()
+        for claim in self.claims:
+            rule = claim.statement
+            if _contains_provenance(rule):
+                continue
+            if (rule.statement_type not in ("skip", "reference") and not claim.blocker_code
+                    and claim.sources and all(self._source_excerpts(claim))
+                    and (id(claim) in variants or _business_compatible(
+                        self._public_rules.get(id(claim), rule),
+                        restricted=self.restricted_identifiers,
+                        source_text=self._source_excerpts(claim),
+                    ))
+                    and is_substantive_note_condition(rule.assertion, standalone=True)
+                    and (id(claim) not in variants or rule.statement_type == "formula")):
+                owners.update(identities(claim))
+        for claim in technical:
+            if (claim.sources and identities(claim) <= owners
+                    and not has_explicit_mapping(claim) and not claim.mapping_evidence
+                    and is_pure_provenance_metadata(
+                        claim.statement, self._equivalent_excerpts(claim)
+                    )):
+                claim.route("skip", "", "技术溯源元数据，保留溯源证据，无需生成业务规则")
+                variants.add(id(claim))
+
     def _build_staged(self):
         self.blocked_targets.clear()
         self.review_blockers.clear()
@@ -4434,11 +4879,25 @@ class NativePlan:
             variants, verified = set(), []
             rejected_declarations = self._prepare_public_fields([], variants)
         self._derived_identifiers = self.restricted_identifiers - self._input_restrictions
+        self._provenance_routes(variants)
         for claim in self.claims:
             rule = self._public_rules.get(id(claim), claim.statement)
             if id(claim) in variants:
                 continue
-            if self.warehouse and rule.statement_type in ("exception", "filter", "boundary"):
+            if (
+                self.warehouse
+                and rule.statement_type in ("exception", "filter", "boundary")
+                and not (
+                    explanatory_note(self, claim)
+                    and any(
+                        other is not claim
+                        and other.statement.statement_type in ("definition", "scenario", "formula")
+                        and other.statement.business_domain == rule.business_domain
+                        and other.statement.target.casefold() == rule.target.casefold()
+                        for other in self.claims
+                    )
+                )
+            ):
                 published = next(
                     iter(
                         self._published_metric_matches(
@@ -4458,12 +4917,17 @@ class NativePlan:
                 and _restricted(rule.grain, self._derived_identifiers)
             ):
                 rule = rule.model_copy(update={"grain": "不适用"})
-            if contains_abbreviated_aggregate(rule.assertion):
+            if (not _contains_provenance(claim.statement)
+                    and contains_abbreviated_aggregate(rule.assertion)):
                 code, message = "AGGREGATE_OWNER_UNPROVEN", "请核对同篇文档中唯一的完整聚合公式依据"
-            elif id(claim) in rejected_declarations or not _business_compatible(
-                rule,
-                restricted=self.restricted_identifiers,
-                source_text=self._source_excerpts(claim),
+            elif (
+                _contains_provenance(claim.statement)
+                or id(claim) in rejected_declarations
+                or not _business_compatible(
+                    rule,
+                    restricted=self.restricted_identifiers,
+                    source_text=self._source_excerpts(claim),
+                )
             ):
                 code, message = (
                     "BUSINESS_RULE_UNSUPPORTED",
@@ -4537,7 +5001,7 @@ class NativePlan:
                 c.paragraph = c.paragraph_sha256 = ""
                 c.delivered_facts.clear()
                 c.unbound_evidence.clear()
-                if c.destination not in ("review_blocker", "conflict"):
+                if c.destination not in ("review_blocker", "conflict", "skip"):
                     c.route("", "", "")
 
     @property
@@ -4892,6 +5356,7 @@ class NativePlan:
         return ReferenceResolution.ABSENT, None, "引用专题不存在或不唯一"
 
     def _plan_business(self, variants):
+        notes = []
         mappings = []
         references = []
         groups = defaultdict(list)
@@ -4903,6 +5368,8 @@ class NativePlan:
                 c.route("skip", "", "已确认跳过，无需生成资产")
             elif s.statement_type == "reference":
                 references.append(c)
+            elif self.warehouse and explanatory_note(self, c):
+                notes.append(c)
             else:
                 groups[s.business_domain].append(c)
         for domain, group in groups.items():
@@ -4932,14 +5399,26 @@ class NativePlan:
             # Resolve mappings only after all owners and datasets have been staged.
             for claim, owner, concept_ref in mappings:
                 self.mapping(claim, owner, concept_ref)
-            route_processes(self)
+            self._apply_mapping_types(mappings)
+            route_processes(self, notes)
+            for note in notes:
+                if not note.destination:
+                    self.business(note, mappings)
         if references:
             self._index_assets(self.docs)
             self._index_names()
             for claim in references:
                 outcome, ref, reason = self._resolve_reference(claim)
                 if outcome != ReferenceResolution.RESOLVED:
-                    raise PlanBlocker("DEPENDENCY_AMBIGUOUS", reason, reference_resolution=outcome)
+                    message = (
+                        "未找到符合来源和适用范围的引用专题"
+                        if outcome is ReferenceResolution.ABSENT
+                        else "找到多个符合条件的引用目标，请核对归属"
+                    )
+                    raise PlanBlocker(
+                        "DEPENDENCY_AMBIGUOUS", f"引用专题不存在或不唯一（{message}）",
+                        reference_resolution=outcome,
+                    )
                 claim.route("reference", ref, reason)
 
     def _changes(self):
@@ -4949,11 +5428,11 @@ class NativePlan:
             if (
                 path.startswith(("ontology/", "semantic_models/", "knowledge/"))
                 and self.before.get(path) != doc
-                and exposes_identifier(
+                and (_has_provenance_assignment(doc) or exposes_identifier(
                     doc,
                     self.restricted_identifiers,
                     executable_lines=self._executable_lines.get(path),
-                )
+                ))
             ):
                 raise PlanBlocker("PUBLIC_TEXT_UNSAFE", "公开内容包含受限标识，请核对业务名称")
         return [
