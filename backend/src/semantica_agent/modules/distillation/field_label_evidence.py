@@ -360,6 +360,25 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
     expected = [s.strip() for s in claim.statement.assertion.splitlines() if s.strip()]
     if not expected or not raw_lines:
         return
+
+    def matches(line, asserted, number):
+        if line == asserted:
+            return True
+        if (
+            table_row or grouping or _BULLET.match(asserted)
+            or _BULLET.sub("", line) != asserted
+        ):
+            return False
+        # A dropped marker must still account for the whole list item in the frozen doc.
+        for index in range(number, len(raw_lines)):
+            raw = raw_lines[index]
+            following = raw.strip()
+            if following:
+                return not raw.startswith((" ", "\t")) or bool(
+                    _BULLET.match(following) or re.match(r"#{1,6}\s|\|", following)
+                )
+        return True
+
     locations = set()
     captions = set()
     if not (table_row or grouping):
@@ -372,7 +391,8 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
         for line, span in verified:
             if not line:
                 continue
-            if captions and line != expected[-1] and any(
+            number = span.start_line
+            if captions and not matches(line, expected[-1], number) and any(
                 key in captions for key, _ in _caption_fields(line)
             ):
                 return
@@ -380,15 +400,14 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
                 line, expected[0], table_row=table_row, grouping=grouping
             ):
                 return
-            number = span.start_line
             if matched and any(s.strip() for s in raw_lines[matched[-1]:number - 1]):
                 matched.clear()
             if table_row and line.startswith("|") and line.endswith("|") and line.count("|") == 3:
                 if line[1:-1].strip() == expected[0]:
                     line = expected[0]
-            if line != expected[len(matched)]:
+            if not matches(line, expected[len(matched)], number):
                 matched.clear()
-                if line != expected[0]:
+                if not matches(line, expected[0], number):
                     continue
             matched.append(number)
             if len(matched) == len(expected):
@@ -450,7 +469,7 @@ def _caption_fields(line):
             for caption, value in (cells, cells[::-1]):
                 if key := _structural_caption(_plain_caption(caption)):
                     yield key[0], value
-    elif pair := re.fullmatch(r"(.+?)\s*(?:[:：为是]|\bis\b)\s*(.+)", text, re.I):
+    if pair := re.fullmatch(r"(.+?)\s*(?:[:：为是]|\bis\b)\s*(.+)", text, re.I):
         if key := _structural_caption(_plain_caption(pair[1])):
             yield key[0], pair[2]
     elif reverse := re.fullmatch(rf"({_TOKEN})\s*(?:（([^（）]+)）|\(([^()]+)\))", text):
@@ -497,7 +516,10 @@ def structural_field(rule):
     return None
 
 
-def _safe_label(value, field, source, restricted):
+_PARTITION_LABEL = "分区字段"
+
+
+def _safe_label(value, field, source, restricted, *, partition_proven=False):
     if not value:
         return None
     # The general prose SQL detector treats isolated LIKE and BETWEEN as operators.
@@ -511,7 +533,7 @@ def _safe_label(value, field, source, restricted):
     normalized = unicodedata.normalize("NFKC", label)
     folded = _fold(normalized)
     if (
-        _structural_caption(normalized)
+        (_structural_caption(normalized) and not (partition_proven and label == _PARTITION_LABEL))
         or _GENERIC_LABEL.fullmatch("".join(folded.split()))
         or _SQL_CLAUSE.search(folded)
         or _ASCII_FUNC_CALL.search(folded)
@@ -524,12 +546,23 @@ def _safe_label(value, field, source, restricted):
     return label
 
 
-def pinned_column_label(metadata, field, restricted):
+def _column_comments(metadata):
     for key in ("column_business_comment", "column_comment", "comment"):
         value = metadata.get(key)
-        if not isinstance(value, str) or not value.strip():
-            continue
-        value = value.strip()
+        if isinstance(value, str) and value.strip():
+            yield value.strip()
+
+
+def claims_partition_label(metadata):
+    return any(
+        key[0] == _PARTITION_LABEL
+        for value in _column_comments(metadata)
+        if (key := _structural_caption(_plain_caption(value)))
+    )
+
+
+def pinned_column_label(metadata, field, restricted):
+    for value in _column_comments(metadata):
         normalized = unicodedata.normalize("NFKC", value)
         # A single unmarked SQL identifier is insufficient evidence in free-form comments.
         # The pin contains normalized ASCII identifiers. Intersect once per comment
@@ -629,7 +662,9 @@ class PublicFieldResolver:
         else:
             pinned = self._pinned(name, qualifier)
             if pinned:
-                label = _safe_label(pinned, name, "", self.restricted)
+                label = _safe_label(
+                    pinned, name, "", self.restricted, partition_proven=pinned == _PARTITION_LABEL
+                )
             elif legacy_fallback and not self._has_pinned_labels():
                 label = _safe_label(
                     self.document_names.get(name), name, self.document_lines, self.restricted
@@ -648,13 +683,32 @@ class PublicFieldResolver:
             return False
         for source in self.candidate.evidence.source_tables:
             for table in self.catalog.table_candidates(source):
-                if isinstance(table, PinnedTableProof) and table._labels:
+                if isinstance(table, PinnedTableProof) and table.has_column_labels():
                     return True
         return False
 
     def _pinned(self, name, qualifier):
         table = self.pinned_table(qualifier)
-        return table.column_label(name) if table else None
+        if not table:
+            return None
+        if (label := table.column_label(name)) and label != _PARTITION_LABEL:
+            return label
+        if (
+            name == table.unique_partition_column()
+            and not table.has_partition_label_conflict(name)
+            and not self._document_partition_conflict(name)
+        ):
+            return _PARTITION_LABEL
+        return None
+
+    def _document_partition_conflict(self, name):
+        # Structural declarations can veto a role even though they cannot supply prose.
+        for line in self.document_lines:
+            for caption, value in _caption_fields(line):
+                if caption == _PARTITION_LABEL and re.fullmatch(_TOKEN, value):
+                    if value.strip("`").casefold().split(".")[-1] != name:
+                        return True
+        return False
 
     def pinned_table(self, qualifier=""):
         from .sql_variant_admission import PinnedTableProof
