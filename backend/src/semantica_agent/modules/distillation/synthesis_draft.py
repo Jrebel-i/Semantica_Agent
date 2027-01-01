@@ -2,12 +2,13 @@
 
 import json
 import logging
+import re
 from collections import defaultdict
 from dataclasses import asdict
 from functools import cache
 from graphlib import CycleError, TopologicalSorter
 
-from sqlalchemy import select, tuple_
+from sqlalchemy import func, select, tuple_
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.documents.models import ZoneADocumentVersion
@@ -29,7 +30,7 @@ from .evidence_identity import (
     parse_statement,
     semantic_fingerprint,
 )
-from .evidence_ledger import Evidence, Run, _record, coverage, invalid
+from .evidence_ledger import Decision, Evidence, Run, _record, coverage, invalid
 from .evidence_sources import reauthorize
 from .feedback import digest
 from .field_label_evidence import _original
@@ -51,12 +52,12 @@ from .sql_variant_admission import PinnedZoneBCatalog
 from .sql_variant_plan import (
     _aggregate_metadata_owner,
     _equivalent_formula_groups,
-    aggregate_shorthand,
     document_variants,
     has_physical_context,
     is_aggregate_shorthand_surface,
     source_pairs,
     structured_evidence,
+    verified_aggregate_group,
 )
 from .statement_identity import asset_identity
 from .synthesis_candidate import validate_candidate
@@ -230,13 +231,54 @@ def _unbound_identity(link, asset, assets, topics, anchor):
     )
 
 
-def _route_shorthand(rule, row, document_lines):
-    # Defer loading the frozen document until the assertion matches the narrow grammar.
-    def excerpts():
-        pair = row.anchor.get("doc_id"), row.anchor.get("version_id")
-        yield _original(row, document_lines(pair))
+def _aggregate_occurrences(claim):
+    key = semantic_fingerprint(claim.statement)
+    return [(row.run_id, row.fingerprint, key) for row in claim.sources]
 
-    return aggregate_shorthand(rule, excerpts(), require_sources=True)
+
+def _aggregate_manifests(claims, document_lines):
+    """Bind all original metadata occurrences to their owner, including method-only rows."""
+    occurrences = defaultdict(list)
+    for claim in claims:
+        if not claim.ref or not is_aggregate_shorthand_surface(claim.statement):
+            continue
+        pairs = source_pairs(claim)
+        if len(pairs) == 1 and verified_aggregate_group(claim, document_lines(next(iter(pairs)))):
+            occurrences[claim.ref].extend(_aggregate_occurrences(claim))
+    return _manifest_digests(occurrences, claims)
+
+
+def _manifest_digests(occurrences, claims):
+    """Include every formula occurrence alongside its independently verified metadata."""
+    for claim in claims:
+        if claim.ref in occurrences and claim.statement.statement_type == "formula":
+            occurrences[claim.ref].extend(_aggregate_occurrences(claim))
+    return {ref: digest(ref, sorted(items)) for ref, items in occurrences.items()}
+
+
+def _recorded_manifests(db, runs):
+    """Recover group membership from the append-only ledger even if live links vanished."""
+    recorded = defaultdict(set)
+    legacy = defaultdict(list)
+    if not runs:
+        return recorded, legacy
+    latest = (
+        select(Decision.run_id, Decision.fingerprint, func.max(Decision.version))
+        .where(Decision.run_id.in_([run.run_id for run in runs]))
+        .group_by(Decision.run_id, Decision.fingerprint)
+    )
+    for decision in db.scalars(
+        select(Decision).where(
+            tuple_(Decision.run_id, Decision.fingerprint, Decision.version).in_(latest),
+            Decision.status == "MERGED",
+        )
+    ):
+        for link in decision.rules:
+            if "aggregate_manifest" in link:
+                recorded[link["target_ref"]].add(link["aggregate_manifest"])
+            elif "shorthand_identity" in link:
+                legacy[link["target_ref"]].append(link["shorthand_identity"])
+    return recorded, legacy
 
 
 def _shorthand_identity(row, link):
@@ -361,13 +403,23 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
     physical_refs = set()
     routed_rules = {}
     routed_refs = defaultdict(set)
-    shorthand_routes = []
+    unsigned_reuse = set()
+    unsigned_routes = set()
+    shorthand_routes = {}
+    shorthand_identities = defaultdict(list)
+    manifests = defaultdict(set)
     formula_routes = []
+    route_kinds = {"rule": "rule", "metric": "metric", "pending_metrics": "pending_metric"}
     for row in db.scalars(
         select(Evidence).where(
             Evidence.run_id.in_([r.run_id for r in runs]), Evidence.status == "MERGED"
         )
     ):
+        # Only transient sources without a run can lack a ledger status.
+        if row.status != "MERGED" and (runs or row.run_id is not None or row.status is not None):
+            raise invalid()
+        if not row.rules:
+            raise invalid()
         for link in row.rules:
             destination = link.get("destination")
             if destination == "review_blocker":
@@ -403,14 +455,29 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                 raise invalid() from None
             if isinstance(rule, Rule) and destination != "skip":
                 key = semantic_fingerprint(rule)
+                dependency_route = destination in route_kinds or destination == "reuse"
+                if rule.statement_type in ("definition", "formula") and dependency_route:
+                    if link.get("fingerprint") != key or link.get("status", "MERGED") != "MERGED":
+                        raise invalid()
                 routed_rules[key] = rule
                 if asset:
-                    routed_refs[key].add(asset.ref)
+                    if dependency_route:
+                        if destination in route_kinds and asset.kind != route_kinds[destination]:
+                            raise invalid()
+                        if destination == "reuse":
+                            unsigned_reuse.add((key, asset.ref))
+                        elif (
+                            destination == "rule"
+                            and (asset.ref, _span_key(row.anchor)) not in signed_anchors
+                        ):
+                            unsigned_routes.add((key, asset.ref))
+                        routed_refs[key].add(asset.ref)
                     if rule.statement_type == "formula" and destination in (
                         "metric",
                         "pending_metrics",
                         "reuse",
                     ):
+                        manifests[asset.ref].add(link.get("aggregate_manifest"))
                         formula_routes.append((row, rule, asset.ref))
             if "variant_source_identity" in link and (
                 semantic_fingerprint(rule) != link.get("fingerprint")
@@ -418,11 +485,9 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
             ):
                 raise invalid()
             needs_shorthand = isinstance(rule, Rule) and is_aggregate_shorthand_surface(rule)
-            shorthand = _route_shorthand(rule, row, document_lines)
-            if needs_shorthand or shorthand or "shorthand_identity" in link:
+            if needs_shorthand or "shorthand_identity" in link:
                 if (
-                    not shorthand
-                    or semantic_fingerprint(rule) != link.get("fingerprint")
+                    not needs_shorthand
                     or destination not in ("metric", "pending_metrics", "reuse")
                     or link.get("shorthand_identity") != _shorthand_identity(row, link)
                     or not asset
@@ -431,7 +496,13 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                     or asset.kind not in ("metric", "pending_metric")
                 ):
                     raise invalid()
-                shorthand_routes.append((row, rule, shorthand, asset.ref))
+                origin = tuple(row.anchor.get(k) for k in ("project_id", "doc_id", "version_id"))
+                if not all(origin) or origin[0] != proposal.project_id:
+                    raise invalid()
+                manifests[asset.ref].add(link.get("aggregate_manifest"))
+                shorthand_identities[asset.ref].append(link["shorthand_identity"])
+                group_key = origin, link["fingerprint"], asset.ref
+                shorthand_routes.setdefault(group_key, Claim(rule)).sources.append(row)
             if (
                 destination in ("metric", "pending_metrics")
                 or "shorthand_identity" in link
@@ -511,10 +582,9 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                         raise invalid()
                 elif link.get("topic_binding_required"):
                     raise invalid()
-    for s_row, s_rule, s_method, s_ref in shorthand_routes:
-        s_origin = tuple(s_row.anchor.get(k) for k in ("project_id", "doc_id", "version_id"))
-        if not all(s_origin):
-            raise invalid()
+    occurrences = defaultdict(list)
+    for (s_origin, _, s_ref), metadata in shorthand_routes.items():
+        occurrences[s_ref].extend(_aggregate_occurrences(metadata))
         same_doc_formulas = [
             (Claim(f_rule, [f_row]), f_ref)
             for f_row, f_rule, f_ref in formula_routes
@@ -523,9 +593,7 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
         ]
         raw_lines = document_lines(s_origin[1:])
         groups = _equivalent_formula_groups([claim for claim, _ in same_doc_formulas])
-        owner = _aggregate_metadata_owner(
-            Claim(s_rule, [s_row]), groups, method=s_method, raw_lines=raw_lines,
-        )
+        owner = _aggregate_metadata_owner(metadata, groups, raw_lines=raw_lines)
         if not owner:
             raise invalid()
         # All and only the proven occurrences must route to this same asset.
@@ -539,12 +607,33 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
             for c in owner
         ):
             raise invalid()
+    expected = _manifest_digests(
+        occurrences, (Claim(rule, [row], ref=ref) for row, rule, ref in formula_routes)
+    )
+    frozen, legacy = _recorded_manifests(db, runs)
+    for ref in manifests.keys() | frozen.keys() | legacy.keys():
+        if ref in frozen:
+            if ref in legacy or manifests[ref] != frozen[ref] or frozen[ref] != {expected.get(ref)}:
+                raise invalid()
+        elif ref in legacy or ref in expected:
+            # Only independently recorded legacy shorthand predates aggregate manifests.
+            if (
+                manifests[ref] != {None}
+                or not shorthand_identities[ref]
+                or (runs and sorted(legacy[ref]) != sorted(shorthand_identities[ref]))
+                or (not runs and len(shorthand_identities[ref]) != 1)
+            ):
+                raise invalid()
+        elif manifests[ref] != {None}:
+            raise invalid()
     if _formula_dependencies(
         routed_rules.values(),
         _task_targets(db, proposal.project_id, runs),
         baseline_docs,
         reviewed_assets=assets,
         routed_refs=routed_refs,
+        unsigned_reuse=unsigned_reuse,
+        unsigned_routes=unsigned_routes,
         db=db,
         project_id=proposal.project_id,
     ):
@@ -1091,6 +1180,7 @@ def _record_routes(db, runs, claims, user_id, plan):
     assets = build_assets(plan.docs, include_yaml=False)
     bound = {(binding.knowledge_ref, binding.section_anchor): binding for binding in plan.bindings}
     topics = [binding.model_dump() for binding in bound.values()]
+    manifests = _aggregate_manifests(claims.values(), plan._mapping_lines)
     for run in runs:
         run.version += 1
         rows = db.scalars(select(Evidence).filter_by(run_id=run.run_id, status="MERGED"))
@@ -1166,8 +1256,13 @@ def _record_routes(db, runs, claims, user_id, plan):
                         fact.model_dump(mode="json") for fact in c.delivered_facts
                     ]
                     route["note_identities"] = _note_identities(assets[c.ref], assets, topics)
-                if _route_shorthand(c.statement, row, plan._mapping_lines):
-                    route["shorthand_identity"] = _shorthand_identity(row, route)
+                route.pop("aggregate_manifest", None)
+                route.pop("shorthand_identity", None)
+                if c.ref in manifests:
+                    if is_aggregate_shorthand_surface(c.statement):
+                        route["shorthand_identity"] = _shorthand_identity(row, route)
+                    if c.statement.statement_type == "formula" or "shorthand_identity" in route:
+                        route["aggregate_manifest"] = manifests[c.ref]
                 route.pop("unbound_variant", None)
                 route.pop("unbound_identity", None)
                 if c.destination != "reference" and c.ref in plan.unbound_variant_refs:
@@ -1499,12 +1594,43 @@ def _dependency_index(assets):
     return index
 
 
-def _compatible(rule, dep):
-    return _context(rule)[1:] == _context(dep)[1:] and covers_reference(rule, dep)
+def _compatible(rule, dep, *, composite=False):
+    if not covers_reference(rule, dep):
+        return False
+    if _context(rule)[1:] == _context(dep)[1:]:
+        return True
+    if not composite or rule.business_domain != dep.business_domain:
+        return False
+    # Only whole, affirmative declarations in verified fields establish membership.
+    # A mention, a shared generic scope or an operand name alone is insufficient.
+    parent = re.escape(rule.target)
+    child = re.escape(dep.target)
+    membership = rf"{parent}的(?:组成部分|组成项|组件|子项)"
+    negative = rf"{child}(?:并)?(?:不(?:是|为|属于)|非){membership}"
+    if re.search(negative, re.sub(r"\s+", "", dep.assertion)):
+        return False
+    return bool(
+        re.fullmatch(rf"{child}(?:是|为|属于){membership}[。.]?", dep.assertion)
+        or re.fullmatch(membership, dep.applicable_scope)
+        or re.fullmatch(membership, dep.object)
+        or (
+            rule.applicable_scope == dep.applicable_scope
+            and re.fullmatch(rf"{parent}的(?:组成|构成|组合)", rule.applicable_scope)
+        )
+    )
 
 
 def _formula_dependencies(
-    rules, task_targets, docs, *, reviewed_assets=None, routed_refs=None, db=None, project_id=None
+    rules,
+    task_targets,
+    docs,
+    *,
+    reviewed_assets=None,
+    routed_refs=None,
+    unsigned_reuse=(),
+    unsigned_routes=(),
+    db=None,
+    project_id=None,
 ):
     """Resolve merged originals only. Failed task targets reserve their names on retries."""
 
@@ -1581,25 +1707,87 @@ def _formula_dependencies(
     targets = target_index()
     published = _dependency_index(baseline)
     verified = {}
-    if any(name in published and name not in targets for _, _, names in requests for name in names):
+    if (unsigned_reuse and baseline) or any(
+        name in published and name not in targets for _, _, names in requests for name in names
+    ):
         verified = _approved_rules(db, project_id, baseline)
     contexts = {}
 
-    def candidates(index, name, rule):
+    def verified_route(rule, asset):
+        key = semantic_fingerprint(rule)
+        kinds = ("rule",) if rule.statement_type == "definition" else ("metric", "pending_metric")
+        return (
+            asset.name == _public_name(rule)
+            and asset.payload.get("display_name", asset.name) == asset.name
+            and _asset_scope(asset) == _scope(rule)
+            and asset.kind in kinds
+            and (key, asset.ref) not in unsigned_routes
+            and (
+                (key, asset.ref) not in unsigned_reuse
+                or (
+                    asset.ref in baseline
+                    and key in verified.get(asset.ref, {})
+                    and baseline[asset.ref].payload == asset.payload
+                )
+            )
+        )
+
+    def parent_asset(node, rule):
+        key = semantic_fingerprint(rule)
+        if isinstance(node, tuple):
+            ref = node[0]
+            if key not in verified.get(ref, {}):
+                return None
+            asset = baseline[ref]
+        else:
+            refs = routed_refs.get(key, ())
+            if len(refs) != 1:
+                return None
+            asset = reviewed_assets.get(next(iter(refs)))
+        return asset if asset and verified_route(rule, asset) else None
+
+    def candidates(index, name, rule, composite, *, selected=None, expected=()):
         for asset in index[name]:
             scope = _parse_scope(_asset_scope(asset))
-            if scope and scope[:3] != _context(rule)[1:]:
-                continue
+            if selected is not None and _context(rule)[1:] != _context(selected)[1:]:
+                # Compare every rival with the selected component's context and active period.
+                # Missing provenance cannot disambiguate a second otherwise matching asset.
+                if scope and (
+                    scope[:3] != _context(selected)[1:]
+                    or not (
+                        (scope[3] or "") <= (rule.effective_from or "")
+                        and (scope[4] or "9999-12-31") >= (rule.effective_to or "9999-12-31")
+                    )
+                ):
+                    continue
+                if asset.ref not in expected:
+                    yield asset, None
+                    continue
             if index is reviewed and routed.get(asset.ref):
                 for dep in routed[asset.ref]:
-                    if dep.statement_type in ("definition", "formula") and _compatible(rule, dep):
+                    if dep.statement_type not in ("definition", "formula"):
+                        continue
+                    if _context(rule)[1:] != _context(dep)[1:]:
+                        if not composite or not verified_route(dep, asset):
+                            continue
+                    elif scope and scope[:3] != _context(rule)[1:]:
+                        continue
+                    if _compatible(rule, dep, composite=composite):
                         yield asset, dep
+                continue
+            # A projection alone cannot attest a cross-context relationship.
+            explicit = composite and bool(verified.get(asset.ref))
+            if scope and scope[:3] != _context(rule)[1:] and not explicit:
                 continue
             if asset.ref not in contexts:
                 contexts[asset.ref] = _published_context(asset, verified.get(asset.ref))
             dep = contexts[asset.ref]
+            if dep and explicit and _context(rule)[1:] != _context(dep)[1:]:
+                if not verified_route(dep, asset):
+                    yield asset, None
+                    continue
             # Unknown provenance cannot disambiguate two otherwise matching names.
-            if not dep or _compatible(rule, dep):
+            if not dep or _compatible(rule, dep, composite=explicit):
                 yield asset, dep
 
     def queue_published(child, original, dep):
@@ -1639,13 +1827,24 @@ def _formula_dependencies(
         recorded = (
             baseline[node[0]].payload.get("depends_on_metrics") if isinstance(node, tuple) else None
         )
+        parent = None
+        metric_edges = set()
+        cross_context = False
+        composite = (
+            len(names) > 1
+            and analyze_business_formula(rule).kind == FormulaClass.ARITHMETIC
+            and names <= _operands(rule.formula, isolating=True)
+        )
+        if composite and (reviewed_assets is not None or isinstance(node, tuple)):
+            parent = parent_asset(node, rule)
+            composite = parent is not None
         for name in names:
             if name in targets:
                 matches = [
                     dep
                     for target in targets[name]
                     for dep in definitions[target]
-                    if _compatible(rule, dep)
+                    if _compatible(rule, dep, composite=composite)
                 ]
                 if len(targets[name]) != 1 or len(matches) != 1:
                     blocked.add(node)
@@ -1665,7 +1864,7 @@ def _formula_dependencies(
                 ):
                     blocked.add(node)
             else:
-                matches = list(candidates(published, name, rule))
+                matches = list(candidates(published, name, rule, composite))
                 if len(matches) != 1 or matches[0][1] is None:
                     blocked.add(node)
                     continue
@@ -1679,13 +1878,31 @@ def _formula_dependencies(
                     visited.add(child)
                     queue_published(child, original, dep)
             if reviewed_assets is not None:
-                current = [asset for asset, _ in candidates(reviewed, name, rule)]
+                current = [
+                    asset
+                    for asset, _ in candidates(
+                        reviewed, name, rule, composite, selected=dep, expected=expected
+                    )
+                ]
                 if (
                     len(current) != 1
                     or expected != {current[0].ref}
                     or (name not in targets and current[0].payload != original.payload)
                 ):
                     blocked.add(node)
+                    continue
+            if _context(rule)[1:] != _context(dep)[1:]:
+                cross_context = True
+            if dep.statement_type == "formula":
+                metric_edges.update(expected)
+        if (
+            parent
+            and cross_context
+            and (reviewed_assets is not None or not names.intersection(targets))
+        ):
+            edges = parent.payload.get("depends_on_metrics") or ()
+            if len(edges) != len(metric_edges) or set(edges) != metric_edges:
+                blocked.add(node)
 
     # Drain independent components even in the presence of cycles. A failed
     # vertex is never marked done, so its transitive consumers remain blocked.

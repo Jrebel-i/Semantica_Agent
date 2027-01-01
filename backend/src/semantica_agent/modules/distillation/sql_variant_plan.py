@@ -559,27 +559,38 @@ def _aggregate_method(rhs: str) -> str | None:
     return root.sql_name()
 
 
-def _aggregate_metadata_owner(
-    claim: Claim, groups: list[list[Claim]], *, method: str | None = None, raw_lines, headings=None,
-    dropped=(), excluded=(),
-) -> list[Claim] | None:
-    if not is_aggregate_shorthand_surface(claim.statement):
-        return None
-    origin = _document(claim)
-    if not origin or _unsettled(claim):
+def verified_aggregate_group(claim: Claim, raw_lines) -> tuple[str, str] | None:
+    """Prove the reduced presentation without losing a concrete source operand."""
+    if (
+        not is_aggregate_shorthand_surface(claim.statement)
+        or not _document(claim)
+        or _unsettled(claim)
+    ):
         return None
     excerpts = _anchored_excerpts(claim.sources, raw_lines)
     if excerpts is None:
         # Legacy in-memory claims have no frozen excerpts and retain the strict grammar.
-        proven, source_argument = aggregate_shorthand(claim.statement), ""
-    else:
-        fact = _verified_shorthand(claim.statement.assertion, excerpts)
-        if not fact:
+        method = aggregate_shorthand(claim.statement)
+        return (method, "") if method else None
+    key = semantic_fingerprint(claim.statement)
+    for source in claim.sources:
+        links = getattr(source, "rules", None) or ()
+        if (links or getattr(source, "status", None) is not None) and not any(
+            link.get("fingerprint") == key for link in links
+        ):
             return None
-        proven, source_argument = fact
-    if not proven or (method is not None and method != proven):
+    return _verified_shorthand(claim.statement.assertion, excerpts)
+
+
+def _aggregate_metadata_owner(
+    claim: Claim, groups: list[list[Claim]], *, method: str | None = None, raw_lines, headings=None,
+    dropped=(), excluded=(),
+) -> list[Claim] | None:
+    fact = verified_aggregate_group(claim, raw_lines)
+    if not fact or (method is not None and method != fact[0]):
         return None
-    method = proven
+    method, source_argument = fact
+    origin = _document(claim)
     if headings is None:
         headings = {}
         _sections("\n".join(raw_lines), headings=headings)
