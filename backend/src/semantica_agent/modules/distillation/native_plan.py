@@ -77,7 +77,7 @@ from .public_projection import (
     project_grouping,
     project_public_prose,
 )
-from .semantic_decision import _conditional, _fallback_annotation
+from .semantic_decision import _conditional, _fallback_coverage
 from .sql_variant_admission import (
     AdmissionBlocker,
     PinnedZoneBCatalog,
@@ -273,6 +273,15 @@ def _heading_chains(lines):
     return chains
 
 
+def _structural_scope_matches(scope, title, target):
+    return title == scope or title in {
+        f"{scope}{separator}{target}{suffix}"
+        for separator, suffix in (
+            ("：", ""), (": ", ""), (":", ""), (" - ", ""), ("（", "）"), ("(", ")")
+        )
+    }
+
+
 def _section_scope(rule, candidate, lines, number, formulas, chains, allowed, *, heading=None):
     owner = candidate.claim.statement
     def root_at(n):
@@ -282,14 +291,29 @@ def _section_scope(rule, candidate, lines, number, formulas, chains, allowed, *,
     ancestors = chains[number]
     root = root_at(number)
     defaults = ("全部", "不适用")
-    if owner.applicable_scope not in defaults and (not root or root[2] != owner.applicable_scope):
+    scope = owner.applicable_scope
+    if scope not in defaults and (
+        not root or not _structural_scope_matches(scope, root[2], owner.target)
+    ):
         return False
-    if _norm_scope(rule.applicable_scope) not in (_norm_scope(owner.applicable_scope), *defaults):
+    if root and any(
+        n == chain[0][1] and chain[0][0] == 1 and chain[0] != root
+        and (
+            chain[0][2] == root[2]
+            or (
+                scope not in defaults
+                and _structural_scope_matches(scope, chain[0][2], owner.target)
+            )
+        )
+        for n, chain in chains.items() if chain
+    ):
+        return False
+    if rule.applicable_scope not in (scope, *defaults, root[2] if root else None):
         if not ancestors or ancestors[-1][2] != rule.applicable_scope:
             return False
 
     def governed(number):
-        return root_at(number) == root and all(
+        return allowed(number) and root_at(number) == root and all(
             allowed(n)
             and (
                 n == heading
@@ -330,15 +354,17 @@ _OBSERVATION = re.compile(
 )
 _DISTRIBUTION_SCOPE = re.compile(
     r"仅|只|限|若|除外|不含|不包括|须按|必为|应当|一律|不得|禁止|"
-    r"去掉|去除|剔除|排除|过滤|筛选|保留|务必|必须|先|再|后|的|须|应|作废"
+    r"去掉|去除|剔除|排除|过滤|筛选|保留|务必|必须|先|再|后|的|须|应|作废|有效|无效|"
+    r"指定|限定|删除|排斥|默认|适用|约束|满足|包含|不计|剔去|选取|选用|排掉|排去|去重"
 )
 _DISTRIBUTION_NOTE = (
     r"(?:口径|规则|取值|[\u3400-\u9fff]{1,3})?(?:不固定|非固定|需验证|待核实|仅参考)"
 )
 _DISTRIBUTION_TITLE = re.compile(
-    r"#{1,6}[ \t]+(?P<title>[\u3400-\u9fff]{1,6}(?:分布|频次|频率))"
-    r"(?:\( *(?:(?:多值|[\u3400-\u9fff]{1,2}类)组合 *= *)?"
-    rf"{_DISTRIBUTION_NOTE}(?: *, *{_DISTRIBUTION_NOTE})* *\))?"
+    r"#{1,6}[ \t]+(?P<title>(?:筛选|过滤|取|枚举|字段|组合|常见|历史|样本|状态|类型|来源|"
+    r"(?!忽|禁|不|排|剔|去|只|仅|限|非|无|未|除)[\u3400-\u9fff][项类])?值?(?:分布|频次|频率))"
+    r"(?:\( *(?P<notes>(?:(?:多值|[\u3400-\u9fff]{1,2}类)组合 *= *)?"
+    rf"{_DISTRIBUTION_NOTE}(?: *, *{_DISTRIBUTION_NOTE})*) *\))?"
 )
 
 
@@ -353,32 +379,138 @@ def _observation_start(lines, heading):
     return first, None
 
 
-def _distribution_heading(claim, mapping_lines):
+def _distribution_candidate(claim, mapping_lines):
+    """Reserve possible headings before ordinary restriction routing. Prove them later."""
     rule = claim.statement
+    if rule.statement_type not in ("definition", "filter", "boundary"):
+        return False
     text = rule.assertion.strip()
-    if rule.statement_type not in ("definition", "filter", "boundary") or not re.fullmatch(
-        r"#{1,6}[ \t]+[^\r\n]+", text
-    ):
-        return False
-    title = unicodedata.normalize("NFKC", text)
-    match = _DISTRIBUTION_TITLE.fullmatch(title)
-    if (
-        not match
-        or _MANDATORY_NOTE_HINT.search(title)
-        or _DISTRIBUTION_SCOPE.search(match["title"])
-    ):
-        return False
-    # Reserve descriptive distribution headings only at an actual observation table.
     for source in claim.sources:
-        pair = source.anchor.get("doc_id"), source.anchor.get("version_id")
-        lines = mapping_lines(pair)
-        n = source.anchor.get("start_line")
-        if type(n) is not int or not 1 <= n <= len(lines) or lines[n - 1].strip() != text:
+        anchor = source.anchor
+        lines = mapping_lines((anchor.get("doc_id"), anchor.get("version_id")))
+        n = anchor.get("start_line")
+        line = lines[n - 1] if type(n) is int and 1 <= n <= len(lines) else ""
+        if not re.match(r" {0,3}#{1,6}[ \t]", line):
             continue
-        first, _ = _observation_start(lines, n)
-        if first <= len(lines) and _OBSERVATION.fullmatch(lines[first - 1].strip()):
+        stripped = line.strip()
+        if not any(re.search(r"(分布|频次|频率)(?:[（(]|$)", s) for s in (stripped, text)):
+            continue
+        if rule.statement_type == "boundary" or rule.conditions or stripped != text:
+            return True
+        first, header = _observation_start(lines, n)
+        if header or (first <= len(lines) and lines[first - 1].strip().startswith("|")):
             return True
     return False
+
+
+def _descriptive_distribution(raw):
+    if not re.match(r" {0,3}#{1,6}[ \t]", raw):
+        return None
+    title = raw.strip().translate(str.maketrans("（），＝", "(),="))
+    match = _DISTRIBUTION_TITLE.fullmatch(title)
+    if not match or _MANDATORY_NOTE_HINT.search(title):
+        return None
+    noun = re.sub(r"^(筛选|过滤)值", "", match["title"])
+    clauses = {s.strip() for s in re.split("[,=]", match["notes"] or "") if s.strip()}
+    if _DISTRIBUTION_SCOPE.search(noun) or any(
+        _DISTRIBUTION_SCOPE.search(s.removesuffix("仅参考")) for s in clauses
+    ):
+        return None
+    return clauses
+
+
+def _distribution_heading(rule, raw, restricted):
+    clauses = _descriptive_distribution(raw)
+    line = raw.strip()
+    title = re.fullmatch(r"#{1,6}[ \t]+(.+)", line)
+    return (
+        clauses is not None
+        and title is not None
+        and rule.assertion.strip() in (line, title[1])
+        and not _restricted(unicodedata.normalize("NFKC", line), restricted)
+        and all(item.strip() in clauses for item in rule.conditions)
+    )
+
+
+def _inferred_dimension(rule):
+    if rule.statement_type != "definition":
+        return None
+    parts = rule.assertion.strip().splitlines()
+    if parts and presentation_heading(parts[0], structural=True):
+        parts = parts[1:]
+    if len(parts) == 3 and re.fullmatch(r"\|(?:\s*:?-+:?\s*\|){4}", parts[1].strip()):
+        del parts[1]
+    if len(parts) != 2 or not re.fullmatch(
+        r"\|\s*维度\s*\|\s*可拆\s*\|\s*来源\s*\|\s*限制\s*\|", parts[0].strip()
+    ):
+        return None
+    return re.fullmatch(
+        r"\|\s*(`?)([a-z_]\w*)\1\s*\|\s*✅\s*\|\s*(?:字段)?推断\s*\|\s*[—-]\s*\|",
+        parts[1].strip(),
+        re.I | re.ASCII,
+    )
+
+
+def _private_lines(claim, lines, document_lines, heading_only, restricted):
+    (source,) = claim.sources
+    rows = list(_verified_lines(claim, lines, document_lines, public_only=True, source_only=source))
+    numbers = tuple(span.start_line for _, span in rows)
+    anchor = source.anchor
+    if not numbers or numbers != tuple(range(anchor["start_line"], anchor["end_line"] + 1)):
+        return
+    if heading_only:
+        if len(rows) == 1 and _distribution_heading(
+            claim.statement, lines[numbers[0] - 1], restricted
+        ):
+            yield numbers
+        return
+    expected = [s.strip() for s in claim.statement.assertion.strip().splitlines()]
+    actual = [s for s, _ in rows]
+    if len(actual) == len(expected) + 1 and re.fullmatch(r"\|(?:\s*:?-+:?\s*\|){4}", actual[-2]):
+        del actual[-2]
+    if actual == expected:
+        yield numbers
+
+
+_TYPE_CAPTION = re.compile(
+    r"(?:(?:[-*+]|\d+[.)])[ \t]+)?类型[ \t]*[:：][ \t]*(`?)([a-z][a-z0-9]*)\1", re.I | re.ASCII
+)
+
+
+def _technical_type(line):
+    match = _TYPE_CAPTION.fullmatch(line)
+    if match:
+        token = match[2].upper()
+        if token in {"SUM", "AVG", "COUNT", "MIN", "MAX"} or token in exp.DataType.Type.__members__:
+            return token.casefold()
+    return None
+
+
+def _method_metadata(candidate, mapping_lines):
+    """Suppress only the spurious column/label attributed to a frozen type caption."""
+    for claim in candidate.claims:
+        rule = claim.statement
+        if (
+            rule.statement_type != "definition"
+            or rule.formula
+            or rule.conditions
+            or rule.exceptions
+        ):
+            continue
+        methods = {
+            _technical_type(s.strip().removeprefix("聚合方式："))
+            for s in rule.assertion.splitlines()
+        } - {None}
+        if not methods:
+            continue
+        key = semantic_fingerprint(rule)
+        for source in claim.sources:
+            pair = source.anchor.get("doc_id"), source.anchor.get("version_id")
+            for line, span in _verified_lines(
+                claim, mapping_lines(pair), {}, public_only=True, source_only=source
+            ):
+                if (method := _technical_type(line)) in methods:
+                    yield key, span, method
 
 
 def _distribution_section(lines, chains, number, allowed, restricted):
@@ -386,12 +518,10 @@ def _distribution_section(lines, chains, number, allowed, restricted):
     if not chains[number]:
         return None
     heading = chains[number][-1][1]
-    title = unicodedata.normalize("NFKC", lines[heading - 1].strip())
-    match = _DISTRIBUTION_TITLE.fullmatch(title)
+    title = lines[heading - 1]
     if (
-        not match or not allowed(heading)
-        or _restricted(title, restricted) or _MANDATORY_NOTE_HINT.search(title)
-        or _DISTRIBUTION_SCOPE.search(match["title"])
+        not allowed(heading) or _descriptive_distribution(title) is None
+        or _restricted(unicodedata.normalize("NFKC", title), restricted)
     ):
         return None
     first, header_line = _observation_start(lines, heading)
@@ -416,6 +546,25 @@ def _distribution_section(lines, chains, number, allowed, restricted):
             return None
         fields.add(row["field"].casefold())
     return heading, fields
+
+
+def _unique_field_label(resolver, reference, *, require_pinned=False):
+    table = resolver.pinned_table()
+    name = reference.split(".")[-1].strip('"`').casefold()
+    if require_pinned and (not table or sum(c.casefold() == name for c in table.columns) != 1):
+        return None
+    label = resolver.resolve(reference, allow_partition_fallback=not require_pinned)
+    if not label:
+        return None
+    if table:
+        pinned = table.column_label(name)
+        if require_pinned and pinned != label:
+            return None
+        if any(c.casefold() != name and table.column_label(c) == label for c in table.columns):
+            return None
+    if any(item.field.casefold() != name and item.label == label for item in resolver.labels):
+        return None
+    return label
 
 
 def _declaration_identifiers(rule):
@@ -555,15 +704,88 @@ def _exact_expression(text, expected):
     )
 
 
-def _public_formula_annotations(rule, *, admitted=False):
+def _formula_branch(sql):
+    # Doris attaches big_int=True even to a plain COUNT. Verify the wrapper
+    # independently and retain its AST parent for contribution ownership.
+    match = re.fullmatch(r"COUNT\s*\(\s*(CASE\s+WHEN\b.*\bEND)\s*\)", sql, re.I | re.S)
+    if not match:
+        return _conditional(sql)
+    tree = _sql_expression(sql)
+    branch = _conditional(match[1])
+    if not branch or not isinstance(tree, exp.Count) or tree.this != branch[-1]:
+        return None
+    if any(k not in ("this", "big_int") and v for k, v in tree.args.items()):
+        return None
+    return (*branch[:-1], tree.this)
+
+
+_FALLBACK_TRIGGER = re.compile(
+    r"(?P<subject>(?i:WHEN)[ \t]+条件|\w*?)"
+    r"(?:为假或(?:为)?未知|不成立或(?:为)?未知|未判定为真|不为真)时[ \t]*[,，]?[ \t]*"
+)
+_CONTRIBUTION = re.compile(r"该记录对(.*?)(求和|汇总|总和|计数|均值)?的贡献为[ \t]*")
+
+
+def _complete_fallback(item, rule, branch, allowed_subjects):
+    predicate, test, fallback, _, _, case = branch
+    if not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?|(?i:NULL)|'(?:[^'\\]|\\.|'')*'", fallback):
+        return False
+    text = item.strip()
+    trigger = _FALLBACK_TRIGGER.match(text)
+    subject = trigger["subject"] if trigger else ""
+    anaphora = ("", "条件", "该条件", "上述条件", "此条件", "判断条件", "筛选条件", "某条件")
+    if subject not in anaphora and not re.fullmatch(r"(?i:WHEN)[ \t]+条件", subject):
+        columns = {tuple(c.parts) for c in test.find_all(exp.Column)}
+        if len(columns) != 1:
+            return False
+        if allowed_subjects is None:
+            only_col = next(iter(test.find_all(exp.Column))).name.casefold()
+            if subject.casefold() != only_col:
+                return False
+        elif (
+            subject not in allowed_subjects
+            and subject.removesuffix("条件") not in allowed_subjects
+        ):
+            return False
+    if _fallback_coverage(item, predicate, fallback, test) == "complete":
+        # Outcome shorthand may describe a contribution rather than a branch value.
+        return "贡献" not in text.replace(fallback, "") or isinstance(case.parent, exp.Sum)
+    if not trigger:
+        return False
+    result = text[trigger.end() :]
+    if contribution := _CONTRIBUTION.match(result):
+        if contribution[1] not in ("", rule.target, rule.object):
+            return False
+        if contribution[2] in ("计数", "均值"):
+            return False
+        if case.parent is not None and not isinstance(case.parent, exp.Sum):
+            return False
+        if not contribution[1] and (case.parent is None or not contribution[2]):
+            return False
+        result = result[contribution.end() :]
+    elif action := re.match(r"(?:取值为|取|计为|记为|返回)[ \t]*", result):
+        result = result[action.end() :]
+    else:
+        return False
+    return bool(re.fullmatch(rf"{re.escape(fallback)}[ \t]*。?", result))
+
+
+def _public_formula_annotations(rule, *, admitted=False, allowed_subjects=None):
     """Only the executable formula carries proved branch metadata."""
     if not rule.formula or not (rule.conditions or rule.exceptions):
         return rule
     sql = unwrap_markdown_sql(rule.formula)
     executable_sql = admitted or is_sql_metric_expression(sql)
-    branch = _conditional(sql)
+    branch = _formula_branch(sql)
     if not branch or not executable_sql:
-        return None if (not executable_sql and _branch_fragment(sql)) else rule
+        if _branch_fragment(sql) and (
+            not executable_sql or any(
+                _FALLBACK_TRIGGER.match(item.strip()) or _branch_fragment(item)
+                for item in (*rule.conditions, *rule.exceptions)
+            )
+        ):
+            return None
+        return rule
     if _BAD_ANNOTATION.search(sql):
         return None
     predicate, test, fallback, _, _, case = branch
@@ -581,11 +803,13 @@ def _public_formula_annotations(rule, *, admitted=False):
             if _SQL_COMMENT.search(item):
                 return None
             if _BAD_ANNOTATION.search(item) or re.search(r"[^\S \t\r\n]", item):
-                if re.search(r"[A-Za-z_]", item):
+                if re.search(
+                    r"[A-Za-z_]|否则|贡献为|未知时|不为真|未判定|为假|不成立时", item
+                ):
                     return None
                 unmatched += 1
                 continue
-            if _fallback_annotation(item, predicate, fallback, test):
+            if _complete_fallback(item, rule, branch, allowed_subjects):
                 matched += 1
                 continue
             if expected is test and re.search(r"\bTHEN\b", item, re.I):
@@ -595,7 +819,9 @@ def _public_formula_annotations(rule, *, admitted=False):
             if expected is not None and _exact_expression(item, expected):
                 matched += 1
                 continue
-            if _branch_fragment(item):
+            if _branch_fragment(item) or re.search(
+                r"为假|未知时|不成立时|不为真|未判定|否则|贡献为|\b(?:FALSE|UNKNOWN)\b", item, re.I
+            ):
                 return None
             unmatched += 1
     if not matched:
@@ -2292,8 +2518,24 @@ class NativePlan:
             variants.difference_update(grouping_peers)
             candidate.peers[:] = [p for p in candidate.peers if id(p) not in grouping_peers]
             evidence = candidate.evidence
+            methods = list(_method_metadata(candidate, self._mapping_lines))
+
+            def physical(record, methods=methods):
+                return (
+                    record.table
+                    or not record.field
+                    or not any(
+                        record.claim_fingerprint == key
+                        and record.spans == (span,)
+                        and record.field.casefold() == method
+                        for key, span, method in methods
+                    )
+                )
+
+            if methods:
+                candidate.field_labels = tuple(filter(physical, candidate.field_labels))
             self.restricted_identifiers.update(
-                candidate_identifiers(evidence, candidate.contributions)
+                candidate_identifiers(evidence, filter(physical, candidate.contributions))
             )
             if self.zone_b_catalog:
                 for source in evidence.source_tables:
@@ -2346,19 +2588,27 @@ class NativePlan:
                 declarations.add(id(claim))
                 continue
             observation = None
-            heading_only = _distribution_heading(claim, self._mapping_lines)
+            heading_only = _distribution_candidate(claim, self._mapping_lines)
+            inferred = _inferred_dimension(rule)
             if rule.statement_type in ("definition", "filter", "boundary"):
                 observation = _OBSERVATION.fullmatch(rule.assertion.strip())
-            metadata = observation is not None or heading_only
+            metadata = observation is not None or heading_only or inferred is not None
             if metadata:
                 declarations.add(id(claim))
                 cells = [
                     cell.strip().strip("`") for cell in rule.assertion.strip().strip("|").split("|")
                 ]
                 if (
-                    rule.formula or rule.exceptions or structured_evidence(claim)
+                    rule.formula
+                    or rule.exceptions
+                    or rule.effective_from or rule.effective_to or rule.precision != "不适用"
+                    or structured_evidence(claim)
                     or len(claim.sources) != 1
-                    or (rule.conditions and (not observation or rule.conditions != cells))
+                    or (
+                        rule.conditions
+                        and not heading_only
+                        and (not observation or rule.conditions != cells)
+                    )
                 ):
                     continue
             combined = None
@@ -2386,10 +2636,17 @@ class NativePlan:
             lines, chains = documents[pair]
             document_lines = self.document_lines.get(pair, {})
             locations = set(
-                _complete_filter_locations(claim, lines, document_lines)
+                _private_lines(
+                    claim, lines, document_lines, heading_only, self.restricted_identifiers
+                )
+                if heading_only or inferred
+                else _complete_filter_locations(claim, lines, document_lines)
                 if combined
                 else verified_declaration_lines(
-                    claim, lines, document_lines, table_row=bool(attribution),
+                    claim,
+                    lines,
+                    document_lines,
+                    table_row=bool(attribution),
                     grouping=field if not role else None,
                 )
             )
@@ -2405,8 +2662,22 @@ class NativePlan:
                 continue
             allowed = partial(self._label_line_allowed, rule, pair)
             heading = None
-            if metadata:
-                if lines[numbers[-1] - 1].strip() != rule.assertion.strip():
+            observed_fields = set()
+            chain = chains[numbers[-1]]
+            rooted = bool(chain and chain[0][0] == 1)
+            if inferred:
+                if not rooted:
+                    continue
+            elif heading_only and rule.statement_type == "boundary" and rooted and len(chain) > 1:
+                # The boundary is complete on this line. Never inspect adjacent rows
+                # to prove it, even when no table rows survived verification.
+                heading = numbers[-1]
+                if chain[-1][1] != heading:
+                    continue
+            elif metadata:
+                if heading_only and (
+                    rule.conditions or lines[numbers[-1] - 1].strip() != rule.assertion.strip()
+                ):
                     continue
                 section = _distribution_section(
                     lines, chains, numbers[-1], allowed, self.restricted_identifiers
@@ -2421,6 +2692,8 @@ class NativePlan:
                 owner = candidate.claim.statement
                 if (
                     source_pairs(candidate.claim) == pairs
+                    and {s.anchor.get("project_id") for s in claim.sources}
+                    == {s.anchor.get("project_id") for s in candidate.claim.sources}
                     and owner.business_domain == rule.business_domain
                     and rule.target.casefold() == owner.target.casefold()
                     and _section_scope(
@@ -2456,7 +2729,13 @@ class NativePlan:
                     )
                 ):
                     continue
-                if observation:
+                if inferred or heading_only:
+                    row = VariantRow(
+                        numbers[-1], rule.assertion.splitlines(), notes=list(rule.conditions),
+                        filter_kind="exploratory",
+                    )
+                    candidate.rows.append((row, list(claim.spans()), claim))
+                elif observation:
                     # Cell copies in a filter claim are private observations. Do not add
                     # a filter fact or credit the row towards mandatory coverage.
                     row = VariantRow(
@@ -2514,7 +2793,7 @@ class NativePlan:
                     candidate.peers.append(claim)
                     variants.add(id(claim))
                 continue
-            if label := resolver.resolve(field):
+            if label := _unique_field_label(resolver, field):
                 self._public_rules[id(claim)] = project_grouping(rule, field, label)
 
         # A failed proof cannot fall through to ordinary business prose.
@@ -2572,6 +2851,80 @@ class NativePlan:
             self.restricted_identifiers,
             self.zone_b_catalog,
         )
+
+    def _case_subjects(self, candidate, rule):
+        if not rule.formula or not (rule.conditions or rule.exceptions):
+            return frozenset()
+        branch = _formula_branch(unwrap_markdown_sql(rule.formula))
+        if not branch:
+            return frozenset()
+        columns = {c.sql(dialect="doris") for c in branch[1].find_all(exp.Column)}
+        if len(columns) != 1:
+            return frozenset()
+        reference = columns.pop()
+        resolver = self._field_resolver(candidate)
+        qualifier, _, name = reference.replace('"', "").replace("`", "").rpartition(".")
+        table = resolver.pinned_table(qualifier)
+        if not table or sum(c.casefold() == name.casefold() for c in table.columns) != 1:
+            return frozenset()
+        label = _unique_field_label(resolver, reference, require_pinned=True)
+        return frozenset({name, label} if label else {name})
+
+    def _formula_projection(self, candidate, claim, *, admitted=False):
+        rule = claim.statement
+        public = _public_formula_annotations(
+            rule, admitted=admitted, allowed_subjects=self._case_subjects(candidate, rule)
+        )
+        if public is None:
+            return None
+        # Pending emission may see a changed rule, even one with no annotations.
+        sql = unwrap_markdown_sql(rule.formula or "")
+        case_formula = bool(_branch_fragment(sql))
+        key = semantic_fingerprint(rule)
+        if not claim.sources:
+            return None
+        for source in claim.sources:
+            # Legacy coordinate-only claims carry no frozen evidence to revalidate.
+            sliced = any(source.anchor.get(k) is not None for k in ("start_offset", "end_offset"))
+            if public is rule and not sliced and not (
+                hasattr(source, "fingerprint") or hasattr(source, "rules")
+            ):
+                continue
+            pair = source.anchor.get("doc_id"), source.anchor.get("version_id")
+            lines = self._mapping_lines(pair)
+            excerpt = _original(source, lines)
+            if not excerpt or getattr(source, "status", None) not in (None, "MERGED"):
+                return None
+            if not all(
+                self._label_line_allowed(rule, pair, n)
+                for n in range(source.anchor["start_line"], source.anchor["end_line"] + 1)
+            ) or not any(
+                link.get("fingerprint") == key and link.get("status", "MERGED") == "MERGED"
+                for link in getattr(source, "rules", ())
+            ):
+                return None
+            if case_formula or sliced:
+                # Offsets authenticate the excerpt, but ownership needs the surrounding lines.
+                first, last = source.anchor["start_line"], source.anchor["end_line"]
+                full = "\n".join(lines[first - 1 : last])
+                if sliced and unwrap_markdown_sql(excerpt) != unwrap_markdown_sql(full):
+                    return None
+                if case_formula:
+                    if "\n" not in full.strip():
+                        if unwrap_markdown_sql(full) != sql and not equivalent_formula_surfaces(
+                            rule, rule.model_copy(update={"assertion": full})
+                        ):
+                            return None
+                    elif not any(
+                        unwrap_markdown_sql(row) == sql
+                        or equivalent_formula_surfaces(
+                            rule, rule.model_copy(update={"assertion": row})
+                        )
+                        for row in lines[first - 1 : last]
+                        if row.strip()
+                    ):
+                        return None
+        return public
 
     def _mount_unbound_variant(self, candidate, ref, filters, blockers, decision):
         rule = candidate.claim.statement
@@ -2793,7 +3146,7 @@ class NativePlan:
                 roles[id(claim)] = "exception"
                 supplement("业务例外", statement.assertion, list(claim.spans()), claim)
             if statement.statement_type == "formula":
-                statement = _public_formula_annotations(statement)
+                statement = self._formula_projection(candidate, claim)
                 if statement is None:
                     raise VariantConflict(_RESTRICTIONS.code, _RESTRICTIONS.message, "restrictions")
             for condition in statement.conditions:
@@ -3206,7 +3559,7 @@ class NativePlan:
             if rule.statement_type == "formula":
                 description = _metric_description(rule, source_text, self.restricted_identifiers)
                 unsafe |= description is None
-                public = _public_formula_annotations(rule, admitted=bool(proof.admitted))
+                public = self._formula_projection(candidate, claim, admitted=bool(proof.admitted))
                 unsafe |= public is None or _unsafe_branch(public)
                 rule = public or rule
             unsafe |= any(
@@ -3298,9 +3651,9 @@ class NativePlan:
         structural = {
             id(c)
             for c in self.claims
-            if _distribution_heading(c, self._mapping_lines) or (
-                c.statement.statement_type == "filter" and _declaration_identifiers(c.statement)
-            )
+            if _distribution_candidate(c, self._mapping_lines)
+            or _inferred_dimension(c.statement)
+            or (c.statement.statement_type == "filter" and _declaration_identifiers(c.statement))
         }
         all_targets = set()
         owner_aliases = {}
