@@ -349,9 +349,13 @@ def build_repair_plan(
                 bound = True
             if not bound and vote.verdict == "FAIL_REPAIRABLE":
                 add(None, fallback=True)
+        # Extraction defects precede verifier defects in quorum order. A verifier
+        # binding with no quote must never consume a source or mention marker.
+        source_markers = defaultdict(list)
         for uid, reason in unresolved[key]:
             tid = add("UNRESOLVED_REFERENCE", detail=reason, uid=uid, fallback=True)
-            handled["UNRESOLVED_REFERENCE", None].append((tid, reason, ()))
+            source_markers[reason].append(tid)
+        marked_mentions = {mid for mid, m in claims.items() if m.unresolved_terms}
         for idx, defect in enumerate(decision.defects_by_source[key]):
             if defect.severity != "SUBSTANTIVE":
                 continue
@@ -360,6 +364,16 @@ def build_repair_plan(
                 if source != key:
                     raise ValueError("FOREIGN_OBLIGATION")
                 tid = add(defect.code, mids, ref=refs[role, source, oid], detail=defect.detail)
+            elif (
+                defect.code == "UNRESOLVED_REFERENCE"
+                and defect.quote is None
+                and defect.claim_id is None
+                and source_markers[defect.detail]
+            ):
+                tid = source_markers[defect.detail].pop(0)
+            elif defect.code == "UNRESOLVED_REFERENCE" and defect.claim_id in marked_mentions:
+                marked_mentions.remove(defect.claim_id)
+                tid = add(defect.code, (defect.claim_id,), detail=defect.detail)
             elif entries := handled[defect.code, defect.quote]:
                 tid = _pop_binding(entries, defect)
             elif defect.claim_id:
@@ -829,8 +843,8 @@ def _changed_resolution(resolution, target, before, after):
     new, current = after
     if resolution in ("KEEP", "UNRESOLVED"):
         return False
-    if (previous - current).intersection(target.unresolved_ids):
-        return True
+    if target.unresolved_ids:
+        return resolution == "EXTRACTED" and set(target.unresolved_ids) <= previous - current
     if previous or target.defect_codes:
         return False
     if resolution == "EXTRACTED":
@@ -878,6 +892,30 @@ def _redacted_question_signature(item, tokens):
     return _signature(item.model_copy(update=updates), "question_id")
 
 
+def _normalize_value(value):
+    if isinstance(value, str):
+        return " ".join(value.split())
+    if isinstance(value, list):
+        return [clean for item in value if (clean := _normalize_value(item))]
+    if isinstance(value, dict):
+        return {k: clean for k, v in value.items() if (clean := _normalize_value(v))}
+    return value
+
+
+def _claim_content(mention):
+    # Neither moving an anchor nor dropping the uncertainty flag is a correction.
+    data = compact_claim(mention)
+    data.pop("unresolved", None)
+    data.pop("lines")
+    return canonical_bytes(_normalize_value(data))
+
+
+def _question_content(question):
+    data = question.model_dump(mode="json")
+    data.pop("question_id", None)
+    return canonical_bytes(_normalize_value(data))
+
+
 def _resolved_targets(
     batch,
     rows,
@@ -895,6 +933,8 @@ def _resolved_targets(
     added_mentions = defaultdict(set)
     added_other = defaultdict(set)
     resolved = set()
+    marker_patches = {}
+    source_groups = []
     by_tid = {t.target_id: t for _, targets in rows for t in targets}
     for patch, targets in rows:
         modified = set()
@@ -912,6 +952,14 @@ def _resolved_targets(
                     if old != new:
                         (touched_mentions if name == "mentions" else touched_other)[tid].add(rid)
                         modified.add(tid)
+        # A source item has an ID but is not itself a writable claim. A joint
+        # addition may also satisfy a missing obligation on the same source.
+        source_items = [t for t in targets if t.unresolved_ids]
+        if len(source_items) > 1 and patch.resolution == "EXTRACTED":
+            source_groups.append(source_items)
+        source_addition = len(source_items) > 1 or any(
+            "MISSING_OBLIGATION" in t.defect_codes for t in targets
+        )
         for name in _WRITABLE:
             for value in getattr(patch, "add_" + name):
                 vid = id(value)
@@ -924,13 +972,20 @@ def _resolved_targets(
                 if not owners:
                     raise PatchValidationError("patch_invalid_attribution")
                 for target in owners:
-                    if not target.records or len(targets) == 1 or target.target_id in modified:
+                    if (
+                        not target.records
+                        or len(targets) == 1
+                        or target.target_id in modified
+                        or (name == "mentions" and target.unresolved_ids and source_addition)
+                    ):
                         (added_mentions if name == "mentions" else added_other)[
                             target.target_id
                         ].add(vid)
         before, after = resolutions[patch.source_id]
         for target in targets:
-            if _changed_resolution(patch.resolution, target, before, after):
+            if "UNRESOLVED_REFERENCE" in target.defect_codes:
+                marker_patches[target.target_id] = patch
+            elif _changed_resolution(patch.resolution, target, before, after):
                 resolved.add(target.target_id)
     source_removed = Counter(old for old, new, _ in changes.values() if old != new)
     source_added = Counter(
@@ -976,6 +1031,34 @@ def _resolved_targets(
         if sig not in original_sigs and remaining_added[sig] > 0:
             remaining_added[sig] -= 1
             effective_adds.add(add_key)
+    original_mentions = (
+        {m.mention_id: m for m in original.mentions} if original and marker_patches else {}
+    )
+
+    prior_content = {}
+
+    def corrected(key, item):
+        if item is None or item.unresolved_terms:
+            return False
+        if key not in prior_content:
+            coverage, _ = resolutions[key][0]
+            prior_content[key] = {
+                _claim_content(original_mentions[mid]) for mid in coverage.mention_ids
+            }
+        return _claim_content(item) not in prior_content[key]
+
+    # Source markers share the same source-wide claims. Count distinct net
+    # corrections before granting credit without aborting unrelated components.
+    bundled_failed = set()
+    for group in source_groups:
+        tid = group[0].target_id
+        key = group[0].source_id
+        edits = [changes[mid][2] for mid in touched_mentions[tid] & eliminated]
+        edits.extend(additions[vid][0] for vid in added_mentions[tid] & effective_adds)
+        if len({_claim_content(item) for item in edits if corrected(key, item)}) < len(group):
+            bundled_failed.update(t.target_id for t in group)
+    consumed_source_content = defaultdict(set)
+
     for tid, target in by_tid.items():
         codes = set(target.defect_codes)
         m_touched, o_touched = touched_mentions[tid], touched_other[tid]
@@ -986,10 +1069,69 @@ def _resolved_targets(
             changed = m_touched & eliminated
         elif codes & _CLAIM_OMISSION_DEFECTS:
             changed = m_touched & eliminated if m_touched else m_added & effective_adds
-        elif "UNRESOLVED_REFERENCE" in codes and target.unresolved_ids:
-            continue
-        elif "UNRESOLVED_REFERENCE" in codes and target.affected_mention_ids:
-            changed = m_touched & eliminated
+        elif tid in marker_patches:
+            patch = marker_patches[tid]
+            key = target.source_id
+            before, after = resolutions[key]
+            # Source-level unresolved items must explicitly transition to EXTRACTED.
+            # Mention/verifier targets on an already-EXTRACTED source may omit
+            # resolution (inheriting EXTRACTED), while explicit KEEP/UNRESOLVED fails.
+            if target.unresolved_ids:
+                if patch.resolution != "EXTRACTED":
+                    continue
+            elif "resolution" in patch.model_fields_set and patch.resolution != "EXTRACTED":
+                continue
+            elif before[0].disposition != "EXTRACTED" and patch.resolution != "EXTRACTED":
+                continue
+            replaced = m_touched & eliminated
+            added = any(corrected(key, additions[vid][0]) for vid in m_added & effective_adds)
+            if target.unresolved_ids:
+                if tid in bundled_failed or not _changed_resolution(
+                    patch.resolution, target, before, after
+                ):
+                    continue
+                # A coverage-only target has no authority to rewrite existing claims.
+                coverage_only = not target.affected_mention_ids and bool(before[0].mention_ids)
+                if coverage_only:
+                    changed = True
+                else:
+                    target_edits = [changes[mid][2] for mid in replaced]
+                    target_edits.extend(additions[vid][0] for vid in m_added & effective_adds)
+                    new_contents = {
+                        _claim_content(item) for item in target_edits if corrected(key, item)
+                    } - consumed_source_content[key]
+                    if new_contents:
+                        consumed_source_content[key].add(next(iter(sorted(new_contents))))
+                        changed = True
+                    else:
+                        changed = False
+            else:
+                marked = {
+                    mid
+                    for mid in target.affected_mention_ids
+                    if original_mentions[mid].unresolved_terms
+                }
+                if marked:
+                    changed = marked <= replaced and all(
+                        corrected(key, changes[mid][2]) or (changes[mid][2] is None and added)
+                        for mid in marked
+                    )
+                else:
+                    # Verifier evidence overlapping a question with no writable mentions
+                    # may meaningfully replace that question, never delete or re-space it.
+                    question_replaced = not target.affected_mention_ids and any(
+                        rid in target.affected_question_ids
+                        and rid in orig_questions
+                        and changes[rid][2] is not None
+                        and _question_content(changes[rid][2])
+                        != _question_content(orig_questions[rid])
+                        for rid in o_touched & eliminated
+                    )
+                    changed = (
+                        added
+                        or any(corrected(key, changes[mid][2]) for mid in replaced)
+                        or question_replaced
+                    )
         else:
             touched = m_touched | o_touched
             changed = touched & eliminated if touched else (m_added | o_added) & effective_adds
@@ -1069,7 +1211,8 @@ def _apply_batch(
                 resolution = patch.resolution
                 if resolution != "EXTRACTED" and patch.reason and patch.reason.strip():
                     reasons.add(patch.reason.strip())
-                resolved_ids.update(uid for t in targets for uid in t.unresolved_ids)
+                if resolution == "EXTRACTED":
+                    resolved_ids.update(uid for t in targets for uid in t.unresolved_ids)
         reason = "；".join(sorted(reasons))[:4096] or None
         for edit in edits.values():
             if written.intersection(edit.replacements):
