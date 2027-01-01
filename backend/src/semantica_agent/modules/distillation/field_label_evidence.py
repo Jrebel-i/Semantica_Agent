@@ -397,10 +397,15 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
     yield from locations
 
 
-def presentation_heading(line, *, structural=False):
-    # Share the shorthand qualifier guard without introducing an import cycle.
-    from .sql_variant_plan import _HEADING_QUALIFIER
+_HEADING_QUALIFIER = re.compile(
+    r"[()（）,，;；:：?!？！\d=<>]|"
+    r"(?:仅|只|排|除|剔|去|滤|筛|条|如|若|当|否|不|未|无|非|勿|莫|限|禁|"
+    r"\b(?:only|except|exclude|without|if|when|unless|where|filter|not|no)\b)",
+    re.I,
+)
 
+
+def presentation_heading(line, *, structural=False):
     match = re.fullmatch(r"(#{1,6})[ \t]+([^\W_]+(?:[ \t]+[^\W_]+)*)", line.strip())
     if not match:
         return None
