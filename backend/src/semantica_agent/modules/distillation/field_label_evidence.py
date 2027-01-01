@@ -16,7 +16,13 @@ from semantica_agent.semantic_audit.grounding import expression_identifiers
 
 from .evidence_identity import evidence_fingerprint, semantic_fingerprint
 from .filter_facts import FilterFact
-from .public_projection import _fold, _rendered, identifier_tokens, project_public_prose
+from .public_projection import (
+    _GROUPING,
+    _fold,
+    _rendered,
+    identifier_tokens,
+    project_public_prose,
+)
 from .topic_evidence import SourceSpan
 
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
@@ -420,9 +426,150 @@ def _competing_row(line, expected, *, table_row, grouping):
     )
 
 
+def grouping_declaration(rule):
+    """Keep the original statement for provenance, isolate the typed row for proof."""
+    if rule.statement_type != "definition" or rule.formula:
+        return None
+    row, sep, explanation = rule.assertion.strip().rpartition("|")
+    if not sep or not explanation.strip():
+        return None
+    row += "|"
+    if match := _GROUPING.fullmatch(row):
+        return match[2].casefold(), row, explanation.strip()
+
+
+_OBSERVATION = re.compile(
+    r"\|[ \t]*(`?)(?P<field>[a-z_]\w*)\1[ \t]*\|[ \t]*(`?)(?P=field)[ \t]*=[ \t]*"
+    r"(?:'[^'|`\r\n=]+'|-?\d+(?:\.\d+)?)\3[ \t]*\|[ \t]*\d+[ \t]*\|[ \t]*"
+    r"(?:100(?:\.0+)?|\d{1,2}(?:\.\d+)?)%[ \t]*\|", re.I | re.ASCII,
+)
+
+
+_DICTIONARY_TOKEN = re.compile(
+    rf"(?<![\w.])(`?)({_NAME})\1(?![\w.])(?:\s*[（(]([^()（）|]+)[）)])?", re.ASCII,
+)
+
+
+def dictionary_fields(rule):
+    """Discover physical members even when a row cannot be safely delivered."""
+    if rule.statement_type != "definition" or rule.formula:
+        return {}
+    text = rule.assertion.strip()
+    if not text.startswith("|") or "✅" in text or "❌" in text or _OBSERVATION.fullmatch(text):
+        return {}
+    cells = [c.strip() for c in text.strip("|").split("|")]
+    if len(cells) < 2 or (len(cells) == 2 and any(
+        _structural_caption(_plain_caption(c)) for c in cells
+    )):
+        return {}
+    if len(cells) == 2 and _METADATA_KEY_TAIL.search(_fold(cells[0])) and (
+        _is_non_column_value(cells[1].strip("`").casefold())
+    ):
+        return {}
+    if len(cells) == 2 and (reverse := _DICTIONARY_TOKEN.fullmatch(cells[1])) and (
+        _standalone_field_label(cells[0], reverse[2].casefold(), from_pipe=True)
+    ):
+        cells.reverse()
+
+    # Discover members before resolving any labels. A malformed key list must
+    # still restrict its bare identifiers. References in prose never grant names.
+    fields = {}
+    declarations = []
+    paired = len(cells) % 2 == 0 and all(
+        _DICTIONARY_TOKEN.fullmatch(cell) for cell in cells[::2]
+    )
+    for index, cell in enumerate(cells):
+        tokens = list(_DICTIONARY_TOKEN.finditer(cell))
+        key = index == 0 or (index % 2 == 0 and index + 1 < len(cells))
+        for token in tokens:
+            column = token[2].casefold()
+            if key or (not _is_non_column_value(column) and (
+                token[1] or "_" in column or token[3] or (index % 2 == 0 and token[0] == cell)
+            )):
+                fields.setdefault(column, set())
+        if key and (index == 0 or paired) and tokens and all(
+            _DICTIONARY_TOKEN.fullmatch(part.strip()) for part in re.split(r"[、,，;/；]", cell)
+        ):
+            declarations.append((tokens, cells[index + 1]))
+
+    # A pair may repeat a key. Check each occurrence before merging names.
+    for tokens, caption in declarations:
+        for token in tokens:
+            column = token[2].casefold()
+            if len(tokens) == 1 and (paired or not token[3]) and (
+                _standalone_field_label(caption, column, from_pipe=True)
+            ):
+                fields[column].add(caption)
+            elif token[3] and (len(tokens) > 1 or len(cells) > 2):
+                fields[column].add(token[3].strip())
+    return fields
+
+
+def dictionary_context(claim, pair):
+    rule = claim.statement
+    return (
+        pair, claim.sources[0].anchor.get("project_id"), rule.business_domain,
+        rule.target.casefold(), rule.object.casefold(), rule.applicable_scope,
+        rule.effective_from, rule.effective_to,
+    )
+
+
+def unique_dictionary_label(labels, column, restricted):
+    names = labels.get(column, ())
+    if len(names) != 1:
+        return None
+    name = next(iter(names))
+    if any(name in values for key, values in labels.items() if key != column):
+        return None
+    return _safe_label(name, column, name, restricted)
+
+
+def project_dictionary(rule, fields, labels, restricted):
+    """Substitute only complete field tokens with independently verified labels."""
+    if len(rule.assertion.splitlines()) != 1 or not rule.assertion.strip().endswith("|"):
+        return None
+    resolved = {}
+    for column in fields:
+        name = unique_dictionary_label(labels, column, restricted)
+        if not name:
+            return None
+        resolved[column] = name
+
+    def replace_token(match):
+        field = match[2].casefold()
+        if field not in resolved:
+            return match[0]
+        label = resolved[field]
+        return label if not match[3] or match[3].strip() == label else label + f"（{match[3]}）"
+
+    def project(value):
+        return _DICTIONARY_TOKEN.sub(replace_token, value)
+
+    raw_cells = [c.strip() for c in rule.assertion.strip()[1:-1].split("|")]
+    cells = [project(c) for c in raw_cells]
+    if len(cells) == 2:
+        for index, cell in enumerate(raw_cells):
+            token = _DICTIONARY_TOKEN.fullmatch(cell)
+            if token and token[3] and resolved.get(token[2].casefold()) == raw_cells[1 - index]:
+                cells = [cells[index]]
+                break
+    if any(not c for c in cells):
+        return None
+    updates = {"assertion": "；".join(dict.fromkeys(cells))}
+    for key in ("conditions", "exceptions"):
+        updates[key] = [project(v) for v in getattr(rule, key)]
+    for key in ("object", "applicable_scope", "display_label"):
+        value = getattr(rule, key) or rule.target
+        if (public := project(value)) != value:
+            updates[key] = public
+    return rule.model_copy(update=updates)
+
+
 def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=False, grouping=None):
     """Match the complete assertion within one frozen source, never across excerpts."""
     expected = [s.strip() for s in claim.statement.assertion.splitlines() if s.strip()]
+    if grouping and (declaration := grouping_declaration(claim.statement)):
+        expected = [declaration[1]]
     if not expected or not raw_lines:
         return
 
@@ -475,6 +622,8 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
             if not line:
                 continue
             number = span.start_line
+            if grouping and line == claim.statement.assertion.strip():
+                line = expected[0]
             if captions and not matches(line, expected[-1], number) and any(
                 key in captions for key, _ in _caption_fields(line)
             ):
