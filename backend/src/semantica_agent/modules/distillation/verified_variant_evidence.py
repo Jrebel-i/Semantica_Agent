@@ -44,6 +44,7 @@ from .sql_variant_admission import (
 )
 from .sql_variant_plan import (
     _BULLET,
+    _EXCLUSION_CUE,
     _FIELDS,
     _IDENTIFIER,
     _TABLES,
@@ -113,11 +114,6 @@ def _is_dated_field_declaration(text: str) -> bool:
 
 
 _PIN = re.compile(r"L(\d+)(?:-L\1)?")
-_EXCLUSION_CUE = re.compile(
-    r"排除|除外|剔除|不计入|不纳入|不算|不含|不包括|不包含|去除|去掉|过滤掉|忽略|"
-    r"禁止|禁用|不得|不要|勿|\b(?:except|exclud\w*|without|never|not|omit\w*|drop\w*|ignore\w*)\b",
-    re.I | re.ASCII,
-)
 
 
 class ContributionKind(StrEnum):
@@ -320,10 +316,7 @@ def _consistent_filter(row, statements):
     labels = [s for s in statements if is_filter_role_label(s)]
     if conflicting_filter_labels([*row.notes, *labels]):
         return False
-    annotations = set(row.notes)
-    for note in row.notes:
-        if match := re.fullmatch(r"[^()（）]*[(（]([^()（）]+)[)）]", note):
-            annotations.add(match[1])
+    annotations = row.annotations
     values = {_unwrap_cell(value) for value in conditions}
     if values - {row.predicate} - annotations:
         return False
