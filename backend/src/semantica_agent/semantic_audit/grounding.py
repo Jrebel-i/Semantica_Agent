@@ -190,10 +190,65 @@ def _canonical_arg(value):
 _CALL_START = re.compile(r"[\w.]\s*\(")
 
 
+def _separate_parallel_annotations(text):
+    # Only an adjacent pair of independent prose labels establishes a conjunction.
+    if not re.search(r"\)\s*[与和及]", text):
+        return text
+    previous = None
+    boundaries = []
+    cursor = depth = 0
+    quote = None
+    for match in _PROSE_REGION.finditer(text):
+        # Scan even skipped regions so an inner annotation cannot escape its call.
+        while cursor < match.start():
+            char = text[cursor]
+            cursor += 1
+            if quote:
+                if char == "\\" or (char == quote and text.startswith(quote, cursor)):
+                    cursor += 1
+                elif char == quote:
+                    quote = None
+            elif char in "'\"`":
+                quote = char
+            elif char in "(（":
+                depth += 1
+            elif char in ")）":
+                if not depth:
+                    return text
+                depth -= 1
+        if quote or depth:
+            previous = None
+            continue
+        name, argument = match.groups()
+        if (
+            not re.fullmatch(r"[\u4e00-\u9fff]+", name)
+            or _CLAUSE_NEGATION.search(name)
+            or not re.fullmatch(r"[^\W\d_]+", argument.strip())
+            or _expression_operand(text, match)
+        ):
+            previous = None
+            continue
+        if (
+            previous
+            and not text[previous.end() : match.start()].strip()
+            and name[0] in "与和及"
+            and len(name) > 1
+        ):
+            boundaries.append(match.start())
+        previous = match
+    if not boundaries:
+        return text
+    chars = list(text)
+    for offset in boundaries:
+        chars[offset] = "、"
+    return "".join(chars)
+
+
 def _extract_calls(text, *, include_annotations=False):
     text = unicodedata.normalize("NFKC", text)
     if "(" not in text or not _CALL_START.search(text):
         return set()
+    text = _separate_parallel_annotations(text)
     calls = set()
     stack = []
     for token in _CALL_TOKEN.finditer(text):
@@ -269,7 +324,7 @@ def _prose_candidate(candidate: str) -> str:
 
 
 def _prose_regions(text: str):
-    normalized = _normalize_comparisons(text)
+    normalized = _separate_parallel_annotations(_normalize_comparisons(text))
     candidates: dict[tuple[str, tuple[str, ...]], bool] = {}
     for match in _PROSE_REGION.finditer(normalized):
         name, argument = match.groups()

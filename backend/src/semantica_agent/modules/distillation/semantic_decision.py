@@ -10,6 +10,7 @@ from sqlglot import exp
 from sqlglot.tokens import TokenType
 
 from semantica_agent.semantic_audit.binding import (
+    _NEGATIVE,
     SemanticClaimView,
     _case_repetitions,
     _sql_expression,
@@ -171,6 +172,7 @@ def _conditional(text):
         fallback,
         exclusive_fallback,
         unique_fallback,
+        case,
     )
 
 
@@ -191,16 +193,53 @@ def _conjuncts(node):
     return [node]
 
 
-def _conditions_consistent(conditions, test) -> bool:
+def _fallback_annotation(item, predicate, fallback, test):
+    value = re.escape(fallback)
+    outcome = rf"(?:(?i:WHEN)\s+{re.escape(predicate)}\s*(?:的结果为|IS)\s*)?"
+    outcome += r"(?i:FALSE(?:\s*(?:或|OR|/)\s*UNKNOWN)?|UNKNOWN(?:\s*(?:或|OR|/)\s*FALSE)?)"
+    result = rf"(?:(?i:ELSE)\s+|(?:该行)?(?:贡献|取|返回)\s*)?{value}"
+    match = re.fullmatch(
+        rf"(?:{outcome}\s*(?:时[,，]|->|→|=>)\s*{result}|(?i:ELSE)\s+{value}"
+        rf"|(?P<label>\w*?)条件不为真时[,，]\s*(?:该行)?取\s*{value}"
+        rf"\s*(?:（(?i:ELSE)\s+{value}）|\((?i:ELSE)\s+{value}\)))",
+        item.strip(),
+    )
+    if not match:
+        return False
+    label = match["label"]
+    if not label or label in {"该", "上述", "此"}:
+        return True
+    return not (_NEGATIVE.search(label) or "除" in label) and {
+        c.name for c in test.find_all(exp.Column)
+    } == {label}
+
+
+def _conditions_consistent(conditions, test, predicate, fallback, case) -> bool:
     if not conditions:
         return True
     parsed = []
     for item in conditions:
+        if ";" in item or "--" in item or "/*" in item:
+            return False
+        if _fallback_annotation(item, predicate, fallback, test):
+            continue
+        if re.search(r"\bTHEN\b", item, re.I):
+            fragment = _sql_expression(f"CASE WHEN {item} ELSE {fallback} END")
+            if (
+                fragment != case
+                or any(n.comments for n in fragment.walk())
+                or fragment.sql(dialect="doris") != case.sql(dialect="doris")
+            ):
+                return False
+            parsed.append(test)
+            continue
         expr = _sql_expression(item)
         if expr is None or any(node.comments for node in expr.walk()):
             return False
         parsed.append(expr.unnest())
-    if all(expr == test for expr in parsed):
+    if not parsed:
+        return False
+    if all(expr == test and expr.sql() == test.sql() for expr in parsed):
         return True
     expected = _conjuncts(test)
     actual = [part for expr in parsed for part in _conjuncts(expr)]
@@ -220,7 +259,7 @@ def _has_case_without_else(text: str) -> bool:
 def _conditional_view(text, claim):
     """Keep branch metadata local to the validator. Never modify the frozen claim."""
     unchanged = _BranchBinding(claim)
-    if not claim.exceptions or claim.statement_type != "formula":
+    if claim.statement_type != "formula":
         return unchanged
     text = unwrap_markdown_sql(text)
     branch = _conditional(text)
@@ -230,9 +269,9 @@ def _conditional_view(text, claim):
         ):
             return _BranchBinding(claim, drift=True)
         return unchanged
-    predicate, test, fallback, exclusive_fallback, unique_fallback = branch
-    exact = unwrap_markdown_sql(claim.assertion) == text and (
-        not claim.formula or unwrap_markdown_sql(claim.formula) == text
+    predicate, test, fallback, exclusive_fallback, unique_fallback, case = branch
+    exact = (
+        unwrap_markdown_sql(claim.assertion) == text and unwrap_markdown_sql(claim.formula) == text
     )
     negated = isinstance(test, (exp.Not, exp.NEQ))
     if not exact:
@@ -240,44 +279,56 @@ def _conditional_view(text, claim):
     reps = _case_repetitions(text, claim)
     if reps and reps == set(claim.exceptions):
         non_rep_conditions = [c for c in claim.conditions if c not in reps]
-        if _conditions_consistent(non_rep_conditions, test):
+        if _conditions_consistent(non_rep_conditions, test, predicate, fallback, case):
             return unchanged
         return _BranchBinding(claim, drift=True, inverted=True)
-    if not _conditions_consistent(claim.conditions, test):
+    if not _conditions_consistent(claim.conditions, test, predicate, fallback, case):
         return _BranchBinding(claim, drift=True, inverted=True)
-    fallback_only = all(
-        re.fullmatch(r"(?i:else)\s+" + re.escape(fallback), e.strip()) for e in claim.exceptions
+    inverse = None
+    if isinstance(test, exp.Not):
+        inverse = test.this.unnest()
+    elif isinstance(test, exp.NEQ):
+        inverse = exp.EQ(this=test.this.copy(), expression=test.expression.copy())
+    elif isinstance(test, (exp.In, exp.EQ)):
+        inverse = exp.Not(this=test.copy())
+    fallbacks = complements = 0
+    for item in claim.exceptions:
+        if _fallback_annotation(item, predicate, fallback, test):
+            fallbacks += 1
+            continue
+        # A complementary predicate describes FALSE only. UNKNOWN still takes ELSE.
+        expression = item.strip()
+        if fallback == "0" and isinstance(case.args["ifs"][0].args["true"], exp.Column):
+            operand = case.args["ifs"][0].args["true"].sql(dialect="doris")
+            expression = re.sub(rf"\s*时不计入\s*{re.escape(operand)}$", "", expression)
+        if ";" in expression or "--" in expression or "/*" in expression:
+            return _BranchBinding(claim, drift=True, inverted=True)
+        if re.match(r"(?i:else)\b", item.strip()) and not negated:
+            # Preserve the historical inversion-only receipt for a positive CASE.
+            return _BranchBinding(claim, inverted=True)
+        parsed = _sql_expression(expression)
+        if (
+            inverse is None
+            or parsed != inverse
+            or parsed.sql() != inverse.sql()
+            or any(node.comments for node in parsed.walk())
+        ):
+            return _BranchBinding(claim, drift=True, inverted=True)
+        complements += 1
+    if complements > 1:
+        return _BranchBinding(claim, drift=True, inverted=True)
+    conditions = tuple(
+        c for c in claim.conditions if not _fallback_annotation(c, predicate, fallback, test)
     )
-    if fallback_only:
-        proved_fallback = (
-            fallback
-            if (claim.formula and claim.conditions and len(claim.exceptions) == 1)
-            else None
-        )
-        return _BranchBinding(
-            replace(claim, exceptions=()),
-            fallback_exception=proved_fallback,
-            unique_fallback=unique_fallback,
-        )
-    if negated:
-        inverse = (
-            test.this.unnest()
-            if isinstance(test, exp.Not)
-            else exp.EQ(this=test.this.copy(), expression=test.expression.copy())
-        )
-        if len(claim.exceptions) == 1:
-            exception = _sql_expression(claim.exceptions[0])
-            if exception == inverse and not any(node.comments for node in exception.walk()):
-                # The generic call scanner sees NOT IN and IN as opposing calls. Retain
-                # the source spelling once the exception proves the exact complement.
-                view = (
-                    replace(claim, exceptions=(predicate,))
-                    if isinstance(inverse, exp.In) and re.search(r"\bnot\s+in\b", predicate, re.I)
-                    else claim
-                )
-                return _BranchBinding(view, fallback if exclusive_fallback else None)
-        return _BranchBinding(claim, drift=True)
-    return _BranchBinding(claim, inverted=True)
+    view = replace(
+        claim, conditions=conditions, exceptions=(predicate,) if complements and negated else ()
+    )
+    return _BranchBinding(
+        view,
+        fallback if complements and exclusive_fallback else None,
+        fallback_exception=fallback if fallbacks == 1 and claim.conditions else None,
+        unique_fallback=unique_fallback,
+    )
 
 
 _SQL_KEYWORDS = frozenset(
@@ -354,12 +405,18 @@ def _matches_fallback(value, fallback, *, unique_fallback, applies_to, claim, so
     return stripped == fallback
 
 
-def _validate_binding(obl, linked, anchor, peers, conditional_view, *, source_text=None):
+def _validate_binding(
+    obl, linked, anchor, peers, conditional_view, *, source_text=None, same_claim=(), companion=()
+):
     if len(linked) != 1:
         return validate_semantic_binding(obl, linked, anchor, related_claims=peers)
     claim = linked[0]
     full_text = source_text if source_text is not None else anchor.text
     full_span = anchor.text == obl.source_span and full_text == anchor.text
+    if claim.statement_type != "formula":
+        return validate_semantic_binding(
+            obl, linked, anchor, related_claims=peers, same_claim=same_claim, companion=companion
+        )
     branch = conditional_view(full_text, claim)
     if not full_span:
         if obl.kind != "EXCEPTION":
@@ -420,7 +477,8 @@ def _validate_binding(obl, linked, anchor, peers, conditional_view, *, source_te
             source_text=full_text,
         )
     ):
-        return validate_semantic_binding(obl, [claim], anchor, related_claims=peers)
+        fallback_view = replace(branch.view, exceptions=(f"ELSE {branch.fallback_exception}",))
+        return validate_semantic_binding(obl, [fallback_view], anchor, related_claims=peers)
     bound = validate_semantic_binding(obl, [branch.view], anchor, related_claims=peers)
     if (
         branch.fallback_quantity
@@ -483,6 +541,18 @@ def evaluate_sources(sources, batch, inventories, votes, required_roles, index, 
         role: {r.source_id: r for r in inventories.get(role, ())} for role in required_roles
     }
     source_by_id = {source["id"]: source for source in sources}
+    # Corroboration requires the same resolved evidence and the same single claim.
+    covered = defaultdict(lambda: defaultdict(list))
+    for role in required_roles:
+        for row in votes.get(role, ()):
+            key = row.source_id
+            if key not in inv_maps[role]:
+                continue
+            items = {o.id: o for o in inv_maps[role][key].obligations}
+            for d in row.dispositions:
+                if d.disposition == "COVERED" and len(d.claim_ids) == 1:
+                    anchor = index.obligation_evidence[role, key, d.obligation_id]
+                    covered[key, anchor, d.claim_ids[0]][role].append(items[d.obligation_id])
     for role, rows in votes.items():
         inv_by_source = {r.source_id: r for r in inventories[role]}
         obligations = {
@@ -517,6 +587,9 @@ def evaluate_sources(sources, batch, inventories, votes, required_roles, index, 
                     obl = obligations[key][oid]
                     linked = [views[c] for c in disposition.claim_ids]
                     peers = tuple(related[obl.kind == "FORMULA", anchor].values())
+                    supporting = (
+                        covered[key, anchor, disposition.claim_ids[0]] if len(linked) == 1 else {}
+                    )
                     bound = _validate_binding(
                         obl,
                         linked,
@@ -524,6 +597,10 @@ def evaluate_sources(sources, batch, inventories, votes, required_roles, index, 
                         peers,
                         conditional_view,
                         source_text=source_by_id[key]["text"],
+                        same_claim=supporting.get(role, ()),
+                        companion=tuple(
+                            o for r, rows_ in supporting.items() if r != role for o in rows_
+                        ),
                     )
                     if any(item.code == "TEMPORAL_DRIFT" for item in bound):
                         if peer_only is None:
