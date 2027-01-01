@@ -293,7 +293,12 @@ _PROSE_PARENTHETICAL = re.compile(r"(?<![\w.])((?:[^\W\d_]|_)[\w.]*)\s*\(([^(),+
 _PROSE_REGION = re.compile(r"(?<![\w.])((?:[^\W\d_]|_)[\w.]*)\s*[（(]([^()（）]*)[）)]")
 _PROSE_CLAUSE_SEP = re.compile(r"[;；。\n]")
 _PROSE_OPERATORS = frozenset("+-*/÷×=<>!")
-_BOUNDARY_OPERATORS = _PROSE_OPERATORS | frozenset(".%&|^~≠≤≥．％＋－＊／＝＜＞")
+_BOUNDARY_OPERATORS = _PROSE_OPERATORS | frozenset(".%&|^~≠≤≥≈．％＋－＊／＝＜＞")
+_SQL_CONTEXT = re.compile(
+    r"\b(?:SELECT|FROM|WHERE|JOIN|HAVING|ORDER\s+BY|GROUP\s+BY|CASE|WHEN|THEN|ELSE"
+    r"|END|CAST|QUALIFY|UNION|LIMIT|OFFSET|OVER|ON|AS)\b|::|≈",
+    re.I,
+)
 _SQL_BEFORE = re.compile(
     r"\b(?:AND|OR|XOR|NOT|WHERE|HAVING|ON|WHEN|QUALIFY|LIKE|ILIKE|RLIKE|REGEXP"
     r"|IN|IS|BETWEEN|DIV|MOD|CASE|THEN|ELSE)\s*$",
@@ -402,7 +407,7 @@ def _clean_qualification(clause: str) -> str:
 # Only erase boundaries in Unicode prose outside a flat annotation. Keep the
 # inner tokens verbatim, including their case, order and direction.
 _PROSE_LABEL = re.compile(r"[^\W\d_a-zA-Z]+(?:[ \t,:，：、]+[^\W\d_a-zA-Z]+)*")
-_NOTE = re.compile(r"[（(]([\w \t→←↔,，、]+)[）)]")
+_NOTE = re.compile(r"[（(]([\w \t→←↔,，、]+|[A-Za-z]{2,}(?:/[A-Za-z]{2,})+)[）)]")
 
 
 def _annotation_key(clause: str):
@@ -430,6 +435,14 @@ def _claim_fields(claim):
     assertion = getattr(claim, "assertion", None) or getattr(claim, "summary_claim", "")
     fields = (assertion, *getattr(claim, "conditions", ()))
     return tuple(project_markdown(field) for field in fields)
+
+
+def _complete_claim(claim):
+    # Stage 2 owns the projection of formula, filters, exceptions and scope.
+    # Only assertion and conditions may independently establish a prose owner.
+    if hasattr(claim, "assertion"):
+        return project_markdown(claim.text)
+    return "\n".join(_claim_fields(claim))
 
 
 _CLAUSE_TOKEN = re.compile(r"(?:[^'\"“”;；。\n]|'[^']*'|\"[^\"]*\")+|[;；。\n]")
@@ -473,16 +486,94 @@ def _annotation_sequence(text):
     return tuple(result)
 
 
+_CJK_HEAD = re.compile(r"[\u4e00-\u9fff]{2,}")
+_TYPE_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+_PERCENT_NOTE = re.compile(r"(?:[<>]=?|[≥≤])\d+(?:\.\d+)?%[\u4e00-\u9fff]+")
+_CODE_TUPLE = re.compile(r"[A-Z]{2,}(?:/[A-Z]{2,})+")
+_DESCRIPTIVE_INTRO = re.compile(
+    r"(?:(?:典型|常见|示例)[\u4e00-\u9fff]{1,4}|[本该此]项)[为是]"
+)
+_RESTRICTIVE_INTRO = re.compile(r"[仅只除非不无未每全均皆须必若如当转改视作旧原新限排禁]|否则|允许")
+
+
+def _owned_rendering(label, inner, candidate):
+    intro = re.fullmatch(r"([\u4e00-\u9fff]*[为是])([\u4e00-\u9fff]{2,})", label)
+    prefix, head = intro.groups() if intro else ("", label)
+    if _TYPE_TOKEN.fullmatch(inner) and re.fullmatch(
+        rf"{re.escape(prefix)}[ \t]*{re.escape(inner)}[ \t]*类型的{re.escape(head)}", candidate
+    ):
+        return True
+    if _PERCENT_NOTE.fullmatch(inner):
+        # Preserve the existing spelling equivalence for comparison symbols.
+        inner = inner.replace("≥", ">=").replace("≤", "<=")
+        candidate = candidate.replace("≥", ">=").replace("≤", "<=")
+        candidate = re.sub(r"([<>]=?)[ \t]+(?=\d)", r"\1", candidate)
+    if not inner.strip() or (re.search(r"[+*/÷×]", inner) and not _CODE_TUPLE.fullmatch(inner)):
+        return False
+    if re.fullmatch(
+        rf"{re.escape(label)}(?:[ \t]*[,，:：;；。—][ \t]*|\s+){re.escape(inner)}", candidate
+    ):
+        return True
+    note = _PROSE_REGION.fullmatch(candidate)
+    if not note or note[2] != inner:
+        return False
+    owner = note[1]
+    if intro and label.startswith("本") and owner == "该" + label[1:]:
+        return True
+    if owner == head and _CODE_TUPLE.fullmatch(inner):
+        return bool(_DESCRIPTIVE_INTRO.fullmatch(prefix) and not _RESTRICTIVE_INTRO.search(prefix))
+    # One structural particle may precede an otherwise unchanged head.
+    if len(owner) != len(label) + 1 or _CLAUSE_NEGATION.findall(owner) != _CLAUSE_NEGATION.findall(
+        label
+    ):
+        return False
+    index = next((i for i, char in enumerate(label) if owner[i] != char), len(label))
+    return 2 <= index <= len(label) - 2 and owner[index:] == "的" + label[index:]
+
+
+def _owned_annotation(source, candidate, *, reverse=False):
+    """Prove one flat rewrite, including all text on either side of it."""
+    if _SQL_CONTEXT.search(source) or _SQL_CONTEXT.search(candidate):
+        return set()
+    for clause in _CLAUSE_TOKEN.finditer(source):
+        content = clause[0].strip()
+        note = _PROSE_REGION.match(content)
+        if not note or not _CJK_HEAD.fullmatch(note[1]):
+            continue
+        tail = content[note.end() :]
+        if tail and not _PROSE_LABEL.fullmatch(tail):
+            continue
+        before, after = source[: clause.start()], source[clause.end() :]
+        if (
+            _expression_operand(source, clause, operators=_BOUNDARY_OPERATORS)
+            or before.count("(") + before.count("（") != before.count(")") + before.count("）")
+            or not candidate.startswith(before)
+            or not candidate.endswith(after)
+        ):
+            continue
+        replacement = candidate[len(before) : len(candidate) - len(after)].strip()
+        if replacement.endswith(tail):
+            replacement = replacement.removesuffix(tail)
+            if _owned_rendering(*note.groups(), replacement):
+                return _facts_plain(replacement if reverse else note[0])[1]
+    return set()
+
+
 def _boundary_annotations(source, claims, *, reverse=False, raw_source=None):
     """Only one claim may account for the entire ordered evidence."""
     if len(claims) != 1:
         return set()
-    candidate = "\n".join(_claim_fields(claims[0]))
+    candidate = _complete_claim(claims[0])
     stage1 = hasattr(claims[0], "summary_claim")
     actual_source = raw_source if raw_source is not None else source
+    row = _qualified_row(actual_source, claims)
+    if row is not None and not reverse:
+        return row
     sequence = _annotation_sequence(actual_source)
     if not sequence or sequence != _annotation_sequence(candidate):
-        return set()
+        if stage1 and raw_source is None:
+            return set()
+        return _owned_annotation(actual_source, candidate, reverse=reverse)
     preserved, ambiguous = set(), set()
     for clause, key in _annotation_clauses(candidate if reverse else actual_source):
         # Without raw Stage 1 source text, NFKC folding can erase superscripts.
@@ -690,6 +781,126 @@ def structured_defects(
     )
 
 
+def _local_qualification(source, claims):
+    # A filter obligation may quote just the prose cell. Its predicate is
+    # checked against the enclosing evidence, not this local fragment.
+    if not claims or len(claims) != 1:
+        return False
+    note = _PROSE_REGION.fullmatch(source)
+    if not note or not _CJK_HEAD.fullmatch(note[2]):
+        return False
+    claim = claims[0]
+    candidate = _complete_claim(claim)
+    if hasattr(claim, "assertion") and (
+        claim.statement_type != "filter" or candidate != project_markdown(claim.assertion)
+    ):
+        return False
+    return bool(
+        re.search(
+            rf"[,，;；]\s*{re.escape(note[1])}\s*[,，:：—]\s*{re.escape(note[2])}$", candidate
+        )
+    )
+
+
+def _compound_prose(text):
+    # Stage 1 projects full-width separators in a local obligation. Preserve
+    # identifier spelling and normalize only list punctuation and operator spacing.
+    return re.sub(r"\s*([=<>])\s*", r"\1", text.replace("，", ","))
+
+
+def _unpacked_note_drift(source, candidate, claims, *, allow_subset):
+    # A prose rendering can remove the last call or leave an unrelated SQL
+    # call behind. Neither case proves that the original qualification survived.
+    if claims and len(claims) == 1:
+        candidate = _complete_claim(claims[0])
+    if source == candidate or "|" in source:
+        return False
+    for note in _PROSE_REGION.finditer(source):
+        label, inner = note.groups()
+        if not _CJK_HEAD.fullmatch(label.rsplit(".", 1)[-1]):
+            continue
+        if not claims and note[0] != source and label not in candidate and inner not in candidate:
+            # A standalone comparison can be checked against a larger span.
+            if _COMPARISON.search(candidate) and not _PROSE_REGION.search(candidate):
+                continue
+        # Another call with the same argument cannot vouch for this owner.
+        norm_source_note = note[0]
+        norm_candidate = candidate
+        if _PERCENT_NOTE.fullmatch(inner):
+            norm_source_note = norm_source_note.replace("≥", ">=").replace("≤", "<=")
+            norm_candidate = norm_candidate.replace("≥", ">=").replace("≤", "<=")
+            norm_inner = inner.replace("≥", ">=").replace("≤", "<=")
+        else:
+            norm_inner = inner
+        if norm_source_note in norm_candidate or re.search(
+            rf"(?<![\w.]){re.escape(label)}\s*[（(]{re.escape(norm_inner)}[）)]", norm_candidate
+        ):
+            continue
+        if claims and len(claims) != 1:
+            # A shared span may link an independent predicate and a complete
+            # prose clause to separate claims. Never assemble the note across them.
+            if (
+                note[0] != source
+                and note[0] in _PROSE_CLAUSE_SEP.split(source)
+                and sum(_owned_rendering(label, inner, _complete_claim(claim)) for claim in claims)
+                == 1
+            ):
+                continue
+            return True
+        if "(" in candidate or "（" in candidate:
+            sequence = _annotation_sequence(source)
+            if sequence and sequence == _annotation_sequence(candidate):
+                return False
+        if _owned_annotation(source, candidate):
+            return False
+        if allow_subset and _CJK_HEAD.fullmatch(inner) and candidate.endswith(label):
+            if _CJK_HEAD.fullmatch(candidate) and candidate != label and inner not in candidate:
+                continue
+        # Compound qualifications can vary spacing around comparison operators.
+        if note[0] == source and re.search(r"[,，]", inner):
+            # Only Chinese lists can render circled ordinals as list numbers.
+            if re.fullmatch(r"[\u4e00-\u9fff①-⑳,，]+", inner):
+                inner = re.sub(r"[①-⑳]", lambda m: str(int(unicodedata.numeric(m[0]))), inner)
+            if _owned_rendering(label, _compound_prose(inner), _compound_prose(candidate)):
+                continue
+        return True
+    return False
+
+
+def _predicate_spacing(text):
+    return re.sub(
+        r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|[ \t]*([<>!=]+)[ \t]*",
+        lambda m: m[1] if m[1] else m[0],
+        text.strip(),
+    )
+
+
+def _qualified_row(source, claims):
+    """Recognize a predicate and qualification, optionally headed by its field."""
+    if not claims or "|" not in source or "%" not in source:
+        return None
+    cells = [cell.strip() for cell in source.strip().split("|")]
+    if len(cells) != 4 or cells[0] or cells[3] or not cells[1]:
+        return None
+    note = _PROSE_REGION.fullmatch(cells[2])
+    if not note or not _CJK_HEAD.fullmatch(note[1]) or not _PERCENT_NOTE.fullmatch(note[2]):
+        return None
+    fields = _complete_claim(claims[0]).splitlines()
+    if len(fields) == 3 and re.match(rf"{re.escape(fields[0])}\b", cells[1]):
+        fields = fields[1:]
+    if len(fields) != 2:
+        return set() if fields == [cells[1]] else None
+    if len(claims) != 1 or _predicate_spacing(fields[0]) != _predicate_spacing(cells[1]):
+        return set()
+    condition = fields[1]
+    # Stage 2 normalizes comparison symbols in the evidence before binding.
+    if hasattr(claims[0], "assertion"):
+        condition = condition.replace("≥", ">=").replace("≤", "<=")
+    if condition == cells[2] or _owned_rendering(*note.groups(), condition):
+        return _facts_plain(cells[2])[1]
+    return set()
+
+
 def plain_structured_defects(
     text,
     candidate,
@@ -707,6 +918,21 @@ def plain_structured_defects(
     after, expressions = candidate_facts or _facts_plain(candidate)
     if before and after and not after <= before:
         codes.append("FORMULA_OR_UNIT_DRIFT")
+    if allow_prose_parenthetical and any(not name.isascii() for _, name, _ in calls):
+        original = raw_source if raw_source is not None else text
+        local = _local_qualification(original, claims)
+        if not local and claims and any(hasattr(claim, "assertion") for claim in claims):
+            # Missing source calls and additional executable calls are independent.
+            if any(name.isascii() for _, name, _ in expressions - calls):
+                codes.append("FORMULA_OR_UNIT_DRIFT")
+        row = _qualified_row(original, claims or [candidate])
+        if row is not None:
+            if not row:
+                codes.append("FORMULA_OR_UNIT_DRIFT")
+        elif not local and _unpacked_note_drift(
+            original, candidate, claims, allow_subset=allow_subset
+        ):
+            codes.append("FORMULA_OR_UNIT_DRIFT")
     # A separator before a note can leave one side with no extracted call.
     # Bare arithmetic groups, however, must retain their existing treatment.
     separated = r"[,，:：]\s*[（(]"
