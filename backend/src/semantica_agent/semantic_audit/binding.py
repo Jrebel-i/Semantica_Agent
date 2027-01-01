@@ -70,6 +70,14 @@ class SemanticClaimView:
 
     @property
     def text(self):
+        # Do not replay an already grounded aggregate and its scope as extra
+        # calls in the full-span structured check. Keep independent fields.
+        if (
+            self.statement_type == "formula" and self.formula and self.scope
+            and not any(self.interval) and self.assertion != self.scope
+            and _scope_with_aggregate(self.assertion, self.scope, self)
+        ):
+            return self.assertion
         # Measurements have their own binding rules. Adding them here would let
         # their numbers, identifiers or dates discharge unrelated obligations.
         return "\n".join(
@@ -872,20 +880,96 @@ def _table_cells(text, count=2):
     return cells
 
 
+_SAFE_NEGATIVE_SCOPES = frozenset({"", "全部", "不适用", "不限", "起始不限", "截止不限"})
+_SELECTION_CELL = re.compile(r"^(?:`?[A-Za-z_]\w*`?)(?:\s*/\s*[^\s=<>!]+)+$")
+_COLLECTIVE_OWNER = re.compile(r"^(?:[一二三四五六七八九十两各多\d]+(?:个|项|类|种)?|所有|全部|各)")
+
+
+def _scope_safe(claim, *, allowed=()):
+    scope = claim.scope.strip()
+    if scope in _SAFE_NEGATIVE_SCOPES or scope in allowed:
+        return True
+    return not _NEGATIVE.search(scope)
+
+
+def _selection_preserved(claim, cells, options):
+    conditions = tuple(_normalize(c).strip() for c in claim.conditions)
+    assertion = _normalize(claim.assertion).strip()
+    rendered = {"，".join(cells), "：".join(cells)}
+    return (
+        claim.statement_type in {"filter", "boundary", "rule"}
+        and not (claim.exceptions or claim.filters or claim.formula)
+        and _scope_safe(claim)
+        and (_table_cells(assertion) == cells or assertion in rendered)
+        and (
+            conditions in (cells, (*options, cells[1]))
+            or (len(conditions) == 1 and conditions[0] in rendered)
+        )
+    )
+
+
+_TRIGGER_MARKER = re.compile(r"(?:^|[，,；;])\s*(?:若|如果|当[^，,；;]+时)")
+
+
+def _trigger_result(original):
+    # Limit role inference to a single marked relationship. Commas inside
+    # the result belong to the action sequence, not to the trigger.
+    if not any(marker in original for marker in ("时", "若", "如果")):
+        return None
+    clauses = _split_top_level_clauses(original, sentences=True, split_commas=False)
+    if len(clauses) != 1:
+        return None
+    clause = clauses[0]
+    if branch := _time_branch(clause):
+        if clause.startswith(("当", "若", "如果")) or branch[0].endswith(("不可用时", "缺失时")):
+            return branch
+    if clause.startswith(("若", "如果")) and (match := re.fullmatch(r"([^，,]+)[，,](.+)", clause)):
+        return match[1], match[2]
+    return None
+
+
+def _preserves_trigger(claim, original, trigger):
+    core = trigger.removesuffix("时")
+    predicate = _EXC_COND_PREFIX.sub("", core, count=1)
+    allowed_scope = {trigger, core, predicate, predicate + "时"}
+    return (
+        claim.statement_type in {"definition", "filter", "boundary", "rule"}
+        and not (claim.exceptions or claim.filters or claim.formula)
+        and _normalize(claim.assertion).strip(" 。.") == original.strip(" 。.")
+        and len(claim.conditions) == 1
+        and _normalize(claim.conditions[0]).strip() in {trigger, predicate, core}
+        and (
+            claim.scope.strip() in (_SAFE_NEGATIVE_SCOPES | allowed_scope)
+            if (_NEGATIVE.search(trigger) or "缺失" in trigger)
+            else _scope_safe(claim, allowed=allowed_scope)
+        )
+    )
+
+
 def _definition_condition_consequence_preserved(claim, *, original, literal) -> bool:
-    if claim.statement_type != "definition" or not claim.conditions:
+    if not claim.conditions:
+        return False
+    cells = _table_cells(original) if "|" in original else None
+    if claim.statement_type not in {"definition", "boundary", "filter", "rule"}:
         return False
     # A preceding phrase in the second cell may itself be the antecedent.
     # Only cross the delimiter for a complete consequence cell.
-    if "|" in original and (cells := _table_cells(original)) and cells[1] == literal:
+    if cells and cells[1] == literal:
+        if _TRIGGER_MARKER.search(cells[1]) or (
+            claim.statement_type != "definition" and not _TRIGGER_MARKER.match(cells[0])
+        ):
+            return False
         return bool(
             cells == _table_cells(_normalize(claim.assertion))
             and tuple(c.strip() for c in claim.conditions) == cells[:1]
+            and _scope_safe(claim)
             and not claim.exceptions
             and not claim.filters
             and not _NEGATIVE.search(original)
             and original.count(literal) == 1
         )
+    if claim.statement_type != "definition":
+        return False
     source = _obligation_clause(original, literal)
     assertion = _obligation_clause(_normalize(claim.assertion), literal)
     if not source or not assertion or _NEGATIVE.search(source):
@@ -1514,12 +1598,20 @@ def _polarity_view(original, claim):
     )
 
 
-def _positive_clause_inverted(original, literal, statements, linked_claims, related=()):
+def _positive_clause_inverted(
+    original, literal, statements, linked_claims, related=(), *, branch=None
+):
     if any(c.exceptions for c in linked_claims):
         linked_claims = [_polarity_view(original, c) for c in linked_claims]
         if None in linked_claims:
             return True
         statements = _normalize(_claims_affirmative(linked_claims))
+    if branch and (
+        (_NEGATIVE.search(branch[0]) or "缺失" in branch[0])
+        and not _NEGATIVE.search(branch[1])
+        and literal and literal in original
+    ):
+        return not all(_preserves_trigger(c, original, branch[0]) for c in linked_claims)
     positive_only = not _NEGATIVE.search(original)
     if positive_only:
         if statements != original and _NEGATIVE.search(statements):
@@ -1969,6 +2061,93 @@ def _wildcard_unit(original, claim, subject, literal, peers):
     )
 
 
+def _normalization_match(clause):
+    if not any(marker in clause for marker in ("统一", "换算", "转换")):
+        return None
+    action = (
+        r"(?:统一(?:到|为|至)?|(?:换算|转换)(?:到|为|至))(?:统一|同一|相同)?"
+        rf"(?P<label>{_UNIT_LABEL.pattern})"
+    )
+    aggregate = r"(?:聚合|汇总|求和|相加|加总)"
+    modal = r"(?:必须|需要|须|需|应)?(?:先)?"
+    name = r"(?P<owner>[\w.]+?)"
+    return re.fullmatch(
+        rf"{name}{modal}(?P<action>{action})(?:之?后(?:才(?:能|可)?|方可)?|再)[，,]?{aggregate}",
+        clause,
+    ) or re.fullmatch(
+        rf"{aggregate}前[，,]?{modal}(?:将|把)?{name}(?P<action>{action})", clause
+    ) or re.fullmatch(rf"{name}{aggregate}前{modal}(?P<action>{action})", clause)
+
+
+def _normalization_prerequisite(original, literal, claims, subject, related):
+    """Resolve the prerequisite before interpreting any 为 as an assignment."""
+    cleaned_original = re.sub(r"^(?:[-*+]\s+|\d+[.)、]\s*)", "", original.strip())
+    clauses = _split_top_level_clauses(cleaned_original, sentences=True, split_commas=False)
+    if not clauses:
+        return None
+    match = _normalization_match(clauses[0])
+    if not match:
+        # A later prerequisite cannot be silently absorbed by scalar fallback.
+        return False if any(_normalization_match(c) for c in clauses[1:]) else None
+    clause = clauses[0]
+    if not literal or len(clauses) > 2 or _NEGATIVE.search(clause):
+        return False
+    owner, operation = match["owner"], match["action"]
+    forms = {operation, clause, clause.removeprefix(owner), owner + operation}
+    prerequisite = literal in forms | {match["label"]} and literal in clause
+    subjects = {
+        owner, owner + operation, owner + "的" + operation,
+        owner + match["label"], owner + "的" + match["label"],
+    }
+    collective_scalar = (
+        len(clauses) == 2
+        and not prerequisite
+        and bool(_COLLECTIVE_OWNER.match(owner))
+        and all(
+            claim.target.strip()
+            and claim.object_name.strip() in {"", claim.target.strip()}
+            and subject.startswith(claim.target.strip())
+            for claim in claims
+        )
+    )
+    if (not collective_scalar and subject not in subjects) or any(
+        (not collective_scalar and (
+            claim.target.strip() != owner or claim.object_name.strip() not in {"", owner}
+        ))
+        or _normalize(claim.assertion).strip(" 。.") != cleaned_original.strip(" 。.")
+        or len(claim.conditions) != 1
+        or claim.conditions[0].strip(" 。.") not in forms
+        or not _scope_safe(claim)
+        or claim.exceptions or claim.filters or claim.formula
+        for claim in claims
+    ):
+        return False
+    if len(clauses) == 1:
+        return prerequisite and all(
+            not c.unit or c.unit == operation
+            or ("unit" in c.defaulted_fields and c.unit == "不适用")
+            for c in (*claims, *related)
+        )
+    # The full assertion and condition were proved above. Only the remaining
+    # clause can declare a scalar, even when the operation contains 转换为.
+    assignment = clauses[1]
+    value = assignment.partition("为")[2].strip()
+    if not value or not (prerequisite or literal in {assignment, value}):
+        return False
+    scalar_subject = subject if collective_scalar else owner
+    return all(
+        "unit" not in claim.defaulted_fields
+        and _structural_unit(
+            assignment,
+            replace(claim, assertion=assignment, conditions=()),
+            scalar_subject,
+            value,
+            related,
+        ) == value
+        for claim in claims
+    )
+
+
 def _structural_unit(original, claim, subject, literal, related):
     """Return a scalar for proved relationships, empty on conflict, None for ordinary units."""
     peers = [p for p in related if p != claim]
@@ -2011,19 +2190,21 @@ def _structural_unit(original, claim, subject, literal, related):
         if len(assignments) != 1 or not target or obj not in {"", target}:
             return ""
         assignment = assignments[0]
+        if any(c not in clauses for c in claim.conditions):
+            return ""
         label, _, value = assignment.partition("为")
         value = value.strip()
         role = label.removeprefix(target).strip().removeprefix("的").strip()
         attr = role.removeprefix("默认")
+        description = assignment.removeprefix(target).strip().removeprefix("的").strip()
         if (
             not _UNIT_LABEL.fullmatch(attr.strip())
             or not re.fullmatch(r"\w+", value)
             or (re.fullmatch(_IDENTIFIER, value) and "_" in value)
             or literal not in {assignment, value}
-            or claim.unit not in {assignment, value}
+            or claim.unit not in {assignment, value, description}
             or claim.exceptions
             or _normalize(claim.assertion).strip() != original.strip()
-            or any(c not in clauses for c in claim.conditions)
             or claim.filters
             or any(
                 p.unit and "unit" not in p.defaulted_fields and p.unit not in {assignment, value}
@@ -2702,6 +2883,28 @@ def _affirmative_trigger(original, literal, claim, obligation, companion, same_c
     return support
 
 
+def _scope_with_aggregate(original, literal, claim):
+    """Prove the intact scope and a separate, exact aggregate in the same span."""
+    clauses = _split_top_level_clauses(original, sentences=True)
+    if len(clauses) != 2 or clauses.count(literal) != 1:
+        return False
+    clauses.remove(literal)
+    expression = clauses[0]
+    if expression.startswith("`") and expression.endswith("`"):
+        expression = expression[1:-1]
+    if not re.fullmatch(r"(?:SUM|AVG|MIN|MAX|COUNT)\s*\(.+\)", expression, re.I):
+        return False
+    assertion = claim.assertion.strip()
+    return (
+        isinstance(_sql_expression(expression), exp.AggFunc)
+        and (assertion == original.strip() or (assertion == literal and claim.formula))
+        and claim.formula.strip() in {"", expression, clauses[0]}
+        and claim.scope in {"", literal}
+        and not (claim.conditions or claim.exceptions or claim.filters)
+        and (not claim.unit or (claim.unit == "不适用" and "unit" in claim.defaulted_fields))
+    )
+
+
 def validate_semantic_binding(
     obligation: ObligationItem,
     linked_claims: Sequence[SemanticClaimView],
@@ -2742,6 +2945,12 @@ def validate_semantic_binding(
             evidence.text, raw_literal, ref_assertions, line_start=line_start
         ):
             return defect("MISSING_OBLIGATION")
+    # Compare the raw expression before projection can drop a unary sign or
+    # comparator normalization can rewrite the contents of a quoted operand.
+    aggregate_scope = (
+        kind == "SCOPE" and not excluded and len(linked_claims) == 1
+        and _scope_with_aggregate(evidence.text, raw_literal.strip(), linked_claims[0])
+    )
     # Project once. Reinterpreting a stripped heading or a fragment as a new line
     # would discard a leading number or arithmetic operator.
     visible_source = project_markdown(evidence.text, line_start=line_start)
@@ -2842,8 +3051,16 @@ def validate_semantic_binding(
     ):
         # A distinct, fully preserved fact has no measurement owner to resolve.
         measurement = None
+    prerequisite = None
+    if kind == "UNIT" and not excluded and not wildcard:
+        prerequisite = _normalization_prerequisite(
+            original, literal, linked_claims, obligation.applies_to, related_claims
+        )
+        if prerequisite is False:
+            return defect("FORMULA_OR_UNIT_DRIFT")
     check_measurements = (
         not classifier
+        and not prerequisite
         and not excluded
         and kind in {"UNIT", "FACT", "DEFINITION", "SCOPE"}
         and (
@@ -2947,11 +3164,14 @@ def validate_semantic_binding(
         "BOUNDARY",
         "FACT",
     }
+    cells = _table_cells(original) if "|" in original else None
+    branch = _trigger_result(cells[1] if cells else original)
     if not excluded and (required or check_symbolic):
         affirmative = _claims_affirmative(linked_claims)
         statements = text if affirmative == raw_claims else _normalize(affirmative)
         if required and _positive_clause_inverted(
-            original, literal, statements, linked_claims, related_claims
+            original, literal, statements, linked_claims, related_claims,
+            branch=None if cells else branch,
         ):
             return defect("NEGATION_INVERSION")
 
@@ -2977,7 +3197,10 @@ def validate_semantic_binding(
         and not cand_calendar_dates <= original_calendar_dates
     ):
         return defect("TEMPORAL_DRIFT" if kind == "PERIOD" else "FORMULA_OR_UNIT_DRIFT")
-    if kind == "UNIT" and not classifier and literal and not _NUMBER.fullmatch(literal):
+    if (
+        kind == "UNIT" and not classifier and not prerequisite
+        and literal and not _NUMBER.fullmatch(literal)
+    ):
         unit_literal = any(c.unit == literal for c in linked_claims)
         if not unit_literal and not (not any(ch.isalnum() for ch in literal) and literal in text):
             return defect("FORMULA_OR_UNIT_DRIFT")
@@ -2987,14 +3210,23 @@ def validate_semantic_binding(
     # Keep full-source checks for conflicting comparisons, calls and intervals.
     # Only the missing-number and missing-comparison fallbacks can use a sibling.
     structured_source = _strip_assignment(src) if formula_ast else src
+    structured_claims = linked_claims
+    structured_text = text
+    if (
+        aggregate_scope and src == literal
+        and any(not name.isascii() for _, name, _ in facts(literal)[1])
+    ):
+        # Keep the local note comparison intact after proving the only other expression.
+        structured_claims = [replace(linked_claims[0], assertion=literal, formula="")]
+        structured_text = structured_claims[0].text
     errors = plain_structured_defects(
         structured_source,
-        text,
+        structured_text,
         intervals=claim_intervals(linked_claims) if "-" in src else None,
         allow_subset=not literal,
         source_facts=facts(structured_source),
-        candidate_facts=facts(text),
-        claims=linked_claims,
+        candidate_facts=facts(structured_text),
+        claims=structured_claims,
     )
     if errors:
         return [d.model_copy(update={"quote": obligation.source_span}) for d in errors]
@@ -3006,8 +3238,38 @@ def validate_semantic_binding(
         formulas = "\n".join(c.formula for c in linked_claims if c.formula)
         if formulas:
             text = _normalize(formulas)
+    selection = trigger_proved = False
+    if kind in {"CONDITION", "FILTER"} and not excluded:
+        if cells and _SELECTION_CELL.fullmatch(cells[0]):
+            options = _identifiers(cells[0])
+            if not options or not literal or literal not in original or not all(
+                _selection_preserved(c, cells, options) for c in linked_claims
+            ):
+                return defect("CONDITION_OMISSION")
+            selection = True
+        elif kind == "CONDITION" and literal:
+            relationship = cells[1] if cells else original
+            rel_clauses = _split_top_level_clauses(
+                relationship, sentences=True, split_commas=False
+            )
+            if any(len(_TRIGGER_MARKER.findall(c)) > 1 for c in rel_clauses):
+                return defect("CONDITION_OMISSION")
+            if cells and _TRIGGER_MARKER.match(cells[0]):
+                if len(_TRIGGER_MARKER.findall(cells[0])) != 1 or _TRIGGER_MARKER.search(cells[1]):
+                    return defect("CONDITION_OMISSION")
+                if literal in cells[0] and not all(
+                    _preserves_trigger(c, original, cells[0]) for c in linked_claims
+                ):
+                    return defect("CONDITION_OMISSION")
+            if branch and any(literal in part for part in branch):
+                if not all(
+                    _preserves_trigger(c, original, branch[0]) for c in linked_claims
+                ):
+                    return defect("CONDITION_OMISSION")
+                trigger_proved = True
     if (
         kind == "CONDITION"
+        and not (selection or trigger_proved)
         and not excluded
         and literal
         and "|" in original
@@ -3036,7 +3298,9 @@ def validate_semantic_binding(
             return defect("FORMULA_OR_UNIT_DRIFT")
     if excluded or (required and kind in {"CONDITION", "FILTER"}):
         if not numeric_predicate:
-            text = _constraint_text(linked_claims, excluded, visible_source, original)
+            text = original if trigger_proved else _constraint_text(
+                linked_claims, excluded, visible_source, original
+            )
         code = "EXCEPTION_OMISSION" if excluded else "CONDITION_OMISSION"
         if not text or (
             excluded
