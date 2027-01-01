@@ -1,5 +1,6 @@
 import re
 from bisect import bisect_right
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from hashlib import sha256
 from typing import Annotated, Literal, Self
@@ -838,7 +839,7 @@ def claims_text(claims, *, source=None, visible=None):
 
 
 _NEGATION = re.compile(
-    r"没有|别只|并非|不要|不是|不可|不得|不能|不应|勿|不|未|无|非|禁止|除外|排除|剔除|以外|!=|<>|≠|"
+    r"没有|别只|并非|莫要|不要|不是|不可|不得|不能|不应|勿|不(?!同(?!意))|未(?!知)|无|非|禁止|除外|排除|剔除|以外|!=|<>|≠|"
     r"\b(?:no|not|never|exclude\w*|except\w*|unless|without|omit\w*|forbidden|prohibited)\b",
     re.I,
 )
@@ -919,26 +920,29 @@ def _operand_drift(src, text):
             return True
         for a_l, a_op, a_r in actual:
             if op == a_op and (
-                op == "/" or a_l == left or a_r == right
+                op == "/"
+                or a_l == left
+                or a_r == right
                 or all(t.isascii() for t in (left, right, a_l, a_r))
             ):
                 return True
     return False
 
 
-_LOCAL_OPERATOR = r"[<>=!≤≥≠+*%÷×-]"
+_LOCAL_OPERATOR = r"[<>=!≤≥≠≈+*%÷×-]"
 _FORMULA_PREFIX = re.compile(
     rf"(?:{_LOCAL_OPERATOR}|(?:公式|比值|率|除以|乘以|加上|减去)(?:为|是)?\s*[:：]?)\s*\(?\s*$"
 )
-_FORMULA_SUFFIX = re.compile(
-    rf"^\s*\)?\s*(?:{_LOCAL_OPERATOR}|(?:乘以|除以|加上|减去))"
-)
+_FORMULA_SUFFIX = re.compile(rf"^\s*\)?\s*(?:{_LOCAL_OPERATOR}|(?:乘以|除以|加上|减去))")
 _QUANTITY = re.compile(r"(?:数|量|率|比值)$|^\d+(?:\.\d+)?(?:%|[\u4e00-\u9fff]+)?$")
-_CJK_ARITH_OPS = (
-    ("*", r"乘"),
-    ("/", r"(?<![排剔])除(?!外|非)"),
-    ("+", r"加"),
-    ("-", r"减"),
+_CJK_ARITH_OPS = tuple(
+    (op, rf"(?:(?<=[\w)])|(?<=\w\s)){word}(?=[\w(]|\s+[\w(])")
+    for op, word in (
+        ("*", "乘(?!坐|法)"),
+        ("/", "(?<![排剔移删])除(?!外|非|法)"),
+        ("+", "(?<![施增添参附])加(?!法)"),
+        ("-", "减(?!少|法)"),
+    )
 )
 
 
@@ -948,7 +952,37 @@ _SLASH_CHOICE_SUFFIX = re.compile(
 )
 
 
+def _slash_prose(raw, candidate):
+    """Require an exact ordered restatement before treating a slash as punctuation."""
+    synonym = re.fullmatch(r"([A-Za-z_]\w*\s*=\s*\d+(?:\.\d+)?)\s*/\s*([A-Za-z_]\w*)", raw)
+    if synonym:
+        return bool(re.fullmatch(rf"{re.escape(synonym[1])},\s*即\s*{synonym[2]}", candidate))
+    quantity = r"[\u3400-\u9fff]+[数量]"
+    identifier = r"`[A-Za-z_]\w*`"
+    if not (
+        re.fullmatch(rf"{quantity}(?:\s*/\s*{quantity})+", raw)
+        and not re.search(r"公式|比值|比率|率为|除以", raw)
+        or re.fullmatch(rf"{identifier}(?:\s*/\s*{identifier})+\s*[:：]\s*[\u3400-\u9fff]+", raw)
+    ):
+        return False
+    labels = _normalize_bounds(project_markdown(raw)).split("/")
+    return bool(
+        re.fullmatch(
+            r"\s*(?:、|,|和|与|及)\s*".join(re.escape(s.strip()) for s in labels), candidate
+        )
+    )
+
+
+def _approximations(text):
+    if "≈" not in text:
+        return []
+    text = text.translate(str.maketrans("÷×", "/*"))
+    return sorted(re.sub(r"\s+", "", part) for part in re.split(r"[,;。\n]", text) if "≈" in part)
+
+
 def _arithmetic_text(text):
+    text = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", text)
+    text = re.sub(r"`([a-zA-Z_]\w*)`", r"\1", text)
     if "/" not in text:
         return text
 
@@ -989,8 +1023,8 @@ def _operators(text):
         tree = parse_plain_formula_ast(formula_text, allow_assignment=True)
     except RecursionError:
         tree = None
+    found = {"≈"} if "≈" in formula_text else set()
     if tree is not None:
-        found = set()
         stack = [tree]
         while stack:
             node = stack.pop()
@@ -1011,15 +1045,16 @@ def _operators(text):
             elif tag == "call":
                 stack.extend(node[2])
         return found
-    return {
+    return found | {
         op
         for op, pattern in (
-            ("*", r"[*×乘]"),
-            ("/", r"[/÷]|(?<![排剔])除(?!外|非)"),
-            ("+", r"[+加]"),
-            ("-", r"减|[\w)]\s*-\s*[\w(]"),
+            *_CJK_ARITH_OPS,
+            ("*", r"\*"),
+            ("/", r"/"),
+            ("+", r"\+"),
+            ("-", r"[\w)]\s*-\s*[\w(]"),
         )
-        if re.search(pattern, cleaned)
+        if re.search(pattern, formula_text)
     }
 
 
@@ -1030,77 +1065,231 @@ def _terms(text):
     return tokens - {"the", "and", "for", "are", "from", "all", "any", "with", "include", "except"}
 
 
-_CLAUSE_SCOPE = re.compile(r"仅|只|限|若|如果|当|在[^，,；;。\n|]+?时")
-_CONJUNCTION_SPLIT = re.compile(r"[，,；;。\n|]|(?:但是?|并且|而且|且|而|并)")
+_CLAUSE_SCOPE = re.compile(
+    r"(?:仅|只|限|若|如果|当|在|未).+?时$|(?:仅|只|限)(?!.*(?:不得|不能|禁止)).+"
+)
+_ASSERTION_TOKEN = re.compile(
+    r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`[^`]*`|“[^”]*”|[()]|[，,；;。\n|：:]|但是?|并且|而且|且|而|并(?=可|应|不得|不能)"
+)
 
 
-def _negative_clause_changed(target, part, *, implicit):
-    original = _NEGATION.search(target)
-    if not original:
+def _assertion_parts(text):
+    text = re.sub(r"((?:不得|不能)(纳入|计入)[^，,；;。|或]+)或", r"\1且不得\2", text)
+    start = depth = 0
+    for match in _ASSERTION_TOKEN.finditer(text):
+        token = match[0]
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth = max(0, depth - 1)
+        elif not depth and token[0] not in "'\"`“":
+            if part := text[start : match.start()].strip():
+                yield part
+            start = match.end()
+    if part := text[start:].strip().rstrip("。."):
+        yield part
+
+
+def _assertion_form(part):
+    # Normalize only known equivalent constructions, retaining argument order.
+    part = re.sub(r"^禁止将(.+?)(纳入|计入)", r"\1不得\2", part)
+    part = part.replace("不能", "不得").replace("计入", "纳入")
+    return part.removeprefix("也")
+
+
+def _competes(target, part, preceding):
+    marker = _NEGATION.search(target)
+    if not marker:
         return False
-    subject = target[:original.start()].strip()
-    if subject and subject not in part:
-        return False
-    part_neg = _NEGATION.search(part)
-    if not part_neg:
-        return not implicit
-    # Reject swapped subject/object where another noun precedes the negation.
-    part_subject = part[: part_neg.start()].strip()
-    if subject and part_subject and subject not in part_subject:
-        return True
+    subject = target[: marker.start()].strip()
+    tail = target[marker.end() :].strip()
+    if marker[0] == "没有" and not tail.startswith("有"):
+        alternatives = (tail, "有" + tail)
+    else:
+        alternatives = (tail,)
+    for relation in alternatives:
+        if not relation or not part.endswith(relation):
+            continue
+        prefix = part[: -len(relation)].strip()
+        if not prefix or prefix in {"可", "可以", "允许", "应", "必须"}:
+            return True
+        if not subject and preceding and not _NEGATION.search(prefix):
+            explicit = re.sub(r"(?:可以?|允许|应|必须)$", "", prefix)
+            if explicit and preceding.startswith(explicit):
+                return True
+        if subject and (
+            prefix.startswith(subject)
+            or re.fullmatch(rf"(?:可以?|允许|应|必须)?[将把]?{re.escape(subject)}", prefix)
+        ):
+            return True
+    return False
+
+
+def _qualification_context(line, number, anchor, span):
+    """Only a governing heading and a verified table header extend a physical line."""
+    context = [line]
     if (
-        len(_NEGATION.findall(part)) != len(_NEGATION.findall(target))
-        or _RESTRICTION_LOGIC.findall(part) != _RESTRICTION_LOGIC.findall(target)
-        or _CLAUSE_SCOPE.findall(part) != _CLAUSE_SCOPE.findall(target)
+        not span
+        or not hasattr(anchor, "start_line")
+        or (span.section_id != anchor.section_id or span.source_id != anchor.source_id)
     ):
-        return True
-    # A paraphrase may move the marker or change the verb. Keep the final
-    # object term attached to this assertion even when that happens.
-    tail = target[original.end():].strip().casefold()
-    return any(tail.endswith(term) and term not in part.casefold() for term in _terms(tail))
+        return context
+    lines = span.text.splitlines()
+    pos = number - span.start_line
+    if not 0 <= pos < len(lines) or _line_in_fence(lines, pos):
+        return context
+    if _is_pipe_table_line(lines[pos]):
+        header = _table_header(lines, pos, len(table_cells(lines[pos], strict=True)))
+        if header:
+            context.extend(header)
+            while pos and _is_pipe_table_line(lines[pos - 1]):
+                pos -= 1
+    while pos and not lines[pos - 1].strip():
+        pos -= 1
+    if pos and re.match(r"^ {0,3}#{1,6}\s+", lines[pos - 1]):
+        context.append(_normalize_bounds(project_markdown(lines[pos - 1])).strip())
+    return context
 
 
-def _assertion_polarity(assertion, src, linked):
-    whole = assertion.strip().rstrip("。.")
-    clauses = [part.strip() for part in re.split(r"[，,；;。\n|]", whole) if part.strip()]
-    neg_clauses = [part for part in clauses if _NEGATION.search(part)]
-    targets = [part for part in neg_clauses if src in part]
+def _table_conditional(cells, field):
+    if len(cells) != 2 or not all(cells):
+        return False
+    antecedent, separator, consequence = field.partition("时,")
+    if not separator or antecedent != cells[0] or _NEGATION.search(consequence):
+        return False
+    value = re.escape(cells[1])
+    return bool(
+        re.fullmatch(rf'[^,;|]*?(?:为|是|=)\s*(?:“{value}”|"{value}"|{value})', consequence)
+    )
+
+
+def _assertion_polarity(assertion, src, linked, anchor, span):
+    lines = assertion.splitlines()
+    first = getattr(anchor, "start_line", 1)
+    parts = [(i, part) for i, line in enumerate(lines) for part in _assertion_parts(line)]
+    negatives = [(i, p) for i, p in parts if _NEGATION.search(p)]
+    if not negatives:
+        return None  # Implicit exception or an excluded value without a written marker.
+    targets = [(i, p) for i, p in negatives if src in p]
     if not targets:
-        targets = neg_clauses or [part for part in clauses if src in part]
-    supported = {whole, *targets}
-    verbatim = True
-    for claim in linked:
-        for scope in (claim.applicable_scope, claim.effective_from, claim.effective_to):
-            if scope and not any(_normalize_bounds(scope) in part for part in targets):
-                return False
-        for value in (claim.summary_claim, *claim.conditions, *claim.exceptions):
-            actual = _normalize_bounds(project_markdown(value)).strip().rstrip("。.")
-            if actual in supported:
-                continue
-            verbatim = False
-            # A sibling or conjunct cannot supply the marker for a positive assertion.
-            for part in _CONJUNCTION_SPLIT.split(actual):
-                part = part.strip()
-                if not part or part in targets:
-                    continue
-                implicit = value in claim.exceptions or claim.statement_type == "exception"
-                if any(_negative_clause_changed(t, part, implicit=implicit) for t in targets):
-                    return False
-    if verbatim:
-        return bool(linked)
-    if len(targets) == 1 and (original := _NEGATION.search(targets[0])):
-        subject = targets[0][:original.start()].strip()
-        if subject and not any(
-            subject in part and _NEGATION.search(part)
-            for part in _CONJUNCTION_SPLIT.split(claims_text(linked))
-        ) and not any(m.exceptions or m.statement_type == "exception" for m in linked):
+        # A literal can name the subject of a following subjectless clause or
+        # the main clause of a conditional. A distinct sibling cannot stand in.
+        targets = [
+            (i, p)
+            for i, p in negatives
+            if p in src or (src in lines[i] and (_NEGATION.match(p) or _CLAUSE_SCOPE.fullmatch(p)))
+        ]
+    # A subject literal also owns coordinated clauses with an elided subject.
+    for i, part in negatives:
+        if (i, part) not in targets and _NEGATION.match(_assertion_form(part)) and src in lines[i]:
+            targets.append((i, part))
+    if not targets:
+        return False
+    for index, raw_target in targets:
+        line = lines[index]
+        context = _qualification_context(line, first + index, anchor, span)
+        clauses = list(_assertion_parts(line))
+        pos = clauses.index(raw_target)
+        preceding = clauses[pos - 1] if pos else ""
+        governing = preceding if _CLAUSE_SCOPE.fullmatch(preceding) else None
+        main = (
+            clauses[pos + 1]
+            if _CLAUSE_SCOPE.fullmatch(raw_target) and pos + 1 < len(clauses)
+            else None
+        )
+        cells = table_cells(line, strict=True) if _is_pipe_table_line(line) else []
+        proved = False
+        for claim in linked:
+            owns = (
+                not hasattr(anchor, "start_line")
+                or claim.start_line <= first + index <= claim.end_line
+            )
+            substantive = [
+                _normalize_bounds(project_markdown(v)).strip().rstrip("。.")
+                for v in (claim.summary_claim, *claim.conditions, *claim.exceptions)
+                if v
+            ]
+            fields = substantive + [
+                _normalize_bounds(project_markdown(v)).strip().rstrip("。.")
+                for v in (claim.applicable_scope, claim.effective_from, claim.effective_to)
+                if v
+            ]
+            target = raw_target
+            if owns:
+                for value in fields[1:]:
+                    if not any(value in fragment for fragment in context):
+                        return False
+                    if (
+                        value in target
+                        and not _NEGATION.search(value)
+                        and (_CLAUSE_SCOPE.fullmatch(value) or value == claim.applicable_scope)
+                    ):
+                        target = target.replace(value, "", 1)
+            target = _assertion_form(target)
+            for field in substantive:
+                parts = list(_assertion_parts(field))
+                for offset, part in enumerate(parts):
+                    actual = _assertion_form(part)
+                    if (
+                        owns
+                        and _CLAUSE_SCOPE.fullmatch(part)
+                        and not any(part in c for c in context)
+                    ):
+                        return False
+                    if (
+                        actual == target + "时"
+                        and _table_conditional(cells, field)
+                        and cells[0].endswith(raw_target)
+                    ):
+                        actual = target
+                    if actual in {target, _assertion_form(raw_target)}:
+                        if main and (
+                            parts[offset + 1 : offset + 2] != [main]
+                            or (
+                                not _NEGATION.search(main)
+                                and any(
+                                    _NEGATION.search(p) and _competes(p, main, "") for p in parts
+                                )
+                            )
+                        ):
+                            return False
+                        neg_match = _NEGATION.search(raw_target)
+                        if (
+                            neg_match
+                            and not raw_target[: neg_match.start()].strip()
+                            and preceding
+                            and not _CLAUSE_SCOPE.fullmatch(preceding)
+                            and offset > 0
+                        ):
+                            prior = parts[offset - 1]
+                            # Reject subject substitution on the clause supplying an elided subject.
+                            if _assertion_form(prior) != _assertion_form(
+                                preceding
+                            ) and not _CLAUSE_SCOPE.fullmatch(prior):
+                                shared = 0
+                                while (
+                                    shared < min(len(prior), len(preceding))
+                                    and prior[-1 - shared] == preceding[-1 - shared]
+                                ):
+                                    shared += 1
+                                if shared >= 3:
+                                    return False
+                        if len(cells) == 2 and all(cells) and _is_pipe_table_line(field):
+                            field_cells = table_cells(field, strict=True)
+                            if len(field_cells) == 2 and field_cells[1] != cells[1]:
+                                continue
+                        if owns and (not governing or any(governing in f for f in fields)):
+                            proved = True
+                    elif part not in clauses and _competes(target, actual, preceding):
+                        return False
+        if not proved:
             return False
-    return None
+    return True
 
 
-def _negation_preserved(src, linked, *, assertion=None):
+def _negation_preserved(src, linked, *, assertion=None, anchor=None, span=None):
     if assertion:
-        result = _assertion_polarity(assertion, src, linked)
+        result = _assertion_polarity(assertion, src, linked, anchor, span)
         if result is not None:
             return result
     terms = _terms(src)
@@ -1147,7 +1336,7 @@ def _predicate_references(text):
 
 
 _PREDICATE_TOKEN = re.compile(
-    r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|[\w.]+|<=|>=|!=|<>|\S"
+    r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`(?:``|[^`])*`|[\w.]+|<=|>=|!=|<>|\S"
 )
 _ANNOTATION = re.compile(r"([\w.]+(?:[ \t]+[\w.]+)*)[ \t]*\(([^()\n]+)\)")
 
@@ -1248,10 +1437,15 @@ def _numeric_annotation(cell):
         return None
     label, opening, operator, qualification, closing = match.groups()
     folded_label = _fold(label)
-    if folded_label.isascii() or _IDENTIFIER.fullmatch(folded_label) or opening + closing not in {
-        "()",
-        "（）",
-    }:
+    if (
+        folded_label.isascii()
+        or _IDENTIFIER.fullmatch(folded_label)
+        or opening + closing
+        not in {
+            "()",
+            "（）",
+        }
+    ):
         return None
     # Only punctuation and the spelling of the comparison may vary. Never fold
     # digits, units, label or qualifier through Unicode compatibility mappings.
@@ -1295,14 +1489,30 @@ def _annotation_matches(value, forms):
 _NOTE_SEPARATOR = re.compile(r"\s*[;；,，、:：|—]\s*|\s+-\s+|\s+")
 
 
+def _predicate_syntax(text):
+    return re.sub(r"'(?:''|[^'\n])*'|\"(?:\"\"|[^\"\n])*\"|`(?:``|[^`\n])*`", "__Q__", text)
+
+
+def _safe_separator(separator, note):
+    if "-" not in separator:
+        return True
+    # An identifier or number beside a minus can still be an operand.
+    match = _ANNOTATION.fullmatch(normalize("NFKC", note))
+    return bool(match and _prose_note(match[1], match[2]))
+
+
 def _predicate_field(field, expected, forms, fields, *, owned=False):
     if owned and expected and forms:
         # Work backwards from the exact suffix. No punctuation inside a literal
         # or an annotation can split the executable expression.
         sentence = field.removesuffix("。").removesuffix(".").rstrip()
-        if sentence.endswith("`") and "`" not in expected:
+        if sentence.endswith("`"):
             code = re.search(r"(`+)([^`]+)\1$", sentence)
-            if code and re.search(r"[;；,，、:：|—\s]$", sentence[: code.start()]):
+            if (
+                code
+                and _PREDICATE_TOKEN.findall(code[2]) == expected
+                and re.search(r"[;；,，、:：|—\s]$", sentence[: code.start()])
+            ):
                 sentence = sentence[: code.start()] + code[2].strip()
         tokens = list(_PREDICATE_TOKEN.finditer(sentence))
         if len(tokens) > len(expected):
@@ -1310,9 +1520,13 @@ def _predicate_field(field, expected, forms, fields, *, owned=False):
             prefix = sentence[: suffix[0].start()]
             if [t[0] for t in suffix] == expected:
                 separator = re.search(r"[;；,，、:：|—]\s*$|\s-\s+$|\s+$", prefix)
-                if separator and _annotation_matches(prefix[: separator.start()], forms):
+                if (
+                    separator
+                    and _safe_separator(separator[0], prefix[: separator.start()])
+                    and _annotation_matches(prefix[: separator.start()], forms)
+                ):
                     return True, True
-    if (not expected or expected[0] != "`") and (code := _CODE_PREFIX.match(field)):
+    if (code := _CODE_PREFIX.match(field)) and _PREDICATE_TOKEN.findall(code[2]) == expected:
         field = code[2].strip() + field[code.end() :]
     tokens = _PREDICATE_TOKEN.finditer(field)
     for token in expected:
@@ -1333,10 +1547,7 @@ def _predicate_field(field, expected, forms, fields, *, owned=False):
         note = note[1:-1]
     elif separator:
         note = tail[separator.end() :]
-        # Never treat an ASCII minus before a numeric note as punctuation.
-        if "-" in separator[0] and (
-            isinstance(forms, re.Pattern) or re.match(r"^\s*[+-]?\d", note)
-        ):
+        if not _safe_separator(separator[0], note):
             return False, False
     accepted = _annotation_matches(note, forms)
     return accepted, accepted
@@ -1403,16 +1614,15 @@ def _table_header(lines, index, width):
             # Any preceding pipe line joins this candidate to an earlier block.
             if pos >= 2 and (
                 _is_pipe_table_line(lines[pos - 2])
-                or (
-                    "|" in lines[pos - 2]
-                    and len(table_cells(lines[pos - 2], strict=True)) >= 2
-                )
+                or ("|" in lines[pos - 2] and len(table_cells(lines[pos - 2], strict=True)) >= 2)
             ):
                 break
             header = table_cells(lines[pos - 1], strict=True)
             labels = [_cell_content(cell).strip() for cell in header]
             if (
-                len(header) == width and all(labels) and len(set(labels)) == width
+                len(header) == width
+                and all(labels)
+                and len(set(labels)) == width
                 and not _is_delimiter_cells(labels)
             ):
                 return header
@@ -1435,11 +1645,9 @@ def _complete_row(cells, header):
     return re.compile(rf"(?:{'|'.join(layouts)})[。.]?")
 
 
-_FLAT_SEPARATORS = (
-    re.compile(r"[ \t]+"), re.compile(r"[ \t]*[|,，;；:：、—][ \t]*|[ \t]+-[ \t]+")
-)
+_FLAT_SEPARATORS = (re.compile(r"[ \t]+"), re.compile(r"[ \t]*[|,，;；:：、—][ \t]*|[ \t]+-[ \t]+"))
 _PROSE_SEPARATORS = (*_FLAT_SEPARATORS, re.compile(r" ?的 ?"))
-_LABEL_SEPARATORS = (re.compile(r"[ \t]+"), re.compile(r"[ \t]*[:：][ \t]*"))
+_LABEL_SEPARATORS = (re.compile(r"[ \t]+"), re.compile(r"[ \t]*[:：为][ \t]*"))
 
 
 def _value_end(field, pos, value):
@@ -1467,13 +1675,19 @@ def _matches_header_prose(field, cells, header, *, allow_flat) -> bool:
         if re.fullmatch(r"[0-9]+", value) and re.fullmatch(r"[\u3400-\u9fff]{2,}数", label):
             counts = tuple(
                 label[:-2] + left + value + right + label[-2]
-                for left in ("", " ") for right in ("", " ")
+                for left in ("", " ")
+                for right in ("", " ")
             )
-        starts = positions if not index else [
-            (match.end(), labeled) for pos, labeled in positions
-            for separator in (_PROSE_SEPARATORS if labeled else _FLAT_SEPARATORS)
-            if (match := separator.match(field, pos))
-        ]
+        starts = (
+            positions
+            if not index
+            else [
+                (match.end(), labeled)
+                for pos, labeled in positions
+                for separator in (_PROSE_SEPARATORS if labeled else _FLAT_SEPARATORS)
+                if (match := separator.match(field, pos)) and (labeled or "-" not in match[0])
+            ]
+        )
         budget -= len(starts)
         if budget < 0:
             return False
@@ -1558,160 +1772,262 @@ def _claim_owns_row(claim, anchor, raw_line, line_number, *, single_line=False):
     return True
 
 
-def _owned_physical_row(claim, anchor, span, line_number, raw_line):
-    # Stage1Mention is scoped by the per-source claims map in _decide.
-    if span is None or line_number is None or not hasattr(anchor, "start_line"):
-        return False
+@dataclass(frozen=True)
+class _TableRow:
+    number: int
+    raw: str
+    cells: tuple[str, ...]
+    header: tuple[str, ...]
+    starts: frozenset[int]
+    heading: str
+
+
+def _resolve_table_rows(anchor, span, fenced_lines, *, covered_headings=()):
+    """Resolve complete physical rows. Only the first row can own a table prefix."""
+    lines = span.text.splitlines()
+    start = anchor.start_line - span.start_line
+    end = anchor.end_line - span.start_line
     if not (
-        anchor.end_line == line_number == claim.end_line
-        and span.start_line <= anchor.start_line <= line_number
-        and span.start_line <= claim.start_line <= line_number <= span.end_line
-        and anchor.source_id == span.source_id == getattr(claim, "source_id", span.source_id)
-        and anchor.section_id == span.section_id == claim.section_id
-        and not _anchor_is_partial_line(anchor, raw_line, line_number, span)
+        0 <= start <= end < len(lines)
+        and anchor.end_line <= span.end_line
+        and anchor.source_id == span.source_id
+        and anchor.section_id == span.section_id
+        and span.start_offset is None
+        and span.end_offset is None
+        and anchor.text.splitlines() == lines[start : end + 1]
+        and (
+            (anchor.start_offset, anchor.end_offset) == (None, None)
+            or (start == end and (anchor.start_offset, anchor.end_offset) == (0, len(lines[end])))
+        )
+    ):
+        return {}
+    first = end
+    while first and _is_pipe_table_line(lines[first - 1]):
+        first -= 1
+    width = len(table_cells(lines[end], strict=True))
+    if not 2 <= width <= 128:
+        return {}
+    header = _table_header(lines, end, width) or []
+    if not header and first < end:
+        # A headerless block must start with data, not an unresolved table prefix.
+        if any(not _COMPARISON.search(_predicate_syntax(lines[i])) for i in range(first, end)):
+            return {}
+    data = first + 2 if header else first
+    heading_at = first - 1
+    while heading_at >= 0 and not lines[heading_at].strip():
+        heading_at -= 1
+    heading = ""
+    if heading_at >= 0 and re.match(r"^ {0,3}#{1,6}\s+", lines[heading_at]):
+        heading = lines[heading_at].lstrip(" #").strip()
+    prefix = {first} if header else set()
+    if heading and header:
+        prefix.add(heading_at)
+    # A separately covered heading can own its restriction for the entire table.
+    if heading and any(
+        number == span.start_line + heading_at
+        and (
+            value == heading
+            or (
+                (title := re.fullmatch(rf"([^（(]+)[（(]{re.escape(value)}[）)]", heading))
+                and not _binding_heading(title[1])
+            )
+        )
+        for number, value in covered_headings
+    ):
+        heading = ""
+    if (start < data and start not in prefix) or (start < end and not header):
+        return {}
+    if _line_in_fence(lines, end) or any(
+        span.start_line + i in (fenced_lines or ()) for i in range(min(start, first), end + 1)
+    ):
+        return {}
+    rows = {}
+    for i in range(data, end + 1):
+        raw = lines[i]
+        cells = table_cells(raw, strict=True)
+        if (
+            not _is_pipe_table_line(raw)
+            or not raw.rstrip().endswith("|")
+            or len(cells) != width
+            or any(re.fullmatch(r":?-{2,}:?", c) for c in cells)
+            or cells == header
+        ):
+            return {}
+        if i < start:
+            continue
+        number = i + span.start_line
+        starts = {number}
+        if i == data:
+            starts.update(k + span.start_line for k in prefix)
+        rows[number] = _TableRow(
+            number,
+            raw,
+            tuple(cells),
+            tuple(header),
+            frozenset(starts),
+            heading,
+        )
+    return rows
+
+
+def _binding_heading(heading):
+    # WHERE alone introduces a section. The remainder can still restrict every row.
+    body = re.sub(r"^where\b", "", heading, flags=re.I).strip()
+    return bool(
+        _RESTRICTION_LOGIC.search(body)
+        or re.search(r"\d|[<>≤≥]|不得|禁止|不能|不可|排除|剔除|不含|不包括|除外", body)
+        or re.search(r"=\s*(?:'[^']*'|\"[^\"]*\"|-?\d+)", body)
+        or any(
+            not match[1] or match[1].isascii()
+            for match in _COMPARISON.finditer(_predicate_syntax(body).replace("`", ""))
+        )
+    )
+
+
+def _prove_row_rendering(row, claim, span, *, excluded=False):
+    if not (
+        claim.start_line in row.starts
+        and claim.end_line == row.number
+        and claim.section_id == span.section_id
+        and getattr(claim, "source_id", span.source_id) == span.source_id
+        and (
+            (claim.start_offset, claim.end_offset) == (None, None)
+            or (
+                claim.start_line == row.number
+                and (claim.start_offset, claim.end_offset) == (0, len(row.raw))
+            )
+        )
     ):
         return False
-    for item in (anchor, claim):
-        offsets = (item.start_offset, item.end_offset)
-        if offsets != (None, None) and not (
-            item.start_line == line_number and offsets == (0, len(raw_line))
+    if claim.effective_from or claim.effective_to:
+        return False
+    if excluded and claim.conditions:
+        return False
+    if not excluded and (claim.exceptions or claim.statement_type == "exception"):
+        return False
+    conditions = list(claim.exceptions if excluded else claim.conditions)
+    scope = claim.applicable_scope
+    if row.heading and _binding_heading(row.heading):
+        if row.heading == scope:
+            scope = ""
+        elif row.heading in conditions:
+            conditions.remove(row.heading)
+        else:
+            return False
+    if scope:
+        return False
+    cells, header = row.cells, row.header
+    values = tuple(map(_cell_content, cells))
+    syntax = [_predicate_syntax(v) for v in values]
+    if any(re.search(r"['\"`]", s) for s in syntax):
+        return False
+    summary = claim.summary_claim.strip()
+    exact_row = (
+        summary.startswith("|")
+        and summary.endswith("|")
+        and (tuple(map(_cell_content, table_cells(summary, strict=True))) == values)
+    )
+    if not conditions and exact_row:
+        return True
+    if not all(values):
+        return False
+    predicates = [i for i, s in enumerate(syntax) if _COMPARISON.search(s)]
+    if len(values) == 2 and 0 in predicates:
+        predicate, note = values
+        expected = _PREDICATE_TOKEN.findall(predicate)
+        forms, _ = _annotation_forms(note)
+
+        def same_predicate(value):
+            return _PREDICATE_TOKEN.findall(_cell_content(value.strip())) == expected
+
+        note_fields = bool(conditions) and _annotation_matches("，".join(conditions), forms)
+        pred_field = len(conditions) == 1 and same_predicate(conditions[0])
+        if same_predicate(summary):
+            return note_fields or (not forms and not conditions)
+        if pred_field and _annotation_matches(summary, forms):
+            return True
+        if conditions and not (note_fields or pred_field):
+            return False
+        if exact_row or _predicate_field(summary, expected, forms, [], owned=True)[1]:
+            return True
+        match = _ANNOTATION.fullmatch(note)
+        if match and _prose_note(match[1], match[2]):
+            surround = re.fullmatch(
+                rf"{re.escape(match[1])}\s*[:：]\s*(.+?)\s*(?:\({re.escape(match[2])}\)|（{re.escape(match[2])}）)[。.]?",
+                summary,
+            )
+            if surround and same_predicate(surround[1]):
+                return True
+    elif conditions:
+        if len(conditions) != 1 or len(predicates) != 1 or not header:
+            return False
+        index = predicates[0]
+        if _PREDICATE_TOKEN.findall(_cell_content(conditions[0])) != _PREDICATE_TOKEN.findall(
+            values[index]
         ):
             return False
+        if exact_row or _matches_header_prose(
+            summary,
+            cells[:index] + cells[index + 1 :],
+            header[:index] + header[index + 1 :],
+            allow_flat=True,
+        ):
+            return True
+    if header:
+        return _matches_header_prose(summary, cells, header, allow_flat=len(cells) > 2)
+    return len(cells) > 2 and bool(_complete_row(cells, None).fullmatch(summary))
+
+
+def _prove_table_coverage(rows, linked, span, *, excluded=False):
+    covered = set()
+    for claim in linked:
+        row = rows.get(claim.end_line)
+        if not row or not _prove_row_rendering(row, claim, span, excluded=excluded):
+            return None
+        covered.add(row.number)
+    if not rows or covered != rows.keys():
+        return None
+    # Rebuild only proved cells. Separate a prose qualification from its label
+    # so the shared call extractor cannot mistake the label for a function.
+    comparison = []
+    heading = next(iter(rows.values())).heading
+    if heading and any(heading == m.applicable_scope or heading in m.conditions for m in linked):
+        comparison.append(heading)
+    for row in rows.values():
+        values = list(map(_cell_content, row.cells))
+        if len(values) == 2 and _COMPARISON.search(_predicate_syntax(values[0])):
+            note = values[1]
+            if numeric := _NUMERIC_NOTE.fullmatch(note):
+                if _numeric_annotation(note):
+                    values[1] = f"{numeric[1]}，{numeric[3]}{numeric[4]}"
+            else:
+                values[1] = _annotation_forms(note)[1]
+        comparison.append(" | ".join(values))
+        if row.heading and _binding_heading(row.heading) and row.heading not in comparison:
+            comparison.append(row.heading)
+    return _normalize_bounds(project_markdown("\n".join(comparison)))
+
+
+def _proved_neighbor(claim, anchor, span, fenced_lines, *, excluded=False):
+    if not (claim.end_line < anchor.start_line or claim.start_line > anchor.end_line):
+        return False
+    start = claim.start_line - span.start_line
+    end = claim.end_line - span.start_line
     lines = span.text.splitlines()
-    pos = line_number - span.start_line
-    if pos >= len(lines) or lines[pos] != raw_line or _line_in_fence(lines, pos):
+    if not 0 <= start <= end < len(lines):
         return False
-    if claim.start_line != line_number and not _owns_header_and_one_row(
-        claim, lines, pos, len(table_cells(raw_line, strict=True))
-    ):
-        return False
-    if anchor.start_line == line_number:
-        return anchor.text == raw_line
-    cells = table_cells(raw_line, strict=True)
-    return (
-        anchor.start_line == line_number - 2
-        and anchor.text.splitlines() == lines[pos - 2:pos + 1]
-        and not _is_delimiter_cells(cells)
-        and _owns_header_and_one_row(anchor, lines, pos, len(cells))
+    evidence = replace(
+        anchor,
+        start_line=claim.start_line,
+        end_line=claim.end_line,
+        start_offset=claim.start_offset,
+        end_offset=claim.end_offset,
+        text="\n".join(lines[start : end + 1]),
     )
-
-
-def _owns_header_and_one_row(claim, lines, pos, width):
-    if pos < 2 or claim.start_line != claim.end_line - 2:
-        return False
-    delimiter = table_cells(lines[pos - 1], strict=True)
-    return (
-        len(delimiter) == width and _is_delimiter_cells(delimiter)
-        and bool(_table_header(lines, pos, width))
+    rows = _resolve_table_rows(evidence, span, fenced_lines)
+    return len(rows) == 1 and _prove_row_rendering(
+        rows[claim.end_line], claim, span, excluded=excluded
     )
-
-
-def _without_scope_or_exceptions(claim):
-    return not (
-        claim.exceptions or claim.statement_type == "exception" or claim.applicable_scope
-        or claim.effective_from or claim.effective_to
-    )
-
-
-def _row_rendering(claim, source) -> bool | None:
-    """Return None outside the two-cell layout, otherwise check raw tokens and note."""
-    cells = table_cells(source, strict=True)
-    if len(cells) != 2:
-        return None
-    predicate, note = map(_cell_content, cells)
-    outside = _QUOTED_LITERAL.sub(" ", predicate).replace("`", "")
-    pred_check = _QUOTED_LITERAL.sub("__Q__", predicate).replace("`", "")
-    if "'" in outside or not _COMPARISON.search(pred_check) or not note:
-        return None
-    if not _without_scope_or_exceptions(claim):
-        return False
-    forms, _ = _annotation_forms(note)
-    expected = _PREDICATE_TOKEN.findall(predicate)
-    summary = claim.summary_claim.strip()
-    if not claim.conditions:
-        return summary == source.strip() or _predicate_field(
-            summary, expected, forms, [], owned=True
-        )[1]
-    if _PREDICATE_TOKEN.findall(_cell_content(summary)) == expected:
-        return len(claim.conditions) == 1 and _annotation_matches(claim.conditions[0], forms)
-    if len(claim.conditions) == 1 and _annotation_matches(claim.conditions[0], forms):
-        # The note is intact, but the summary changed the predicate.
-        return False
-    if _predicate_field(summary, expected, forms, [], owned=True)[1]:
-        # A complete inline representation already consumed both source cells.
-        return False
-    return None
-
-
-def _owned_typed_prose_annotation(source, linked, anchor, span, *, excluded):
-    if excluded or len(linked) != 1 or "|" not in source:
-        return None
-    claim = linked[0]
-    row = source.splitlines()[-1]
-    if not _owned_physical_row(claim, anchor, span, claim.end_line, row):
-        return None
-    return _row_rendering(claim, row)
-
-
-def _proved_neighbor(claim, anchor, span, fenced_lines):
-    if span is None or not hasattr(anchor, "start_line") or not (
-        span.start_line <= claim.start_line <= claim.end_line <= span.end_line
-        and (claim.end_line < anchor.start_line or claim.start_line > anchor.end_line)
-        and claim.section_id == span.section_id == anchor.section_id
-        and anchor.source_id == span.source_id == getattr(claim, "source_id", span.source_id)
-        and claim.start_offset is None and claim.end_offset is None
-        and span.start_offset is None and span.end_offset is None
-        and claim.end_line - claim.start_line in (0, 2)
-        and not any(n in (fenced_lines or ()) for n in range(claim.start_line, claim.end_line + 1))
-    ):
-        return False
-    lines = span.text.splitlines()
-    pos = claim.end_line - span.start_line
-    if pos >= len(lines) or _line_in_fence(lines, pos):
-        return False
-    if claim.start_line != claim.end_line and not _owns_header_and_one_row(
-        claim, lines, pos, len(table_cells(lines[pos], strict=True))
-    ):
-        return False
-    if _row_rendering(claim, lines[pos]):
-        return True
-    return (
-        not claim.conditions and _without_scope_or_exceptions(claim)
-        and _matches_table_rendering(claim, lines, pos, anchor_includes_header=False)
-    )
-
-
-def _matches_owned_table_claim(claim, anchor, span, line_number, raw_line, fenced_lines):
-    if (
-        claim.conditions or not _without_scope_or_exceptions(claim)
-        or not _owned_physical_row(claim, anchor, span, line_number, raw_line)
-        or (fenced_lines and not fenced_lines.isdisjoint(range(claim.start_line, line_number + 1)))
-    ):
-        return False
-    return _matches_table_rendering(
-        claim, span.text.splitlines(), line_number - span.start_line,
-        anchor_includes_header=anchor.start_line != line_number,
-    )
-
-
-def _matches_table_rendering(claim, lines, pos, *, anchor_includes_header):
-    # Match both sides before Markdown projection can erase identifier characters.
-    field = claim.summary_claim.strip()
-    cells = table_cells(lines[pos], strict=True)
-    if not cells or len(cells) > 128 or not all(map(_cell_content, cells)):
-        return False
-    header = _table_header(lines, pos, len(cells))
-    if not header:
-        return False
-    include_header = claim.start_line != claim.end_line
-    if include_header and not _owns_header_and_one_row(claim, lines, pos, len(cells)):
-        return False
-    complete = include_header or anchor_includes_header
-    if complete and field.startswith("|") and field.endswith("|"):
-        return list(map(_cell_content, table_cells(field, strict=True))) == list(
-            map(_cell_content, cells)
-        )
-    return _matches_header_prose(field, cells, header, allow_flat=complete)
 
 
 def _repeated_literal(cells, index, predicate):
@@ -1726,7 +2042,7 @@ def _repeated_literal(cells, index, predicate):
 
 
 def _predicate_annotations(
-    source, original, linked, *, excluded, raw, anchor, span, fenced_lines=None, rendered=False
+    source, original, linked, *, excluded, raw, anchor, span, fenced_lines=None
 ):
     """Check raw predicate tokens before normalizing the structured comparison view."""
     if "|" not in source:
@@ -1759,11 +2075,11 @@ def _predicate_annotations(
     lines = exact.splitlines()
     raw_lines = raw.splitlines()
     header_anchor = (
-        span is not None and start is not None and len(raw_lines) >= 2
+        span is not None
+        and start is not None
+        and len(raw_lines) >= 2
         and _is_delimiter_cells(table_cells(raw_lines[1], strict=True))
     )
-    if header_anchor and len(raw_lines) != 3:
-        return original, True
     if (
         span is not None
         and start is not None
@@ -1824,12 +2140,7 @@ def _predicate_annotations(
                         matched = owns and (
                             field == row.strip() or (layout is not None and layout.fullmatch(field))
                         )
-                        if matched or (
-                            len(linked) == 1 and not excluded and all(cells)
-                            and _matches_owned_table_claim(
-                                claim, anchor, span, line_number, raw_line, fenced_lines
-                            )
-                        ):
+                        if matched:
                             covered = True
                             accepted.add(key)
                         else:
@@ -1850,26 +2161,17 @@ def _predicate_annotations(
             # unless it matches a predicate on a row owned by that same claim.
             covered = False
             for claim, fields in visible:
-                if span is not None and start is not None and hasattr(claim, "section_id"):
-                    owns_row = _owned_physical_row(
-                        claim, anchor, span, line_number, raw_line
-                    ) and line_number not in (fenced_lines or ())
-                else:
-                    owns_row = _claim_owns_row(claim, anchor, raw_line, line_number)
+                owns_row = _claim_owns_row(claim, anchor, raw_line, line_number)
                 opposite_fields = claim.conditions if excluded else claim.exceptions
                 if opposite_fields and (
                     owns_row or any(_EXTRA_EXEC.search(x) for x in opposite_fields)
                 ):
                     return original, True
-                inline = (
-                    rendered and is_two_cell and not claim.conditions
-                    and line_number == anchor.end_line
-                )
                 claim_complete = False
                 pending_subject_keys = []
                 for field in fields:
                     item_key = (id(claim), field)
-                    if inline or field in (row.strip(), exact.strip()):
+                    if field in (row.strip(), exact.strip()):
                         valid = complete = True
                     else:
                         valid, complete = _predicate_field(field, expected, forms, fields)
@@ -1990,6 +2292,27 @@ def trace_defects(
         return _normalize_bounds(project_markdown(value, line_start=at_start).strip())
 
     structured_cache = {}
+    neighbor_cache = {}
+    covered_headings = set()
+    if not legacy and span is not None and evidence_by_id is not None:
+        for disposition in vote.dispositions:
+            ev = evidence_by_id.get(disposition.obligation_id)
+            if disposition.disposition != "COVERED" or not hasattr(ev, "start_line"):
+                continue
+            if ev.start_line != ev.end_line or not ev.text.lstrip().startswith("#"):
+                continue
+            for mid in disposition.claim_ids:
+                claim = claims[mid]
+                if (
+                    ev.source_id == span.source_id == getattr(claim, "source_id", span.source_id)
+                    and ev.section_id == span.section_id == claim.section_id
+                    and claim.start_line == claim.end_line == ev.start_line
+                    and claim.start_offset is None
+                    and claim.end_offset is None
+                    and ev.start_offset is None
+                    and ev.end_offset is None
+                ):
+                    covered_headings.add((ev.start_line, claim.summary_claim.strip()))
 
     def check(d, codes):
         o = obligations[d.obligation_id]
@@ -2026,29 +2349,52 @@ def trace_defects(
         predicate_claims = linked
         table_predicate = (
             not legacy
-            and "|" in o.source_span
-            and _COMPARISON.search(_QUOTED_LITERAL.sub("__Q__", o.source_span).replace("`", ""))
+            and "|" in _QUOTED_LITERAL.sub("__Q__", o.source_span)
+            and (
+                _COMPARISON.search(_predicate_syntax(o.source_span))
+                or _COMPARISON.search(_QUOTED_LITERAL.sub("__Q__", o.source_span).replace("`", ""))
+            )
         )
         proved_neighbors = set()
-        if table_predicate:
-            ev = anchor(o.id)
-            if len(linked) > 1:
-                predicate_claims = [
-                    m for m in linked if not _proved_neighbor(m, ev, span, fenced_lines)
-                ]
-                if predicate_claims and len(predicate_claims) < len(linked):
-                    proved_neighbors = {id(m) for m in linked} - {id(m) for m in predicate_claims}
-            fenced = (
-                fenced_lines and hasattr(ev, "start_line")
-                and not fenced_lines.isdisjoint(range(ev.start_line, ev.end_line + 1))
+        if (
+            table_predicate
+            and span is not None
+            and hasattr(anchor(o.id), "start_line")
+            # Detached pre-V3 claims can lack a section binding. Never send
+            # a materialized mention through the unbound comparison path.
+            and any(
+                m.section_id == span.section_id
+                or m.mention_id in claims
+                or re.fullmatch(r"m_[0-9a-f]{40}", m.mention_id)
+                for m in linked
             )
-            if not fenced:
-                rendering = _owned_typed_prose_annotation(
-                    o.source_span, predicate_claims, ev, span, excluded=o.polarity == "EXCLUDED"
-                )
-        if table_predicate and (
-            o.kind in {"FILTER", "CONDITION", "FORMULA", "BOUNDARY"} or rendering is not None
         ):
+            ev = anchor(o.id)
+            rows = (
+                _resolve_table_rows(ev, span, fenced_lines, covered_headings=covered_headings)
+                if ev.text == o.source_span
+                else {}
+            )
+            if len(linked) > 1 and rows:
+                predicate_claims = []
+                for m in linked:
+                    if m.end_line < ev.start_line or m.start_line > ev.end_line:
+                        if id(m) not in neighbor_cache:
+                            neighbor_cache[id(m)] = _proved_neighbor(
+                                m, ev, span, fenced_lines, excluded=o.polarity == "EXCLUDED"
+                            )
+                        if neighbor_cache[id(m)]:
+                            proved_neighbors.add(id(m))
+                            continue
+                    predicate_claims.append(m)
+            rendering = _prove_table_coverage(
+                rows, predicate_claims, span, excluded=o.polarity == "EXCLUDED"
+            )
+            if rendering is not None:
+                structured_source = rendering
+            else:
+                drift = True
+        elif table_predicate and o.kind in {"FILTER", "CONDITION", "FORMULA", "BOUNDARY"}:
             structured_source, drift = _predicate_annotations(
                 visible_source,
                 original,
@@ -2058,9 +2404,7 @@ def trace_defects(
                 anchor=anchor(o.id),
                 span=span,
                 fenced_lines=fenced_lines,
-                rendered=rendering is True,
             )
-            drift |= rendering is False
         if proved_neighbors and not drift:
             text = _normalize_bounds(
                 claims_text(predicate_claims, source=o.source_span, visible=visible_source)
@@ -2136,8 +2480,18 @@ def trace_defects(
             if lit_norm and _operators(lit_norm) and len(lit_norm.strip()) > 1
             else original
         )
+        if (
+            not legacy
+            and o.kind == "FORMULA"
+            and "/" in original
+            and len(linked) == 1
+            and local_text == text
+            and _slash_prose(o.source_span.strip(), local_text)
+        ):
+            structured_source = expression = local_text
         if o.kind == "FORMULA" and (
-            not _operators(expression) <= _operators(text)
+            (not legacy and _approximations(original) != _approximations(related_text))
+            or not _operators(expression) <= _operators(text)
             or (
                 not _matches(expression, _fold(text), legacy=legacy)
                 and _operand_drift(expression, text)
@@ -2146,6 +2500,8 @@ def trace_defects(
             yield defect("FORMULA_OR_UNIT_DRIFT", quote=o.source_span)
         # A placeholder cannot establish polarity or hide an explicit negative in another cell.
         negative_source = content if content is not None else lit_norm or src
+        if rendering is not None and o.kind == "FILTER":
+            negative_source = lit_norm or rendering
         if (
             placeholder_rows is not None
             and (o.kind in {"NEGATION", "EXCEPTION"} or o.polarity == "EXCLUDED")
@@ -2160,11 +2516,18 @@ def trace_defects(
             or o.polarity == "EXCLUDED"
             or ((content is not None or o.kind == "FILTER") and _NEGATION.search(negative_source))
         ) and not _negation_preserved(
-            negative_source, linked,
+            negative_source,
+            linked,
+            anchor=anchor(o.id),
+            span=span,
             assertion=original if not legacy and o.kind in {"NEGATION", "EXCEPTION"} else None,
         ):
             yield defect("NEGATION_INVERSION", quote=o.source_span)
-        if o.kind in {"CONDITION", "FILTER"} and not lit_vals:
+        if (
+            o.kind in {"CONDITION", "FILTER"}
+            and not lit_vals
+            and (rendering is None or (lit_norm and lit_norm not in rendering))
+        ):
             if (
                 lit_norm
                 and not _matches(lit_norm, _fold(local_text), legacy=legacy)
