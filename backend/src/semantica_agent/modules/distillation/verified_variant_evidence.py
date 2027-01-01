@@ -189,7 +189,7 @@ def _declaration_text(text):
     if len(cells) == 2:
         key, value = cells
         grain = _GRAIN.fullmatch(key)
-        if _TABLE_PREFIX.fullmatch(key) or (grain and not grain[1]):
+        if _TABLE_PREFIX.fullmatch(key) or _GRAIN_KEY.fullmatch(key) or (grain and not grain[1]):
             return f"{key}: {value}"
     return text
 
@@ -237,11 +237,58 @@ _GRAIN_CLAUSE_SPLIT = re.compile(
 )
 
 
+_GRAIN_KEY = re.compile(
+    r"(?:业务|数据|明细|统计|主键|主|物理)?粒度(?:字段)?|(?:primary\s+)?grain", re.I
+)
+_GRAIN_DECLARATION = re.compile(rf"(?:{_GRAIN_KEY.pattern})\s*[:：]\s*(.*)", re.I)
+_GRAIN_NOTE = r"(?:不保证(?:物理)?唯一(?:性)?|需检查重复)"
+_GRAIN_SUFFIX = re.compile(
+    rf"(?:\s*(?:[,，;；]\s*{_GRAIN_NOTE}|（{_GRAIN_NOTE}）|\({_GRAIN_NOTE}\)))+$"
+)
+_GRAIN_NAME = rf"(?:`{_IDENTIFIER}`|{_IDENTIFIER})"
+_GRAIN_NAMES = re.compile(rf"{_GRAIN_NAME}(?:\s*[,，、]\s*{_GRAIN_NAME})*")
+_GRAIN_COMPOSITE = re.compile(rf"按\s*\(({_GRAIN_NAMES.pattern})\)\s*唯一[。.]?")
+_GRAIN_DESCRIPTION = re.compile(
+    r"(?:(?:每行|一行)(?:代表|表示|对应)|(?:每行|一行)(?:代表|表示|对应)?(?:单条|一条|一个|单个)|"
+    r"(?:单条|一条|一个|单个)?(?:记录|明细项?|数据项|实体|对象))"
+    r"(?:(?:单条|一条|一个|单个)?(?:记录|明细项?|数据项|实体|对象))?"
+    r"\s*(?:（([^（）]+)）|\(([^()]+)\)|(`[^`]+`))"
+)
+
+
 def _grain_clause(text, cell=False):
-    if _NEGATIVE.search(text):
-        return None
     text = _declaration_text(text)
-    if match := _GRAIN.search(text):
+    clause = _BULLET.sub("", text.strip())
+    if re.search(r"分区\s*(?:字段|粒度)", clause) and not _GRAIN_DECLARATION.fullmatch(clause):
+        return None
+    declaration = _GRAIN_DECLARATION.fullmatch(clause)
+    if composite := _GRAIN_COMPOSITE.fullmatch(clause):
+        value = composite[1]
+    elif declaration and not (
+        re.search(r"[；;]", declaration[1])
+        and not re.search(
+            rf"[；;]\s*(?:(?:来源表|数据表)\s*[:：]?\s*`?\w+\.|{_GRAIN_NOTE})",
+            declaration[1],
+        )
+    ):
+        # Only a separate source declaration or uniqueness note can follow a complete inline key.
+        value = re.split(
+            r"[；;]\s*(?=(?:来源表|数据表)\s*[:：]?\s*`?\w+\.)", declaration[1], maxsplit=1
+        )[0]
+        value = _GRAIN_SUFFIX.sub("", _terminal_punctuation(value)).strip()
+        if _NEGATIVE.search(value):
+            return None
+        if description := _GRAIN_DESCRIPTION.fullmatch(value):
+            value = next(part.strip() for part in description.groups() if part)
+            if not re.fullmatch(_GRAIN_NAME, value):
+                return []
+        elif value.startswith("(") and value.endswith(")"):
+            value = value[1:-1].strip()
+        elif re.fullmatch(rf"{_GRAIN_NAME}(?:\s*\+\s*{_GRAIN_NAME})+", value):
+            value = value.replace("+", ",")
+    elif _NEGATIVE.search(text):
+        return None
+    elif match := _GRAIN.search(text):
         value = _GRAIN_CLAUSE_SPLIT.split(match[1], 1)[0].strip()
         # A dangling list separator in prose is still an incomplete composite.
         if value.endswith((",", "，")):
@@ -254,7 +301,7 @@ def _grain_clause(text, cell=False):
     else:
         return None
     # An empty list means an explicit but incomplete declaration. Never consume a prefix.
-    if not re.fullmatch(rf"`?{_IDENTIFIER}`?(?:\s*[,，、]\s*`?{_IDENTIFIER}`?)*", value):
+    if not _GRAIN_NAMES.fullmatch(value):
         return []
     return _grain({}, value)[0]
 
@@ -518,7 +565,8 @@ def _line_span(source, number):
                       start_line=number, end_line=number)
 
 
-def _contribution(claim, raw_lines, rows, dropped, sections, relationship_rows=None):
+def _contribution(claim, raw_lines, rows, dropped, sections, relationship_rows=None, *,
+                  verified=None, document_lines=None):
     rule = claim.statement
     statements = [rule.assertion]
     if isinstance(rule, Rule):
@@ -552,9 +600,31 @@ def _contribution(claim, raw_lines, rows, dropped, sections, relationship_rows=N
                 if row:
                     result.rows.append((row, span))
                     continue
-            if _NEGATIVE.search(rule.assertion):
-                continue
             formula = rule.statement_type == "formula"
+            negative = _NEGATIVE.search(rule.assertion)
+            if not negative or asserted:
+                cell = bool(expected and sections.get(number) in ("物理粒度", "粒度"))
+                names = _source_grain(text, cell, full_line)
+                # Retain invalid slices as blockers, never as positive grain evidence.
+                if names and (
+                    (document_lines and document_lines.get(number) != span)
+                    or (
+                        not sliced
+                        and verified is not None
+                        and (text.strip(), span) not in verified
+                    )
+                ):
+                    names = None
+                if names is not None and (expected or asserted is not None or (
+                    not formula and names and all(_contains(rule.assertion, n) for n in names)
+                )):
+                    if (expected and names != expected) or (
+                        asserted is not None and names != asserted
+                    ):
+                        names = []
+                    result.grains.append((names, span))
+            if negative:
+                continue
             in_field_table = _is_field_table_line(number, text, raw_lines)
             if in_field_table:
                 relation_table = (
@@ -588,14 +658,6 @@ def _contribution(claim, raw_lines, rows, dropped, sections, relationship_rows=N
                     )
                 )
             result.tables.extend((table, span) for table in tables)
-            cell = bool(expected and sections.get(number) in ("物理粒度", "粒度"))
-            names = _source_grain(text, cell, full_line)
-            if names is not None and (expected or asserted is not None or (
-                not formula and names and all(_contains(rule.assertion, n) for n in names)
-            )):
-                if (expected and names != expected) or (asserted is not None and names != asserted):
-                    names = []
-                result.grains.append((names, span))
             if not formula and (row := _dimension(number, text, rule.assertion)):
                 result.rows.append((row, span))
     return result
@@ -623,7 +685,16 @@ def _typed_part(claim, raw_lines, rows, dropped, sections, relationships, lines,
     ):
         return part
     private = DeliveryKind.PRIVATE_BINDING_EVIDENCE
-    part = _contribution(claim, raw_lines, rows, dropped, sections, relationships)
+    part = _contribution(
+        claim,
+        raw_lines,
+        rows,
+        dropped,
+        sections,
+        relationships,
+        verified=verified,
+        document_lines=lines,
+    )
     if rule.statement_type != "definition":
         # Keep the complete row as evidence and the visible restriction as a note.
         part.tables.clear()
@@ -671,7 +742,7 @@ def _typed_part(claim, raw_lines, rows, dropped, sections, relationships, lines,
         _record_roles(part, verified, key, restricted)
         return part
     if rule.conditions or rule.exceptions or any(
-        _has_qualification(value) or _NEGATIVE.search(value)
+        _has_qualification(value) or (_NEGATIVE.search(value) and not _grain_clause(value))
         for value in (rule.assertion, *(text for text, _ in verified))
     ):
         return _Contribution()
@@ -1590,7 +1661,9 @@ def compose_structured_variants(
         aliases[id(candidate)] = names
         reserved.update(names)
         for claim in group:
-            part = _contribution(claim, raw_lines, rows, dropped, sections, relationship_rows)
+            part = _contribution(
+                claim, raw_lines, rows, dropped, sections, relationship_rows, document_lines=lines
+            )
             for number in part.coordinates():
                 cited[number].add(id(candidate))
             candidate.composed_sources |= any(

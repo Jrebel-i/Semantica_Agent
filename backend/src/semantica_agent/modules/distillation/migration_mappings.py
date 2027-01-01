@@ -7,7 +7,15 @@ from enum import StrEnum
 from semantica_agent.modules.semantics.ledger import _append_binding
 from semantica_agent.modules.semantics.scoped import predicate
 
+from .evidence_identity import semantic_fingerprint
 from .feedback import digest
+from .field_label_evidence import _original
+from .mapping_evidence import (
+    binding_expression,
+    definition_rows,
+    direct_mapping,
+    grounded_identifiers,
+)
 from .sql_variant_admission import (
     AdmissionBlocker,
     _column_qualifiers,
@@ -115,15 +123,138 @@ def _proven_columns(excerpts, columns, role, composite, owner, concept):
     )
 
 
-def _evidence(claim, source_lines, owner, concept):
+def _definition_names(rule):
+    names = {rule.target, getattr(rule, "display_label", None), getattr(rule, "object", None)}
+    unit = getattr(rule, "unit", None)
+    if unit and unit != "不适用":
+        names.add(f"{rule.target} {unit}")
+    return names
+
+
+def _definition_metadata(claim, source_lines, excerpts):
+    """Re-read extended receipts from their own frozen name anchor only."""
+    rule = claim.statement
+    blocks = [(text, source.anchor) for source, text in zip(claim.sources, excerpts, strict=True)]
+    for item in claim.mapping_evidence:
+        if "definition_anchor" not in item:
+            continue
+        anchor = item["definition_anchor"]
+        if not isinstance(anchor, dict) or item.get("b_column_verified") is not True:
+            raise MappingUnproven("定义缺少已核实的来源坐标")
+        first, last = anchor.get("start_line"), anchor.get("end_line")
+        if (
+            type(first) is not int
+            or type(last) is not int
+            or last != first + 2
+            or not any(
+                all(
+                    anchor.get(k) and anchor[k] == source.anchor.get(k)
+                    for k in ("doc_id", "version_id", "section_id", "start_line")
+                )
+                and source.anchor["end_line"] == first
+                and source.anchor.get("start_offset") is None
+                for source in claim.sources
+            )
+        ):
+            raise MappingUnproven("定义与映射来源坐标不一致")
+        lines = source_lines((anchor["doc_id"], anchor["version_id"]))
+        if last > len(lines):
+            raise MappingUnproven("定义映射超出原文范围")
+        blocks.append(("\n".join(lines[first - 1 : last]), anchor))
+    try:
+        declarations = [
+            definition_rows(
+                text,
+                full_lines=source_lines((anchor["doc_id"], anchor["version_id"])),
+                end_line=anchor["end_line"],
+                section_id=anchor.get("section_id"),
+            )
+            if text
+            else None
+            for text, anchor in blocks
+        ]
+    except ValueError as exc:
+        raise MappingUnproven(str(exc)) from exc
+    if any(row is None for row in declarations[len(excerpts) :]):
+        raise MappingUnproven("定义映射缺少完整原文")
+    binding = _unique({row for row in declarations if row})
+    if not binding:
+        return None
+    name, table, column = binding
+    if name not in _definition_names(rule) or binding_expression(rule.assertion):
+        raise MappingUnproven("请核实定义名称及单列对应关系")
+    if not claim.mapping_evidence:
+        raise MappingUnproven("定义缺少唯一归属的映射候选")
+    if any(
+        item.get("b_column_verified") is not True
+        or item.get("role_verified") is False
+        or item.get("proposed_predicate")
+        for item in claim.mapping_evidence
+    ):
+        raise MappingUnproven("定义行缺少角色或筛选依据")
+    return table.casefold(), column.casefold()
+
+
+def _verify_sources(claim, source_lines, excerpts):
+    for source, text in zip(claim.sources, excerpts, strict=True):
+        anchor = source.anchor
+        if (
+            not anchor.get("section_id")
+            or not getattr(source, "fingerprint", None)
+            or not text
+            or _original(source, source_lines((anchor["doc_id"], anchor["version_id"]))) != text
+        ):
+            raise MappingUnproven("定义与冻结原文不一致")
+        if not any(
+            link.get("fingerprint") == semantic_fingerprint(claim.statement)
+            for link in (getattr(source, "rules", None) or ())
+        ):
+            raise MappingUnproven("定义与映射来源不一致")
+
+
+def _verified_label(rule, excerpts, item, columns):
+    """An existing physical receipt can accompany a standalone semantic label."""
+    label = rule.assertion
+    return (
+        item.get("b_column_verified") is True
+        and not item.get("proposed_predicate")
+        and len(columns) == 1
+        and excerpts == [label]
+        and re.fullmatch(r"[^\W\d_]+", label)
+        and any(label.startswith(name) for name in _definition_names(rule) if name)
+        and not re.search(_column_pattern(columns[0].split(".")[-1]), label, re.I)
+        and not re.search(r"或|条件|对应|映射|绑定|使用|筛选|过滤", label)
+    )
+
+
+def _evidence(claim, source_lines, owner, concept, catalog):
     rule = claim.statement
     # Qualified logical names cannot be copied into public business descriptions.
     # Recover explicit declarations from this definition's frozen lines only.
     excerpts = []
+    direct_texts = []
+    names = set(_LOGICAL.findall(rule.assertion))
     for source in claim.sources:
         anchor = source.anchor
-        lines = source_lines((anchor["doc_id"], anchor["version_id"]))
-        span = lines[anchor["start_line"] - 1 : anchor["end_line"]]
+        first, last = anchor.get("start_line"), anchor.get("end_line")
+        lines = (
+            source_lines((anchor["doc_id"], anchor["version_id"]))
+            if anchor.get("doc_id") and anchor.get("version_id")
+            else ()
+        )
+        if (
+            type(first) is not int
+            or type(last) is not int
+            or not lines
+            or not 1 <= first <= last <= len(lines)
+        ):
+            if not claim.mapping_evidence and not names:
+                excerpts.append("")
+                direct_texts.append("")
+                continue
+            raise MappingUnproven("定义映射超出原文范围")
+        span = lines[first - 1 : last]
+        full_span = "\n".join(span)
         left, right = anchor.get("start_offset"), anchor.get("end_offset")
         if left is not None or right is not None:
             if (
@@ -135,7 +266,7 @@ def _evidence(claim, source_lines, owner, concept):
                 raise MappingUnproven("逻辑字段声明缺少原文依据，请核实")
             span = [span[0][left:right]]
         excerpts.append("\n".join(span))
-    names = set(_LOGICAL.findall(rule.assertion))
+        direct_texts.append(full_span)
     declaration = re.compile(
         re.escape(rule.target) + r"[ ：:]*(?:对应|映射到|绑定到|的)?[ ：:]*" + _LOGICAL.pattern
     )
@@ -145,9 +276,15 @@ def _evidence(claim, source_lines, owner, concept):
     logical = _unique(names | declared)
     context = "\n".join([rule.assertion, *excerpts])
     candidates = set()
+    if any(item.get("b_column_verified") for item in claim.mapping_evidence):
+        _verify_sources(claim, source_lines, excerpts)
+    metadata = _definition_metadata(claim, source_lines, excerpts)
     for item in claim.mapping_evidence:
         table = item.get("proposed_table_ref")
         column = item.get("proposed_column")
+        if metadata:
+            table = table or item.get("verified_b_table_fqn")
+            column = column or item.get("verified_b_column_name")
         columns = item.get("proposed_columns", [column])
         condition = item.get("proposed_predicate")
         if (
@@ -164,8 +301,47 @@ def _evidence(claim, source_lines, owner, concept):
         ):
             raise MappingUnproven("物理映射依据不完整，请核实来源表、列和适用条件")
         columns = tuple(c.strip().casefold() for c in columns)
-        composite = "proposed_columns" in item
+        standalone = _verified_label(rule, excerpts, item, columns)
+        if (
+            not metadata
+            and not standalone
+            and item.get("b_column_verified")
+            and not grounded_identifiers(excerpts, table, columns)
+        ):
+            raise MappingUnproven("映射候选缺少完整原文依据")
+        if metadata:
+            declared_table, declared_column = metadata
+            verified_column = item.get("verified_b_column_name", declared_column)
+            if (
+                columns != (declared_column,)
+                or str(verified_column).casefold() != declared_column
+                or not catalog
+                or any(
+                    catalog.resolve_table(ref) != catalog.resolve_table(declared_table)
+                    for ref in (table, item.get("verified_b_table_fqn", table))
+                )
+            ):
+                raise MappingUnproven("映射候选与定义中的来源表或字段不一致")
+            table = declared_table
+        composite = "proposed_columns" in item and not metadata
         role = item.get("proposed_role_alias")
+        if (
+            not metadata
+            and not composite
+            and not role
+            and excerpts
+            and item.get("b_column_verified")
+        ):
+            if binding_expression(rule.assertion) or not (
+                standalone
+                or any(
+                    direct_mapping(
+                        text, _definition_names(rule), table, columns[0], condition=condition
+                    )
+                    for text in direct_texts
+                )
+            ):
+                raise MappingUnproven("请核实原文中的单列对应关系")
         if item.get("role_alias", role) != role or (
             role is not None
             and (
@@ -190,6 +366,8 @@ def _evidence(claim, source_lines, owner, concept):
     )
     if not logical and not table:
         return None
+    if getattr(rule, "formula", None):
+        raise MappingUnproven("计算公式不能作为单列映射")
     if _ROLE.search(context) and not role_alias:
         raise MappingUnproven("请核实映射角色、筛选条件及有效范围")
     if (
@@ -456,7 +634,7 @@ def bind_definition(docs, catalog, source_lines, claim, owner, concept_ref):
         ),
         None,
     )
-    evidence = _evidence(claim, source_lines, owner, concept)
+    evidence = _evidence(claim, source_lines, owner, concept, catalog)
     if not evidence:
         return None
     if not concept:
