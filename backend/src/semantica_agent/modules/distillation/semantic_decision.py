@@ -12,7 +12,6 @@ from sqlglot.tokens import TokenType
 from semantica_agent.semantic_audit.binding import (
     _NEGATIVE,
     SemanticClaimView,
-    _case_repetitions,
     _sql_expression,
     claim_intervals,
     validate_semantic_binding,
@@ -105,13 +104,31 @@ def _valid_scalar_branch(node) -> bool:
     )
 
 
+def _clean_sql_tokens(text):
+    try:
+        tokens = sqlglot.tokenize(text, read="doris")
+    except sqlglot.errors.TokenError:
+        return None
+    if any(
+        t.comments or t.token_type == TokenType.SEMICOLON or text.startswith("*/", t.start)
+        for t in tokens
+    ):
+        return None
+    return tokens
+
+
 def _conditional(text):
     """Recognize one complete searched CASE, optionally inside a single-arg aggregate."""
     if not re.search(r"\bcase\s+when\b", text, re.I):
         return None
+    tokens = _clean_sql_tokens(text)
+    if not tokens:
+        return None
     tree = _sql_expression(text)
     if isinstance(tree, exp.AggFunc):
-        if any(k != "this" and v not in (None, False, []) for k, v in tree.args.items()):
+        # Doris COUNT carries a result-type flag, independent of its arguments.
+        allowed = {"this", "big_int"} if isinstance(tree, exp.Count) else {"this"}
+        if any(k not in allowed and v not in (None, False, []) for k, v in tree.args.items()):
             return None
         case = tree.this
     else:
@@ -127,7 +144,7 @@ def _conditional(text):
     if not (_valid_scalar_branch(then_expr) and _valid_scalar_branch(default)):
         return None
     markers = (TokenType.WHEN, TokenType.THEN, TokenType.ELSE, TokenType.END)
-    tokens = [t for t in sqlglot.tokenize(text, read="doris") if t.token_type in markers]
+    tokens = [t for t in tokens if t.token_type in markers]
     if tuple(t.token_type for t in tokens) != markers:
         return None
     when, then, alternative, end = tokens
@@ -190,6 +207,7 @@ class _BranchBinding:
     col_name: str = ""
     identifiers: frozenset[str] = frozenset()
     complete_fallback: bool = False
+    legacy_else_mismatch: bool = False
 
 
 def _conjuncts(node):
@@ -199,58 +217,136 @@ def _conjuncts(node):
     return [node]
 
 
+def outer_aggregate_kind(sql: str) -> str | None:
+    text = unwrap_markdown_sql(sql)
+    if not _clean_sql_tokens(text):
+        return None
+    tree = _sql_expression(text)
+    return tree.sql_name().upper() if isinstance(tree, exp.AggFunc) else None
+
+
+_AGGREGATE_NOUNS = {
+    "SUM": ("求和", "汇总", "总和"),
+    "COUNT": ("计数", "汇总"),
+    "AVG": ("均值", "平均"),
+    "MIN": ("最小值",),
+    "MAX": ("最大值",),
+}
 _FALLBACK_PROSE = (
-    r"(?:(?P<subject>\w*?)(?:为假|不成立)或(?:为)?未知时"
-    r"|不满足上述条件或为未知时|否则)(?:\s*[,，])?\s*"
-    r"(?:取值为|取|计为|记为|返回)\s*"
+    r"(?:(?i:WHEN)\s+)?(?:(?P<subject>\w*?)(?:为假|不成立)或(?:为)?未知时"
+    r"|不满足(?:上述|该|此)?条件或(?:为)?未知时"
+    r"|(?P<label>\w*?)条件(?:未判定为真|不为真)时)"
 )
 _FALLBACK_SUBJECTS = frozenset(
-    "条件 该条件 上述条件 此条件 判断条件 筛选条件 某条件 该 上述 此".split()
+    "条件 该条件 上述条件 此条件 判断条件 筛选条件 某条件 该 上述 此 WHEN条件".split()
 )
+
+
+def _clean_label(label):
+    return bool(
+        re.fullmatch(r"[\u4e00-\u9fff]{2,12}", label)
+        and not _NEGATIVE.search(label)
+        and not re.search(r"除|且|或|仅|限|大于|小于|等于|高于|低于|超过|为真|为假|反向", label)
+    )
+
+
+def _single_column_name(test):
+    columns = {
+        (
+            (c.catalog or "").casefold(),
+            (c.db or "").casefold(),
+            (c.table or "").casefold(),
+            c.name.casefold(),
+        )
+        for c in test.find_all(exp.Column)
+    }
+    return next(iter(columns))[3] if len(columns) == 1 else None
+
+
+def _grounded_subject(match, test, allowed_subjects):
+    subject = match["subject"] or match["label"] or ""
+    if (
+        not subject
+        or subject in _FALLBACK_SUBJECTS
+        or (match["label"] and subject + "条件" in _FALLBACK_SUBJECTS)
+    ):
+        return True
+    column = _single_column_name(test)
+    return column is not None and (
+        column == subject.casefold() or (allowed_subjects == {subject} and _clean_label(subject))
+    )
+
+
 _OUTCOME = (
     r"(?i:FALSE\s*(?:或|OR|/)\s*UNKNOWN|UNKNOWN\s*(?:或|OR|/)\s*FALSE|(?P<single>FALSE|UNKNOWN))"
-    r"\s*(?:时[,，]|->|→|=>)\s*"
+    r"\s*(?:时\s*[,，]?|->|→|=>)\s*"
 )
 
 
-def _fallback_annotation(item, predicate, fallback, test):
-    return _fallback_coverage(item, predicate, fallback, test) is not None
+def _fallback_annotation(item, predicate, fallback, test, **context):
+    return _fallback_coverage(item, predicate, fallback, test, **context) == "complete"
 
 
-def _fallback_coverage(item, predicate, fallback, test):
+def _fallback_coverage(item, predicate, fallback, test, **context):
+    return prove_case_fallback(item, predicate, fallback, test, **context)
+
+
+def prove_case_fallback(
+    item,
+    predicate,
+    fallback,
+    test,
+    *,
+    target="",
+    object_name="",
+    agg_kind=None,
+    allowed_subjects=frozenset(),
+) -> str | None:
+    """Prove an entire annotation against one parsed CASE, including SQL UNKNOWN."""
     value = re.escape(fallback)
     quoted = re.fullmatch(r"'(?:[^'\\]|\\.|'')*'", fallback)
-    outside = item.replace(fallback, " ") if fallback else item
+    if not quoted and not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?|(?i:NULL)", fallback):
+        return None
+    outside = item.replace(fallback, " ") if quoted else item
     if re.search(r"[^\S \t\r\n]", item) or re.search(r"/\*|\*/|--|;", outside):
         return None
-    if quoted or re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?|(?i:NULL)", fallback):
-        prose = re.fullmatch(rf"{_FALLBACK_PROSE}{value}\s*。?", item.strip())
-        if prose:
-            subject = prose["subject"] or ""
-            if not subject or subject in _FALLBACK_SUBJECTS:
-                return "complete"
-            if {c.name for c in test.find_all(exp.Column)} == {subject}:
-                return "complete"
-            return None
-    outcome = rf"(?:(?i:WHEN)\s+{re.escape(predicate)}\s*(?:的结果为|IS)\s*)?"
-    outcome += _OUTCOME
-    result = rf"(?:(?i:ELSE)\s+|(?:该行)?(?:贡献|取|返回)\s*)?{value}"
-    match = re.fullmatch(
-        rf"(?:{outcome}{result}|(?i:ELSE)\s+{value}"
-        rf"|(?P<label>\w*?)条件不为真时[,，]\s*(?:该行)?取\s*{value}"
-        rf"\s*(?:（(?i:ELSE)\s+{value}）|\((?i:ELSE)\s+{value}\)))",
-        item.strip(),
-    )
-    if not match:
+    item = item.strip()
+    if re.fullmatch(rf"(?i:ELSE)\s+{value}", item):
+        return "complete"
+    outcome = rf"(?:(?i:WHEN)\s+{re.escape(predicate)}\s*(?:的结果为|IS)\s*)?{_OUTCOME}"
+    match = re.match(rf"(?:(?P<outcome>{outcome})|(?:{_FALLBACK_PROSE}|否则)\s*[,，]?\s*)", item)
+    if not match or not _grounded_subject(match, test, allowed_subjects):
         return None
-    label = match["label"]
-    if label and label not in {"该", "上述", "此"} and (
-        _NEGATIVE.search(label)
-        or "除" in label
-        or {c.name for c in test.find_all(exp.Column)} != {label}
+    result = item[match.end() :]
+    coverage = "partial" if match["single"] else "complete"
+    if match["outcome"] and re.fullmatch(
+        rf"(?:(?i:ELSE)\s+|(?:该行)?(?:贡献|取|返回)\s*)?{value}", result
     ):
+        return coverage
+    if match["label"] is not None and re.fullmatch(
+        rf"(?:该行)?取\s*{value}\s*(?:（(?i:ELSE)\s+{value}）|\((?i:ELSE)\s+{value}\))", result
+    ):
+        return coverage
+    prose = re.fullmatch(
+        rf"(?:该记录|该行)?(?:取值为|取|计为|记为|返回|对(?P<owner>.+?)的贡献(?:为|取|计为|记为))"
+        rf"\s*{value}\s*。?",
+        result,
+    )
+    if not prose:
         return None
-    return "partial" if match["single"] else "complete"
+    if prose["owner"] is not None:
+        # Row-level contribution of a literal fallback is additive only for SUM
+        # (or bare CASE). In SQL, COUNT(ELSE 0) still increments the count by 1.
+        if agg_kind is not None and agg_kind != "SUM":
+            return None
+        if not any(
+            prose["owner"] == owner + noun
+            for owner in ("", target or "", object_name or "")
+            for noun in ("", *_AGGREGATE_NOUNS.get(agg_kind, ()))
+            if owner or noun
+        ):
+            return None
+    return coverage
 
 
 def _has_then(text):
@@ -262,14 +358,12 @@ def _has_then(text):
         return False
 
 
-def _conditions_consistent(conditions, test, predicate, fallback, case) -> bool:
+def _conditions_consistent(conditions, test, fallback, case) -> bool:
     if not conditions:
         return True
     parsed = []
     for item in conditions:
-        if _fallback_annotation(item, predicate, fallback, test):
-            continue
-        if ";" in item or "--" in item or "/*" in item:
+        if not _clean_sql_tokens(item):
             return False
         if _has_then(item):
             fragment = _sql_expression(f"CASE WHEN {item} ELSE {fallback} END")
@@ -296,14 +390,14 @@ def _conditions_consistent(conditions, test, predicate, fallback, case) -> bool:
 
 def _looks_like_fallback(item):
     return re.match(
-        rf"(?:{_FALLBACK_PROSE}|\w*条件(?:不为真|为假)时|ELSE\b|"
+        rf"(?:{_FALLBACK_PROSE}|否则|\w*条件(?:不为真|为假|未成立|不成立)时|ELSE\b|"
         rf"(?:WHEN\s+.+?(?:的结果为|IS)\s*)?{_OUTCOME})",
         item.strip(),
         re.I | re.S,
     )
 
 
-def _conditional_view(text, claim):
+def _conditional_view(text, claim, allowed_subjects=frozenset()):
     """Keep branch metadata local to the validator. Never modify the frozen claim."""
     unchanged = _BranchBinding(claim)
     if claim.statement_type != "formula":
@@ -322,14 +416,26 @@ def _conditional_view(text, claim):
     )
     negated = isinstance(test, (exp.Not, exp.NEQ))
     if not exact:
-        return _BranchBinding(claim, drift=True, inverted=not negated)
-    reps = _case_repetitions(text, claim)
-    if reps and reps == set(claim.exceptions):
-        non_rep_conditions = [c for c in claim.conditions if c not in reps]
-        if _conditions_consistent(non_rep_conditions, test, predicate, fallback, case):
-            return unchanged
         return _BranchBinding(claim, drift=True, inverted=True)
-    if not _conditions_consistent(claim.conditions, test, predicate, fallback, case):
+
+    agg_kind = outer_aggregate_kind(text)
+
+    def coverage_of(item):
+        return prove_case_fallback(
+            item,
+            predicate,
+            fallback,
+            test,
+            target=claim.target,
+            object_name=claim.object_name,
+            agg_kind=agg_kind,
+            allowed_subjects=allowed_subjects,
+        )
+
+    conditions = tuple(c for c in claim.conditions if coverage_of(c) != "complete")
+    if (claim.conditions and not conditions) or not _conditions_consistent(
+        conditions, test, fallback, case
+    ):
         return _BranchBinding(claim, drift=True, inverted=True)
     inverse = None
     if isinstance(test, exp.Not):
@@ -341,21 +447,41 @@ def _conditional_view(text, claim):
     fallbacks = complements = 0
     complete_fallback = False
     for item in claim.exceptions:
-        coverage = _fallback_coverage(item, predicate, fallback, test)
+        coverage = coverage_of(item)
+        if coverage == "partial":
+            # A one-sided annotation cannot discharge an excluded-member obligation.
+            return _BranchBinding(replace(claim, exceptions=()), drift=True, inverted=True)
         if coverage:
-            complete_fallback = coverage == "complete"
+            complete_fallback = True
             fallbacks += 1
+            continue
+        # An exact COALESCE repetition may accompany the WHEN condition (Wave 18).
+        # It proves neither a literal fallback nor an excluded-member obligation.
+        default = case.args["default"]
+        if (
+            conditions
+            and len(claim.exceptions) == 1
+            and item.strip() == f"ELSE {fallback}"
+            and isinstance(default, exp.Coalesce)
+            and isinstance(default.this, exp.Column)
+            and len(default.expressions) == 1
+            and default.expressions[0].is_string
+        ):
             continue
         # A complementary predicate describes FALSE only. UNKNOWN still takes ELSE.
         expression = item.strip()
         if fallback == "0" and isinstance(case.args["ifs"][0].args["true"], exp.Column):
             operand = case.args["ifs"][0].args["true"].sql(dialect="doris")
             expression = re.sub(rf"\s*时不计入\s*{re.escape(operand)}$", "", expression)
-        if ";" in expression or "--" in expression or "/*" in expression:
+        if not _clean_sql_tokens(expression):
             return _BranchBinding(claim, drift=True, inverted=True)
-        if re.match(r"(?i:else)\b", item.strip()) and not negated:
-            # Preserve the historical inversion-only receipt for a positive CASE.
-            return _BranchBinding(claim, inverted=True)
+        if (
+            not negated
+            and conditions == claim.conditions
+            and len(claim.exceptions) == 1
+            and re.fullmatch(r"(?i:else)\s+-?\d+(?:\.\d+)?", expression)
+        ):
+            return _BranchBinding(claim, drift=True, inverted=True, legacy_else_mismatch=True)
         parsed = _sql_expression(expression)
         if (
             inverse is None
@@ -367,9 +493,6 @@ def _conditional_view(text, claim):
         complements += 1
     if complements > 1:
         return _BranchBinding(claim, drift=True, inverted=True)
-    conditions = tuple(
-        c for c in claim.conditions if not _fallback_annotation(c, predicate, fallback, test)
-    )
     has_then = any(_has_then(c) for c in conditions)
     then_operand = case.args["ifs"][0].args["true"].sql(dialect="doris") if has_then else None
     view = replace(
@@ -543,8 +666,29 @@ def _matches_membership(target, predicate, members, identifiers):
     return bool(re.fullmatch(rf"(?:{complete}|\(\s*{complete}\s*\))", target))
 
 
+def _inventory_labels(scope, claim):
+    # Remove only a known owner and a grammatical connector, never arbitrary prefixes.
+    for match in re.finditer(r"[\u4e00-\u9fff]+?(?=条件)", scope or ""):
+        label = match[0]
+        for owner in (claim.target, claim.object_name):
+            if owner and label != owner and label.startswith(owner):
+                label = re.sub(r"^(?:计算中|在|的|中)", "", label[len(owner) :])
+                break
+        if _clean_label(label):
+            yield label
+
+
 def _validate_binding(
-    obl, linked, anchor, peers, conditional_view, *, source_text=None, same_claim=(), companion=()
+    obl,
+    linked,
+    anchor,
+    peers,
+    conditional_view,
+    *,
+    source_text=None,
+    same_claim=(),
+    companion=(),
+    allowed_subjects=frozenset(),
 ):
     if len(linked) != 1:
         return validate_semantic_binding(obl, linked, anchor, related_claims=peers)
@@ -555,10 +699,13 @@ def _validate_binding(
         return validate_semantic_binding(
             obl, linked, anchor, related_claims=peers, same_claim=same_claim, companion=companion
         )
-    branch = conditional_view(full_text, claim)
+    branch = conditional_view(full_text, claim, allowed_subjects)
     if not full_span:
         if obl.kind != "EXCEPTION":
-            return validate_semantic_binding(obl, linked, anchor, related_claims=peers)
+            # Preserve an independently proved partial-span defect on replay.
+            local = validate_semantic_binding(obl, linked, anchor, related_claims=peers)
+            if local or not branch.drift:
+                return local
         if (
             branch.fallback_exception is not None
             and not branch.drift
@@ -680,7 +827,12 @@ def _validate_binding(
             branch.view, exceptions=(*branch.view.exceptions, f"ELSE {branch.fallback_quantity}")
         )
         return validate_semantic_binding(obl, [view], anchor, related_claims=peers)
-    if branch.drift and not any(d.code == "FORMULA_OR_UNIT_DRIFT" for d in bound):
+    # A standalone mismatched ELSE historically produced inversion alone on ordinary facts.
+    if (
+        branch.drift
+        and not (branch.legacy_else_mismatch and obl.kind == "FACT" and obl.polarity == "REQUIRED")
+        and not any(d.code == "FORMULA_OR_UNIT_DRIFT" for d in bound)
+    ):
         bound.append(
             AuditDefect(code="FORMULA_OR_UNIT_DRIFT", severity="SUBSTANTIVE", quote=anchor.text)
         )
@@ -727,6 +879,8 @@ def evaluate_sources(sources, batch, inventories, votes, required_roles, index, 
         role: {r.source_id: r for r in inventories.get(role, ())} for role in required_roles
     }
     source_by_id = {source["id"]: source for source in sources}
+    shared_claims = defaultdict(set)
+    anchors = defaultdict(set)
     # Corroboration requires the same resolved evidence and the same single claim.
     covered = defaultdict(lambda: defaultdict(list))
     for role in required_roles:
@@ -739,6 +893,29 @@ def evaluate_sources(sources, batch, inventories, votes, required_roles, index, 
                 if d.disposition == "COVERED" and len(d.claim_ids) == 1:
                     anchor = index.obligation_evidence[role, key, d.obligation_id]
                     covered[key, anchor, d.claim_ids[0]][role].append(items[d.obligation_id])
+                    anchors[key, d.claim_ids[0]].add(anchor)
+
+    @cache
+    def allowed_subjects(key, cid, claim):
+        # Use one immutable proof context for both binding and structured grounding.
+        evidence = anchors.get((key, cid))
+        if not evidence or len(inv_maps) < 2 or claim.statement_type != "formula":
+            return frozenset()
+        branch = _conditional(unwrap_markdown_sql(source_by_id[key]["text"]))
+        if not branch or _single_column_name(branch[1]) is None:
+            return frozenset()
+        labels = [
+            frozenset(
+                label
+                for obligation in covered[key, anchor, cid].get(role, ())
+                for label in _inventory_labels(obligation.applies_to, claim)
+            )
+            for anchor in evidence
+            for role in required_roles
+        ]
+        common = frozenset.intersection(*labels)
+        return common if len(common) == 1 else frozenset()
+
     for role, rows in votes.items():
         inv_by_source = {r.source_id: r for r in inventories[role]}
         obligations = {
@@ -772,9 +949,16 @@ def evaluate_sources(sources, batch, inventories, votes, required_roles, index, 
                     anchor = index.obligation_evidence[role, key, oid]
                     obl = obligations[key][oid]
                     linked = [views[c] for c in disposition.claim_ids]
+                    if len(linked) > 1:
+                        shared_claims[key].update(disposition.claim_ids)
                     peers = tuple(related[obl.kind == "FORMULA", anchor].values())
                     supporting = (
                         covered[key, anchor, disposition.claim_ids[0]] if len(linked) == 1 else {}
+                    )
+                    subjects = (
+                        allowed_subjects(key, disposition.claim_ids[0], linked[0])
+                        if len(linked) == 1
+                        else frozenset()
                     )
                     bound = _validate_binding(
                         obl,
@@ -783,6 +967,7 @@ def evaluate_sources(sources, batch, inventories, votes, required_roles, index, 
                         peers,
                         conditional_view,
                         source_text=source_by_id[key]["text"],
+                        allowed_subjects=subjects,
                         same_claim=supporting.get(role, ()),
                         companion=tuple(
                             o for r, rows_ in supporting.items() if r != role for o in rows_
@@ -824,11 +1009,55 @@ def evaluate_sources(sources, batch, inventories, votes, required_roles, index, 
             )
             for c in claims[key]
         ]
+        adjusted_views = []
+        for c, view in zip(claims[key], views, strict=True):
+            branch = conditional_view(source["text"], view, allowed_subjects(key, c.id, view))
+            adjusted_views.append(branch.view)
+            if c.id not in shared_claims[key]:
+                continue
+            # Generic multi-claim binding cannot prove an individual CASE branch.
+            for failed, code in (
+                (branch.drift, "FORMULA_OR_UNIT_DRIFT"),
+                (branch.inverted, "NEGATION_INVERSION"),
+            ):
+                if failed and not any(d.claim_id == c.id and d.code == code for d in defects[key]):
+                    defects[key].append(
+                        AuditDefect(
+                            code=code, severity="SUBSTANTIVE", claim_id=c.id, quote=source["text"]
+                        )
+                    )
+                    det_refs[key].append(None)
+        # Claim-local annotation comparison only considers assertion and conditions.
+        # Keep non-plain scopes (operators, numbers, dates, restriction cues) on the full path.
+        plain = all(
+            v.unit in ("", "不适用")
+            and not v.exceptions
+            and not v.filters
+            and not any(v.interval)
+            and not v.formula
+            and (
+                not v.scope
+                or v.scope in ("全部", "不适用")
+                or (
+                    re.fullmatch(
+                        r"[\u4e00-\u9fffA-Za-z]+(?:[：:\-·/ ](?:[\u4e00-\u9fffA-Za-z]+))*",
+                        v.scope.strip(),
+                    )
+                    and not re.search(
+                        r"仅|只|限|除|排|不含|不得|必须|禁止|若|当|大于|小于|超过|以上|以下|至",
+                        v.scope,
+                    )
+                )
+            )
+            for v in adjusted_views
+        )
         structured = structured_defects(
             source["text"],
-            "\n".join(conditional_view(source["text"], v).view.text for v in views),
+            "\n".join(view.text for view in adjusted_views),
             intervals=claim_intervals(views),
             allow_subset=True,
+            claims=adjusted_views if plain else None,
+            raw_source=source["text"],
         )
         if any(d.code == "TEMPORAL_DRIFT" for d in structured) and _only_peer_intervals(
             source, claims[key], views, inv_maps
