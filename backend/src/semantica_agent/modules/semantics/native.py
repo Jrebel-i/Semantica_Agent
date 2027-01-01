@@ -238,7 +238,7 @@ class PendingMetric(Closed):
         )
         normalized = re.sub(r"\s+", " ", cleaned)
         if re.search(
-            r"[`;]|--|/\*|[a-z_]\w*\s*\.\s*[a-z_]|[a-z_]\w*\s*\(|\b(?:select|from|where|join|union|insert|update|delete|drop|case|when|group\s+by)\b|[a-z]+_\w+",
+            r"[`;]|--|/\*|[a-z_]\w*\s*\.\s*[a-z_]|[a-z_]\w*\s*\(|\b(?:select|from|where|join|union|insert|update|delete|drop|case|when|group\s+by)\b|(?<![a-z0-9_])(?:[a-z0-9]+_[a-z0-9_]*|_[a-z0-9_]+)",
             normalized,
             re.I | re.ASCII,
         ):
