@@ -141,4 +141,3 @@ def test_repeated_non_fallback_quantity_is_not_masked(predicate, placement, then
     )
     claim[placement].append(f"ELSE {fallback}")
     check(source, claim, [("CONDITION", "k", "REQUIRED")], DRIFT)
-

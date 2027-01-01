@@ -646,7 +646,9 @@ class PublicFieldResolver:
     catalog: Any
     used: dict[str, str] = field(default_factory=dict)
 
-    def resolve(self, reference: str, *, legacy_fallback=False) -> str | None:
+    def resolve(
+        self, reference: str, *, legacy_fallback=False, allow_partition_fallback=True
+    ) -> str | None:
         qualifier, _, name = reference.replace('"', "").replace("`", "").casefold().rpartition(".")
         sources = self.candidate.evidence.source_tables
         if not name or (qualifier and not compatible_tables([*sources, qualifier])):
@@ -660,17 +662,25 @@ class PublicFieldResolver:
             )
             label = item.label if item else None
         else:
-            pinned = self._pinned(name, qualifier)
+            pinned = self._pinned_column_label(name, qualifier)
             if pinned:
-                label = _safe_label(
-                    pinned, name, "", self.restricted, partition_proven=pinned == _PARTITION_LABEL
-                )
-            elif legacy_fallback and not self._has_pinned_labels():
-                label = _safe_label(
-                    self.document_names.get(name), name, self.document_lines, self.restricted
-                )
+                label = _safe_label(pinned, name, "", self.restricted)
             else:
-                return None
+                label = (
+                    _safe_label(
+                        self.document_names.get(name), name, self.document_lines, self.restricted
+                    )
+                    if legacy_fallback and not self._has_pinned_labels()
+                    else None
+                )
+                if (
+                    not label
+                    and allow_partition_fallback
+                    and self._pinned_partition(name, qualifier)
+                ):
+                    label = _safe_label(
+                        _PARTITION_LABEL, name, "", self.restricted, partition_proven=True
+                    )
         if not label:
             return None
         key = " ".join(_fold(label).split())
@@ -687,19 +697,27 @@ class PublicFieldResolver:
                     return True
         return False
 
-    def _pinned(self, name, qualifier):
+    def _pinned_column_label(self, name, qualifier):
         table = self.pinned_table(qualifier)
         if not table:
             return None
         if (label := table.column_label(name)) and label != _PARTITION_LABEL:
             return label
-        if (
-            name == table.unique_partition_column()
+        return None
+
+    def _pinned_partition(self, name, qualifier):
+        table = self.pinned_table(qualifier)
+        return bool(
+            table
+            and name == table.unique_partition_column()
             and not table.has_partition_label_conflict(name)
             and not self._document_partition_conflict(name)
-        ):
-            return _PARTITION_LABEL
-        return None
+        )
+
+    def _pinned(self, name, qualifier):
+        if label := self._pinned_column_label(name, qualifier):
+            return label
+        return _PARTITION_LABEL if self._pinned_partition(name, qualifier) else None
 
     def _document_partition_conflict(self, name):
         # Structural declarations can veto a role even though they cannot supply prose.

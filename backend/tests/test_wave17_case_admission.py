@@ -430,9 +430,14 @@ def test_grounded_exception_alone_prevents_execution(scope):
 
 
 @pytest.mark.parametrize(
-    "text", ["时间过滤: 继承外层查询的时间范围条件", "时间过滤: 继承外层 WHERE 的时间范围条件"]
+    "text,cond",
+    [
+        ("时间过滤: 继承外层查询的时间范围条件", "时间过滤: 继承外层查询的时间范围条件"),
+        ("时间过滤: 继承外层 WHERE 的时间范围条件", "时间过滤: 继承外层 WHERE 的时间范围条件"),
+        ("时间过滤: 继承外层 WHERE 的时间范围条件", "继承外层 WHERE 的时间范围条件"),
+    ],
 )
-def test_passive_time_inheritance_allows_execution(text):
-    plan = build("SUM(col_v)", combined=FILTER.replace(PROSE, text), filter_conditions=[text])
+def test_passive_time_inheritance_allows_execution(text, cond):
+    plan = build("SUM(col_v)", combined=FILTER.replace(PROSE, text), filter_conditions=[cond])
     assert not plan.review_blockers and plan.physical
     assert_public(plan)

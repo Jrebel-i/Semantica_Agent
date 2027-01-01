@@ -2277,8 +2277,20 @@ class NativePlan:
                 if combined:
                     public = combined[1]
                     values = (public.assertion, *public.conditions, *public.exceptions)
-                    prose = set(public.assertion.splitlines())
-                    if any(value.strip() not in prose for value in values[1:]):
+                    grounded = {
+                        part
+                        for line in public.assertion.splitlines()
+                        for part in (
+                            line.strip(),
+                            *(
+                                [re.split(r"[:：]", line, maxsplit=1)[1].strip()]
+                                if re.search(r"[:：]", line)
+                                else []
+                            ),
+                        )
+                        if part
+                    }
+                    if any(value.strip() not in grounded for value in values[1:]):
                         continue
                     if count != 1 or any(
                         _SQL_COMMENT.search(value)
@@ -2782,7 +2794,15 @@ class NativePlan:
             fact = project_fact(
                 fact, self._input_restrictions if identity else self.restricted_identifiers
             )
-            if fact.needs_prose and fact.predicate and (label := resolver.resolve(fact.field_name)):
+            if (
+                fact.needs_prose
+                and fact.predicate
+                and (
+                    label := resolver.resolve(
+                        fact.field_name, allow_partition_fallback=fact.public_field == "该字段"
+                    )
+                )
+            ):
                 fact = fact.model_copy(update={"public_field": label})
             elif (
                 logical_name

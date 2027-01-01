@@ -4,7 +4,8 @@ import re
 import unicodedata
 
 from semantica_agent.semantic_audit.public_text import (
-    contains_sql_arithmetic,
+    _QUOTED_SUBTRACTION,
+    _normalize_subtraction,
     contains_sql_clause_or_operator,
     mask_metadata_title_dashes,
 )
@@ -54,9 +55,11 @@ def mask_title_separators(text: str) -> str:
 
 
 def rule_has_expression(value: str) -> bool:
-    text = unicodedata.normalize("NFKC", mask_title_separators(value))
+    text = _normalize_subtraction(unicodedata.normalize("NFKC", mask_title_separators(value)))
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    if contains_sql_clause_or_operator(text) or ("-" in text and contains_sql_arithmetic(text)):
+    if contains_sql_clause_or_operator(text) or (
+        "'" in text and "-" in text and _QUOTED_SUBTRACTION.search(text)
+    ):
         return True
     text = _MD_BULLET.sub(" ", text)
     text = _CALENDAR_DATE.sub(" ", _RULE_CODE.sub("CODE", text))
