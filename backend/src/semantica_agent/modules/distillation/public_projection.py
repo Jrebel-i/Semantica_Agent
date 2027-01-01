@@ -9,7 +9,10 @@ from urllib.parse import unquote
 
 from semantica_agent.modules.semantics.extensions import mask_title_separators, rule_has_expression
 from semantica_agent.semantic_audit.grounding import validate_public_content
-from semantica_agent.semantic_audit.public_text import unsafe_public_text
+from semantica_agent.semantic_audit.public_text import (
+    contains_sql_clause_or_operator,
+    unsafe_public_text,
+)
 
 
 @dataclass(frozen=True)
@@ -58,13 +61,18 @@ def identifier_tokens(text):
     return set(re.findall(r"[a-z0-9_]+", _fold(text)))
 
 
+def _rendered(text):
+    decoded = html.unescape(text)
+    return re.sub(r"\\([!-/:-@\[-`{-~])", r"\1", decoded)
+
+
 def _restricted(text: str, identifiers: Collection[str]) -> bool:
     if not identifiers:
         return False
     raw = _fold(text)
     forms = {raw}
-    if any(mark in raw for mark in "&*`_"):
-        decoded = _fold(html.unescape(text)) if "&" in raw else raw
+    if any(mark in raw for mark in "&*`_\\"):
+        decoded = _fold(_rendered(text))
         visible = decoded.translate(_INLINE_MARKS)
         # Preserve literal underscores as well as the visible emphasized words.
         unwrapped = re.sub(r"[a-z0-9_]+", lambda match: match[0].strip("_"), visible)
@@ -93,8 +101,97 @@ _GROUPING = re.compile(
 )
 
 
-def grouping_field(rule):
-    if rule.statement_type == "definition" and (row := _GROUPING.fullmatch(rule.assertion.strip())):
+@dataclass(frozen=True)
+class AttributedDefinition:
+    description: str
+    reference: str
+
+
+_ATTRIBUTION = re.compile(
+    r"(?P<separator>[,，(（])[ \t]*"
+    r"(?:对应|来自|映射到|(?:mapped[ \t]+to|from|correspond(?:s|ing)[ \t]+to)(?=[ \t]))"
+    r"[ \t]*(?P<tick>`?)(?P<reference>[a-z_]\w*(?:\.[a-z_]\w*){1,2})(?P=tick)[ \t]*"
+    r"(?P<close>[)）]?)[。.]?\Z",
+    re.I | re.ASCII,
+)
+
+
+_DEPENDENT_END = re.compile(
+    r"(?:[,;:、(]|(?:不|非|未|无|否|并非|不是|不为|不能|或者|以及|但是|而|且|与|或)"
+    r"|\b(?:when|otherwise|and|or|but|nor|only)"
+    r"|\b(?:is|are|was|were|does|do|did|with|from|to|of|for|by|as|on|in|without|may|might|can|"
+    r"could|should|would|must|will|has|have|had|either|neither)"
+    r"|\b(?:if|unless|whether|except|provided|assuming)\b[^,;.!?]*"
+    r"|(?:如果|除非|仅当|若|假如|倘若|只有|否则)[^,;。]*"
+    r"|(?:不|未|非|无)(?:是|应|能|可)?(?:对应|映射|来自|使用|关联|适用)(?:到|于)?"
+    r"|\b(?:not|no|never|cannot|\w+n['’]t)(?:\s+[a-z]+)*)$",
+    re.ASCII,
+)
+
+
+def _unsafe_attributed_text(text):
+    folded = _fold(_rendered(text)).translate(_INLINE_MARKS)
+    return (
+        re.search(r"[a-z_]\w*\s*\.\s*[a-z_]|[a-z_]\w*_\w+|\bselect\b", folded, re.ASCII)
+        or contains_sql_clause_or_operator(folded)
+        or unsafe_public_text(folded)
+    )
+
+
+def attributed_fields_safe(rule, restricted):
+    for text in (
+        rule.assertion, rule.display_label or rule.target, rule.business_domain, rule.object,
+        rule.applicable_scope, rule.grain, rule.precision, rule.unit,
+        rule.effective_from, rule.effective_to,
+        *rule.conditions, *rule.exceptions,
+    ):
+        if not text:
+            continue
+        prose = project_public_prose(
+            text, source_text=rule.assertion, restricted_identifiers=restricted
+        )
+        if not prose or _unsafe_attributed_text(text) or _unsafe_attributed_text(prose.text):
+            return False
+    return True
+
+
+def attributed_definition(rule) -> AttributedDefinition | None:
+    """Split only a complete two-cell definition with a terminal provenance clause."""
+    if rule.statement_type != "definition" or rule.formula or "|" not in rule.assertion:
+        return None
+    if len(rule.assertion.splitlines()) != 1:
+        return None
+    row = rule.assertion.strip().removeprefix("|").removesuffix("|")
+    cells = [cell.strip() for cell in row.split("|")]
+    if len(cells) != 2 or not cells[0] or cells[0] not in (rule.target, rule.object):
+        return None
+    if re.search(r"\bselect\b", _fold(_rendered(cells[1])), re.ASCII):
+        return None
+    match = _ATTRIBUTION.search(cells[1])
+    if not match or match["close"] != {"(": ")", "（": "）"}.get(match["separator"], ""):
+        return None
+    description = cells[1][:match.start()].strip()
+    reference = match["reference"]
+    rendered = _fold(_rendered(description)).translate(_INLINE_MARKS).strip()
+    if (
+        sum(ch.isalpha() for ch in rendered) < 2
+        or rendered.count("(") != rendered.count(")")
+        or description in (rule.target, rule.object)
+        or re.fullmatch(r"[a-z_][a-z0-9_]*|暂无|未知|不适用|待确认", description, re.I | re.ASCII)
+        or _DEPENDENT_END.search(rendered.rstrip("。.!? "))
+        or _unsafe_attributed_text(description)
+        or not project_public_prose(
+            description, source_text=rule.assertion, restricted_identifiers=reference.split(".")
+        )
+    ):
+        return None
+    return AttributedDefinition(description, reference)
+
+
+def grouping_field(rule, *, include_formula: bool = False):
+    if rule.statement_type != "definition" or (rule.formula and not include_formula):
+        return None
+    if row := _GROUPING.fullmatch(rule.assertion.strip()):
         # A three-cell capability row without field-specific ownership is physical dimension
         # evidence. Field-specific assertions and explicit four-cell declarations carry prose.
         if (

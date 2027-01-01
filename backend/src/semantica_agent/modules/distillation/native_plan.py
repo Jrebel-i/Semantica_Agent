@@ -8,7 +8,7 @@ from collections import defaultdict, deque
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import StrEnum
-from functools import cache
+from functools import cache, partial
 from graphlib import CycleError, TopologicalSorter
 from itertools import product
 from urllib.parse import unquote
@@ -46,10 +46,13 @@ from .evidence_identity import (
 from .feedback import digest
 from .field_label_evidence import (
     PublicFieldResolver,
-    _verified_lines,
     candidate_identifiers,
+    declared_identifiers,
     has_explicit_mapping,
+    mapping_matches_reference,
+    presentation_heading,
     structural_field,
+    verified_declaration_lines,
     verified_field_labels,
 )
 from .filter_facts import FilterFact, project_fact, public_filter_text, verify_delivered_facts
@@ -59,6 +62,8 @@ from .migration_mappings import BindingOutcome, assess_definition_binding
 from .migration_topics import process_units, route_processes, topic_key
 from .public_projection import (
     _restricted,
+    attributed_definition,
+    attributed_fields_safe,
     exposes_identifier,
     grouping_field,
     project_grouping,
@@ -234,6 +239,76 @@ def _public_label_ok(name: str, restricted=(), *, enforce_restricted: bool = Fal
     if enforce_restricted and restricted and _restricted(normalized, restricted):
         return False
     return not validate_public_content([name], restricted_identifiers=restricted)
+
+
+def _heading_chains(lines):
+    """Index open ATX headings by source line. Equal depths close siblings."""
+    chains = {}
+    stack = []
+    fence = ""
+    for number, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = ""
+        elif marker := re.match(r"`{3,}|~{3,}", line):
+            fence = marker[0]
+        elif heading := re.fullmatch(r"(#{1,6})(?:[ \t]+(.*))?", line):
+            depth = len(heading[1])
+            while stack and stack[-1][0] >= depth:
+                stack.pop()
+            stack.append((depth, number, heading[2]))
+        chains[number] = tuple(stack)
+    return chains
+
+
+def _section_scope(rule, candidate, lines, number, formulas, chains, allowed):
+    owner = candidate.claim.statement
+    def root_at(n):
+        chain = chains[n]
+        return chain[0] if chain and chain[0][0] == 1 else None
+
+    ancestors = chains[number]
+    root = root_at(number)
+    defaults = ("全部", "不适用")
+    if owner.applicable_scope not in defaults and (not root or root[2] != owner.applicable_scope):
+        return False
+    if _norm_scope(rule.applicable_scope) not in (_norm_scope(owner.applicable_scope), *defaults):
+        if not ancestors or ancestors[-1][2] != rule.applicable_scope:
+            return False
+
+    def governed(number):
+        return root_at(number) == root and all(
+            allowed(n)
+            and (
+                (
+                    level == 1
+                    and (
+                        owner.applicable_scope not in defaults
+                        or presentation_heading(lines[n - 1], structural=True)
+                    )
+                )
+                or (level > 1 and presentation_heading(lines[n - 1], structural=True))
+            )
+            for level, n, _ in chains[number]
+        )
+
+    if not governed(number):
+        return False
+    for span in candidate.claim.spans():
+        if not 1 <= span.start_line <= span.end_line <= len(lines) or not all(
+            governed(n) for n in range(span.start_line, span.end_line + 1)
+        ):
+            return False
+    start = root[1] if root else 1
+    # A span crossing the H1 boundary competes at the first line of this section.
+    return not any(
+        span.end_line >= start and (
+            span.start_line > len(lines) or root_at(max(start, span.start_line)) == root
+        )
+        for claim in formulas if claim is not candidate.claim
+        for span in claim.spans()
+    )
 
 
 def _project(text, source_text, restricted, *, allow_expression=False, strict_sql=True):
@@ -1908,7 +1983,11 @@ class NativePlan:
         for candidate, _, _ in verified:
             # Keep physical dimension contributions on the variant. Route the
             # assertion separately so missing ownership or labels fail validation.
-            grouping_peers = {id(p) for p in candidate.peers if grouping_field(p.statement)}
+            grouping_peers = {
+                id(p)
+                for p in candidate.peers
+                if grouping_field(p.statement, include_formula=True)
+            }
             variants.difference_update(grouping_peers)
             candidate.peers[:] = [p for p in candidate.peers if id(p) not in grouping_peers]
             evidence = candidate.evidence
@@ -1923,6 +2002,22 @@ class NativePlan:
             for pair in source_pairs(candidate.claim):
                 owners[pair].append(candidate)
 
+        formulas = defaultdict(list)
+        attributions = {}
+        declarations = set()
+        for claim in self.claims:
+            identifiers = set(declared_identifiers(claim.statement))
+            if identifiers:
+                declarations.add(id(claim))
+                self.restricted_identifiers.update(identifiers)
+            if attribution := attributed_definition(claim.statement):
+                attributions[id(claim)] = attribution
+                self.restricted_identifiers.update(attribution.reference.split("."))
+            if claim.statement.statement_type == "formula":
+                for pair in source_pairs(claim):
+                    formulas[pair].append(claim)
+
+        documents = {}
         resolvers = {}
         for claim in self.claims:
             rule = claim.statement
@@ -1930,13 +2025,41 @@ class NativePlan:
                 continue
             role = structural_field(rule)
             field = role or grouping_field(rule)
-            if not field:
+            attribution = attributions.get(id(claim))
+            if not field and not attribution:
                 continue
-            self.restricted_identifiers.add(field)
+            if field:
+                self.restricted_identifiers.add(field)
             pairs = source_pairs(claim)
-            if len(pairs) != 1 or has_explicit_mapping(claim):
+            if len(pairs) != 1:
                 continue
             pair = next(iter(pairs))
+            if pair not in documents:
+                lines = self.document_texts.get(pair, "").splitlines()
+                documents[pair] = lines, _heading_chains(lines)
+            lines, chains = documents[pair]
+            locations = set(
+                verified_declaration_lines(
+                    claim, lines, self.document_lines.get(pair, {}), table_row=bool(attribution),
+                    grouping=field if not role else None,
+                )
+            )
+            if len(locations) != 1:
+                continue
+            numbers = locations.pop()
+            if not all(self._label_line_allowed(rule, pair, n) for n in numbers):
+                continue
+            if attribution:
+                if has_explicit_mapping(claim) and not mapping_matches_reference(
+                    claim, attribution.reference
+                ):
+                    continue
+                public = rule.model_copy(update={"assertion": attribution.description})
+                if attributed_fields_safe(public, self.restricted_identifiers):
+                    self._public_rules[id(claim)] = public
+                continue
+            if has_explicit_mapping(claim):
+                continue
             matches = []
             for candidate in owners[pair]:
                 owner = candidate.claim.statement
@@ -1944,8 +2067,10 @@ class NativePlan:
                     source_pairs(candidate.claim) == pairs
                     and owner.business_domain == rule.business_domain
                     and rule.target.casefold() == owner.target.casefold()
-                    and _norm_scope(rule.applicable_scope)
-                    in (_norm_scope(owner.applicable_scope), "全部", "不适用")
+                    and _section_scope(
+                        rule, candidate, lines, numbers[-1], formulas[pair], chains,
+                        partial(self._label_line_allowed, rule, pair),
+                    )
                     and overlaps(
                         rule.effective_from,
                         rule.effective_to,
@@ -1957,18 +2082,19 @@ class NativePlan:
             if len(matches) != 1:
                 continue
             candidate = matches[0]
-            lines = self.document_texts.get(pair, "").splitlines()
-            if not any(
-                line == rule.assertion.strip()
-                and self._label_line_allowed(rule, pair, span.start_line)
-                for line, span in _verified_lines(
-                    claim, lines, self.document_lines.get(pair, {}), public_only=True
-                )
-            ):
-                continue
+            if id(candidate) not in resolvers:
+                resolver = resolvers[id(candidate)] = self._field_resolver(candidate)
+                for fact in candidate.filter_facts:
+                    if fact.predicate:
+                        resolver.resolve(fact.field_name)
+            resolver = resolvers[id(candidate)]
             if role:
-                # A complete, verified role caption identifies a private dependency only.
-                if any(
+                # A private dependency needs column proof, never a guessed public label.
+                table = resolver.pinned_table()
+                count = sum(1 for c in table.columns if c.casefold() == field) if table else 0
+                if count > 1:
+                    continue
+                if count == 1 or any(
                     fact.field_name.split(".")[-1].strip('"`').casefold() == field
                     for fact in candidate.filter_facts
                     if fact.predicate
@@ -1976,13 +2102,11 @@ class NativePlan:
                     candidate.peers.append(claim)
                     variants.add(id(claim))
                 continue
-            if id(candidate) not in resolvers:
-                resolver = resolvers[id(candidate)] = self._field_resolver(candidate)
-                for fact in candidate.filter_facts:
-                    if fact.predicate:
-                        resolver.resolve(fact.field_name)
-            if label := resolvers[id(candidate)].resolve(field):
+            if label := resolver.resolve(field):
                 self._public_rules[id(claim)] = project_grouping(rule, field, label)
+
+        # A failed proof cannot fall through to ordinary business prose.
+        return (declarations | attributions.keys()) - variants - self._public_rules.keys()
 
     def _field_resolver(self, candidate):
         rule = candidate.claim.statement
@@ -3352,7 +3476,7 @@ class NativePlan:
         self._input_restrictions = self.restricted_identifiers.copy()
         self.restricted_identifiers.update(self._evidence_identifiers)
         variants, verified = self._plan_variants() if self.warehouse else (set(), [])
-        self._prepare_public_fields(verified, variants)
+        rejected_declarations = self._prepare_public_fields(verified, variants)
         self._derived_identifiers = self.restricted_identifiers - self._input_restrictions
         for claim in self.claims:
             rule = self._public_rules.get(id(claim), claim.statement)
@@ -3380,7 +3504,7 @@ class NativePlan:
                 rule = rule.model_copy(update={"grain": "不适用"})
             if contains_abbreviated_aggregate(rule.assertion):
                 code, message = "AGGREGATE_OWNER_UNPROVEN", "请核对同篇文档中唯一的完整聚合公式依据"
-            elif not _business_compatible(
+            elif id(claim) in rejected_declarations or not _business_compatible(
                 rule,
                 restricted=self.restricted_identifiers,
                 source_text=self._source_excerpts(claim),
@@ -3460,6 +3584,25 @@ class NativePlan:
                 if c.destination not in ("review_blocker", "conflict"):
                     c.route("", "", "")
 
+    @property
+    def blocker_diagnostics(self):
+        """Group direct decisions by frozen source, counting collateral separately."""
+        result = {}
+        for claim in self.claims:
+            if claim.destination not in ("review_blocker", "conflict"):
+                continue
+            key = claim.statement.business_domain, _norm_operand(claim.statement.target)
+            entry = result.setdefault(key, {"direct": [], "collateral_count": 0})
+            if claim.dependency_cause == "same_target_collateral":
+                entry["collateral_count"] += 1
+            elif not claim.dependency_cause:
+                entry["direct"].append({
+                    "codes": tuple(dict.fromkeys(k.split(":")[0] for k in claim.diagnostics))
+                    or (claim.blocker_code or claim.destination,),
+                    "sources": tuple(claim.spans()),
+                })
+        return result
+
     def _isolate_blocked(self, verified):
         """Close over targets, inseparable siblings and downstream business references."""
 
@@ -3474,7 +3617,7 @@ class NativePlan:
             rule = claim.statement
             target = key(claim)
             if claim.destination in ("review_blocker", "conflict"):
-                blocked[target] = claim.reason
+                blocked.setdefault(target, claim.reason)
                 if validate_public_content(rule.assertion):
                     unsafe_spans.update(tuple(s.model_dump().values()) for s in claim.spans())
                 if contains_abbreviated_aggregate(rule.assertion):

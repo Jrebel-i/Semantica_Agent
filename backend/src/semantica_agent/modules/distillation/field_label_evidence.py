@@ -9,11 +9,12 @@ from dataclasses import dataclass, field, replace
 from itertools import combinations
 from typing import Any
 
+from semantica_agent.modules.semantics.extensions import rule_has_expression
 from semantica_agent.semantic_audit.grounding import expression_identifiers
 
 from .evidence_identity import evidence_fingerprint, semantic_fingerprint
 from .filter_facts import FilterFact
-from .public_projection import _fold, identifier_tokens, project_public_prose
+from .public_projection import _fold, _rendered, identifier_tokens, project_public_prose
 from .topic_evidence import SourceSpan
 
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
@@ -194,9 +195,30 @@ def _single_mapping(items):
     return fields.pop(), max(tables, key=lambda t: (len(t), t), default=None)
 
 
-def _verified_lines(claim, raw_lines, document_lines, *, public_only=False):
+def mapping_matches_reference(claim, reference):
+    """Each candidate must independently prove the same column and compatible table."""
+    table, column = reference.casefold().rsplit(".", 1)
+    tables = {table}
+    for item in _mapping_items(claim):
+        if not _explicit(item):
+            if item.get("proposed_table_ref") or item.get("verified_b_table_fqn"):
+                return False
+            continue
+        mapping = _single_mapping((item,))
+        if not mapping or mapping[0] != column or not mapping[1]:
+            return False
+        origin = mapping[1].casefold()
+        for name in (origin, item.get("proposed_table_ref"), item.get("verified_b_table_fqn")):
+            if name and name.casefold() != table and not name.casefold().endswith("." + table):
+                return False
+        tables.add(origin)
+    return compatible_tables(tables)
+
+
+def _verified_lines(claim, raw_lines, document_lines, *, public_only=False, source_only=None):
     key = semantic_fingerprint(claim.statement)
-    for source in claim.sources:
+    sources = claim.sources if source_only is None else (source_only,)
+    for source in sources:
         if public_only and getattr(source, "status", None) not in (None, "MERGED"):
             continue
         if not getattr(source, "fingerprint", None) or not any(
@@ -224,6 +246,7 @@ def _verified_lines(claim, raw_lines, document_lines, *, public_only=False):
             if (
                 anchor["start_line"] != anchor["end_line"]
                 and line.strip() not in claim.statement.assertion
+                and source_only is None
             ):
                 continue
             yield line.strip(), span
@@ -316,20 +339,156 @@ def _ambiguous_token(token):
     )
 
 
+def _competing_row(line, expected, *, table_row, grouping):
+    cells = [c.strip() for c in line.strip("|").split("|")]
+    if len(cells) < 2:
+        return False
+    if table_row:
+        subject = expected.strip("|").split("|", 1)[0].strip()
+        return (
+            cells[0].strip("`").casefold() == subject.strip("`").casefold()
+            and line.strip("|").strip() != expected.strip("|").strip()
+        )
+    return (
+        grouping and cells[0].strip("`").casefold() == grouping
+        and len(cells) >= 3 and line != expected
+    )
+
+
+def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=False, grouping=None):
+    """Match the complete assertion within one frozen source, never across excerpts."""
+    expected = [s.strip() for s in claim.statement.assertion.splitlines() if s.strip()]
+    if not expected or not raw_lines:
+        return
+    locations = set()
+    captions = set()
+    if not (table_row or grouping):
+        captions = {key for key, _ in _caption_fields(expected[-1])}
+    for source in claim.sources:
+        verified = _verified_lines(
+            claim, raw_lines, document_lines, public_only=True, source_only=source
+        )
+        matched = []
+        for line, span in verified:
+            if not line:
+                continue
+            if captions and line != expected[-1] and any(
+                key in captions for key, _ in _caption_fields(line)
+            ):
+                return
+            if (table_row or grouping) and _competing_row(
+                line, expected[0], table_row=table_row, grouping=grouping
+            ):
+                return
+            number = span.start_line
+            if matched and any(s.strip() for s in raw_lines[matched[-1]:number - 1]):
+                matched.clear()
+            if table_row and line.startswith("|") and line.endswith("|") and line.count("|") == 3:
+                if line[1:-1].strip() == expected[0]:
+                    line = expected[0]
+            if line != expected[len(matched)]:
+                matched.clear()
+                if line != expected[0]:
+                    continue
+            matched.append(number)
+            if len(matched) == len(expected):
+                locations.add(tuple(matched))
+                matched.clear()
+    yield from locations
+
+
+def presentation_heading(line, *, structural=False):
+    # Share the shorthand qualifier guard without introducing an import cycle.
+    from .sql_variant_plan import _HEADING_QUALIFIER
+
+    match = re.fullmatch(r"(#{1,6})[ \t]+([^\W_]+(?:[ \t]+[^\W_]+)*)", line.strip())
+    if not match:
+        return None
+    title = match[2]
+    folded = _fold(title)
+    if (
+        _HEADING_QUALIFIER.search(folded)
+        or rule_has_expression(title)
+        or re.search(
+            r"必须|需要|包含|适用|范围|默认|强制|满足|针对|按|大于|小于|等于|"
+            r"\b(?:must|required|include[ds]?|excluding|excluded|filters?|filtered|conditions?|"
+            r"scope|for|unless|never|select|having|between|and|or|excepting|without|limited)\b",
+            folded,
+        )
+    ):
+        return False
+    if not structural:
+        return True
+    # An arbitrary noun phrase may designate a separate business scope. Only
+    # structural terms can establish equivalence across different scope titles.
+    return all(_SECTION_TERM.fullmatch(word) for word in folded.split())
+
+
+_SECTION_TERM = re.compile(
+    r"(?:时间|日期|字段|维度|分组|依赖|聚合|计算|指标|公式|来源|表|数据|列|语义|"
+    r"可拆解性|可用性|能力|说明|定义|方式|信息|元数据|表达式)+|"
+    r"time|date|temporal|fields?|columns?|dependencies|dependency|dimensions?|"
+    r"grouping|capabilities|capability|semantics|metadata|summary|formula|source|"
+    r"tables?|aggregation|calculation|expressions?|description|definitions?|details|support"
+)
+
+
+def _plain_caption(text):
+    return re.sub(r"[*_`~]+", "", _rendered(text)).strip()
+
+
+def _caption_fields(line):
+    text = _BULLET.sub("", line.strip())
+    if "|" in text:
+        cells = [cell.strip() for cell in text.removeprefix("|").removesuffix("|").split("|")]
+        if len(cells) == 2:
+            for caption, value in (cells, cells[::-1]):
+                if key := _structural_caption(_plain_caption(caption)):
+                    yield key[0], value
+    elif pair := re.fullmatch(r"(.+?)\s*(?:[:：为是]|\bis\b)\s*(.+)", text, re.I):
+        if key := _structural_caption(_plain_caption(pair[1])):
+            yield key[0], pair[2]
+    elif reverse := re.fullmatch(rf"({_TOKEN})\s*(?:（([^（）]+)）|\(([^()]+)\))", text):
+        if key := _structural_caption(_plain_caption(reverse[2] or reverse[3])):
+            yield key[0], reverse[1]
+
+
+def declared_identifiers(rule):
+    """Discovery is deliberately independent of heading, ownership and proof."""
+    if rule.statement_type != "definition":
+        return
+    for line in rule.assertion.splitlines():
+        for _, value in _caption_fields(line):
+            for token in re.findall(_REF, _rendered(value)):
+                yield from token.casefold().split(".")
+        if "|" in line:
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) > 2 and any(_structural_caption(_plain_caption(cell)) for cell in cells):
+                for cell in cells:
+                    if not _structural_caption(_plain_caption(cell)) and re.fullmatch(_TOKEN, cell):
+                        yield from cell.strip("`").casefold().split(".")
+        if row := re.match(rf"\s*\|\s*`?({_NAME})`?\s*\|\s*[✅❌]", line):
+            yield row[1].casefold()
+
+
 def structural_field(rule):
     if (
         rule.statement_type != "definition"
+        or rule.formula
         or rule.conditions
         or rule.exceptions
         or rule.effective_from
         or rule.effective_to
     ):
         return None
-    declaration = _field_declaration(rule.assertion)
-    if declaration:
-        field, table, name = declaration
-        if not table and name and _structural_caption(name):
-            return field
+    lines = [line.strip() for line in rule.assertion.splitlines() if line.strip()]
+    if len(lines) == 2 and presentation_heading(lines[0], structural=True):
+        lines = lines[1:]
+    if len(lines) != 1:
+        return None
+    values = [value for _, value in _caption_fields(lines[0])]
+    if len(values) == 1 and re.fullmatch(rf"`{_NAME}`|{_NAME}", values[0]):
+        return values[0].strip("`").casefold()
     return None
 
 
@@ -489,6 +648,10 @@ class PublicFieldResolver:
         return False
 
     def _pinned(self, name, qualifier):
+        table = self.pinned_table(qualifier)
+        return table.column_label(name) if table else None
+
+    def pinned_table(self, qualifier=""):
         from .sql_variant_admission import PinnedTableProof
 
         sources = self.candidate.evidence.source_tables
@@ -509,7 +672,7 @@ class PublicFieldResolver:
             )
         ):
             return None
-        return table.column_label(name)
+        return table
 
 
 def resolve_public_field(
