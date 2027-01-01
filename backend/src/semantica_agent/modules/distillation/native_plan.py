@@ -47,15 +47,21 @@ from .evidence_identity import (
 )
 from .feedback import digest
 from .field_label_evidence import (
+    _OBSERVATION,
     PublicFieldResolver,
     _original,
     _verified_lines,
     candidate_identifiers,
     declared_identifiers,
+    dictionary_context,
+    dictionary_fields,
+    grouping_declaration,
     has_explicit_mapping,
     mapping_matches_reference,
     presentation_heading,
+    project_dictionary,
     structural_field,
+    unique_dictionary_label,
     verified_declaration_lines,
     verified_field_labels,
 )
@@ -77,7 +83,12 @@ from .public_projection import (
     project_grouping,
     project_public_prose,
 )
-from .semantic_decision import _conditional, _fallback_coverage
+from .semantic_decision import (
+    _clean_sql_tokens,
+    _conditional,
+    outer_aggregate_kind,
+    prove_case_fallback,
+)
 from .sql_variant_admission import (
     AdmissionBlocker,
     PinnedZoneBCatalog,
@@ -339,11 +350,6 @@ def _section_scope(rule, candidate, lines, number, formulas, chains, allowed, *,
     )
 
 
-_OBSERVATION = re.compile(
-    r"\|[ \t]*(`?)(?P<field>[a-z_]\w*)\1[ \t]*\|[ \t]*(`?)(?P=field)[ \t]*=[ \t]*"
-    r"(?:'[^'|`\r\n=]+'|-?\d+(?:\.\d+)?)\3[ \t]*\|[ \t]*\d+[ \t]*\|[ \t]*"
-    r"(?:100(?:\.0+)?|\d{1,2}(?:\.\d+)?)%[ \t]*\|", re.I | re.ASCII,
-)
 _DISTRIBUTION_SCOPE = re.compile(
     r"仅|只|限|若|除外|不含|不包括|须按|必为|应当|一律|不得|禁止|"
     r"去掉|去除|剔除|排除|过滤|筛选|保留|务必|必须|先|再|后|的|须|应|作废|有效|无效|"
@@ -559,6 +565,19 @@ def _unique_field_label(resolver, reference, *, require_pinned=False):
     return label
 
 
+def _grouping_explanation_matches(declaration, label, field):
+    if not declaration:
+        return True
+    explanation = declaration[2].removesuffix("。")
+    return any(
+        re.fullmatch(
+            rf"(?:(?:支持|可)按\s*{re.escape(name)}\s*(?:分组|拆解)|"
+            rf"{re.escape(name)}\s*可(?:分组|拆解))", explanation,
+        )
+        for name in (label, field, f"`{field}`")
+    )
+
+
 def _declaration_identifiers(rule):
     if rule.statement_type == "filter" and "\n" in rule.assertion:
         rule = rule.model_copy(update={"statement_type": "definition"})
@@ -640,7 +659,38 @@ def _project(text, source_text, restricted, *, allow_expression=False, strict_sq
     return prose.text if prose else None
 
 
+_PROVENANCE_KEY = re.compile(
+    r"(?:来源|源|原文|文档|内容|SQL)?指纹|变体[ _-]?(?:标识符?|编号|ID)|"
+    r"(?:提取|抽取|采集|提炼|来源)(?:来源|日期|时间|使用次数|使用频次|统计|使用统计)|"
+    r"(?:source[ _-]?)?fingerprint|variant[ _-]?id|extraction[ _-]?(?:origin|date|time)|"
+    r"source[ _-]?usage(?:[ _-]?(?:count|stats|date))?", re.I,
+)
+
+
+_PROVENANCE_ASSIGNMENT = re.compile(
+    rf"(?:{_PROVENANCE_KEY.pattern})[ `*]*[:：=]", re.I,
+)
+
+
+def _provenance_only(rule):
+    if rule.statement_type != "definition":
+        return False
+    for text in (
+        rule.target, rule.object, rule.display_label, rule.applicable_scope,
+        rule.assertion, *rule.conditions, *rule.exceptions,
+    ):
+        if _PROVENANCE_ASSIGNMENT.search(text or ""):
+            return True
+        for cell in re.split(r"[|\r\n；;（()），,]", text or ""):
+            key = re.split(r"[:：=]|(?:为|是)", cell.strip(" \t`*-#"), maxsplit=1)[0]
+            if _PROVENANCE_KEY.fullmatch(key.strip(" `*")):
+                return True
+    return False
+
+
 def _public_rule(rule, source_text, restricted):
+    if _provenance_only(rule):
+        return None
     description = rule.assertion
     if rule.statement_type == "definition" and rule.object in ("数据范围", "数据快照"):
         match = re.fullmatch(r"(数据范围|数据快照)[ \t]*=[ \t]*([^=\r\n`]+)", description)
@@ -715,51 +765,45 @@ _FALLBACK_TRIGGER = re.compile(
     r"(?P<subject>(?i:WHEN)[ \t]+条件|\w*?)"
     r"(?:为假或(?:为)?未知|不成立或(?:为)?未知|未判定为真|不为真)时[ \t]*[,，]?[ \t]*"
 )
-_CONTRIBUTION = re.compile(r"该记录对(.*?)(求和|汇总|总和|计数|均值)?的贡献为[ \t]*")
 
 
-def _complete_fallback(item, rule, branch, allowed_subjects):
+def _complete_fallback(item, rule, branch, allowed_subjects, agg_kind=None):
     predicate, test, fallback, _, _, case = branch
-    if not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?|(?i:NULL)|'(?:[^'\\]|\\.|'')*'", fallback):
-        return False
+    if agg_kind is None and case.parent is not None:
+        agg_kind = outer_aggregate_kind(rule.formula)
     text = item.strip()
-    trigger = _FALLBACK_TRIGGER.match(text)
-    subject = trigger["subject"] if trigger else ""
-    anaphora = ("", "条件", "该条件", "上述条件", "此条件", "判断条件", "筛选条件", "某条件")
-    if subject not in anaphora and not re.fullmatch(r"(?i:WHEN)[ \t]+条件", subject):
-        columns = {tuple(c.parts) for c in test.find_all(exp.Column)}
-        if len(columns) != 1:
+    if "贡献" in text.replace(fallback, "") and agg_kind != "SUM":
+        # A bare CASE can name its exact owner, but has no implicit additive result.
+        if agg_kind is not None or "的贡献" not in text:
             return False
-        if allowed_subjects is None:
-            only_col = next(iter(test.find_all(exp.Column))).name.casefold()
-            if subject.casefold() != only_col:
-                return False
-        elif (
-            subject not in allowed_subjects
-            and subject.removesuffix("条件") not in allowed_subjects
-        ):
-            return False
-    if _fallback_coverage(item, predicate, fallback, test) == "complete":
-        # Outcome shorthand may describe a contribution rather than a branch value.
-        return "贡献" not in text.replace(fallback, "") or isinstance(case.parent, exp.Sum)
-    if not trigger:
+    # Let the shared proof decide the original wording first. A physical
+    # subject in native delivery additionally requires a pinned column.
+    columns = {c.name.casefold() for c in test.find_all(exp.Column)}
+    if allowed_subjects is not None and not allowed_subjects and any(
+        re.match(rf"(?:WHEN\s+)?{re.escape(name)}(?:条件)?(?:不|为|未)", text, re.I)
+        for name in columns
+    ):
         return False
-    result = text[trigger.end() :]
-    if contribution := _CONTRIBUTION.match(result):
-        if contribution[1] not in ("", rule.target, rule.object):
-            return False
-        if contribution[2] in ("计数", "均值"):
-            return False
-        if case.parent is not None and not isinstance(case.parent, exp.Sum):
-            return False
-        if not contribution[1] and (case.parent is None or not contribution[2]):
-            return False
-        result = result[contribution.end() :]
-    elif action := re.match(r"(?:取值为|取|计为|记为|返回)[ \t]*", result):
-        result = result[action.end() :]
-    else:
-        return False
-    return bool(re.fullmatch(rf"{re.escape(fallback)}[ \t]*。?", result))
+    labels = {s for s in allowed_subjects or () if s.casefold() not in columns}
+
+    def proof(annotation):
+        return prove_case_fallback(
+            annotation, predicate, fallback, test, target=rule.target, object_name=rule.object,
+            agg_kind=agg_kind, allowed_subjects=labels,
+        )
+
+    coverage = proof(item)
+    if coverage is not None:
+        return coverage == "complete"
+    # Compatibility with the older grammar. Only rewrite trigger synonyms
+    # and SUM row wording, never parse the result or infer its owner here.
+    normalized = re.sub(r"^(\w*?)(?<!条件)不为真时", r"\1条件不为真时", text)
+    if agg_kind == "SUM":
+        normalized = re.sub(
+            r"^(WHEN[ \t]+)?条件未成立或为未知时[ \t]*[，,]?[ \t]*该行贡献为",
+            "条件为假或为未知时，该行取值为", normalized, flags=re.I,
+        )
+    return normalized != text and proof(normalized) == "complete"
 
 
 def _public_formula_annotations(rule, *, admitted=False, allowed_subjects=None):
@@ -788,6 +832,8 @@ def _public_formula_annotations(rule, *, admitted=False, allowed_subjects=None):
         inverse = exp.EQ(this=test.this.copy(), expression=test.expression.copy())
     elif isinstance(test, (exp.In, exp.EQ)):
         inverse = exp.Not(this=test.copy())
+    agg_kind = outer_aggregate_kind(sql)
+    operand = case.args["ifs"][0].args["true"]
     matched = 0
     unmatched = 0
     for items, expected in ((rule.conditions, test), (rule.exceptions, inverse)):
@@ -801,13 +847,27 @@ def _public_formula_annotations(rule, *, admitted=False, allowed_subjects=None):
                     return None
                 unmatched += 1
                 continue
-            if _complete_fallback(item, rule, branch, allowed_subjects):
+            if _complete_fallback(item, rule, branch, allowed_subjects, agg_kind):
                 matched += 1
                 continue
             if expected is test and re.search(r"\bTHEN\b", item, re.I):
                 if _exact_expression(f"CASE WHEN {item} ELSE {fallback} END", case):
                     matched += 1
                     continue
+            if "时不计入" in item:
+                if (
+                    expected is not inverse or inverse is None or fallback != "0"
+                    or agg_kind not in (None, "SUM") or not isinstance(operand, exp.Column)
+                ):
+                    return None
+                expression, _, name = item.strip().rpartition("时不计入")
+                if (name.strip() != operand.sql(dialect="doris")
+                        or not _clean_sql_tokens(expression)):
+                    return None
+                if not _exact_expression(expression, inverse):
+                    return None
+                matched += 1
+                continue
             if expected is not None and _exact_expression(item, expected):
                 matched += 1
                 continue
@@ -946,6 +1006,30 @@ def _propagate_formula_route(primary: Claim, corroborating: list[Claim]) -> None
         claim.route(primary.destination, primary.ref, primary.reason, code=primary.blocker_code)
         claim.diagnostics.update(primary.diagnostics)
         claim.other = deepcopy(primary.other)
+
+
+def _definition_owner(rule, candidates, mappings):
+    refs = {item["annotations"]["semantica"]["ref"] for item in candidates}
+    contextual, canonical = set(), set()
+    for peer, _, ref in mappings:
+        definition = peer.statement
+        if (
+            ref not in refs or definition.statement_type != "definition"
+            or definition.target.casefold() != rule.target.casefold()
+            or definition.business_domain != rule.business_domain
+            or not overlaps(rule.effective_from, rule.effective_to,
+                            definition.effective_from, definition.effective_to)
+        ):
+            continue
+        if (definition.object.casefold() == rule.object.casefold()
+                or definition.applicable_scope.casefold() == rule.applicable_scope.casefold()):
+            contextual.add(ref)
+        if definition.object.casefold() == rule.target.casefold():
+            canonical.add(ref)
+    matches = contextual or canonical
+    if len(matches) != 1:
+        raise PlanBlocker("OWNER_AMBIGUOUS", "目标归属概念不唯一，请核对定义与适用范围")
+    return matches.pop()
 
 
 def _extension(doc):
@@ -1882,10 +1966,11 @@ class NativePlan:
                     and (ref not in self.assets or belongs(self.assets[ref]))
                 ):
                     same_target.append(item)
-            if r.statement_type != "definition" and len(same_target) > 1:
-                raise PlanBlocker("OWNER_AMBIGUOUS", "目标归属概念不唯一，请核对定义与适用范围")
             if r.statement_type != "definition" and same_target:
-                concept_ref = same_target[0]["annotations"]["semantica"]["ref"]
+                concept_ref = (
+                    _definition_owner(original, same_target, mappings)
+                    if len(same_target) > 1 else same_target[0]["annotations"]["semantica"]["ref"]
+                )
                 entry = _projected_entry(claim.statement, r, concept_ref)
             else:
                 concept = native_concept("C" + key, concept_ref, _public_name(r), r.assertion)
@@ -2506,6 +2591,7 @@ class NativePlan:
                 id(p)
                 for p in candidate.peers
                 if grouping_field(p.statement, include_formula=True)
+                or grouping_declaration(p.statement)
             }
             variants.difference_update(grouping_peers)
             candidate.peers[:] = [p for p in candidate.peers if id(p) not in grouping_peers]
@@ -2539,6 +2625,7 @@ class NativePlan:
 
         formulas = defaultdict(list)
         attributions = {}
+        dictionaries = {}
         declarations = set()
         for claim in self.claims:
             rule = claim.statement
@@ -2563,6 +2650,10 @@ class NativePlan:
                     )
                 ):
                     declarations.add(id(claim))
+            if not attribution and (members := dictionary_fields(rule)):
+                declarations.add(id(claim))
+                self.restricted_identifiers.update(members)
+                dictionaries[id(claim)] = members
             if attribution:
                 attributions[id(claim)] = attribution
                 self.restricted_identifiers.update(attribution.reference.split("."))
@@ -2572,12 +2663,42 @@ class NativePlan:
 
         documents = {}
         resolvers = {}
+        dictionary_labels = defaultdict(lambda: defaultdict(set))
+        verified_rows = {}
+        for claim in self.claims:
+            members = dictionaries.get(id(claim))
+            if not members or len(claim.sources) != 1 or has_explicit_mapping(claim):
+                continue
+            rule = claim.statement
+            pairs = source_pairs(claim)
+            if len(pairs) != 1 or _provenance_only(rule) or _unsafe_branch(rule):
+                continue
+            pair = next(iter(pairs))
+            lines = self._mapping_lines(pair)
+            locations = list(verified_declaration_lines(
+                claim, lines, self.document_lines.get(pair, {}), table_row=True,
+            ))
+            if len(locations) != 1 or not all(
+                self._label_line_allowed(rule, pair, n) for n in locations[0]
+            ):
+                continue
+            labels = dictionary_labels[dictionary_context(claim, pair)]
+            for column, names in members.items():
+                labels[column].update(names)
+            verified_rows[id(claim)] = labels
         for claim in self.claims:
             rule = claim.statement
             if id(claim) in variants:
                 continue
             if _unsafe_branch(rule):
                 declarations.add(id(claim))
+                continue
+            if id(claim) in dictionaries:
+                if id(claim) in verified_rows and (public := project_dictionary(
+                    rule, dictionaries[id(claim)], verified_rows[id(claim)],
+                    self.restricted_identifiers,
+                )) and not _provenance_only(public):
+                    self._public_rules[id(claim)] = public
                 continue
             observation = None
             heading_only = _distribution_candidate(claim, self._mapping_lines)
@@ -2609,7 +2730,11 @@ class NativePlan:
                 if not combined:
                     continue
             role = combined[0] if combined else structural_field(rule)
-            field = role or grouping_field(rule)
+            declaration = grouping_declaration(rule)
+            field = role or grouping_field(rule) or (declaration and declaration[0])
+            if field and not role and (rule.exceptions or (declaration and rule.conditions)):
+                declarations.add(id(claim))
+                continue
             attribution = attributions.get(id(claim))
             if not field and not attribution and not metadata:
                 continue
@@ -2679,6 +2804,12 @@ class NativePlan:
                 heading, observed_fields = section
                 if heading_only and heading != numbers[-1]:
                     continue
+            if field and not role and not formulas[pair] and len(claim.sources) == 1:
+                labels = dictionary_labels[dictionary_context(claim, pair)]
+                label = unique_dictionary_label(labels, field, self.restricted_identifiers)
+                if label and _grouping_explanation_matches(declaration, label, field):
+                    self._public_rules[id(claim)] = project_grouping(rule, field, label)
+                continue
             matches = []
             for candidate in owners[pair]:
                 owner = candidate.claim.statement
@@ -2785,7 +2916,8 @@ class NativePlan:
                     candidate.peers.append(claim)
                     variants.add(id(claim))
                 continue
-            if label := _unique_field_label(resolver, field):
+            label = _unique_field_label(resolver, field)
+            if label and _grouping_explanation_matches(declaration, label, field):
                 self._public_rules[id(claim)] = project_grouping(rule, field, label)
 
         # A failed proof cannot fall through to ordinary business prose.

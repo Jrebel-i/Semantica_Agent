@@ -989,20 +989,102 @@ _SQL_CONT_PREFIX = re.compile(r"^\s*(?:[+\-*/%]|\|\||\b(?:AND|OR)\b)", re.I)
 _SQL_CONT_SUFFIX = re.compile(r"(?:[+\-*/%]|\|\||\b(?:AND|OR))\s*$", re.I)
 
 
-def _formula_grounded(expression, excerpt):
-    if _grounded_formula_expression(expression, excerpt):
-        return True
-    lines = excerpt.splitlines()
-    for idx, line in enumerate(lines):
-        if "|" in line:
-            if any(_grounded_formula_expression(expression, cell) for cell in _cells(line)):
-                return True
+_EQUATION_CLAUSE = re.compile(
+    r"(?:[-*]\s+)?(?P<kind>适用范围|范围|区间|时间区间|条件|过滤条件|筛选条件|scope|interval|filter)"
+    r"\s*[:：]\s*(?P<value>.+)", re.I,
+)
+_FILTER_CLAUSE_KINDS = frozenset({"条件", "过滤条件", "筛选条件", "filter"})
+
+
+def _positive_qualifications(rule, filters=()):
+    # Every supported equation clause is affirmative. Exceptions and examples
+    # cannot establish a required restriction; filter/condition clauses cannot
+    # be discharged solely by applicable_scope.
+    strict = {
+        *rule.conditions,
+        *(f.expression for f in filters if f.kind == "REQUIRED"),
+    }
+    scoped = strict | {rule.applicable_scope}
+    return strict, scoped
+
+
+def _complete_clause(value):
+    if (
+        not value or _SQL_CONT_PREFIX.search(value) or _SQL_CONT_SUFFIX.search(value)
+        or re.search(r";|--|/\*|\*/", value)
+    ):
+        return False
+    if re.search(r"\b(?:AND|OR)\b|[=<>]", value, re.I):
+        return _is_required_predicate(value)
+    return (
+        not re.search(r"[+*/%]|\s-\s|\|\|", value)
+        and value.count("(") == value.count(")") and value.count("（") == value.count("）")
+    )
+
+
+def _equation_grounded(expression, excerpt, qualifications):
+    # Parse the entire RHS, never just a matching subtree. A typed clause must
+    # also have a verified destination when composing a frozen claim.
+    expected = _parse_doris(expression)
+    if expected is None or not any(expected.find_all(exp.AggFunc)):
+        return False
+    strict_quals, scoped_quals = (
+        qualifications if isinstance(qualifications, tuple) else (qualifications, qualifications)
+    )
+    # Slice one contiguous body so indentation, blank lines and quoted bytes
+    # survive unchanged. A clause cannot interrupt an incomplete expression.
+    lines = excerpt.splitlines(keepends=True)
+    first = last = None
+    after_body = False
+    for index, raw in enumerate(lines):
+        line = raw.strip()
+        if not line:
             continue
+        clause = _EQUATION_CLAUSE.fullmatch(line)
+        if not clause:
+            if after_body:
+                return False
+            if first is None:
+                first = index
+            last = index
+            continue
+        after_body = first is not None
+        kind = clause["kind"].casefold()
+        value = clause["value"].strip()
+        allowed = strict_quals if kind in _FILTER_CLAUSE_KINDS else scoped_quals
+        if not _complete_clause(value) or (
+            allowed is not None and not {line, value}.intersection(allowed)
+        ):
+            return False
+    if first is None or last is None:
+        return False
+    sql = "".join(lines[first:last + 1]).strip()
+    sql = re.sub(r"^[\w ]+\s*[=＝]\s*", "", sql, count=1)
+    if re.search(r";|--|/\*|\*/", sql) or _SQL_CONT_SUFFIX.search(sql):
+        return False
+    actual = _parse_doris(sql)
+    return actual == expected and actual.sql(dialect="doris") == expected.sql(dialect="doris")
+
+
+def _formula_grounded(expression, excerpt, *, qualifications=None):
+    lines = [line.strip() for line in excerpt.splitlines() if line.strip()]
+    has_clauses = len(lines) > 1 and any(_EQUATION_CLAUSE.fullmatch(line) for line in lines)
+    if has_clauses:
+        return _equation_grounded(expression, excerpt, qualifications)
+    if len(lines) > 1 and _equation_grounded(expression, excerpt, qualifications):
+        return True
+    if len(lines) <= 1 and _grounded_formula_expression(expression, excerpt):
+        return True
+    for idx, line in enumerate(lines):
         prev = lines[idx - 1] if idx > 0 else ""
         nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
-        if _SQL_CONT_SUFFIX.search(prev) or _SQL_CONT_PREFIX.search(nxt):
+        if (
+            _SQL_CONT_SUFFIX.search(prev) or _SQL_CONT_PREFIX.search(nxt)
+            or prev.endswith("(") or nxt.startswith(("(", ")"))
+        ):
             continue
-        if _grounded_formula_expression(expression, line):
+        candidates = _cells(line) if "|" in line else (line,)
+        if any(_grounded_formula_expression(expression, cell) for cell in candidates):
             return True
     return False
 
@@ -1014,10 +1096,16 @@ def _expression_columns(expression):
 
 def _receipt_part(source, item, excerpt, raw_lines, sections, rule, relationship_rows=None,
                   *, alternatives=()):
+    qualifications = _positive_qualifications(rule, item.filters)
     if (
         item.formula_span not in excerpt
-        or not _grounded_formula_expression(item.formula, item.formula_span)
-        or not _formula_grounded(item.formula, excerpt)
+        or not (
+            _grounded_formula_expression(item.formula, item.formula_span)
+            or ("\n" in item.formula_span and _equation_grounded(
+                item.formula, item.formula_span, qualifications,
+            ))
+        )
+        or not _formula_grounded(item.formula, excerpt, qualifications=qualifications)
     ):
         return None
     linked_info = _linked_evidence(source, rule)
@@ -1141,7 +1229,9 @@ def _candidate(
     parts, verified = [], []
     for issuer, source, values in receipts:
         excerpt = _original(source, raw_lines)
-        if not values and not _formula_grounded(rhs, excerpt):
+        if not values and not _formula_grounded(
+            rhs, excerpt, qualifications=_positive_qualifications(issuer),
+        ):
             rejected.extend(group)
             return None
         for item in values:
