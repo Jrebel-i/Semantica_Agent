@@ -361,15 +361,13 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
     if not expected or not raw_lines:
         return
 
-    def matches(line, asserted, number):
-        if line == asserted:
-            return True
-        if (
-            table_row or grouping or _BULLET.match(asserted)
-            or _BULLET.sub("", line) != asserted
-        ):
-            return False
-        # A dropped marker must still account for the whole list item in the frozen doc.
+    flattened = None
+    if not (table_row or grouping) and len(expected) == 1:
+        flattened = _flattened_declaration(_BULLET.sub("", expected[0]))
+        if flattened:
+            expected = list(flattened)
+
+    def _complete_bullet_item(number):
         for index in range(number, len(raw_lines)):
             raw = raw_lines[index]
             following = raw.strip()
@@ -378,6 +376,26 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
                     _BULLET.match(following) or re.match(r"#{1,6}\s|\|", following)
                 )
         return True
+
+    def matches(line, asserted, number):
+        if flattened and asserted == expected[0]:
+            # The claim may omit the Markdown level, but the source must be a heading.
+            if not asserted.startswith("#"):
+                return bool(presentation_heading(line, structural=True)) and (
+                    line.split(maxsplit=1)[1] == asserted
+                )
+            return line == asserted
+        if line == asserted:
+            if not (table_row or grouping) and _BULLET.match(line):
+                return _complete_bullet_item(number)
+            return True
+        if (
+            table_row or grouping or _BULLET.match(asserted)
+            or _BULLET.sub("", line) != asserted
+        ):
+            return False
+        # A dropped marker must still account for the whole list item in the frozen doc.
+        return _complete_bullet_item(number)
 
     locations = set()
     captions = set()
@@ -400,7 +418,9 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
                 line, expected[0], table_row=table_row, grouping=grouping
             ):
                 return
-            if matched and any(s.strip() for s in raw_lines[matched[-1]:number - 1]):
+            if matched and number != matched[-1] + 1 and (
+                flattened or any(s.strip() for s in raw_lines[matched[-1]:number - 1])
+            ):
                 matched.clear()
             if table_row and line.startswith("|") and line.endswith("|") and line.count("|") == 3:
                 if line[1:-1].strip() == expected[0]:
@@ -461,8 +481,35 @@ def _plain_caption(text):
     return re.sub(r"[*_`~]+", "", _rendered(text)).strip()
 
 
-def _caption_fields(line):
+def _flattened_declaration(line):
+    pair = re.fullmatch(
+        rf"(.+?)[:：][ \t]*(?:`{_NAME}`|{_NAME})(?:[ \t]*[,，、/][ \t]*(?:`{_NAME}`|{_NAME}))*",
+        line,
+    )
+    if not pair or _structural_caption(pair[1]):
+        return None
+    # Bound role scanning to the trailing caption window to avoid quadratic work.
+    head = pair[1]
+    start = max(0, len(head) - 64)
+    for separator in re.finditer(r"[ \t]*[:：—|\-][ \t]*|[ \t]+", head[start:]):
+        sep_start = start + separator.start()
+        sep_end = start + separator.end()
+        role = _BULLET.sub("", head[sep_end:].strip())
+        if not _structural_caption(role):
+            continue
+        heading = line[:sep_start].strip()
+        if not heading:
+            continue
+        marked = heading if heading.startswith("#") else f"# {heading}"
+        if presentation_heading(marked, structural=True):
+            return heading, _BULLET.sub("", line[sep_end:].strip())
+    return None
+
+
+def _caption_fields(line, *, allow_flattened=True):
     text = _BULLET.sub("", line.strip())
+    if allow_flattened and (parts := _flattened_declaration(text)):
+        text = parts[1]
     if "|" in text:
         cells = [cell.strip() for cell in text.removeprefix("|").removesuffix("|").split("|")]
         if len(cells) == 2:
@@ -506,11 +553,12 @@ def structural_field(rule):
     ):
         return None
     lines = [line.strip() for line in rule.assertion.splitlines() if line.strip()]
+    allow_flattened = len(lines) == 1
     if len(lines) == 2 and presentation_heading(lines[0], structural=True):
         lines = lines[1:]
     if len(lines) != 1:
         return None
-    values = [value for _, value in _caption_fields(lines[0])]
+    values = [value for _, value in _caption_fields(lines[0], allow_flattened=allow_flattened)]
     if len(values) == 1 and re.fullmatch(rf"`{_NAME}`|{_NAME}", values[0]):
         return values[0].strip("`").casefold()
     return None
