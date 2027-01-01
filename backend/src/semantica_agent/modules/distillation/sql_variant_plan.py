@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING
@@ -40,7 +41,7 @@ from .evidence_identity import (
     verified_aggregate_expression,
 )
 from .feedback import digest
-from .field_label_evidence import FieldLabelEvidence, has_explicit_mapping
+from .field_label_evidence import FieldLabelEvidence, _original, has_explicit_mapping
 from .filter_facts import (
     FilterKind,
     conflicting_filter_labels,
@@ -68,7 +69,15 @@ _BULLET = re.compile(r"^(?:[-*+][ \t]+|\d+[.)][ \t]+)")
 _AGG_METHOD = r"(?:SUM|AVG|MIN|MAX|COUNT)"
 _ABBREVIATED_AGGREGATE = re.compile(rf"{_AGG_METHOD}\s*\(\s*(?:\.\.\.|…)\s*\)", re.I | re.ASCII)
 _SHORTHAND = re.compile(
-    rf"(?:- 类型[:：][ \t]*`({_AGG_METHOD})`\n)?- 聚合[:：][ \t]*`({_AGG_METHOD})\((?:\.\.\.|…)\)`",
+    rf"(?:- 类型[:：][ \t]*`(?P<kind>{_AGG_METHOD})`\n)?"
+    rf"- 聚合[:：][ \t]*`(?P<method>{_AGG_METHOD})\((?P<dots>\.\.\.|…)\)`",
+    re.ASCII | re.I,
+)
+_SHORTHAND_PRESENTATION = re.compile(
+    rf"(?:(?:[-*][ \t]+)?类型[:：][ \t]*(?P<t>`?)(?P<kind>{_AGG_METHOD})(?P=t)"
+    r"(?:[ \t]*[;；,，][ \t]*|[ \t\r\n]+))?"
+    rf"(?:[-*][ \t]+)?聚合[:：][ \t]*(?P<a>`?)(?P<method>{_AGG_METHOD})"
+    r"\((?P<dots>\.\.\.|…)\)(?P=a)",
     re.ASCII | re.I,
 )
 _CONTEXT = (
@@ -151,7 +160,54 @@ def contains_abbreviated_aggregate(text: str) -> bool:
     return _ABBREVIATED_AGGREGATE.search(text) is not None
 
 
-def aggregate_shorthand(rule: Rule) -> str | None:
+def _shorthand_parts(match: re.Match | None) -> tuple[str, str, str] | None:
+    if not match:
+        return None
+    kind = (match["kind"] or "").upper()
+    method = match["method"].upper()
+    if kind and kind != method:
+        return None
+    return kind, method, match["dots"]
+
+
+def _anchored_excerpts(sources, raw_lines) -> list[str | None] | None:
+    """Return verified frozen excerpts when sources carry line anchors, else None."""
+    anchored = [
+        row
+        for row in sources
+        if isinstance(getattr(row, "anchor", None), dict)
+        and row.anchor.get("start_line") is not None
+        and row.anchor.get("end_line") is not None
+        and getattr(row, "fingerprint", None)
+    ]
+    if not anchored:
+        return None
+    if len(anchored) != len(sources):
+        return [None]
+    return [_original(row, raw_lines) for row in anchored]
+
+
+def is_aggregate_shorthand_surface(rule: Rule) -> bool:
+    """Return whether a definition rule matches the aggregate-shorthand presentation grammar."""
+    if (
+        rule.statement_type != "definition"
+        or rule.formula is not None
+        or rule.object != rule.target
+        or rule.conditions
+        or rule.exceptions
+        or rule.effective_from is not None
+        or rule.effective_to is not None
+    ):
+        return False
+    return _shorthand_parts(_SHORTHAND_PRESENTATION.fullmatch(rule.assertion)) is not None
+
+
+def aggregate_shorthand(
+    rule: Rule,
+    source_texts: Iterable[str | None] | None = None,
+    *,
+    require_sources: bool = False,
+) -> str | None:
     if (
         rule.statement_type != "definition"
         or rule.formula is not None
@@ -162,10 +218,23 @@ def aggregate_shorthand(rule: Rule) -> str | None:
         or rule.effective_to is not None
     ):
         return None
-    match = _SHORTHAND.fullmatch(rule.assertion)
-    if not match or (match[1] and match[1].upper() != match[2].upper()):
+    if source_texts is None:
+        if require_sources:
+            return None
+        parts = _shorthand_parts(_SHORTHAND.fullmatch(rule.assertion))
+        return parts[1] if parts else None
+    parts = _shorthand_parts(_SHORTHAND_PRESENTATION.fullmatch(rule.assertion))
+    if not parts:
         return None
-    return match[2].upper()
+    # Every occurrence must independently prove the same clauses and placeholder.
+    if isinstance(source_texts, str):
+        source_texts = (source_texts,)
+    found = False
+    for text in source_texts:
+        if not isinstance(text, str) or _shorthand_parts(_SHORTHAND.fullmatch(text)) != parts:
+            return None
+        found = True
+    return parts[1] if found else None
 
 
 def _document(claim: Claim):
@@ -210,8 +279,10 @@ def _equivalent_formula_groups(claims: list[Claim]) -> list[list[Claim]]:
     return groups
 
 
-def _matches_aggregate_shorthand(metadata: Rule, formula: Rule) -> bool:
-    method = aggregate_shorthand(metadata)
+def _matches_aggregate_shorthand(
+    metadata: Rule, formula: Rule, *, method: str | None = None
+) -> bool:
+    method = method or aggregate_shorthand(metadata)
     if not method or any(getattr(metadata, k) != getattr(formula, k) for k in _CONTEXT):
         return False
     if any(getattr(metadata, k) not in ("不适用", getattr(formula, k)) for k in _MEASUREMENTS):
@@ -226,19 +297,21 @@ def _aggregate_method(rhs: str) -> str | None:
     return root.sql_name() if isinstance(root, exp.AggFunc) else None
 
 
-def _aggregate_metadata_owner(claim: Claim, candidates: list[Claim]) -> Claim | None:
+def _aggregate_metadata_owner(
+    claim: Claim, candidates: list[Claim], *, method: str
+) -> Claim | None:
     origin = _document(claim)
     matches = [
         c
         for c in candidates
         if origin
         and origin == _document(c)
-        and _matches_aggregate_shorthand(claim.statement, c.statement)
+        and _matches_aggregate_shorthand(claim.statement, c.statement, method=method)
     ]
     return matches[0] if len(matches) == 1 else None
 
 
-def _attach_aggregate_metadata(claims, formula_groups, candidates, rejected_ids=()):
+def _attach_aggregate_metadata(claims, formula_groups, candidates, rejected_ids=(), *, text=""):
     """Attach shorthand only to one validated, unambiguous, non-rejected formula group."""
     rejected = set(rejected_ids)
     group_by_primary = {id(group[0]): group for group in formula_groups}
@@ -253,14 +326,15 @@ def _attach_aggregate_metadata(claims, formula_groups, candidates, rejected_ids=
         for candidate in candidates
         for peer in (*candidate.peers, *candidate.metadata)
     }
+    raw_lines = text.splitlines()
     for claim in claims:
-        if (
-            id(claim) in associated
-            or not aggregate_shorthand(claim.statement)
-            or has_explicit_mapping(claim)
-        ):
+        if id(claim) in associated:
             continue
-        owner = _aggregate_metadata_owner(claim, formula_primaries)
+        excerpts = _anchored_excerpts(claim.sources, raw_lines)
+        method = aggregate_shorthand(claim.statement, excerpts)
+        if not method or has_explicit_mapping(claim):
+            continue
+        owner = _aggregate_metadata_owner(claim, formula_primaries, method=method)
         if owner is None:
             continue
         group = group_by_primary[id(owner)]
@@ -1053,8 +1127,16 @@ def document_variants(
     if mixed:
         from .verified_variant_evidence import compose_structured_variants
 
+        structured_claims = [
+            c
+            for c in claims
+            if not (
+                c.statement.statement_type == "definition"
+                and contains_abbreviated_aggregate(c.statement.assertion)
+            )
+        ]
         structured, ambiguous_peers = compose_structured_variants(
-            claims, evidence, text, lines, all_targets, excluded_spans, dropped_lines,
+            structured_claims, evidence, text, lines, all_targets, excluded_spans, dropped_lines,
             frozen_formula_targets, owner_aliases or {}, local_rejected, restricted_identifiers,
         )
         if rejected is not None:
@@ -1081,7 +1163,7 @@ def document_variants(
             candidate.corroborating = others
             candidates.append(candidate)
     if not candidates:
-        _attach_aggregate_metadata(claims, formula_groups, structured, rejected_ids)
+        _attach_aggregate_metadata(claims, formula_groups, structured, rejected_ids, text=text)
         return structured, ambiguous_peers
     if mixed:
         # Legacy inference has document-wide scope and cannot establish separate
@@ -1149,13 +1231,21 @@ def document_variants(
     if not mixed:
         from .verified_variant_evidence import attach_verified_metadata
 
+        non_shorthand_claims = [
+            c
+            for c in remaining_claims
+            if not (
+                c.statement.statement_type == "definition"
+                and contains_abbreviated_aggregate(c.statement.assertion)
+            )
+        ]
         ambiguous_peers.extend(attach_verified_metadata(
-            remaining_claims, candidates, text, lines, attributed, targets,
+            non_shorthand_claims, candidates, text, lines, attributed, targets,
             frozen_formula_targets, owner_aliases or {}, excluded_spans or {},
             restricted_identifiers,
         ))
     _attach_aggregate_metadata(
-        claims, formula_groups, [*structured, *candidates], rejected_ids
+        claims, formula_groups, [*structured, *candidates], rejected_ids, text=text
     )
     return [*structured, *candidates], ambiguous_peers
 

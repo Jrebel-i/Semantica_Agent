@@ -22,10 +22,18 @@ from semantica_agent.semantic_audit.grounding import validate_public_content
 
 from . import approved_evidence
 from .business_formula import FormulaClass, analyze_business_formula
-from .evidence_identity import Rule, _public_name, parse_statement, semantic_fingerprint
+from .evidence_identity import (
+    Rule,
+    _public_name,
+    equivalent_formula_surfaces,
+    parse_statement,
+    semantic_fingerprint,
+    split_top_level_assignment,
+)
 from .evidence_ledger import Evidence, Run, _record, coverage, invalid
 from .evidence_sources import reauthorize
 from .feedback import digest
+from .field_label_evidence import _original
 from .filter_facts import FilterFact, verify_delivered_facts
 from .mapping_evidence import receipts_for
 from .models import DistillationProposal, DistillationRevision
@@ -42,9 +50,11 @@ from .native_plan import (
 from .semantic_reduce import _context, covers_reference
 from .sql_variant_admission import PinnedZoneBCatalog
 from .sql_variant_plan import (
+    _matches_aggregate_shorthand,
     aggregate_shorthand,
     document_variants,
     has_physical_context,
+    is_aggregate_shorthand_surface,
     source_pairs,
     structured_evidence,
 )
@@ -220,6 +230,15 @@ def _unbound_identity(link, asset, assets, topics, anchor):
     )
 
 
+def _route_shorthand(rule, row, document_lines):
+    # Defer loading the frozen document until the assertion matches the narrow grammar.
+    def excerpts():
+        pair = row.anchor.get("doc_id"), row.anchor.get("version_id")
+        yield _original(row, document_lines(pair))
+
+    return aggregate_shorthand(rule, excerpts(), require_sources=True)
+
+
 def _shorthand_identity(row, link):
     return digest(
         row.anchor, row.fingerprint, link["fingerprint"], link["destination"], link["target_ref"]
@@ -326,9 +345,24 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
         if item.get("source_type") == "zone_a"
         and all(item.get(k) is not None for k in SourceSpan.model_fields)
     }
+
+    @cache
+    def document_lines(pair):
+        version = ZoneADocumentVersion
+        text = db.scalar(
+            select(version.normalized_text).where(
+                version.project_id == proposal.project_id,
+                version.doc_id == pair[0],
+                version.version_id == pair[1],
+            )
+        )
+        return text.splitlines() if text else []
+
     physical_refs = set()
     routed_rules = {}
     routed_refs = defaultdict(set)
+    shorthand_routes = []
+    formula_routes = []
     for row in db.scalars(
         select(Evidence).where(
             Evidence.run_id.in_([r.run_id for r in runs]), Evidence.status == "MERGED"
@@ -372,13 +406,20 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                 routed_rules[key] = rule
                 if asset:
                     routed_refs[key].add(asset.ref)
+                    if rule.statement_type == "formula" and destination in (
+                        "metric",
+                        "pending_metrics",
+                        "reuse",
+                    ):
+                        formula_routes.append((row, rule, asset.ref))
             if "variant_source_identity" in link and (
                 semantic_fingerprint(rule) != link.get("fingerprint")
                 or _variant_source_identity(row, link) != link["variant_source_identity"]
             ):
                 raise invalid()
-            shorthand = aggregate_shorthand(rule)
-            if shorthand or "shorthand_identity" in link:
+            needs_shorthand = isinstance(rule, Rule) and is_aggregate_shorthand_surface(rule)
+            shorthand = _route_shorthand(rule, row, document_lines)
+            if needs_shorthand or shorthand or "shorthand_identity" in link:
                 if (
                     not shorthand
                     or semantic_fingerprint(rule) != link.get("fingerprint")
@@ -390,6 +431,7 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                     or asset.kind not in ("metric", "pending_metric")
                 ):
                     raise invalid()
+                shorthand_routes.append((row, rule, shorthand, asset.ref))
             if (
                 destination in ("metric", "pending_metrics")
                 or "shorthand_identity" in link
@@ -469,6 +511,42 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                         raise invalid()
                 elif link.get("topic_binding_required"):
                     raise invalid()
+    for s_row, s_rule, s_method, s_ref in shorthand_routes:
+        s_origin = tuple(s_row.anchor.get(k) for k in ("project_id", "doc_id", "version_id"))
+        if not all(s_origin):
+            raise invalid()
+        same_doc_formulas = [
+            (f_row, f_rule, f_ref)
+            for f_row, f_rule, f_ref in formula_routes
+            if tuple(f_row.anchor.get(k) for k in ("project_id", "doc_id", "version_id"))
+            == s_origin
+        ]
+        same_ref_formulas = [
+            (f_row, f_rule) for f_row, f_rule, f_ref in same_doc_formulas if f_ref == s_ref
+        ]
+        if not same_ref_formulas or any(
+            not _matches_aggregate_shorthand(s_rule, f_rule, method=s_method)
+            or not _original(
+                f_row, document_lines((f_row.anchor.get("doc_id"), f_row.anchor.get("version_id")))
+            )
+            for f_row, f_rule in same_ref_formulas
+        ):
+            raise invalid()
+        matching_owners = [
+            (f_rule, f_ref)
+            for _, f_rule, f_ref in same_doc_formulas
+            if _matches_aggregate_shorthand(s_rule, f_rule, method=s_method)
+        ]
+        first_rule, _ = matching_owners[0]
+        first_rhs = split_top_level_assignment(first_rule.formula or "")[1]
+        if any(
+            f_ref != s_ref
+            or f_rule.target != first_rule.target
+            or split_top_level_assignment(f_rule.formula or "")[1] != first_rhs
+            or not equivalent_formula_surfaces(first_rule, f_rule)
+            for f_rule, f_ref in matching_owners
+        ):
+            raise invalid()
     if _formula_dependencies(
         routed_rules.values(),
         _task_targets(db, proposal.project_id, runs),
@@ -1096,7 +1174,7 @@ def _record_routes(db, runs, claims, user_id, plan):
                         fact.model_dump(mode="json") for fact in c.delivered_facts
                     ]
                     route["note_identities"] = _note_identities(assets[c.ref], assets, topics)
-                if aggregate_shorthand(c.statement):
+                if _route_shorthand(c.statement, row, plan._mapping_lines):
                     route["shorthand_identity"] = _shorthand_identity(row, route)
                 route.pop("unbound_variant", None)
                 route.pop("unbound_identity", None)
