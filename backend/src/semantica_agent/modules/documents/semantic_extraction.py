@@ -1134,10 +1134,40 @@ def _neutral_placeholder_claims(rows, linked, *, anchor=None):
     return all(" ".join(row) in seen or set(row) <= seen for row in rows)
 
 
+_NUMERIC_NOTE = re.compile(
+    r"([^\W\d_]+)([(（])\s*(>=|<=|≥|≤|>|<|=)\s*"
+    r"([+-]?[0-9]+(?:\.[0-9]+)?[%‰％°]?[^\W\d_]+)\s*([)）])"
+)
+
+
+def _numeric_annotation(cell):
+    match = _NUMERIC_NOTE.fullmatch(cell)
+    if not match:
+        return None
+    label, opening, operator, qualification, closing = match.groups()
+    folded_label = _fold(label)
+    if folded_label.isascii() or _IDENTIFIER.fullmatch(folded_label) or opening + closing not in {
+        "()",
+        "（）",
+    }:
+        return None
+    # Only punctuation and the spelling of the comparison may vary. Never fold
+    # digits, units, label or qualifier through Unicode compatibility mappings.
+    if operator in {">=", "≥"}:
+        operator = "(?:>=|≥)"
+    elif operator in {"<=", "≤"}:
+        operator = "(?:<=|≤)"
+    body = rf"\s*{operator}\s*{re.escape(qualification)}"
+    return re.compile(rf"{re.escape(label)}\s*(?:\({body}\s*\)|（{body}\s*）|[,，:：;；]{body})")
+
+
 def _annotation_forms(cell):
     """Return accepted prose spellings and a comparison view without a spurious call."""
     if cell in _PLACEHOLDERS:
         return set(), cell
+    if numeric := _numeric_annotation(cell):
+        # Keep the original call for the shared claim-local grounding checks.
+        return numeric, cell
     match = _ANNOTATION.fullmatch(normalize("NFKC", cell))
     if match and match[2].strip() and _prose_note(match[1], match[2].strip()):
         label, note = match[1], match[2].strip()
@@ -1148,6 +1178,8 @@ def _annotation_forms(cell):
 
 
 def _annotation_matches(value, forms):
+    if isinstance(forms, re.Pattern):
+        return bool(forms.fullmatch(value.strip().removesuffix("。").removesuffix(".").strip()))
     if value.strip() in forms:
         return True
     value = value.strip().removesuffix("。").removesuffix(".").strip()
@@ -1174,7 +1206,7 @@ def _predicate_field(field, expected, forms, fields):
     note = tail.strip()
     if note.startswith(("(", "（")):
         note = note.rstrip("。.").strip()
-        if not note.endswith((")", "）")):
+        if note[0] + note[-1] not in {"()", "（）"}:
             return False, False
         note = note[1:-1]
     elif note.startswith((";", "；", ",", "，")):
@@ -1183,7 +1215,182 @@ def _predicate_field(field, expected, forms, fields):
     return accepted, accepted
 
 
-def _predicate_annotations(source, original, linked, *, excluded, raw, anchor):
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_EXTRA_EXEC = re.compile(
+    r"\b(?:AND|OR|NOT|IN|IS|LIKE|BETWEEN|CASE|WHEN|WHERE)\b|[=<>!≠≤≥]|'(?:''|[^'])*'|\d",
+    re.I,
+)
+
+
+def _line_in_fence(lines, index):
+    fence_char = None
+    fence_len = 0
+    for pos in range(index + 1):
+        match = _FENCE_RE.match(lines[pos])
+        if not match:
+            continue
+        marker = match.group(1)
+        if fence_char is None:
+            fence_char, fence_len = marker[0], len(marker)
+        elif (
+            marker[0] == fence_char
+            and len(marker) >= fence_len
+            and not lines[pos][match.end() :].strip()
+        ):
+            fence_char, fence_len = None, 0
+    return fence_char is not None
+
+
+def _is_pipe_table_line(line):
+    stripped = line.lstrip()
+    return stripped.startswith("|") and not stripped.startswith(("||",))
+
+
+def _is_delimiter_cells(cells):
+    return bool(cells) and all(re.fullmatch(r":?-{3,}:?", c) for c in cells)
+
+
+def _table_header(lines, index, width):
+    # Only a contiguous pipe-framed Markdown table outside fenced code supplies labels.
+    if index <= 0 or _line_in_fence(lines, index) or not _is_pipe_table_line(lines[index]):
+        return None
+    for pos in range(index - 1, 0, -1):
+        if not _is_pipe_table_line(lines[pos]):
+            break
+        cells = table_cells(lines[pos], strict=True)
+        if len(cells) != width:
+            break
+        if _is_delimiter_cells(cells):
+            if not _is_pipe_table_line(lines[pos - 1]):
+                break
+            header = table_cells(lines[pos - 1], strict=True)
+            if (
+                len(header) == width
+                and all(header)
+                and len(set(header)) == width
+                and not _is_delimiter_cells(header)
+            ):
+                if pos >= 2 and _is_pipe_table_line(lines[pos - 2]):
+                    above = table_cells(lines[pos - 2], strict=True)
+                    if len(above) == width and _is_delimiter_cells(above):
+                        break
+                return header
+            break
+    return None
+
+
+_CELL_SEPARATOR = r"(?:\s*[|,，;；:：]\s*|\s+)"
+
+
+def _complete_row(cells, header):
+    values = [re.escape(_cell_content(c)) for c in cells]
+    layouts = [_CELL_SEPARATOR.join(values)]
+    if header:
+        pairs = (
+            rf"{re.escape(label)}(?:\s*[:：]\s*|\s+){value}"
+            for label, value in zip(header, values, strict=True)
+        )
+        layouts.append(_CELL_SEPARATOR.join(pairs))
+    return re.compile(rf"(?:{'|'.join(layouts)})[。.]?")
+
+
+def _fenced_line_numbers(spans):
+    fenced = set()
+    fence_char = None
+    fence_len = 0
+    seen = set()
+    ordered = sorted(spans, key=lambda s: (s.start_line, s.start_offset or 0))
+    for sp in ordered:
+        for idx, line in enumerate(sp.text.splitlines()):
+            line_no = sp.start_line + idx
+            if line_no in seen:
+                continue
+            seen.add(line_no)
+            match = _FENCE_RE.match(line)
+            if match:
+                marker = match.group(1)
+                if fence_char is None:
+                    fence_char, fence_len = marker[0], len(marker)
+                    fenced.add(line_no)
+                elif (
+                    marker[0] == fence_char
+                    and len(marker) >= fence_len
+                    and not line[match.end() :].strip()
+                ):
+                    fenced.add(line_no)
+                    fence_char, fence_len = None, 0
+            elif fence_char is not None:
+                fenced.add(line_no)
+    return fenced
+
+
+def _row_layout(cells, lines, index, span, line_number, fenced_lines=None):
+    if fenced_lines and line_number is not None and line_number in fenced_lines:
+        return _complete_row(cells, None)
+    if span and line_number is not None:
+        context = span.text.splitlines()
+        pos = line_number - span.start_line
+        if 0 <= pos < len(context) and context[pos] == lines[index]:
+            lines, index = context, pos
+    return _complete_row(cells, _table_header(lines, index, len(cells)))
+
+
+def _anchor_is_partial_line(anchor, raw_line, line_number, span):
+    if span is not None and (
+        getattr(span, "start_offset", None) is not None
+        or getattr(span, "end_offset", None) is not None
+    ):
+        return True
+    a_start = getattr(anchor, "start_offset", None)
+    a_end = getattr(anchor, "end_offset", None)
+    if a_start is None and a_end is None:
+        return False
+    if span is not None and line_number is not None:
+        span_lines = span.text.splitlines()
+        pos = line_number - span.start_line
+        if 0 <= pos < len(span_lines) and span_lines[pos] == raw_line:
+            return False
+    return True
+
+
+def _claim_owns_row(claim, anchor, raw_line, line_number, *, single_line=False):
+    if line_number is None:
+        return True
+    end_line = getattr(anchor, "end_line", None)
+    if single_line:
+        if not (claim.start_line == line_number == claim.end_line <= end_line):
+            return False
+    elif not (claim.start_line <= line_number <= claim.end_line and line_number <= end_line):
+        return False
+    a_start = getattr(anchor, "start_offset", None)
+    a_end = getattr(anchor, "end_offset", None)
+    c_start = getattr(claim, "start_offset", None)
+    c_end = getattr(claim, "end_offset", None)
+    single_claim_line = claim.start_line == line_number == claim.end_line
+    if a_start is not None and a_end is not None:
+        if c_start is not None and c_end is not None and single_claim_line:
+            if not (c_start <= a_start and c_end >= a_end):
+                return False
+    elif c_start is not None and c_end is not None and single_claim_line:
+        if c_start > 0 or (c_end - c_start) < len(raw_line):
+            return False
+    return True
+
+
+def _repeated_literal(cells, index, predicate):
+    # An inline code value may already be supplied verbatim by a quoted argument
+    # (including Markdown's escaped pipe). Never infer a missing numeric cell.
+    if len(cells) != 3 or index != 1 or not _CODE_PREFIX.fullmatch(cells[0]):
+        return False
+    value = _cell_content(cells[0])
+    return "|" in value and any(
+        literal[1:-1].replace(r"\|", "|") == value for literal in _QUOTED_LITERAL.findall(predicate)
+    )
+
+
+def _predicate_annotations(
+    source, original, linked, *, excluded, raw, anchor, span, fenced_lines=None
+):
     """Check raw predicate tokens before normalizing the structured comparison view."""
     if "'" not in source or "|" not in source:
         return original, False
@@ -1191,6 +1398,8 @@ def _predicate_annotations(source, original, linked, *, excluded, raw, anchor):
     references = {}
     opposite_names = set()
     for claim in linked:
+        if not excluded and claim.statement_type == "exception":
+            return original, True
         qualifiers = claim.exceptions if excluded else claim.conditions
         opposite = claim.conditions if excluded else claim.exceptions
         fields = (
@@ -1210,7 +1419,9 @@ def _predicate_annotations(source, original, linked, *, excluded, raw, anchor):
     exact = _predicate_view(raw, source)
     start = getattr(anchor, "start_line", None)
     accepted, suspect = set(), set()
-    for n, row in enumerate(exact.splitlines()):
+    lines = exact.splitlines()
+    raw_lines = raw.splitlines()
+    for n, row in enumerate(lines):
         if "|" not in row or "'" not in row or not _COMPARISON.search(row.replace("`", "")):
             continue
         cells = table_cells(row, strict=True)
@@ -1219,6 +1430,14 @@ def _predicate_annotations(source, original, linked, *, excluded, raw, anchor):
         projected = table_cells(rows[n], strict=True)
         if len(projected) != len(cells):
             return original, True
+        # Validate quote integrity across every qualifying cell on the row before matching.
+        for check_cell in cells:
+            check_pred = _cell_content(check_cell)
+            check_outside = _QUOTED_LITERAL.sub(" ", check_pred).replace("`", "")
+            if "'" in check_pred and _COMPARISON.search(check_outside) and "'" in check_outside:
+                return original, True
+        line_number = start + n if start is not None else None
+        raw_line = raw_lines[n] if n < len(raw_lines) else row
         for i, cell in enumerate(cells):
             predicate = _cell_content(cell)
             outside = _QUOTED_LITERAL.sub(" ", predicate).replace("`", "")
@@ -1226,8 +1445,39 @@ def _predicate_annotations(source, original, linked, *, excluded, raw, anchor):
                 continue
             if "'" in outside:
                 return original, True
+            is_two_cell = i == 0 and all(not c for c in cells[i + 2 :])
+            repeated = _repeated_literal(cells, i, predicate)
+            if not is_two_cell and not repeated:
+                if _anchor_is_partial_line(anchor, raw_line, line_number, span):
+                    return original, True
+                layout = (
+                    _row_layout(cells, raw_lines, n, span, line_number, fenced_lines)
+                    if all(cells)
+                    else None
+                )
+                covered = False
+                for claim, fields in visible:
+                    owns = _claim_owns_row(claim, anchor, raw_line, line_number, single_line=True)
+                    opposite = claim.conditions if excluded else claim.exceptions
+                    if opposite:
+                        return original, True
+                    for field in fields:
+                        key = (id(claim), field)
+                        if owns and (
+                            field == row.strip() or (layout is not None and layout.fullmatch(field))
+                        ):
+                            covered = True
+                            accepted.add(key)
+                        else:
+                            suspect.add(key)
+                if not covered:
+                    return original, True
+                break
             suffix = _cell_content(cells[i + 1]) if i + 1 < len(cells) else ""
             forms, comparison = _annotation_forms(suffix)
+            numeric = isinstance(forms, re.Pattern)
+            if numeric and _anchor_is_partial_line(anchor, raw_line, line_number, span):
+                return original, True
             expected = _PREDICATE_TOKEN.findall(predicate)
             names = _predicate_references(predicate)
             if names & opposite_names:
@@ -1236,9 +1486,11 @@ def _predicate_annotations(source, original, linked, *, excluded, raw, anchor):
             # unless it matches a predicate on a row owned by that same claim.
             covered = False
             for claim, fields in visible:
-                owns_row = start is None or (
-                    claim.start_line <= start + n <= claim.end_line and start + n <= anchor.end_line
-                )
+                owns_row = _claim_owns_row(claim, anchor, raw_line, line_number, single_line=False)
+                if (numeric or repeated) and (claim.conditions if excluded else claim.exceptions):
+                    return original, True
+                claim_complete = False
+                pending_subject_keys = []
                 for field in fields:
                     item_key = (id(claim), field)
                     if field in (row.strip(), exact.strip()):
@@ -1247,10 +1499,26 @@ def _predicate_annotations(source, original, linked, *, excluded, raw, anchor):
                         valid, complete = _predicate_field(field, expected, forms, fields)
                     if valid and owns_row:
                         accepted.add(item_key)
+                    elif (numeric or repeated) and owns_row and _annotation_matches(field, forms):
+                        accepted.add(item_key)
+                    elif (
+                        (numeric or repeated)
+                        and owns_row
+                        and _fold(field.strip().strip("`")) in names
+                    ):
+                        pending_subject_keys.append(item_key)
+                    elif (numeric or repeated) and (owns_row or _EXTRA_EXEC.search(field)):
+                        suspect.add(item_key)
                     elif names & references[field]:
                         suspect.add(item_key)
                     if complete and owns_row:
                         covered = True
+                        claim_complete = True
+                for item_key in pending_subject_keys:
+                    if claim_complete:
+                        accepted.add(item_key)
+                    else:
+                        suspect.add(item_key)
             if not covered:
                 return original, True
             if comparison != suffix:
@@ -1259,11 +1527,64 @@ def _predicate_annotations(source, original, linked, *, excluded, raw, anchor):
     return _normalize_bounds("\n".join(rows)), bool(suspect - accepted)
 
 
+_ORDER_COMPARATORS = {"<", "<=", ">", ">=", "≤", "≥", "="}
+_PREDICATE_HEAD = re.compile(r"(?:[\w.]+|`[^`]+`)\s*(NOT\s+IN\b|IN\b|<=|>=|!=|[=<>≤≥])")
+
+
+def _operator_diagnosis(source, linked, anchor, span=None):
+    """Prove a single operator change in an otherwise complete owned predicate."""
+    cells = table_cells(source, strict=True)
+    if len(cells) not in (1, 2) or len(linked) != 1:
+        return None
+    claim = linked[0]
+    start = getattr(anchor, "start_line", None)
+    if _anchor_is_partial_line(anchor, source, start, span):
+        return None
+    if not _claim_owns_row(claim, anchor, source, start, single_line=False):
+        return None
+    if (
+        claim.conditions
+        or claim.exceptions
+        or claim.applicable_scope
+        or claim.effective_from
+        or claim.effective_to
+    ):
+        return None
+    predicate = _cell_content(cells[0])
+    field = claim.summary_claim.strip()
+    before = _PREDICATE_HEAD.match(predicate)
+    after = _PREDICATE_HEAD.match(field)
+    if not before or not after or before[1] == after[1]:
+        return None
+    operators = {" ".join(op.split()) for op in (before[1], after[1])}
+    if operators <= _ORDER_COMPARATORS:
+        required = {"CONDITION_OMISSION", "MISSING_OBLIGATION"}
+    elif operators in ({"=", "!="}, {"IN", "NOT IN"}):
+        required = {"NEGATION_INVERSION"}
+    else:
+        return None
+    restored = field[: after.start(1)] + before[1] + field[after.end(1) :]
+    forms, _ = _annotation_forms(_cell_content(cells[1]) if len(cells) == 2 else "")
+    if _predicate_field(restored, _PREDICATE_TOKEN.findall(predicate), forms, [restored])[1]:
+        return required
+    return None
+
+
 # Keep the Stage 1 comparison entry point while avoiding a second Markdown projection.
 structured_defects = plain_structured_defects
 
 
-def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, legacy=False):
+def trace_defects(
+    inventory,
+    vote,
+    claims,
+    *,
+    evidence_by_id=None,
+    role=None,
+    legacy=False,
+    span=None,
+    fenced_lines=None,
+):
     obligations = {o.id: o for o in inventory.obligations}
     vote_source_id = getattr(vote, "source_id", None)
     claim_order = {mid: idx for idx, mid in enumerate(claims)}
@@ -1292,7 +1613,7 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
 
     structured_cache = {}
 
-    def check(d):
+    def check(d, codes):
         o = obligations[d.obligation_id]
         linked = [claims[k] for k in d.claim_ids]
         if not linked:
@@ -1331,9 +1652,9 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
                 excluded=o.polarity == "EXCLUDED",
                 raw=o.source_span,
                 anchor=anchor(o.id),
+                span=span,
+                fenced_lines=fenced_lines,
             )
-            if drift:
-                yield defect("FORMULA_OR_UNIT_DRIFT", quote=o.source_span)
         lit_vals = _literals(lit_norm, legacy=legacy) if lit_norm else set()
         src = lit_norm if lit_vals else original
         if re.fullmatch(r"[+-]?\d+(?:\.\d+)?%?", lit_norm):
@@ -1532,17 +1853,23 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
                 )
                 structured_cache[key] = results
             for item in results:
-                if drift and item.code == "FORMULA_OR_UNIT_DRIFT":
-                    continue
                 sig = (item.code, item.quote, item.detail, item.claim_id)
                 if sig in emitted:
                     continue
                 emitted.add(sig)
                 yield item.model_copy()
+        if drift and "FORMULA_OR_UNIT_DRIFT" not in codes:
+            required = None
+            if set(related_ids) == set(d.claim_ids):
+                required = _operator_diagnosis(o.source_span, linked, anchor(o.id), span=span)
+            if not required or not required <= codes:
+                yield defect("FORMULA_OR_UNIT_DRIFT", quote=o.source_span)
 
     for d in vote.dispositions:
         if d.disposition == "COVERED":
-            for item in check(d):
+            codes = set()
+            for item in check(d, codes):
+                codes.add(item.code)
                 if role:
                     item._binding = (role, vote_source_id, d.obligation_id, tuple(d.claim_ids))
                 yield item
