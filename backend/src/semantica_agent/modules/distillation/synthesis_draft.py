@@ -15,6 +15,7 @@ from semantica_agent.modules.documents.models import ZoneADocumentVersion
 from semantica_agent.modules.iam.usecases import _utc_now, resolve_job_actor
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.batch_validator import BatchFileChangeInput
+from semantica_agent.modules.semantics.dependencies import downstream
 from semantica_agent.modules.semantics.ledger import analyze
 from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.validator import load_zone_c
@@ -22,11 +23,13 @@ from semantica_agent.modules.warehouse.publication import lock_project
 from semantica_agent.semantic_audit.grounding import validate_public_content
 
 from . import approved_evidence
-from .business_formula import FormulaClass, analyze_business_formula
+from .business_formula import _SUMMARY_VERB, FormulaClass, analyze_business_formula
 from .evidence_identity import (
     Rule,
     _public_name,
     equivalent_formula_surfaces,
+    evidence_fingerprint,
+    overlaps,
     parse_statement,
     semantic_fingerprint,
 )
@@ -34,7 +37,7 @@ from .evidence_ledger import Decision, Evidence, Run, _record, coverage, invalid
 from .evidence_sources import reauthorize
 from .feedback import digest
 from .field_label_evidence import _original
-from .filter_facts import FilterFact, verify_delivered_facts
+from .filter_facts import FilterFact, public_filter_text, verify_delivered_facts
 from .mapping_evidence import receipts_for
 from .models import DistillationProposal, DistillationRevision
 from .native_plan import (
@@ -47,6 +50,7 @@ from .native_plan import (
     _parse_scope,
     _scope,
 )
+from .public_projection import _restricted, exposes_identifier
 from .semantic_reduce import _context, covers_reference
 from .sql_variant_admission import PinnedZoneBCatalog
 from .sql_variant_plan import (
@@ -400,6 +404,8 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
         )
         return text.splitlines() if text else []
 
+    route_sources = defaultdict(list)
+    executable_lines = {}
     physical_refs = set()
     routed_rules = {}
     routed_refs = defaultdict(set)
@@ -449,6 +455,25 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                     asset, reachable, expected_facts, topic_bindings=topics
                 )["ok"]:
                     raise invalid()
+                if asset.kind == "metric" and link.get("physical_identity"):
+                    # Mirror the planner's exact alias exemption only after checking
+                    # the delivered paragraph and its underlying dataset binding.
+                    for fact in expected_facts:
+                        field = assets.get(f"field:{asset.dataset}.{fact.public_field}")
+                        if not (
+                            fact.needs_prose
+                            and fact.operator
+                            and field
+                            and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,47}", fact.public_field)
+                            and (field.column or "").casefold()
+                            == fact.field_name.split(".")[-1].strip('"`').casefold()
+                        ):
+                            continue
+                        owner = assets[fact.knowledge_ref] if fact.knowledge_ref else asset
+                        text = owner.payload["markdown" if fact.knowledge_ref else "description"]
+                        executable_lines[owner.ref, text, public_filter_text(fact)] = (
+                            fact.public_field
+                        )
             try:
                 rule = parse_statement(link["rule"])
             except (KeyError, ValueError):
@@ -472,6 +497,7 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                         ):
                             unsigned_routes.add((key, asset.ref))
                         routed_refs[key].add(asset.ref)
+                        route_sources[key].append(row)
                     if rule.statement_type == "formula" and destination in (
                         "metric",
                         "pending_metrics",
@@ -582,6 +608,20 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                         raise invalid()
                 elif link.get("topic_binding_required"):
                     raise invalid()
+    if any(getattr(run, "frozen", {}).get("project_type") == "warehouse" for run in runs):
+        from .synthesis_router import _run_restricted
+
+        try:
+            restricted = _run_restricted(db, [run.run_id for run in runs])
+        except (ValueError, TypeError, KeyError):
+            raise invalid() from None
+        for path, doc in docs.items():
+            if (
+                path.startswith(("ontology/", "semantic_models/", "knowledge/"))
+                and baseline_docs.get(path) != doc
+                and exposes_identifier(doc, restricted, executable_lines=executable_lines)
+            ):
+                raise invalid()
     occurrences = defaultdict(list)
     for (s_origin, _, s_ref), metadata in shorthand_routes.items():
         occurrences[s_ref].extend(_aggregate_occurrences(metadata))
@@ -634,6 +674,8 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
         routed_refs=routed_refs,
         unsigned_reuse=unsigned_reuse,
         unsigned_routes=unsigned_routes,
+        route_sources=route_sources,
+        document_lines=document_lines,
         db=db,
         project_id=proposal.project_id,
     ):
@@ -659,7 +701,6 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
 
 def quarantined_items(db, runs, *, restricted=(), public_labels=None):
     targets = {run.run_id: run.target for run in runs}
-    restricted_names = {_norm_text(name).casefold() for name in restricted}
     pending = {}
     for row in db.scalars(
         select(Evidence)
@@ -669,23 +710,27 @@ def quarantined_items(db, runs, *, restricted=(), public_labels=None):
         target = targets[row.run_id]
         item_id = "qrn_" + digest(target, row.fingerprint)[:12]
         label = _norm_text(target)
-        if label.casefold() in restricted_names or validate_public_content(
+        if _restricted(label, restricted) or validate_public_content(
             label, restricted_identifiers=restricted
         ):
             candidate = (public_labels or {}).get(target)
             label = (
                 _norm_text(candidate)
                 if is_safe_public_label(label, candidate, restricted=restricted)
-                and _norm_text(candidate).casefold() not in restricted_names
+                and not _restricted(_norm_text(candidate), restricted)
                 else "待核实业务名称"
             )
         description = (
             f"[QUARANTINED] {row.anchor['doc_id']} "
             f"L{row.anchor['start_line']}-L{row.anchor['end_line']}: {row.reason}"
         )
-        if validate_public_content(row.reason, restricted_identifiers=restricted) or (
-            label != _norm_text(target)
-            and _norm_text(target).casefold() in _norm_text(description).casefold()
+        if (
+            _restricted(description, restricted)
+            or validate_public_content(row.reason, restricted_identifiers=restricted)
+            or (
+                label != _norm_text(target)
+                and _norm_text(target).casefold() in _norm_text(description).casefold()
+            )
         ):
             description = "[QUARANTINED] 来源已隔离，请核对证据台账"
         entry = PendingVerificationItemInput(
@@ -1594,23 +1639,80 @@ def _dependency_index(assets):
     return index
 
 
-def _compatible(rule, dep, *, composite=False):
+def _component_role(dep, source, lines):
+    excerpt = _original(source, lines).strip()
+    if dep.statement_type != "definition" or not excerpt:
+        return False
+    child = re.escape(dep.target)
+    role = r"(?:业务角色|角色|组件说明|组成项说明)\s*(?:是|为|[:：])\s*[^\s,，;；。|][^,，;；。|]*"
+    # An additional membership clause must state its subject. Its exact identities
+    # are checked against the parent and component by _denies_membership.
+    clause = r"\w+(?:不再|不)?(?:是|为|属于|包含|包括|构成|计入|纳入|排除)\w+"
+    declaration = rf"{role}(?:[,，;；。]\s*{clause})*[。.]?"
+    if (
+        re.fullmatch(rf"{child}\s*(?:的)?\s*{declaration}", excerpt)
+        and dep.assertion.strip() == excerpt
+    ):
+        return True
+    if not excerpt.startswith("|") or "\n" in excerpt:
+        return False
+
+    def cells(line):
+        return [c.strip() for c in line.strip().strip("|").split("|")]
+
+    row = cells(excerpt)
+    if len(row) < 2 or row[0] != dep.target or dep.assertion.strip() not in (excerpt, row[1]):
+        return False
+    if re.fullmatch(declaration, row[1]):
+        return True
+    # A role may be named by the table header instead of repeated in each row.
+    first = source.anchor["start_line"] - 1
+    while first and lines[first - 1].lstrip().startswith("|"):
+        first -= 1
+    if first + 2 > source.anchor["start_line"] - 1:
+        return False
+    header, separator = map(cells, lines[first : first + 2])
+    return (
+        len(header) == len(separator) == len(row)
+        and all(re.fullmatch(r":?-{3,}:?", cell) for cell in separator)
+        and header[0] in {"组件", "组成项", "组成部分", "子项", "component"}
+        and header[1] in {"角色", "业务角色", "说明", "role"}
+        and bool(row[1])
+    )
+
+
+def _denies_membership(rule, dep, text=None):
+    parent, child = re.escape(rule.target), re.escape(dep.target)
+    negative = (
+        rf"(?<!\w)(?:{child}(?:并)?(?:不(?:再)?(?:是|为|属于|构成|计入|纳入)|非|排除){parent}"
+        rf"|{parent}(?:并)?(?:不(?:再)?(?:包含|包括)|排除){child})"
+        rf"(?:的(?:组成部分|组成项|组件|子项))?(?!\w)"
+    )
+    return re.search(negative, re.sub(r"[ \t]+", "", text or dep.assertion)) is not None
+
+
+def _active_together(rule, dep):
+    return overlaps(rule.effective_from, rule.effective_to, dep.effective_from, dep.effective_to)
+
+
+def _compatible(rule, dep, *, composite=False, shared_role=False):
     if not covers_reference(rule, dep):
         return False
-    if _context(rule)[1:] == _context(dep)[1:]:
-        return True
-    if not composite or rule.business_domain != dep.business_domain:
+    if not composite:
+        return _context(rule)[1:] == _context(dep)[1:]
+    if rule.business_domain != dep.business_domain:
         return False
     # Only whole, affirmative declarations in verified fields establish membership.
     # A mention, a shared generic scope or an operand name alone is insufficient.
     parent = re.escape(rule.target)
     child = re.escape(dep.target)
     membership = rf"{parent}的(?:组成部分|组成项|组件|子项)"
-    negative = rf"{child}(?:并)?(?:不(?:是|为|属于)|非){membership}"
-    if re.search(negative, re.sub(r"\s+", "", dep.assertion)):
+    if _denies_membership(rule, dep):
         return False
     return bool(
-        re.fullmatch(rf"{child}(?:是|为|属于){membership}[。.]?", dep.assertion)
+        _context(rule)[1:] == _context(dep)[1:]
+        or shared_role
+        or re.fullmatch(rf"{child}(?:是|为|属于){membership}[。.]?", dep.assertion)
         or re.fullmatch(membership, dep.applicable_scope)
         or re.fullmatch(membership, dep.object)
         or (
@@ -1618,6 +1720,43 @@ def _compatible(rule, dep, *, composite=False):
             and re.fullmatch(rf"{parent}的(?:组成|构成|组合)", rule.applicable_scope)
         )
     )
+
+
+def _composition_names(text):
+    # Commas also separate ordinary prose clauses. A list separator, an
+    # explicit summary or a list of individual symbols establishes enumeration.
+    body = text.strip().rstrip("。.")
+    summary = re.search(rf"\s+(?:([一二三四五六七八九十百两]+|\d+)项)?{_SUMMARY_VERB}$", body)
+    if summary:
+        body = body[: summary.start()]
+    parts = [part.strip() for part in re.split(r"[,，、]", body)]
+    if len(parts) < 2 or (
+        "、" not in body
+        and not summary
+        and not all(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*|\w", part) for part in parts)
+    ):
+        return set()
+    if summary and (count := summary[1]):
+        numerals = "零一二三四五六七八九十"
+        expected = {str(len(parts))}
+        if len(parts) < len(numerals):
+            expected.add(numerals[len(parts)])
+        if count.replace("两", "二") not in expected:
+            return None
+    if any(not re.fullmatch(r"[^\W\d]\w*", part) for part in parts):
+        return None
+    names = frozenset(_norm_operand(part) for part in parts)
+    return names if len(names) == len(parts) else None
+
+
+def _symbolic_operands(text):
+    if "`" in text:
+        return set()
+    return {
+        name
+        for name in _operands(text, isolating=True)
+        if not re.fullmatch(r"(?:\d+(?:\.\d*)?|\.\d+)(?:e\d*)?", name)
+    }
 
 
 def _formula_dependencies(
@@ -1629,6 +1768,8 @@ def _formula_dependencies(
     routed_refs=None,
     unsigned_reuse=(),
     unsigned_routes=(),
+    route_sources=None,
+    document_lines=None,
     db=None,
     project_id=None,
 ):
@@ -1642,15 +1783,61 @@ def _formula_dependencies(
             index[_norm_operand(target)].add(target)
         return index
 
-    def reference_names(rule):
+    def denies(rule, dep):
+        if _denies_membership(rule, dep):
+            return True
+        if not route_sources or not document_lines:
+            return False
+        for source in route_sources.get(semantic_fingerprint(dep), ()):
+            pair = source.anchor.get("doc_id"), source.anchor.get("version_id")
+            # The signed assertion already covers this entire excerpt. A cell
+            # extracted from a larger row needs the full frozen evidence instead.
+            if source.fingerprint == evidence_fingerprint(source.anchor, dep.assertion):
+                continue
+            if all(pair) and source.anchor.get("project_id") == project_id:
+                if _denies_membership(rule, dep, _original(source, document_lines(pair))):
+                    return True
+        return False
+
+    def compatible(rule, dep, *, composite):
+        if _compatible(rule, dep, composite=composite):
+            return True
+        if not composite or not route_sources or not document_lines:
+            return False
+        for source in route_sources.get(semantic_fingerprint(dep), ()):
+            pair = source.anchor.get("doc_id"), source.anchor.get("version_id")
+            if not all(pair):
+                continue
+            lines = document_lines(pair)
+            if source.anchor.get("project_id") != project_id or not _component_role(
+                dep, source, lines
+            ):
+                continue
+            for parent in route_sources.get(semantic_fingerprint(rule), ()):
+                if (
+                    parent.anchor.get("project_id") == project_id
+                    and (parent.anchor.get("doc_id"), parent.anchor.get("version_id")) == pair
+                    and rule.formula in _original(parent, lines)
+                ):
+                    return _compatible(rule, dep, composite=True, shared_role=True)
+        return False
+
+    def reference_names(rule, *, published=False):
         analysis = analyze_business_formula(rule)
         if analysis.kind == FormulaClass.INVALID and "${" in _norm_operand(rule.formula or ""):
             return None
         names = {_norm_operand(n) for n, kind in analysis.occurrences() if kind == "explicit"}
-        # Bare arithmetic inputs are dependencies only for known task targets.
+        if analysis.kind == FormulaClass.BUSINESS_COMPOSITION:
+            return _composition_names(rule.formula)
         if rule.formula and analysis.kind == FormulaClass.ARITHMETIC:
-            names.update(_operands(rule.formula, isolating=True) & target_index().keys())
-        return names
+            operands = _symbolic_operands(rule.formula)
+            # A published expression alone does not establish new component
+            # edges. Preserve explicit references and task-local cycle checks.
+            if not published and len(operands) >= 2:
+                names.update(operands)
+            else:
+                names.update(operands & target_index().keys())
+        return frozenset(names)
 
     definitions = defaultdict(list)
     requests = []
@@ -1684,8 +1871,12 @@ def _formula_dependencies(
         # original evidence only contained bare operands.
         owners = [r for r in routed.get(ref, ()) if r.statement_type == "formula"]
         if not owners:
-            if "${" not in _norm_operand(text) and not (
-                _operands(text, isolating=True) & target_index().keys()
+            operands = _symbolic_operands(text)
+            if (
+                "${" not in _norm_operand(text)
+                and _composition_names(text) == set()
+                and len(operands) < 2
+                and not (operands & target_index().keys())
             ):
                 continue
             owner = _published_context(asset, {})
@@ -1696,11 +1887,12 @@ def _formula_dependencies(
         for owner in owners:
             if owner.formula == text and owner in routed.get(ref, ()):
                 continue
-            names = reference_names(owner.model_copy(update={"formula": text}))
+            evaluated = owner.model_copy(update={"formula": text})
+            names = reference_names(evaluated)
             if names is None:
                 blocked.add(owner.target)
             elif names:
-                requests.append((owner.target, owner, names))
+                requests.append((owner.target, evaluated, names))
     if not requests:
         return blocked
 
@@ -1749,15 +1941,12 @@ def _formula_dependencies(
     def candidates(index, name, rule, composite, *, selected=None, expected=()):
         for asset in index[name]:
             scope = _parse_scope(_asset_scope(asset))
-            if selected is not None and _context(rule)[1:] != _context(selected)[1:]:
+            if selected is not None and composite:
                 # Compare every rival with the selected component's context and active period.
                 # Missing provenance cannot disambiguate a second otherwise matching asset.
                 if scope and (
                     scope[:3] != _context(selected)[1:]
-                    or not (
-                        (scope[3] or "") <= (rule.effective_from or "")
-                        and (scope[4] or "9999-12-31") >= (rule.effective_to or "9999-12-31")
-                    )
+                    or not overlaps(rule.effective_from, rule.effective_to, scope[3], scope[4])
                 ):
                     continue
                 if asset.ref not in expected:
@@ -1767,12 +1956,14 @@ def _formula_dependencies(
                 for dep in routed[asset.ref]:
                     if dep.statement_type not in ("definition", "formula"):
                         continue
+                    if composite and not verified_route(dep, asset):
+                        continue
                     if _context(rule)[1:] != _context(dep)[1:]:
-                        if not composite or not verified_route(dep, asset):
+                        if not composite:
                             continue
                     elif scope and scope[:3] != _context(rule)[1:]:
                         continue
-                    if _compatible(rule, dep, composite=composite):
+                    if compatible(rule, dep, composite=composite):
                         yield asset, dep
                 continue
             # A projection alone cannot attest a cross-context relationship.
@@ -1797,11 +1988,19 @@ def _formula_dependencies(
                 continue
             has_explicit = "${" in _norm_operand(text)
             if dep is None:
-                if has_explicit or (_operands(text, isolating=True) & targets.keys()):
+                operands = _symbolic_operands(text)
+                if has_explicit or (operands & targets.keys()):
                     blocked.add(child)
                 continue
-            nested = reference_names(dep.model_copy(update={"formula": text}))
-            if has_explicit and not nested:
+            nested = reference_names(
+                dep.model_copy(update={"formula": text}),
+                published=not (
+                    verified.get(original.ref)
+                    and text == dep.formula
+                    and bool(original.payload.get("depends_on_metrics"))
+                ),
+            )
+            if nested is None or (has_explicit and not nested):
                 blocked.add(child)
             elif nested:
                 requests.append((child, dep, nested))
@@ -1830,23 +2029,35 @@ def _formula_dependencies(
         parent = None
         metric_edges = set()
         cross_context = False
-        composite = (
-            len(names) > 1
-            and analyze_business_formula(rule).kind == FormulaClass.ARITHMETIC
-            and names <= _operands(rule.formula, isolating=True)
+        # Requests already contain the full frozen set from the verified formula.
+        composite = len(names) > 1 and analyze_business_formula(rule).kind in (
+            FormulaClass.ARITHMETIC,
+            FormulaClass.BUSINESS_COMPOSITION,
         )
         if composite and (reviewed_assets is not None or isinstance(node, tuple)):
             parent = parent_asset(node, rule)
-            composite = parent is not None
+            if parent is None:
+                blocked.add(node)
+                continue
         for name in names:
             if name in targets:
-                matches = [
-                    dep
-                    for target in targets[name]
-                    for dep in definitions[target]
-                    if _compatible(rule, dep, composite=composite)
-                ]
-                if len(targets[name]) != 1 or len(matches) != 1:
+                if len(targets[name]) != 1:
+                    blocked.add(node)
+                    continue
+                choices = definitions[next(iter(targets[name]))]
+                matches = [dep for dep in choices if compatible(rule, dep, composite=composite)]
+                if len(matches) != 1 or (
+                    composite
+                    and any(
+                        dep.business_domain == rule.business_domain
+                        and _active_together(rule, dep)
+                        and (
+                            denies(rule, dep)
+                            or (dep is not matches[0] and _context(dep) == _context(matches[0]))
+                        )
+                        for dep in choices
+                    )
+                ):
                     blocked.add(node)
                     continue
                 dep = matches[0]
@@ -1870,6 +2081,14 @@ def _formula_dependencies(
                     continue
                 original, dep = matches[0]
                 expected = {original.ref}
+                if composite and any(
+                    other.ref != original.ref
+                    for other, _ in candidates(
+                        published, name, rule, composite, selected=dep, expected=expected
+                    )
+                ):
+                    blocked.add(node)
+                    continue
                 if recorded and original.kind != "rule" and original.ref not in recorded:
                     blocked.add(node)
                 child = (original.ref,)
@@ -1919,6 +2138,40 @@ def _formula_dependencies(
     return (roots - resolved) | {name for name in blocked if isinstance(name, str)}
 
 
+def _physical_failures(assets, physical, claims, runs):
+    """Resolve the entire failure set before writing any run blockers."""
+    failed = {ref for ref in physical if ref not in assets or not assets[ref].sql_eligible}
+    if not failed:
+        return []
+    owners = defaultdict(set)
+    for claim in claims:
+        for ref in (claim.ref, *claim.mapping_refs):
+            owners[ref].add(claim.statement.target)
+    affected = failed | (downstream(assets, failed) & owners.keys())
+    if any(len(owners[ref]) != 1 for ref in affected):
+        raise invalid()
+    targets = {target for ref in affected for target in owners[ref]}
+    peers = [peer for peer in runs if peer.target in targets]
+    if len(peers) != len(targets) or {peer.target for peer in peers} != targets:
+        raise invalid()
+    # Ledger issues may contain raw column names. Only expose a fixed diagnostic.
+    incompatible = {
+        target
+        for ref in failed
+        if ref in assets and assets[ref].status == "incompatible"
+        for target in owners[ref]
+    }
+    return [
+        (
+            peer,
+            "冻结快照的 B1 字段类型或绑定不兼容"
+            if peer.target in incompatible
+            else "冻结快照中的映射或指标未通过物理校验，请核对粒度及依赖",
+        )
+        for peer in peers
+    ]
+
+
 def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, quarantine_runs=None):
     planning_runs = runs
     if warehouse and live.proposal_id and live.previous_id:
@@ -1955,6 +2208,9 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, qua
     claims = _claims(db, planning_runs)
     baseline = _load_baseline_file_records(db, live.project_id)
     docs = {path: row.structured_doc for path, row in baseline.items()}
+    texts, lines = {}, {}
+    if warehouse:
+        texts, lines = _document_texts(db, live.project_id, claims)
     if warehouse and live.source == "migration":
         targets = _task_targets(db, live.project_id, planning_runs)
         published = live.frozen.get("published_c_commit", live.frozen["base_c_commit"])
@@ -1962,6 +2218,8 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, qua
             (c.statement for c in claims.values()),
             targets,
             docs if published == live.frozen["base_c_commit"] else {},
+            route_sources={key: c.sources for key, c in claims.items()},
+            document_lines=cache(lambda pair: texts.get(pair, "").splitlines()),
             db=db,
             project_id=live.project_id,
         )
@@ -1980,7 +2238,6 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, qua
                     offending.append(peer)
             return None
     catalog = None
-    texts, lines = {}, {}
     if warehouse and live.frozen.get("b_snapshot_ref") is not None:
         try:
             catalog = PinnedZoneBCatalog.from_session(
@@ -1994,14 +2251,13 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, qua
             raise invalid() from None
     dropped_doc_targets, dropped_filter_lines = {}, {}
     if warehouse:
-        texts, lines = _document_texts(db, live.project_id, claims)
         dropped_doc_targets, dropped_filter_lines = _dropped_owners(db, live, planning_runs, texts)
         claims = _separate_variants(claims, texts)
     planning_run_ids = [r.run_id for r in planning_runs]
     from .synthesis_router import _run_restricted
 
     try:
-        restricted = _run_restricted(db, planning_run_ids)
+        restricted = _run_restricted(db, planning_run_ids, catalog=catalog)
     except (AppError, ValueError, TypeError, KeyError):
         set_run_blocker(
             live,
@@ -2016,7 +2272,7 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, qua
     public_labels = {}
     for peer_run in planning_runs:
         normalized_target = _norm_text(peer_run.target)
-        needs_label = bool(
+        needs_label = _restricted(normalized_target, restricted) or bool(
             validate_public_content(normalized_target, restricted_identifiers=restricted)
         )
         peer_claims = claims_by_target.get(peer_run.target, ())
@@ -2024,11 +2280,14 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, qua
             if any(
                 claim.statement.display_label is not None
                 and str(claim.statement.display_label).strip()
-                and not is_safe_public_label(
-                    normalized_target,
-                    claim.statement.display_label,
-                    restricted=restricted,
-                    require_distinct=needs_label,
+                and (
+                    _restricted(claim.statement.display_label, restricted)
+                    or not is_safe_public_label(
+                        normalized_target,
+                        claim.statement.display_label,
+                        restricted=restricted,
+                        require_distinct=needs_label,
+                    )
                 )
                 for claim in peer_claims
             ):
@@ -2045,7 +2304,8 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, qua
         safe_labels = {
             claim.statement.display_label.strip()
             for claim in peer_claims
-            if is_safe_public_label(
+            if not _restricted(claim.statement.display_label or "", restricted)
+            and is_safe_public_label(
                 normalized_target,
                 claim.statement.display_label,
                 restricted=restricted,
@@ -2142,8 +2402,7 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, qua
                             peer
                             for peer in runs
                             if any(
-                                c.statement.target.casefold() == wanted
-                                for c in _claims(db, [peer])
+                                c.statement.target.casefold() == wanted for c in _claims(db, [peer])
                             )
                         ]
                 if matched:
@@ -2303,6 +2562,30 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, qua
             # No routes or proposals have been written. Rebuild from surviving runs.
             offending.extend(blocked_peers)
         return None
+    project = db.get(Project, live.project_id)
+    if plan.physical:
+        if catalog is None:
+            raise invalid()
+        assets = analyze(
+            db,
+            project,
+            plan.docs,
+            live.frozen["b_snapshot_ref"],
+            current_tree=False,
+            include_yaml=False,
+            actor_user_id=user_id,
+            grain_permission="distill:manage",
+        )
+        failures = _physical_failures(assets, plan.physical, claims.values(), runs)
+        if failures:
+            if not warehouse or live.proposal_id:
+                raise invalid()
+            for peer, message in failures:
+                set_run_blocker(peer, kind="evidence", code="PHYSICAL_INELIGIBLE", message=message)
+                peer.version += 1
+                peer.updated_at = _utc_now()
+                offending.append(peer)
+            return None
     if len(runs) > 1:
         with db.begin_nested() as routes:
             _record_routes(db, runs, claims, user_id, plan)
@@ -2332,7 +2615,6 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, qua
         return None
     if any(r.blocker for r in runs):
         return None
-    project = db.get(Project, live.project_id)
     actor = resolve_job_actor(db, user_id=user_id, job_id=live.run_id, project_id=live.project_id)
     for ref, metric in plan.unassigned.items():
         selected = [c for c in claims.values() if c.ref == ref]
@@ -2350,21 +2632,6 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, qua
                     else link
                     for link in row.rules
                 ]
-    if plan.physical:
-        if catalog is None:
-            raise invalid()
-        assets = analyze(
-            db,
-            project,
-            plan.docs,
-            live.frozen["b_snapshot_ref"],
-            current_tree=False,
-            include_yaml=False,
-            actor_user_id=user_id,
-            grain_permission="distill:manage",
-        )
-        if any(ref not in assets or not assets[ref].sql_eligible for ref in plan.physical):
-            raise invalid()
     if not changes and not (live.proposal_id and live.source != "migration"):
         return None
     if live.proposal_id:
@@ -2449,6 +2716,7 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, qua
     title = (
         candidate_title
         if candidate_title
+        and not _restricted(candidate_title, restricted)
         and not validate_public_content(candidate_title, restricted_identifiers=restricted)
         else "待核实业务名称"
     )
