@@ -23,7 +23,7 @@ _RULE_CODE = re.compile(
 _PROSE_HYPHEN = re.compile(r"\b[a-z]{2,}-[a-z]{2,}\b(?!\s+as\s+\S)", re.I)
 _MD_BULLET = re.compile(r"(?m)^[ \t]*[-*+][ \t]+")
 _RULE_SQL = re.compile(
-    r"[a-zA-Z_]\w*\.[a-zA-Z_]\w*|[=<>]|\$\{|`[^`\n]+`"
+    r"[a-zA-Z_]\w*\.[a-zA-Z_]\w*|[=<>]|\$\{"
     r"|\bselect\b[^\r\n]*\bfrom\b|\b(?:group|order)\s+by\b|\bcase\s+when\b",
     re.I,
 )
