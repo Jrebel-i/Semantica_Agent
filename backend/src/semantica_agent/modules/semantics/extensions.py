@@ -13,11 +13,33 @@ _RULE_CODE = re.compile(
 
 # An embedded hyphen between words is punctuation, unlike a standalone subtraction
 # or a SQL alias expression such as `gross-net AS margin`.
-_PROSE_HYPHEN = re.compile(r"\b[a-z]{2,}-[a-z]{2,}\b(?!\s+as\s+[a-z_]\w*\b)", re.I)
+_PROSE_HYPHEN = re.compile(r"\b[a-z]{2,}-[a-z]{2,}\b(?!\s+as\s+\S)", re.I)
+_MD_BULLET = re.compile(r"(?m)^[ \t]*[-*+][ \t]+")
 _RULE_SQL = re.compile(
-    r"[a-zA-Z_]\w*\.[a-zA-Z_]\w*|[=<>]|[\w)]\s*[-−+*/×÷^]\s*[\w(]",
+    r"[a-zA-Z_]\w*\.[a-zA-Z_]\w*|[=<>]"
+    r"|\bselect\b[^\r\n]*\bfrom\b|\b(?:group|order)\s+by\b|\bcase\s+when\b",
     re.I,
 )
+# Leave the right operand available for the next operator in a chain.
+_RULE_BINARY = re.compile(r"(\b\w+|\))(\s*[-−+*/×÷^]\s*)(?=(\w+|\())")
+_SQL_ALIAS = re.compile(r"[ \t]+as[ \t]+[^\s,;|()]+", re.I)
+
+
+def _is_arithmetic(match: re.Match) -> bool:
+    left, operator, right = match.groups()
+    if operator not in ("-", "/") or not (left.isalpha() and right.isalpha()):
+        return True
+    if _SQL_ALIAS.match(match.string, match.end(3)):
+        return True
+    text = match.string
+    structured_context = "|" in text or " · " in text
+    if not (left.isascii() and right.isascii()):
+        if operator == "/" and not structured_context:
+            return True
+        return False
+    return not (
+        structured_context and (left, operator, right) in {("Y", "/", "N"), ("T", "/", "F")}
+    )
 
 
 # Mask calendar literals before matching Unicode arithmetic in business prose.
@@ -77,14 +99,15 @@ def mask_title_separators(text: str) -> str:
 
 
 def rule_has_expression(value: str) -> bool:
-    text = unicodedata.normalize("NFKC", value)
+    text = unicodedata.normalize("NFKC", value).replace("\r\n", "\n").replace("\r", "\n")
     if contains_sql_clause_or_operator(text):
         return True
     text = mask_title_separators(text)
+    text = _MD_BULLET.sub(" ", text)
     text = _CALENDAR_DATE.sub(" ", _RULE_CODE.sub("CODE", text))
     if len(text.split()) > 1:
         text = _PROSE_HYPHEN.sub("WORD", text)
-    return bool(_RULE_SQL.search(text))
+    return bool(_RULE_SQL.search(text)) or any(map(_is_arithmetic, _RULE_BINARY.finditer(text)))
 
 
 class DimensionPaths:

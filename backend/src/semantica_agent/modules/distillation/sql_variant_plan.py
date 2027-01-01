@@ -18,6 +18,7 @@ from semantica_agent.modules.documents.statements import (
     _normalize_exploratory_cell,
     exploratory_filter_table_row,
 )
+from semantica_agent.modules.semantics.extensions import rule_has_expression
 from semantica_agent.modules.semantics.topics import parse_topic
 from semantica_agent.semantic_audit.contracts import PhysicalEvidenceItem
 from semantica_agent.semantic_audit.grounding import validate_public_content
@@ -67,17 +68,30 @@ if TYPE_CHECKING:
 _IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
 _BULLET = re.compile(r"^(?:[-*+][ \t]+|\d+[.)][ \t]+)")
 _AGG_METHOD = r"(?:SUM|AVG|MIN|MAX|COUNT)"
-_ABBREVIATED_AGGREGATE = re.compile(rf"{_AGG_METHOD}\s*\(\s*(?:\.\.\.|…)\s*\)", re.I | re.ASCII)
+# Reserve even malformed declarations for the owner check so they cannot be
+# attached as generic field labels. Admission still requires a full match.
+_ABBREVIATED_AGGREGATE = re.compile(
+    rf"{_AGG_METHOD}\s*\(\s*(?:\.\.\.|…)\s*\)|聚合[ \t]*[:：][ \t]*`?{_AGG_METHOD}[ \t]*\(",
+    re.I | re.ASCII,
+)
+_HEADING_QUALIFIER = re.compile(
+    r"[()（）,，;；:：?!？！\d=<>]|"
+    r"(?:仅|只|排|除|剔|去|滤|筛|条|如|若|当|否|不|未|无|非|勿|莫|限|禁|"
+    r"\b(?:only|except|exclude|without|if|when|unless|where|filter|not|no)\b)",
+    re.I,
+)
+_SHORTHAND_HEADING = re.compile(r"#{1,6}[ \t]+\S[^\r\n]*\n(?:[ \t]*\n)*")
+_SHORTHAND_ARGUMENT = rf"(?P<argument>\.\.\.|…|{_IDENTIFIER})"
 _SHORTHAND = re.compile(
     rf"(?:- 类型[:：][ \t]*`(?P<kind>{_AGG_METHOD})`\n)?"
-    rf"- 聚合[:：][ \t]*`(?P<method>{_AGG_METHOD})\((?P<dots>\.\.\.|…)\)`",
+    rf"- 聚合[:：][ \t]*`(?P<method>{_AGG_METHOD})\({_SHORTHAND_ARGUMENT}\)`",
     re.ASCII | re.I,
 )
 _SHORTHAND_PRESENTATION = re.compile(
     rf"(?:(?:[-*][ \t]+)?类型[:：][ \t]*(?P<t>`?)(?P<kind>{_AGG_METHOD})(?P=t)"
     r"(?:[ \t]*[;；,，][ \t]*|[ \t\r\n]+))?"
     rf"(?:[-*][ \t]+)?聚合[:：][ \t]*(?P<a>`?)(?P<method>{_AGG_METHOD})"
-    r"\((?P<dots>\.\.\.|…)\)(?P=a)",
+    rf"\({_SHORTHAND_ARGUMENT}\)(?P=a)",
     re.ASCII | re.I,
 )
 _CONTEXT = (
@@ -167,7 +181,29 @@ def _shorthand_parts(match: re.Match | None) -> tuple[str, str, str] | None:
     method = match["method"].upper()
     if kind and kind != method:
         return None
-    return kind, method, match["dots"]
+    return kind, method, match["argument"]
+
+
+def _presentation_parts(text: str) -> tuple[str, str, str] | None:
+    heading = _SHORTHAND_HEADING.match(text)
+    body = text[heading.end():] if heading else text
+    return _shorthand_parts(_SHORTHAND_PRESENTATION.fullmatch(body))
+
+
+def _verified_shorthand(text: str, assertion: str, parts: tuple[str, str, str]) -> bool:
+    heading = _SHORTHAND_HEADING.match(text)
+    if heading:
+        # Only a pure presentation-only heading can precede a two-bullet declaration.
+        # Never discard conditions, exclusions, or competing expressions in the title.
+        title = heading[0].lstrip("#").strip()
+        if not parts[0] or rule_has_expression(title) or _HEADING_QUALIFIER.search(title):
+            return False
+        text = text[heading.end():]
+    elif parts[2] not in ("...", "…"):
+        return False
+    if assertion.startswith("#") and (not heading or not assertion.startswith(heading[0])):
+        return False
+    return _shorthand_parts(_SHORTHAND.fullmatch(text)) == parts
 
 
 def _anchored_excerpts(sources, raw_lines) -> list[str | None] | None:
@@ -199,7 +235,7 @@ def is_aggregate_shorthand_surface(rule: Rule) -> bool:
         or rule.effective_to is not None
     ):
         return False
-    return _shorthand_parts(_SHORTHAND_PRESENTATION.fullmatch(rule.assertion)) is not None
+    return _presentation_parts(rule.assertion) is not None
 
 
 def aggregate_shorthand(
@@ -222,16 +258,16 @@ def aggregate_shorthand(
         if require_sources:
             return None
         parts = _shorthand_parts(_SHORTHAND.fullmatch(rule.assertion))
-        return parts[1] if parts else None
-    parts = _shorthand_parts(_SHORTHAND_PRESENTATION.fullmatch(rule.assertion))
+        return parts[1] if parts and parts[2] in ("...", "…") else None
+    parts = _presentation_parts(rule.assertion)
     if not parts:
         return None
-    # Every occurrence must independently prove the same clauses and placeholder.
+    # Every occurrence must independently prove the same clauses and argument.
     if isinstance(source_texts, str):
         source_texts = (source_texts,)
     found = False
     for text in source_texts:
-        if not isinstance(text, str) or _shorthand_parts(_SHORTHAND.fullmatch(text)) != parts:
+        if not isinstance(text, str) or not _verified_shorthand(text, rule.assertion, parts):
             return None
         found = True
     return parts[1] if found else None
@@ -279,16 +315,29 @@ def _equivalent_formula_groups(claims: list[Claim]) -> list[list[Claim]]:
     return groups
 
 
-def _matches_aggregate_shorthand(
-    metadata: Rule, formula: Rule, *, method: str | None = None
-) -> bool:
-    method = method or aggregate_shorthand(metadata)
+def _matches_aggregate_context(metadata: Rule, formula: Rule, method: str) -> bool:
     if not method or any(getattr(metadata, k) != getattr(formula, k) for k in _CONTEXT):
         return False
     if any(getattr(metadata, k) not in ("不适用", getattr(formula, k)) for k in _MEASUREMENTS):
         return False
     rhs = verified_aggregate_expression(formula)
     return bool(rhs and _aggregate_method(rhs) == method)
+
+
+def _matches_aggregate_shorthand(
+    metadata: Rule, formula: Rule, *, method: str | None = None
+) -> bool:
+    method = method or aggregate_shorthand(metadata)
+    if not method or not _matches_aggregate_context(metadata, formula, method):
+        return False
+    parts = _presentation_parts(metadata.assertion)
+    if not parts or parts[1] != method:
+        return False
+    argument = parts[2]
+    if argument in ("...", "…"):
+        return True
+    rhs = verified_aggregate_expression(formula)
+    return bool(rhs and re.fullmatch(rf"(?i:{method})\({re.escape(argument)}\)", rhs))
 
 
 @lru_cache(maxsize=512)
@@ -306,9 +355,13 @@ def _aggregate_metadata_owner(
         for c in candidates
         if origin
         and origin == _document(c)
-        and _matches_aggregate_shorthand(claim.statement, c.statement, method=method)
+        and _matches_aggregate_context(claim.statement, c.statement, method)
     ]
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) != 1 or not _matches_aggregate_shorthand(
+        claim.statement, matches[0].statement, method=method
+    ):
+        return None
+    return matches[0]
 
 
 def _attach_aggregate_metadata(claims, formula_groups, candidates, rejected_ids=(), *, text=""):

@@ -50,6 +50,7 @@ from .native_plan import (
 from .semantic_reduce import _context, covers_reference
 from .sql_variant_admission import PinnedZoneBCatalog
 from .sql_variant_plan import (
+    _matches_aggregate_context,
     _matches_aggregate_shorthand,
     aggregate_shorthand,
     document_variants,
@@ -535,7 +536,7 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
         matching_owners = [
             (f_rule, f_ref)
             for _, f_rule, f_ref in same_doc_formulas
-            if _matches_aggregate_shorthand(s_rule, f_rule, method=s_method)
+            if _matches_aggregate_context(s_rule, f_rule, s_method)
         ]
         first_rule, _ = matching_owners[0]
         first_rhs = split_top_level_assignment(first_rule.formula or "")[1]
