@@ -100,6 +100,7 @@ from .sql_variant_plan import (
     mapping_context_matches,
     public_field_names,
     source_pairs,
+    structural_scope_matches,
     structured_evidence,
     supported_dimensions,
     unsafe_public_text,
@@ -273,15 +274,6 @@ def _heading_chains(lines):
     return chains
 
 
-def _structural_scope_matches(scope, title, target):
-    return title == scope or title in {
-        f"{scope}{separator}{target}{suffix}"
-        for separator, suffix in (
-            ("：", ""), (": ", ""), (":", ""), (" - ", ""), ("（", "）"), ("(", ")")
-        )
-    }
-
-
 def _section_scope(rule, candidate, lines, number, formulas, chains, allowed, *, heading=None):
     owner = candidate.claim.statement
     def root_at(n):
@@ -293,7 +285,7 @@ def _section_scope(rule, candidate, lines, number, formulas, chains, allowed, *,
     defaults = ("全部", "不适用")
     scope = owner.applicable_scope
     if scope not in defaults and (
-        not root or not _structural_scope_matches(scope, root[2], owner.target)
+        not root or not structural_scope_matches(scope, root[2], owner.target)
     ):
         return False
     if root and any(
@@ -302,7 +294,7 @@ def _section_scope(rule, candidate, lines, number, formulas, chains, allowed, *,
             chain[0][2] == root[2]
             or (
                 scope not in defaults
-                and _structural_scope_matches(scope, chain[0][2], owner.target)
+                and structural_scope_matches(scope, chain[0][2], owner.target)
             )
         )
         for n, chain in chains.items() if chain

@@ -9,6 +9,8 @@ from dataclasses import dataclass, field, replace
 from itertools import combinations
 from typing import Any
 
+from sqlglot import exp
+
 from semantica_agent.modules.semantics.extensions import rule_has_expression
 from semantica_agent.semantic_audit.grounding import expression_identifiers
 
@@ -362,6 +364,15 @@ _OPAQUE_METADATA_VALUE = re.compile(
 _METADATA_VALUE = re.compile(
     rf"(?:{_AGG_METHOD_VALUE.pattern})|(?:{_OPAQUE_METADATA_VALUE.pattern})"
 )
+_NON_COLUMN_VALUES = frozenset({"null", "true", "false", "none", "unknown", "na", "tbd"})
+
+
+def _is_non_column_value(field: str) -> bool:
+    return bool(
+        _METADATA_VALUE.fullmatch(field)
+        or field in _NON_COLUMN_VALUES
+        or field.upper() in exp.DataType.Type.__members__
+    )
 
 
 def _standalone_field_label(label, field, *, from_pipe=False):
@@ -378,7 +389,7 @@ def _standalone_field_label(label, field, *, from_pipe=False):
         or (from_pipe and re.fullmatch(r"[A-Z][a-z]{2,}", rendered))
     )
     return bool(
-        not _METADATA_VALUE.fullmatch(field)
+        not _is_non_column_value(field)
         and not _METADATA_KEY_TAIL.search(caption)
         and _SAFE_LABEL_TEXT.fullmatch(caption)
         and human_word
@@ -609,7 +620,7 @@ def declared_identifiers(rule):
             if table:
                 yield from table.casefold().split(".")
                 yield field
-            elif not _METADATA_VALUE.fullmatch(field):
+            elif not _is_non_column_value(field):
                 yield field
 
 

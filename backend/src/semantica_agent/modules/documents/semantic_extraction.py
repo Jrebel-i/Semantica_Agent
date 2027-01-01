@@ -1946,6 +1946,14 @@ def _prove_row_rendering(row, claim, span, *, excluded=False):
             return note_fields or (not forms and not conditions)
         if pred_field and _annotation_matches(summary, forms):
             return True
+        if (
+            len(conditions) >= 2
+            and re.fullmatch(r"[A-Za-z_]\w*", summary)
+            and re.match(rf"{re.escape(summary)}\b", predicate)
+            and same_predicate(conditions[0])
+            and _annotation_matches("，".join(conditions[1:]), forms)
+        ):
+            return True
         if conditions and not (note_fields or pred_field):
             return False
         if exact_row or _predicate_field(summary, expected, forms, [], owned=True)[1]:

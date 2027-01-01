@@ -175,7 +175,11 @@ _TABLES = {
 
 
 def contains_abbreviated_aggregate(text: str) -> bool:
-    return _ABBREVIATED_AGGREGATE.search(text) is not None or _presentation_parts(text) is not None
+    return _ABBREVIATED_AGGREGATE.search(text) is not None
+
+
+def _is_aggregate_presentation(text: str) -> bool:
+    return contains_abbreviated_aggregate(text) or _presentation_parts(text) is not None
 
 
 def _shorthand_parts(match: re.Match | None) -> tuple[str, str, str] | None:
@@ -1431,7 +1435,7 @@ def document_variants(
             for c in claims
             if not (
                 c.statement.statement_type == "definition"
-                and contains_abbreviated_aggregate(c.statement.assertion)
+                and _is_aggregate_presentation(c.statement.assertion)
             )
         ]
         structured, ambiguous_peers = compose_structured_variants(
@@ -1542,7 +1546,7 @@ def document_variants(
             for c in remaining_claims
             if not (
                 c.statement.statement_type == "definition"
-                and contains_abbreviated_aggregate(c.statement.assertion)
+                and _is_aggregate_presentation(c.statement.assertion)
             )
         ]
         ambiguous_peers.extend(attach_verified_metadata(
