@@ -418,6 +418,23 @@ def _materialize_payload(wire, index, entries, pending_context, sources_with_cla
     )
 
 
+class MentionValidationError(ValueError):
+    """Keep the public validation message separate from bounded receipt diagnostics."""
+
+    def __init__(
+        self,
+        message: str,
+        subtype: Literal[
+            "empty_mention_list",
+            "duplicate_mention_alias",
+            "unknown_mention_alias",
+            "incomplete_mention_union",
+        ],
+    ):
+        super().__init__(message)
+        self.subtype = subtype
+
+
 def normalize_extract_with_validation(wire: Stage2ExtractWireV3, index: Stage2EvidenceIndex):
     prepared = []
     counts = Counter()
@@ -428,7 +445,7 @@ def normalize_extract_with_validation(wire: Stage2ExtractWireV3, index: Stage2Ev
         ev = index.resolve(key, EvidencePointer(lines=item.lines))
         aliases = index.mentions[key]
         if item.mention_ids is not None and not set(item.mention_ids) <= aliases.keys():
-            raise ValueError("UNKNOWN_ALIAS")
+            raise MentionValidationError("UNKNOWN_ALIAS", "unknown_mention_alias")
         mentions = None if item.mention_ids is None else [aliases[a] for a in item.mention_ids]
         if mentions is None and len(aliases) == 1:
             mentions = list(aliases.values())
@@ -553,8 +570,17 @@ def _classification_repair(matched):
     }
 
 
-def repair_correction(payload, reason, instruction):
-    return dict(
+MENTION_CONSTRAINTS = dict(
+    nonempty_per_claim=True,
+    unique_within_claim=True,
+    reuse_across_supported_claims=True,
+    source_local_only=True,
+    complete_union=True,
+)
+
+
+def repair_correction(payload, reason, instruction, *, mention_constraints=False):
+    correction = dict(
         failure_code=reason,
         instruction=instruction,
         allowed_mention_aliases={
@@ -562,6 +588,13 @@ def repair_correction(payload, reason, instruction):
             for row in payload["sources"]
         },
     )
+    if mention_constraints and reason == "invalid_mention_link":
+        constraints = MENTION_CONSTRAINTS.copy()
+        allowed = list(correction["allowed_mention_aliases"].values())
+        if allowed and all(len(ids) == 1 and ids == allowed[0] for ids in allowed):
+            constraints["singleton_valid_example"] = allowed[0]
+        correction["mention_constraints"] = constraints
+    return correction
 
 
 def repair_payload(index, group, candidate, decision, *, inventories=None, obligation_map=None):
