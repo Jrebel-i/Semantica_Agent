@@ -243,21 +243,25 @@ def covers_reference(rule, dep):
     )
 
 
-def _unresolved(rule, definitions, *, defer_cross_target_refs=False):
-    analysis = analyze_business_formula(rule)
+def _unresolved(
+    rule, definitions, *, defer_cross_target_refs=False, verified_siblings=(), sibling_check=False
+):
+    analysis = analyze_business_formula(rule, verified_siblings=verified_siblings)
     if analysis.kind == FormulaClass.INVALID:
         return True
     for name, kind in analysis.occurrences():
         ctx = (name, rule.business_domain, rule.object, rule.applicable_scope)
         candidates = definitions.get(ctx, ())
-        if not defer_cross_target_refs:
+        if not defer_cross_target_refs and not sibling_check:
             if not any(covers_reference(rule, dep) for dep in candidates):
                 return True
             continue
         # Never defer self-references, unmarked dotted identifiers or a local mismatch.
         if name == rule.target:
             return True
-        if kind == "explicit" and not any(key[0] == name for key in definitions):
+        if defer_cross_target_refs and kind == "explicit" and not any(
+            key[0] == name for key in definitions
+        ):
             continue
         if sum(covers_reference(rule, dep) for dep in candidates) != 1:
             return True
@@ -1139,8 +1143,54 @@ def _pre_clusters(group, rules, parse, *, ast_v2):
     return clusters
 
 
+def _qualification_groups(rules, origins, representatives, review, verified_mentions, pending):
+    # A proof belongs to one original fingerprint. Even a winning representative
+    # can acquire additional sources or mentions through the final mapping.
+    consolidated = {id(rep) for key, rep in representatives.items() if rep is not rules[key]}
+    groups = defaultdict(list)
+    for key, rule in rules.items():
+        if (
+            key in review
+            or representatives[key] is not rule
+            or id(rule) in consolidated
+            or len(origins[key]) != 1
+        ):
+            continue
+        (source,) = origins[key]
+        if not isinstance(source, str) or not source.strip():
+            continue
+        mention = verified_mentions.get((source, key))
+        if not isinstance(mention, str) or not mention.strip():
+            continue
+        binding = (
+            source, mention, _context(rule), rule.effective_from, rule.effective_to, rule.grain
+        )
+        groups[binding].append(key)
+    for group in groups.values():
+        for key in group:
+            rule = rules[key]
+            if key not in pending or rule.statement_type != "formula":
+                continue
+            compatible = [
+                k
+                for k in group
+                if k not in pending
+                and (rules[k].conditions or rules[k].exceptions)
+                and all(
+                    a == b or a in (None, "不适用") or b in (None, "不适用")
+                    for a, b in ((rule.unit, rules[k].unit), (rule.precision, rules[k].precision))
+                )
+            ]
+            yield key, compatible
+
+
 def reduce_rules_v2(
-    by_source, *, journal, defer_cross_target_refs=False, source_texts: dict[str, str] | None = None
+    by_source,
+    *,
+    journal,
+    defer_cross_target_refs=False,
+    source_texts: dict[str, str] | None = None,
+    verified_mentions: dict[tuple[str, str], str] | None = None,
 ):
     """Map each original fingerprint to an audited representative without synthesizing prose."""
     rules = {}
@@ -1264,10 +1314,14 @@ def reduce_rules_v2(
             if rep in review:
                 review[key] = review[rep]
     definitions = defaultdict(list)
+    survivors = defaultdict(list)
     for key, rule in rules.items():
         if rule.statement_type == "definition" and not rule.formula:
             context = _context(rule)
-            if defer_cross_target_refs and (key in review or representatives[key] is not rule):
+            survives = key not in review and representatives[key] is rule
+            if verified_mentions and survives:
+                survivors[context].append(rule)
+            if defer_cross_target_refs and not survives:
                 # Reserve the name even if no local definition survived review.
                 definitions.setdefault(context, [])
                 continue
@@ -1276,8 +1330,29 @@ def reduce_rules_v2(
     unresolved = _unresolved
     if defer_cross_target_refs:
         unresolved = partial(_unresolved, defer_cross_target_refs=True)
-    for key, rule in rules.items():
-        if unresolved(rule, definitions) and review.get(key) != _CONFLICT:
+    pending = {key for key, rule in rules.items() if unresolved(rule, definitions)}
+    if verified_mentions and pending:
+        # Only independently resolved survivors may supply evidence. Never chain
+        # proofs or let a deferred dependency count as resolved.
+        groups = _qualification_groups(
+            rules, origins, representatives, review, verified_mentions, pending.copy()
+        )
+        eligible = {}
+        for key, compatible in groups:
+            for k in compatible:
+                if k not in eligible:
+                    eligible[k] = not _unresolved(rules[k], survivors, sibling_check=True)
+            siblings = tuple(rules[k] for k in compatible if eligible[k])
+            if siblings and not unresolved(rules[key], definitions, verified_siblings=siblings):
+                pending.remove(key)
+        # Never export an unresolved formula to another source. Keep its
+        # independently validated original when the winning rule lacks proof.
+        invalid_reps = {id(rules[k]) for k in pending if rules[k].statement_type == "formula"}
+        for key, rep in representatives.items():
+            if id(rep) in invalid_reps:
+                representatives[key] = rules[key]
+    for key in rules:
+        if key in pending and review.get(key) != _CONFLICT:
             review[key] = "UNRESOLVED_REFERENCE"
         if key in review:
             reason = review[key]

@@ -13,7 +13,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.doris import Doris
 
-from semantica_agent.semantic_audit.grounding import validate_public_content
+from semantica_agent.semantic_audit.grounding import _CLAUSE_NEGATION, validate_public_content
 from semantica_agent.semantic_audit.public_text import unsafe_business_formula
 
 from .evidence_identity import Rule, _specific, verified_aggregate_expression
@@ -495,8 +495,10 @@ _SQL_COMMAND_KEYWORDS = frozenset(
     }
 )
 _PROSE_NEGATION_BEFORE = re.compile(
-    r"(?:不|非|未|无|勿|莫|否|不得|不可|不能|不应|无需|"
-    r"\b(?:not|no|never|without|except|exclude)\b)\s*$",
+    r"(?:不|非|未|无|勿|莫|否|不得|不可|不能|不应|无需|禁止|严禁|不再|不要|避免|免于|"
+    r"不允许|不可以|不应当|不准|不必|免予|"
+    r"\b(?:not|no|never|without|except|exclude)\b)"
+    r"(?:\s*(?:再|继续|重复|直接|进行|予以|加以|采用|使用))*\s*$",
     re.IGNORECASE,
 )
 _PROSE_TRAILING_CONTINUATION = re.compile(
@@ -515,7 +517,80 @@ _AGGREGATE_CALL = re.compile(r"\b(?:SUM|AVG|MIN|MAX|COUNT)\s*\(", re.IGNORECASE)
 _AGGREGATE_NAMES = frozenset({"SUM", "AVG", "MIN", "MAX", "COUNT"})
 
 
-def _grounded_identifier_prose(rule: Rule, text: str) -> bool:
+def _qualification_clauses(text: str) -> list[str]:
+    return [s.strip() for s in re.split(r"[,，;；。.]+", text) if s.strip()]
+
+
+_ACTION = r"(?:保留|计入|按|以|取|采用|使用|对|针对|当|若)"
+_ROLE = r"(?:作为|计作|视为|处理|计算|时|后|前|的)"
+_OPERAND = re.compile(rf"{_ACTION}([\u3400-\u9fff]{{2,}}?){_ROLE}[\u3400-\u9fff]*")
+_CONNECTOR = re.compile(rf"{_ACTION}|{_ROLE}")
+
+
+def _unsafe_qualifications(text: str) -> bool:
+    for suffix in (text, unicodedata.normalize("NFKC", text)):
+        # Check dotted names before splitting sentence-final periods.
+        if re.search(r"\w\.\w", suffix):
+            return True
+        for clause in _qualification_clauses(suffix):
+            if (
+                _SQL_CLAUSE.search(clause)
+                or re.search(r"[+*/%=<>!≠≤≥−×÷$＄{}｛｝^|&~`()-]", clause)
+                or any(
+                    word.upper() in _SQL_COMMAND_KEYWORDS or word.upper() in _SQL_VALUE_KEYWORDS
+                    for word in re.findall(_PROSE_IDENTIFIER, clause)
+                )
+            ):
+                return True
+    return False
+
+
+def _sibling_clauses(rule: Rule, sibling: Rule, trailing: list[str]) -> set[str]:
+    # Match whole clauses in order. A negated or extended assertion must never
+    # qualify by containing the original text as a substring.
+    if (
+        not isinstance(sibling, Rule)
+        or sibling is rule
+        or sibling.statement_type in {"reference", "skip", "scenario", "process"}
+    ):
+        return set()
+    clauses = (
+        trailing
+        if sibling.assertion == rule.assertion
+        else _qualification_clauses(sibling.assertion)
+    )
+    if not clauses or not any(
+        trailing[i : i + len(clauses)] == clauses for i in range(len(trailing))
+    ):
+        return set()
+    grounded = {item.strip() for item in sibling.exceptions}
+    negative = {c for c in clauses if _CLAUSE_NEGATION.search(c.casefold())}
+    if not grounded.issubset(negative):
+        return set()
+    affirmative = [c for c in clauses if c not in negative]
+    for item in sibling.conditions:
+        item = item.strip()
+        if _CONNECTOR.fullmatch(item):
+            return set()
+        if item in affirmative:
+            grounded.add(item)
+            continue
+        matches = [
+            clause
+            for clause in affirmative
+            if (match := _OPERAND.fullmatch(clause))
+            and match[1] == item
+            and clause.count(item) == 1
+        ]
+        if len(matches) != 1:
+            return set()
+        grounded.add(matches[0])
+    return grounded
+
+
+def _grounded_identifier_prose(
+    rule: Rule, text: str, verified_siblings: tuple[Rule, ...] = ()
+) -> bool:
     # Only the final, explicitly delimited identifier may contain SQL punctuation.
     phrase = text.strip()
     match = _IDENTIFIER_PROSE.fullmatch(phrase)
@@ -551,22 +626,40 @@ def _grounded_identifier_prose(rule: Rule, text: str) -> bool:
             continue
         if _PROSE_TRAILING_CONTINUATION.match(after):
             continue
-        trailing = [
-            part.strip()
-            for part in re.split(r"[,，;；。.]+", after)
-            if part.strip()
-        ]
-        if trailing and not all(any(clause in item for item in structured) for clause in trailing):
-            continue
+        trailing = _qualification_clauses(after)
+        missing = {clause for clause in trailing if not any(clause in item for item in structured)}
+        if missing:
+            if not verified_siblings or _unsafe_qualifications(after):
+                continue
+            local_conds = tuple(item.strip() for item in rule.conditions if item.strip())
+            local_excs = tuple(item.strip() for item in rule.exceptions if item.strip())
+            if any(
+                (
+                    any(clause in item for item in local_excs)
+                    and not _CLAUSE_NEGATION.search(clause.casefold())
+                )
+                or (
+                    any(clause in item for item in local_conds)
+                    and _CLAUSE_NEGATION.search(clause.casefold())
+                )
+                for clause in trailing
+            ):
+                continue
+            for sibling in verified_siblings:
+                missing.difference_update(_sibling_clauses(rule, sibling, trailing))
+            if missing:
+                continue
         return True
     return False
 
 
-def _grounded_prose(rule: Rule, text: str, normalized: str) -> bool:
+def _grounded_prose(
+    rule: Rule, text: str, normalized: str, verified_siblings: tuple[Rule, ...] = ()
+) -> bool:
     if rule.statement_type != "formula":
         return False
     if not _PROSE.fullmatch(normalized.strip()):
-        return text == normalized and _grounded_identifier_prose(rule, text)
+        return text == normalized and _grounded_identifier_prose(rule, text, verified_siblings)
     if _SQL_CLAUSE.search(normalized) or unsafe_business_formula(text):
         return False
     if normalized.isascii():
@@ -621,7 +714,9 @@ def _valid_qualified_aggregate_rhs(rhs: str) -> bool:
     return True
 
 
-def analyze_business_formula(rule: Rule) -> FormulaAnalysis:
+def analyze_business_formula(
+    rule: Rule, *, verified_siblings: tuple[Rule, ...] = ()
+) -> FormulaAnalysis:
     """Return dependencies for the reducer, leaving coverage checks to the caller."""
     text = rule.formula or ""
     if not text.strip():
@@ -707,6 +802,6 @@ def analyze_business_formula(rule: Rule) -> FormulaAnalysis:
         return _INVALID
     if _arithmetic(rhs):
         return FormulaAnalysis(FormulaClass.ARITHMETIC, names, dotted)
-    if _grounded_prose(rule, text, normalized):
+    if _grounded_prose(rule, text, normalized, verified_siblings):
         return FormulaAnalysis(FormulaClass.BUSINESS_COMPOSITION, ())
     return _INVALID
