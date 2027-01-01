@@ -293,16 +293,24 @@ _PROSE_PARENTHETICAL = re.compile(r"(?<![\w.])((?:[^\W\d_]|_)[\w.]*)\s*\(([^(),+
 _PROSE_REGION = re.compile(r"(?<![\w.])((?:[^\W\d_]|_)[\w.]*)\s*[（(]([^()（）]*)[）)]")
 _PROSE_CLAUSE_SEP = re.compile(r"[;；。\n]")
 _PROSE_OPERATORS = frozenset("+-*/÷×=<>!")
-_SQL_BEFORE = re.compile(r"\b(?:AND|OR|XOR|NOT|WHERE|HAVING|ON|WHEN|QUALIFY)\s*$", re.I)
-_SQL_AFTER = re.compile(r"\s*(?:AND|OR|XOR|IS|IN|LIKE|BETWEEN)\b", re.I)
+_BOUNDARY_OPERATORS = _PROSE_OPERATORS | frozenset(".%&|^~≠≤≥．％＋－＊／＝＜＞")
+_SQL_BEFORE = re.compile(
+    r"\b(?:AND|OR|XOR|NOT|WHERE|HAVING|ON|WHEN|QUALIFY|LIKE|ILIKE|RLIKE|REGEXP"
+    r"|IN|IS|BETWEEN|DIV|MOD|CASE|THEN|ELSE)\s*$",
+    re.I,
+)
+_SQL_AFTER = re.compile(
+    r"^\s*(?:AND|OR|XOR|NOT|IS|IN|LIKE|ILIKE|RLIKE|REGEXP|BETWEEN|DIV|MOD|THEN|ELSE|END)\b",
+    re.I,
+)
 
 
-def _expression_operand(text, match):
+def _expression_operand(text, match, *, operators=_PROSE_OPERATORS):
     before = text[: match.start()].rstrip()
     after = text[match.end() :].lstrip()
     return (
-        before[-1:] in _PROSE_OPERATORS
-        or after[:1] in _PROSE_OPERATORS
+        before[-1:] in operators
+        or after[:1] in operators
         or before.endswith(("&&", "||"))
         or after.startswith(("&&", "||"))
         or _SQL_BEFORE.search(before.rstrip("( "))
@@ -328,7 +336,7 @@ def _prose_regions(text: str):
     candidates: dict[tuple[str, tuple[str, ...]], bool] = {}
     for match in _PROSE_REGION.finditer(normalized):
         name, argument = match.groups()
-        if name.isascii() or "." in name or re.search(r"[()+*/÷×]", argument):
+        if name[-1].isascii() or "." in name or re.search(r"[()+*/÷×]", argument):
             continue
         parts = tuple(
             _canonical_arg(_normalize_comparisons(part)) for part in re.split(r"[,，]", argument)
@@ -338,7 +346,12 @@ def _prose_regions(text: str):
         if len(name) <= 2 and all(re.fullmatch(r"[\u4e00-\u9fff]{1,2}", part) for part in parts):
             continue
         key = (name.casefold(), parts)
-        if _expression_operand(normalized, match):
+        prefix = normalized[: match.start()].rstrip()
+        if (
+            _expression_operand(normalized, match)
+            or prefix.endswith(".")
+            or prefix.count("(") != prefix.count(")")
+        ):
             candidates[key] = False
         else:
             candidates.setdefault(key, True)
@@ -386,12 +399,112 @@ def _clean_qualification(clause: str) -> str:
     return clause.strip(" \t,，.。:：;；!！?？\"”'’|")
 
 
-def claim_local_prose_annotations(source: str, claims) -> frozenset:
+# Only erase boundaries in Unicode prose outside a flat annotation. Keep the
+# inner tokens verbatim, including their case, order and direction.
+_PROSE_LABEL = re.compile(r"[^\W\d_a-zA-Z]+(?:[ \t,:，：、]+[^\W\d_a-zA-Z]+)*")
+_NOTE = re.compile(r"[（(]([\w \t→←↔,，、]+)[）)]")
+
+
+def _annotation_key(clause: str):
+    key = []
+    offset = 0
+    for note in _NOTE.finditer(clause):
+        label = clause[offset : note.start()].strip()
+        if label.endswith((",", ":", "，", "：")):
+            label = label[:-1].rstrip()
+        if not _PROSE_LABEL.fullmatch(label) or not note[1].strip():
+            return None
+        key.append(("".join(label.split()), note[1]))
+        offset = note.end()
+        if clause.startswith((",", "，"), offset):
+            offset += 1
+    tail = clause[offset:].strip().removesuffix(".").rstrip()
+    if not key or (tail and not _PROSE_LABEL.fullmatch(tail)):
+        return None
+    return tuple(key), "".join(tail.split())
+
+
+def _claim_fields(claim):
+    if isinstance(claim, str):
+        return (claim,)
+    assertion = getattr(claim, "assertion", None) or getattr(claim, "summary_claim", "")
+    fields = (assertion, *getattr(claim, "conditions", ()))
+    return tuple(project_markdown(field) for field in fields)
+
+
+_CLAUSE_TOKEN = re.compile(r"(?:[^'\"“”;；。\n]|'[^']*'|\"[^\"]*\")+|[;；。\n]")
+_SQL_PAREN_SPACE = re.compile(r"('[^']*'|\"[^\"]*\")|(\()[ \t]+|[ \t]+(\))")
+
+
+def _normalize_clause_spacing(clause: str) -> str:
+    return _SQL_PAREN_SPACE.sub(lambda m: m.group(1) or m.group(2) or m.group(3), clause)
+
+
+def _annotation_clauses(text):
+    # Keep offsets into the unsplit text so an operator on another line still
+    # binds its operand. Compare the original note before compatibility folding.
+    depth = 0
+    for match in _CLAUSE_TOKEN.finditer(text):
+        clause = match[0]
+        key = None
+        if not depth and ("(" in clause or "（" in clause):
+            if not _expression_operand(text, match, operators=_BOUNDARY_OPERATORS):
+                key = _annotation_key(clause)
+        yield clause, key
+        depth += clause.count("(") + clause.count("（") - clause.count(")") - clause.count("）")
+
+
+def _annotation_sequence(text):
+    clauses = list(_annotation_clauses(text))
+    while clauses and clauses[-1][1] is None and clauses[-1][0] in {"。", "."}:
+        clauses.pop()
+    if not any(key for _, key in clauses):
+        return None
+    result = []
+    for clause, key in clauses:
+        if key is not None:
+            result.append(key)
+        elif clause in {";", "；", "。", "\n"}:
+            result.append(";" if clause == "；" else clause)
+        elif _PROSE_LABEL.fullmatch(clause.strip()):
+            result.append(("prose", "".join(clause.split())))
+        else:
+            result.append(_normalize_clause_spacing(clause))
+    return tuple(result)
+
+
+def _boundary_annotations(source, claims, *, reverse=False, raw_source=None):
+    """Only one claim may account for the entire ordered evidence."""
+    if len(claims) != 1:
+        return set()
+    candidate = "\n".join(_claim_fields(claims[0]))
+    stage1 = hasattr(claims[0], "summary_claim")
+    actual_source = raw_source if raw_source is not None else source
+    sequence = _annotation_sequence(actual_source)
+    if not sequence or sequence != _annotation_sequence(candidate):
+        return set()
+    preserved, ambiguous = set(), set()
+    for clause, key in _annotation_clauses(candidate if reverse else actual_source):
+        # Without raw Stage 1 source text, NFKC folding can erase superscripts.
+        if (
+            stage1
+            and raw_source is None
+            and key
+            and any(re.search(r"\d", inner) for _, inner in key[0])
+        ):
+            return set()
+        # One call identity may also occur in an executable context.
+        target = preserved if key else ambiguous
+        target.update(_facts_plain(clause)[1])
+    return preserved - ambiguous
+
+
+def claim_local_prose_annotations(source: str, claims, *, raw_source=None) -> frozenset:
     """Return source call identities preserved within their linked claim."""
     if not claims:
         return frozenset()
     source_calls = _facts_plain(source)[1]
-    preserved = set()
+    preserved = _boundary_annotations(source, claims, raw_source=raw_source)
     for name, parts in _prose_regions(source):
         matching = []
         negated_in_source = False
@@ -412,8 +525,7 @@ def claim_local_prose_annotations(source: str, claims) -> frozenset:
         if not matching or negated_in_source:
             continue
         for claim in claims:
-            assertion = getattr(claim, "assertion", None) or getattr(claim, "summary_claim", "")
-            conditions = tuple(getattr(claim, "conditions", ()))
+            assertion, *conditions = _claim_fields(claim)
             assertion_clauses = tuple(
                 _prose_candidate(clause)
                 for clause in _PROSE_CLAUSE_SEP.split(_normalize_comparisons(assertion))
@@ -464,7 +576,7 @@ def claim_local_prose_fragment_preserved(source_fragment: str, claims) -> bool:
     normalized = _normalize_comparisons(source_fragment).strip()
     if not _PROSE_REGION.fullmatch(normalized):
         return False
-    return bool(claim_local_prose_annotations(normalized, claims))
+    return bool(claim_local_prose_annotations(source_fragment, claims))
 
 
 def _prose_matches(name: str, arg: str, candidate: str) -> bool:
@@ -491,8 +603,10 @@ def prose_parenthetical_preserved(source_fragment: str, candidate: str) -> bool:
 
 
 def _missing_calls_preserved(
-    text, candidate, calls, missing, preserved_annotations=None, claims=None
+    text, candidate, calls, missing, preserved_annotations, claims=None, *, allow_subset=False
 ):
+    if allow_subset:
+        return all((False, name, args) in preserved_annotations for name, args in missing)
     required = set()
     # Only an omitted note can be independent of the SQL obligation. A claim
     # repeating either part still has to preserve the complete annotation.
@@ -584,30 +698,57 @@ def plain_structured_defects(
     claims=None,
     source_facts=None,
     candidate_facts=None,
+    raw_source=None,
 ):
     codes = []
     before, calls = source_facts or _facts_plain(text)
     after, expressions = candidate_facts or _facts_plain(candidate)
     if before and after and not after <= before:
         codes.append("FORMULA_OR_UNIT_DRIFT")
-    if calls and expressions:
+    # A separator before a note can leave one side with no extracted call.
+    # Bare arithmetic groups, however, must retain their existing treatment.
+    separated = r"[,，:：]\s*[（(]"
+    if (calls and expressions) or (
+        allow_prose_parenthetical
+        and (
+            (calls and re.search(separated, candidate))
+            or (re.search(separated, text) and (expressions or re.search(separated, candidate)))
+        )
+    ):
         if any((not neg, name, args) in expressions for neg, name, args in calls):
             codes.append("NEGATION_INVERSION")
         actual = {(name, args) for _, name, args in expressions}
         expected = {(name, args) for _, name, args in calls}
         missing = actual - expected if allow_subset else expected - actual
-        if missing and (
-            allow_subset
-            or not allow_prose_parenthetical
-            or not _missing_calls_preserved(
-                text,
-                candidate,
-                calls,
-                missing,
-                claim_local_prose_annotations(text, claims) if claims else None,
-                claims=claims,
-            )
+        if (
+            not missing
+            and text != candidate
+            and (calls == expressions or not (calls and expressions))
         ):
+            # Call facts case-fold their arguments. A flat prose annotation must
+            # still preserve the spelling of each token and its qualification.
+            source_key = _annotation_sequence(raw_source if raw_source is not None else text)
+            if source_key:
+                if claims and len(claims) > 1 and not (calls and expressions):
+                    codes.append("FORMULA_OR_UNIT_DRIFT")
+                else:
+                    candidate_key = _annotation_sequence(candidate)
+                    if (candidate_key and source_key != candidate_key) or (
+                        candidate_key is None and not (calls and expressions) and not allow_subset
+                    ):
+                        codes.append("FORMULA_OR_UNIT_DRIFT")
+        if missing and allow_prose_parenthetical:
+            if allow_subset or not claims:
+                preserved = _boundary_annotations(
+                    text, claims or [candidate], reverse=allow_subset, raw_source=raw_source
+                )
+            else:
+                preserved = claim_local_prose_annotations(text, claims, raw_source=raw_source)
+            if _missing_calls_preserved(
+                text, candidate, calls, missing, preserved, claims=claims, allow_subset=allow_subset
+            ):
+                missing = set()
+        if missing:
             codes.append("FORMULA_OR_UNIT_DRIFT")
     bounds = set(_INTERVAL.findall(text)) if "-" in text else set()
     if len(bounds) == 1:
