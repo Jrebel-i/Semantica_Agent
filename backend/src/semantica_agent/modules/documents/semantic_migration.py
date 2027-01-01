@@ -97,6 +97,7 @@ from .semantic_extraction import (
     _anchored,
     _contains,
     _disclosed_by_tokens,
+    _fenced_line_numbers,
     _fold,
     _matches,
     _matches_mapping,
@@ -4202,6 +4203,8 @@ def _claims(result):
 def _decide(spans, result, inventories, votes, *, evidence=None, legacy=False):
     deterministic = result.deterministic(spans, legacy=legacy)
     claims = _claims(result)
+    spans_by_id = {s.source_id: s for s in spans}
+    fenced = _fenced_line_numbers(spans)
     for role, rows in votes.items():
         for key, vote in rows.items():
             inventory = inventories[role][key]
@@ -4212,7 +4215,8 @@ def _decide(spans, result, inventories, votes, *, evidence=None, legacy=False):
             )
             deterministic[key].extend(
                 trace_defects(
-                    inventory, vote, claims[key], evidence_by_id=anchors, role=role, legacy=legacy
+                    inventory, vote, claims[key], evidence_by_id=anchors, role=role,
+                    legacy=legacy, span=spans_by_id[key], fenced_lines=fenced,
                 )
             )
     return evaluate_quorum(
