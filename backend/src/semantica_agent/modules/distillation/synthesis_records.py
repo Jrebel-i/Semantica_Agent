@@ -160,7 +160,33 @@ def _extract_validation_digest(parent, checksum):
     )
 
 
-def _validate_protocol_chain(attempts):
+def _repair_validation_digest(parent, checksum, record_digest, candidate_digest):
+    return digest(
+        ["repair", record_digest, candidate_digest, _extract_validation_digest(parent, checksum)]
+    )
+
+
+def _validate_repair_parents(row, attempts, *, enabled):
+    # A pending rejection has no correction receipt yet. Bind it before replay.
+    for entry in attempts:
+        if not isinstance(entry, dict):
+            raise invalid()
+        if entry.get("outcome") != "retry_validation":
+            continue
+        if not enabled and "candidate_digest" not in entry:
+            continue  # Historical repair requests carried no candidate binding.
+        if (
+            not row
+            or row.role != "primary"
+            or row.repair_round != 1
+            or "tier" in entry
+            or not row.candidate_digest
+            or entry.get("candidate_digest") != row.candidate_digest
+        ):
+            raise invalid()
+
+
+def _validate_protocol_chain(attempts, stage):
     parent = None
     for index, entry in enumerate(attempts):
         if not isinstance(entry, dict):
@@ -171,10 +197,18 @@ def _validate_protocol_chain(attempts):
         ):
             parent = None
         checksum = entry.get("escalation_request_sha256" if "tier" in entry else "request_sha256")
+        if "candidate_digest" in entry and stage != "repair":
+            raise invalid()
+        if "validation_digest" in entry and (
+            stage not in ("extract", "repair") or "validation_parent" not in entry
+        ):
+            raise invalid()
         if "validation_parent" in entry:
             validation = _validation_parent(attempts, index)
             if (
-                not validation
+                stage not in ("inv_1", "inv_2", "extract", "repair")
+                or not validation
+                or (stage in ("extract", "repair") and not entry.get("validation_digest"))
                 or entry["validation_parent"] != validation["request"]
                 or "tier" in entry
                 or entry.get("outcome") == "retry_validation"
@@ -182,8 +216,33 @@ def _validate_protocol_chain(attempts):
                 or not checksum
             ):
                 raise invalid()
+            if stage == "repair" and (
+                not validation.get("candidate_digest")
+                or entry.get("candidate_digest") != validation["candidate_digest"]
+                or not validation.get("request_sha256")
+                or checksum == validation["request_sha256"]
+                or validation.get("count_map_batch") is not False
+                or validation.get("fenced_dispatch") is not True
+                or entry.get("fenced_dispatch") is not True
+            ):
+                raise invalid()
         elif parent and checksum != parent["fallback_sha256"]:
             raise invalid()
+        elif stage == "repair" and index and "tier" not in entry:
+            validation = _validation_parent(attempts, index)
+            if validation:
+                from .semantic_verify import _REPAIR_CORRECTIONS
+
+                reason = validation.get("error_reason")
+                if (
+                    "candidate_digest" in validation
+                    and isinstance(reason, str)
+                    and reason in _REPAIR_CORRECTIONS
+                ) or (
+                    validation.get("version") == entry.get("version")
+                    and checksum != validation.get("request_sha256")
+                ):
+                    raise invalid()
         if parent and attempts[index - 1] is parent:
             if (
                 not _continues_protocol(attempts, index)
@@ -214,7 +273,7 @@ def _validate_protocol_chain(attempts):
 
 def _charged_attempts(stage, attempts):
     """A replay has the same map charges during recovery and per-node validation."""
-    _validate_protocol_chain(attempts)
+    _validate_protocol_chain(attempts, stage)
     seen = set()
     for index, entry in enumerate(attempts):
         if not isinstance(entry, dict) or "job" not in entry:
@@ -248,6 +307,8 @@ def _recorded_outcome(row, spec):
         if row.state == "rejected":
             raise invalid()
         return None
+    if row.stage == "repair":
+        _validate_repair_parents(row, row.attempts, enabled=bool(spec and spec.retry_request))
     for attempt, counted in _charged_attempts(row.stage, row.attempts):
         if counted is None:
             if (
@@ -565,7 +626,12 @@ def _validate_record_receipts(
         return 0
     if not isinstance(attempts, list) or not isinstance(request_ids, list):
         raise invalid()
-    _validate_protocol_chain(attempts)
+    _validate_protocol_chain(attempts, stage)
+    if stage == "repair":
+        row = db.get(BatchRecord, (run.run_id, stage, record_digest))
+        _validate_repair_parents(
+            row, attempts, enabled=bool((run.config or {}).get("repair_corrections"))
+        )
     used = 0
     pending_parent = None
     seen_tokens = set()
@@ -581,20 +647,26 @@ def _validate_record_receipts(
                 run.run_id, token, stage
             ):
                 raise invalid()
-        if "validation_parent" in attempt and stage not in ("inv_1", "inv_2", "extract"):
-            raise invalid()
-        if stage == "extract" and (
-            "validation_parent" in attempt or "validation_digest" in attempt
-        ):
+        if stage in ("extract", "repair") and "validation_parent" in attempt:
             parent = _validation_parent(attempts, index)
-            if (
-                not (run.config or {}).get("extract_corrections")
-                or not parent
-                or not token
-                or attempt.get("validation_parent") != parent["request"]
-                or attempt.get("validation_digest")
-                != _extract_validation_digest(parent, attempt.get("request_sha256"))
-            ):
+            if not (run.config or {}).get(f"{stage}_corrections") or not parent or not token:
+                raise invalid()
+            checksum = attempt["request_sha256"]
+            if stage == "repair":
+                from .semantic_verify import _REPAIR_CORRECTIONS
+
+                if (
+                    not isinstance(parent.get("error_reason"), str)
+                    or parent["error_reason"] not in _REPAIR_CORRECTIONS
+                    or run.config["repair_corrections"] != digest(_REPAIR_CORRECTIONS)
+                ):
+                    raise invalid()
+                expected = _repair_validation_digest(
+                    parent, checksum, record_digest, row.candidate_digest
+                )
+            else:
+                expected = _extract_validation_digest(parent, checksum)
+            if attempt["validation_digest"] != expected:
                 raise invalid()
         if pending_parent is not None:
             if not _continues_escalation(attempts, index):
@@ -1035,6 +1107,7 @@ def configuration(
     if modern:
         config.update(
             inventory_corrections=digest(semantic_verify._INVENTORY_CORRECTIONS),
+            repair_corrections=digest(semantic_verify._REPAIR_CORRECTIONS),
             behavior_revision=semantic_verify.STAGE2_BEHAVIOR_REVISION,
             planner=planning.PLANNER_VERSION,
             calibration={
@@ -1232,6 +1305,8 @@ class Journal:
                             )
                             if "target_guidance" not in existing_config:
                                 self.config.pop("target_guidance", None)
+                            if "repair_corrections" not in existing_config:
+                                self.config.pop("repair_corrections", None)
                             if "extract_corrections" not in existing_config:
                                 self.config.pop("extract_corrections", None)
                             if "inventory_corrections" not in existing_config:
@@ -1523,7 +1598,7 @@ class Journal:
                         )
                     )
                     if reusable and matches and protocol_attempt:
-                        protocol_attempt(prior.attempts)
+                        protocol_attempt(prior)
                     if reusable and node_spec:
                         if not matches:
                             raise invalid()
@@ -1588,7 +1663,7 @@ class Journal:
                 if row.inputs != inputs or any(getattr(row, k) != v for k, v in metadata.items()):
                     raise invalid()
                 if protocol_attempt:
-                    wire_fields = protocol_attempt(row.attempts)
+                    wire_fields = protocol_attempt(row)
                     if "validation_parent" in wire_fields:
                         # Reconciled corrections still belong to the original map batch.
                         count_map_batch = False
@@ -1680,7 +1755,7 @@ class Journal:
                             count_map_batch = False
                 else:
                     if protocol_attempt:
-                        wire_fields = protocol_attempt([])
+                        wire_fields = protocol_attempt(None)
                     row = BatchRecord(run_id=key[0], attempts=[], **batch)
                     db.add(row)
                 if (
@@ -2096,6 +2171,8 @@ class Journal:
             try:
                 return retry_request(model, previous.get("error_reason", ""))
             except BudgetError:
+                if stage == "repair":
+                    raise
                 return None
 
         def downgrade(info, escalated, body):
@@ -2113,9 +2190,12 @@ class Journal:
                 )
             return prepared_fallbacks[key]
 
-        def protocol_attempt(attempts):
+        def protocol_attempt(row):
             nonlocal active_model, active_body, active_esc, active_esc_body
-            parent = _validate_protocol_chain(attempts)
+            attempts = row.attempts if row else []
+            if stage == "repair":
+                _validate_repair_parents(row, attempts, enabled=bool(retry_request))
+            parent = _validate_protocol_chain(attempts, stage)
             # The original request identifies the node. Each send binds its own wire bytes.
             expected = original_hash
             replay_model, replay_body = model_spec, request_bytes
@@ -2189,6 +2269,8 @@ class Journal:
                 if attempts[-1] is parent:
                     fields["protocol_parent"] = parent["request"]
             if retry_request:
+                if stage == "repair":
+                    fields["candidate_digest"] = candidate_digest
                 validation = _validation_parent(attempts, len(attempts))
                 correction = corrected_body(active_model, validation)
                 if correction is not None:
@@ -2197,7 +2279,11 @@ class Journal:
                         request_sha256=sha256(correction).hexdigest(),
                         validation_parent=validation["request"],
                     )
-                    if stage == "extract":
+                    if stage == "repair":
+                        fields["validation_digest"] = _repair_validation_digest(
+                            validation, fields["request_sha256"], key[2], candidate_digest
+                        )
+                    elif stage == "extract":
                         fields["validation_digest"] = _extract_validation_digest(
                             validation, fields["request_sha256"]
                         )

@@ -553,6 +553,17 @@ def _classification_repair(matched):
     }
 
 
+def repair_correction(payload, reason, instruction):
+    return dict(
+        failure_code=reason,
+        instruction=instruction,
+        allowed_mention_aliases={
+            row["id"]: [mention["mention_id"] for mention in row["mentions"]]
+            for row in payload["sources"]
+        },
+    )
+
+
 def repair_payload(index, group, candidate, decision, *, inventories=None, obligation_map=None):
     rows, aliases, _ = candidate_payload(index, group, candidate, [], None)
     row_by_key = {row["id"]: row for row in rows}

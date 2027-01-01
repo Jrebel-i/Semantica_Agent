@@ -31,6 +31,7 @@ from semantica_agent.semantic_audit.coverage import (
     validate_dispositions,
 )
 from semantica_agent.semantic_audit.grounding import (
+    _SQL_KEYWORDS,
     _strings,
     expression_identifiers,
     parse_formula_ast,
@@ -76,6 +77,7 @@ from .semantic_wire import (
     Stage2ExtractWireV3,
     candidate_payload,
     normalize_extract_with_validation,
+    repair_correction,
     repair_payload,
 )
 from .synthesis_records import CallOutcome, NodeCallSpec, _execution_config, digest
@@ -870,6 +872,37 @@ def _grounded_expression(candidate, source_text, parse_identifiers=expression_id
     return {name for name in names if _identifier_present(name, source_text)}
 
 
+# Split prose only outside SQL calls, quoted text and qualified names.
+_FORMULA_PROSE = re.compile(
+    r"""`(?:``|[^`])*`|'(?:''|[^'])*'|"[^"]*"|[()]|"""
+    r"(?P<prose>(?<![\w.])[\u3400-\u9fff]+(?![\w.])|[，。；：、]+)"
+)
+_INLINE_OPERAND = re.compile(r"[\u3400-\u9fff]+([A-Za-z_][A-Za-z0-9_]*)[\u3400-\u9fff]+")
+
+
+def _formula_sql_fragments(candidate):
+    # A prose-wrapped operand without spaces parses as a single bare column.
+    if match := _INLINE_OPERAND.fullmatch(candidate):
+        yield match[1]
+        return
+    has_prose_chars = re.search(r"[\u3400-\u9fff，。；：、]", candidate)
+    if not has_prose_chars or _parse_doris(candidate) is not None:
+        yield candidate
+        return
+    start = depth = 0
+    for match in _FORMULA_PROSE.finditer(candidate):
+        if match[0] == "(":
+            depth += 1
+        elif match[0] == ")":
+            depth = max(0, depth - 1)
+        elif not depth and match["prose"]:
+            if fragment := candidate[start : match.start()].strip():
+                yield fragment
+            start = match.end()
+    if fragment := candidate[start:].strip():
+        yield fragment
+
+
 def _physical_formula_identifiers(
     formula: str | None,
     *,
@@ -886,7 +919,18 @@ def _physical_formula_identifiers(
             or unsafe_business_formula(candidate)
             or (allow_column and _BARE_COLUMN_TOKEN.fullmatch(candidate))
         ):
-            found.update(_grounded_expression(candidate, source_text, parse_identifiers))
+            for fragment in _formula_sql_fragments(candidate):
+                names = _grounded_expression(fragment, source_text, parse_identifiers)
+                if fragment == candidate or _parse_doris(fragment) is not None:
+                    found.update(names)
+                    continue
+                for name in names:
+                    if f"`{name}`" in fragment or (
+                        _OPERAND_PART.fullmatch(name)
+                        and name.casefold() not in _SQL_KEYWORDS
+                        and name.casefold() not in _SQL_BUILTIN_COLUMNS
+                    ):
+                        found.add(name)
     return found
 
 
@@ -1948,6 +1992,17 @@ _EXTRACT_CORRECTIONS = {
 }
 
 
+_REPAIR_CORRECTIONS = _EXTRACT_CORRECTIONS.copy()
+
+
+def _repair_retry(payload, model, reason):
+    instruction = _REPAIR_CORRECTIONS.get(reason)
+    if not instruction:
+        return None
+    corrected = dict(payload, correction=repair_correction(payload, reason, instruction))
+    return request(model, _REPAIR, corrected, Stage2ExtractWireV3)
+
+
 def _extract_retry(target, group, review_hint, model, reason, *, guidance=False):
     instruction = _EXTRACT_CORRECTIONS.get(reason)
     if not instruction:
@@ -2423,7 +2478,7 @@ def _primary_tree(
     guidance = bool(config.get("target_guidance"))
     repair = candidate is not None
     stage = "repair" if repair else "extract"
-    failure = "修复未通过 · UNSUPPORTED_CLAIM" if repair else "提取未通过 · INCOMPLETE"
+    failure = "修复未通过 · INVALID_RESPONSE" if repair else "提取未通过 · INCOMPLETE"
     indexed = {s["id"]: s for s in sources}
 
     def build(group, *, parent=None, path=""):
@@ -2434,6 +2489,7 @@ def _primary_tree(
         )
         if repair or configured:
             prediction_inputs = _check_prediction(primary, stage, group, decision=decision)
+        retry_request = None
         if repair:
             prior = candidate.subset(keys)
             payload = dict(
@@ -2450,9 +2506,13 @@ def _primary_tree(
             if guidance:
                 payload["guidance"] = _TARGET_GUIDANCE + _MENTION_GUIDANCE
             packet = request(primary, _REPAIR, payload, Stage2ExtractWireV3)
+            if config.get("repair_corrections"):
+                retry_request = partial(_repair_retry, payload)
         else:
             # Preserve the frozen partition. The new packet digest fences cached extraction.
             hint = getattr(journal, "review_hint", None)
+            if config.get("extract_corrections"):
+                retry_request = partial(_extract_retry, target, group, hint, guidance=guidance)
             packet = (
                 packed.generate
                 if parent is None and not hint
@@ -2504,9 +2564,7 @@ def _primary_tree(
             parent=parent,
             path=path,
             harvest=partial(harvest_wire_physical, sources=Stage2EvidenceIndex(group)),
-            retry_request=partial(_extract_retry, target, group, hint, guidance=guidance)
-            if not repair and config.get("extract_corrections")
-            else None,
+            retry_request=retry_request,
         )
 
     caps = getattr(journal, "partition_caps", DEFAULT_PARTITION_CAPS)
