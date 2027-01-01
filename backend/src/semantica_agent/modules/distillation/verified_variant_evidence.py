@@ -59,8 +59,10 @@ from .sql_variant_plan import (
     _filter_row,
     _grain,
     _normalize_exploratory_cell,
+    _presentation_peer,
     _sections,
     _separator,
+    _unsettled,
     _unwrap_cell,
 )
 from .topic_evidence import SourceSpan
@@ -305,17 +307,26 @@ def _annotated_example(number, text):
     return row
 
 
-def _statement_matches_row(row, value):
-    v_cells = _cells(value)
-    if len(v_cells) > 1 and len(row.cells) > 1:
-        return v_cells == row.cells
-    if row.filter_kind == "required" and re.search(r"示例|样例|\bexample\b", value, re.I):
+def _consistent_filter(row, statements):
+    """Require the assertion itself to prove the predicate and check every condition."""
+    assertion, *conditions = statements
+    cells = _cells(assertion)
+    exact = cells == row.cells if cells else [assertion.strip()] == row.cells
+    if not exact:
+        predicate = cells[0] if len(cells) == 1 else _plain_predicate(assertion)
+        if len(cells) > 1 or predicate != row.predicate:
+            return False
+    labels = [s for s in statements if is_filter_role_label(s)]
+    if conflicting_filter_labels([*row.notes, *labels]):
         return False
-    return (
-        row.predicate == value.strip("`")
-        or row.predicate in v_cells
-        or (row.predicate in value and _grounded_filter_expression(row.predicate, value))
-    )
+    annotations = set(row.notes)
+    for note in row.notes:
+        if match := re.fullmatch(r"[^()（）]*[(（]([^()（）]+)[)）]", note):
+            annotations.add(match[1])
+    values = {_unwrap_cell(value) for value in conditions}
+    if values - {row.predicate} - annotations:
+        return False
+    return exact or row.filter_kind != "example" or bool(values & annotations)
 
 
 def _field_table_rows(text):
@@ -405,16 +416,13 @@ def _filter(number, text, statements, document_row):
     cells = _cells(text)
     if document_row and document_row.predicate:
         row = document_row
-        labels = [s for s in statements if is_filter_role_label(s)]
-        if conflicting_filter_labels([*row.notes, *labels]):
-            return None
-        if cells and cells != row.cells:
-            return None
-        if not cells and row.notes:
-            if [text.strip()] != row.cells or text.strip() not in statements:
+        if cells:
+            if cells != row.cells:
                 return None
-            return row
-        if not cells and _plain_predicate(text) != row.predicate:
+        elif row.notes:
+            if [text.strip()] != row.cells:
+                return None
+        elif _plain_predicate(text) != row.predicate:
             return None
     elif cells:
         if document_row and document_row.unrecoverable:
@@ -425,7 +433,7 @@ def _filter(number, text, statements, document_row):
         if predicate := _plain_predicate(value):
             row = _filter_row(number, [], [predicate])
         elif annotated := _annotated_example(number, text):
-            return annotated if text.strip() in statements else None
+            row = annotated
         elif (
             value
             and any(value == _unwrap_cell(_BULLET.sub("", s.strip())) for s in statements)
@@ -440,10 +448,7 @@ def _filter(number, text, statements, document_row):
             for s in statements
         ):
             return None
-        if statements and len(_cells(statements[0])) > 1 and len(row.cells) > 1:
-            if _cells(statements[0]) != row.cells:
-                return None
-        if any(_statement_matches_row(row, value) for value in statements):
+        if _consistent_filter(row, statements):
             return row
     elif row.notes and all(any(n in value for value in statements) for n in row.notes):
         return row
@@ -880,7 +885,9 @@ def verified_contributions(
     return tuple(part.records)
 
 
-def contribution_owners(contribution, claim, candidates) -> tuple[VariantCandidate, ...]:
+def contribution_owners(
+    contribution, claim, candidates, *, raw_lines=(), headings=None
+) -> tuple[VariantCandidate, ...]:
     """Only a unique compatible owner may consume the contribution."""
     if has_explicit_mapping(claim) or contribution.claim_fingerprint != semantic_fingerprint(
         claim.statement
@@ -896,7 +903,10 @@ def contribution_owners(contribution, claim, candidates) -> tuple[VariantCandida
         for c in candidates
     }
     named = wanted & set().union(*names.values())
-    possible = [c for c in candidates if named <= names[id(c)] and _compatible(claim, c.claim)]
+    possible = [
+        c for c in candidates if named <= names[id(c)]
+        and _compatible(claim, c, raw_lines, headings if len(candidates) == 1 else None)
+    ]
     if len(possible) != 1 or possible[0].ambiguous or possible[0].period_conflict:
         return ()
     owner = possible[0]
@@ -915,16 +925,20 @@ def verified_filter_lines(claim, text):
             if row.predicate and _is_required_predicate(row.predicate)}
 
 
-def _compatible(peer, formula):
+def _compatible(peer, candidate, raw_lines=(), headings=None):
+    formula = candidate.claim
     rule, owner = peer.statement, formula.statement
     scope = " ".join((rule.applicable_scope or "").split())
     origin = _document(formula)
     return (
         origin is not None and _document(peer) == origin
         and rule.business_domain == owner.business_domain
-        and (scope == " ".join(owner.applicable_scope.split()) or scope in ("全部", "不适用"))
         and overlaps(getattr(rule, "effective_from", None), getattr(rule, "effective_to", None),
                      owner.effective_from, owner.effective_to)
+        and (
+            scope == " ".join(owner.applicable_scope.split()) or scope in ("全部", "不适用")
+            or _presentation_peer(peer, [formula, *candidate.corroborating], raw_lines, headings)
+        )
     )
 
 
@@ -1187,7 +1201,9 @@ def _shared_declaration(text, owners, sources, grains):
 
 def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, rows, sections,
                   dropped, excluded, cited, project_targets, relationship_rows, lines,
-                  restricted_identifiers, filters=None):
+                  restricted_identifiers, filters=None, headings=None):
+    if multiple or len(candidates) != 1:
+        headings = None
     proposed = []
     ownership = defaultdict(set, {n: set(ids) for n, ids in cited.items()})
     filter_claims = defaultdict(set)
@@ -1210,7 +1226,7 @@ def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, ro
         if rule.statement_type in ("formula", "skip", "reference", "scenario"):
             continue
         target, obj = rule.target.casefold(), getattr(rule, "object", "").casefold()
-        possible = [c for c in candidates if _compatible(peer, c.claim)]
+        possible = [c for c in candidates if _compatible(peer, c, raw_lines, headings)]
         named = {target, obj} & reserved
         if named:
             possible = [c for c in possible if named <= aliases[id(c)]]
@@ -1225,6 +1241,11 @@ def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, ro
         if references and not named:
             possible = [c for c in possible if id(c) in references]
         if not possible:
+            continue
+        if _unsettled(peer):
+            # Preserve the execution block even when the peer is the only restriction.
+            for candidate in possible:
+                candidate.filter_mismatch = True
             continue
         # A generic peer may corroborate a declaration each formula already cited.
         # Never use the peer to fill a missing table or grain for multiple owners.
@@ -1255,7 +1276,7 @@ def _assign_peers(claims, candidates, aliases, reserved, multiple, raw_lines, ro
             continue
         owner = possible[0]
         if any(
-            not contribution_owners(record, peer, [owner])
+            not contribution_owners(record, peer, [owner], raw_lines=raw_lines, headings=headings)
             for record in part.records if record.table
         ):
             continue
@@ -1350,11 +1371,12 @@ def attach_verified_metadata(claims, candidates, text, lines, dropped, targets,
     }
     active = set().union(*aliases.values())
     reserved = active | {name.casefold() for name in frozen_targets}
-    rows, sections = _physical_rows(text)
+    headings = {}
+    rows, sections = _physical_rows(text, headings=headings)
     ambiguous, _, _, _ = _assign_peers(
         peers, candidates, aliases, reserved, len(candidates) > 1 or bool(reserved - active),
         text.splitlines(), rows, sections, dropped, excluded, {}, targets,
-        _field_table_rows(text), lines, restricted_identifiers,
+        _field_table_rows(text), lines, restricted_identifiers, headings=headings,
     )
     _check_candidate_labels(candidates, restricted_identifiers)
     return ambiguous
@@ -1381,9 +1403,9 @@ def _check_candidate_labels(candidates, restricted_identifiers):
         )
 
 
-def _physical_rows(text):
-    sections = _sections(text)
-    headings = {n: name for name, entries in sections.items() for n, _ in entries}
+def _physical_rows(text, *, headings=None):
+    sections = _sections(text, headings=headings)
+    section_names = {n: name for name, entries in sections.items() for n, _ in entries}
     where = dict(sections.get("WHERE过滤条件", ()))
     for name in ("WHERE", "WHERE条件", "过滤条件"):
         where.update(sections.get(name, ()))
@@ -1413,7 +1435,7 @@ def _physical_rows(text):
             elif predicate := _plain_predicate(row.cells[0]):
                 row = _filter_row(row.line, [], [predicate])
         rows[row.line] = row
-    return rows, headings
+    return rows, section_names
 
 
 def compose_structured_variants(
@@ -1423,7 +1445,8 @@ def compose_structured_variants(
     """Assign claim-local evidence first, then check document-wide WHERE coverage."""
     raw_lines = text.splitlines()
     dropped = set(dropped_lines or ())
-    rows, sections = _physical_rows(text)
+    headings = {}
+    rows, sections = _physical_rows(text, headings=headings)
     relationship_rows = _field_table_rows(text)
     for number in dropped:
         rows.pop(number, None)
@@ -1467,7 +1490,7 @@ def compose_structured_variants(
     ambiguous, ownership, covered, conflicts = _assign_peers(
         claims, candidates, aliases, reserved, multiple, raw_lines, rows, sections, dropped,
         excluded_spans or {}, cited, {t.casefold() for t in all_targets or ()},
-        relationship_rows, lines, restricted_identifiers, filters,
+        relationship_rows, lines, restricted_identifiers, filters, headings,
     )
     by_owner = defaultdict(lambda: defaultdict(list))
     for number, row in rows.items():

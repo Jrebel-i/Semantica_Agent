@@ -18,7 +18,6 @@ from semantica_agent.modules.documents.statements import (
     _normalize_exploratory_cell,
     exploratory_filter_table_row,
 )
-from semantica_agent.modules.semantics.extensions import rule_has_expression
 from semantica_agent.modules.semantics.topics import parse_topic
 from semantica_agent.semantic_audit.contracts import PhysicalEvidenceItem
 from semantica_agent.semantic_audit.grounding import validate_public_content
@@ -74,11 +73,12 @@ _ABBREVIATED_AGGREGATE = re.compile(
     rf"{_AGG_METHOD}\s*\(\s*(?:\.\.\.|…)\s*\)|聚合[ \t]*[:：][ \t]*`?{_AGG_METHOD}[ \t]*\(",
     re.I | re.ASCII,
 )
-_HEADING_QUALIFIER = re.compile(
-    r"[()（）,，;；:：?!？！\d=<>]|"
-    r"(?:仅|只|排|除|剔|去|滤|筛|条|如|若|当|否|不|未|无|非|勿|莫|限|禁|"
-    r"\b(?:only|except|exclude|without|if|when|unless|where|filter|not|no)\b)",
-    re.I,
+_STRUCTURAL_TITLE = re.compile(
+    r"计算表达式|公式|WHERE[ \t]*过滤条件|涉及字段|涉及表|聚合方式|时间语义|"
+    r"维度可拆解性|维度|字段|来源|元数据|物理粒度|粒度|"
+    r"Formula|Calculation|WHERE[ \t]+Conditions|Fields|Tables|Aggregation|"
+    r"Time[ \t]+Semantics|Dimensions|Grouping|Metadata|Source|Grain|Summary",
+    re.I | re.ASCII,
 )
 _SHORTHAND_HEADING = re.compile(r"#{1,6}[ \t]+\S[^\r\n]*\n(?:[ \t]*\n)*")
 _SHORTHAND_ARGUMENT = rf"(?P<argument>\.\.\.|…|{_IDENTIFIER})"
@@ -190,13 +190,17 @@ def _presentation_parts(text: str) -> tuple[str, str, str] | None:
     return _shorthand_parts(_SHORTHAND_PRESENTATION.fullmatch(body))
 
 
+def _presentation_title(title: str) -> bool:
+    return _STRUCTURAL_TITLE.fullmatch(title) is not None
+
+
 def _verified_shorthand(text: str, assertion: str, parts: tuple[str, str, str]) -> bool:
     heading = _SHORTHAND_HEADING.match(text)
     if heading:
         # Only a pure presentation-only heading can precede a two-bullet declaration.
         # Never discard conditions, exclusions, or competing expressions in the title.
         title = heading[0].lstrip("#").strip()
-        if not parts[0] or rule_has_expression(title) or _HEADING_QUALIFIER.search(title):
+        if not parts[0] or not _presentation_title(title):
             return False
         text = text[heading.end():]
     elif parts[2] not in ("...", "…"):
@@ -315,8 +319,71 @@ def _equivalent_formula_groups(claims: list[Claim]) -> list[list[Claim]]:
     return groups
 
 
-def _matches_aggregate_context(metadata: Rule, formula: Rule, method: str) -> bool:
-    if not method or any(getattr(metadata, k) != getattr(formula, k) for k in _CONTEXT):
+def _unsettled(claim):
+    # Legacy in-memory claims have no ledger status.
+    return any(
+        getattr(source, "status", None) not in (None, "MERGED")
+        or any(
+            link.get("status", "MERGED") != "MERGED"
+            and link.get("fingerprint") == semantic_fingerprint(claim.statement)
+            for link in getattr(source, "rules", ()) or ()
+        )
+        for source in claim.sources
+    )
+
+
+def _presentation_peer(peer, formulas, raw_lines, headings):
+    """Prove one H1 occurrence and structural ancestry at every frozen span."""
+    if not headings or not peer.sources or not formulas:
+        return False
+    scope = formulas[0].statement.applicable_scope
+    if any(
+        not f.sources or _unsettled(f) or f.statement.applicable_scope != scope
+        for f in formulas
+    ):
+        return False
+    root = None
+    for claim in [*formulas, peer]:
+        for source in claim.sources:
+            if not _original(source, raw_lines):
+                return False
+            start, end = source.anchor["start_line"], source.anchor["end_line"]
+            # Walking backwards, only a shallower heading can enclose the current one.
+            depth = 7
+            for n in reversed(headings):
+                if n > end:
+                    continue
+                level, title = headings[n]
+                if n > start:
+                    if claim is peer or level < 2 or not _presentation_title(title):
+                        return False
+                    continue
+                if level >= depth:
+                    continue
+                if claim is peer and depth == 7 and (
+                    level < 2 or title != peer.statement.applicable_scope
+                ):
+                    return False
+                if level == 1:
+                    if title != scope or (root is not None and root != n):
+                        return False
+                    root = n
+                    break
+                if not _presentation_title(title):
+                    return False
+                depth = level
+            else:
+                return False
+    return True
+
+
+def _matches_aggregate_context(
+    metadata: Rule, formula: Rule, method: str, *, heading_scope=False
+) -> bool:
+    if not method or any(
+        getattr(metadata, k) != getattr(formula, k)
+        for k in _CONTEXT if not (heading_scope and k == "applicable_scope")
+    ):
         return False
     if any(getattr(metadata, k) not in ("不适用", getattr(formula, k)) for k in _MEASUREMENTS):
         return False
@@ -325,10 +392,12 @@ def _matches_aggregate_context(metadata: Rule, formula: Rule, method: str) -> bo
 
 
 def _matches_aggregate_shorthand(
-    metadata: Rule, formula: Rule, *, method: str | None = None
+    metadata: Rule, formula: Rule, *, method: str | None = None, heading_scope=False
 ) -> bool:
     method = method or aggregate_shorthand(metadata)
-    if not method or not _matches_aggregate_context(metadata, formula, method):
+    if not method or not _matches_aggregate_context(
+        metadata, formula, method, heading_scope=heading_scope
+    ):
         return False
     parts = _presentation_parts(metadata.assertion)
     if not parts or parts[1] != method:
@@ -347,28 +416,40 @@ def _aggregate_method(rhs: str) -> str | None:
 
 
 def _aggregate_metadata_owner(
-    claim: Claim, candidates: list[Claim], *, method: str
-) -> Claim | None:
+    claim: Claim, groups: list[list[Claim]], *, method: str, raw_lines, headings=None
+) -> list[Claim] | None:
     origin = _document(claim)
+    if not origin:
+        return None
+    heading_scope = len(groups) == 1 and (
+        claim.statement.applicable_scope != groups[0][0].statement.applicable_scope
+    )
+    if heading_scope:
+        if headings is None:
+            headings = {}
+            _sections("\n".join(raw_lines), headings=headings)
+        if _unsettled(claim) or not _presentation_peer(claim, groups[0], raw_lines, headings):
+            return None
     matches = [
-        c
-        for c in candidates
-        if origin
-        and origin == _document(c)
-        and _matches_aggregate_context(claim.statement, c.statement, method)
+        group for group in groups
+        if origin == _document(group[0]) and _matches_aggregate_context(
+            claim.statement, group[0].statement, method, heading_scope=heading_scope
+        )
     ]
-    if len(matches) != 1 or not _matches_aggregate_shorthand(
-        claim.statement, matches[0].statement, method=method
+    if len(matches) != 1 or not all(
+        _matches_aggregate_shorthand(
+            claim.statement, member.statement, method=method, heading_scope=heading_scope
+        ) for member in matches[0]
     ):
         return None
     return matches[0]
 
 
-def _attach_aggregate_metadata(claims, formula_groups, candidates, rejected_ids=(), *, text=""):
+def _attach_aggregate_metadata(
+    claims, formula_groups, candidates, rejected_ids=(), *, text="", headings=None
+):
     """Attach shorthand only to one validated, unambiguous, non-rejected formula group."""
     rejected = set(rejected_ids)
-    group_by_primary = {id(group[0]): group for group in formula_groups}
-    formula_primaries = [group[0] for group in formula_groups]
     by_owner = {
         id(owner_claim): candidate
         for candidate in candidates
@@ -387,11 +468,10 @@ def _attach_aggregate_metadata(claims, formula_groups, candidates, rejected_ids=
         method = aggregate_shorthand(claim.statement, excerpts)
         if not method or has_explicit_mapping(claim):
             continue
-        owner = _aggregate_metadata_owner(claim, formula_primaries, method=method)
-        if owner is None:
-            continue
-        group = group_by_primary[id(owner)]
-        if any(id(member) in rejected for member in group):
+        group = _aggregate_metadata_owner(
+            claim, formula_groups, method=method, raw_lines=raw_lines, headings=headings
+        )
+        if group is None or any(id(member) in rejected for member in group):
             continue
         matched = {
             id(by_owner[id(member)]): by_owner[id(member)]
@@ -403,6 +483,7 @@ def _attach_aggregate_metadata(claims, formula_groups, candidates, rejected_ids=
         candidate = next(iter(matched.values()))
         if candidate.ambiguous or claim in candidate.metadata:
             continue
+        owner = group[0]
         evidence = candidate.evidence
         if (
             evidence.domain == owner.statement.business_domain
@@ -509,7 +590,7 @@ def _walk_container_stack(
 _KNOWN_TABLE_HEADERS = _PREDICATES | _NOTES | _FIELDS | _TABLES
 
 
-def _sections(text):
+def _sections(text, *, headings=None):
     sections: dict[str, list[tuple[int, str]]] = {}
     current = None
     fence = None
@@ -593,6 +674,8 @@ def _sections(text):
                         item for item in sections[current] if item[0] not in para_lines
                     ]
                 current = candidate or None
+                if headings is not None:
+                    headings[paragraph[0][0]] = (0, "")
                 paragraph.clear()
                 if current:
                     sections.setdefault(current, [])
@@ -603,6 +686,9 @@ def _sections(text):
         if not indented and (heading := re.match(r"^(#{1,6})\s*(.+)", content_line)):
             paragraph.clear()
             current = _normalize_section_title(heading[2]) or None
+            if headings is not None:
+                atx = re.fullmatch(r" {0,3}(#{1,6})[ \t]+(\S.*)", raw.rstrip())
+                headings[number] = (len(atx[1]), atx[2]) if atx else (0, "")
             if current:
                 sections.setdefault(current, [])
             continue
@@ -904,18 +990,7 @@ class VariantCandidate:
         return [self.claim, *self.peers, *self.corroborating, *self.metadata, *self.restrictions]
 
     def has_unsettled_evidence(self):
-        # Legacy in-memory claims have no ledger status. A recorded non-merged
-        # source or claim link must never provide execution proof.
-        for claim in (*self.claims, *self.external_restrictions):
-            for source in claim.sources:
-                if getattr(source, "status", None) not in (None, "MERGED"):
-                    return True
-                for link in getattr(source, "rules", ()) or ():
-                    if link.get("status", "MERGED") != "MERGED" and (
-                        link.get("fingerprint") == semantic_fingerprint(claim.statement)
-                    ):
-                        return True
-        return False
+        return any(_unsettled(c) for c in (*self.claims, *self.external_restrictions))
 
     def has_conflicting_filter_roles(self):
         roles = {}
@@ -1207,7 +1282,11 @@ def document_variants(
         remaining_claims = list(claims)
         legacy_formulas = formulas
     rejected_ids = {id(c) for c in local_rejected}
-    sections = _sections(text)
+    headings = {}
+    sections = _sections(text, headings=headings)
+    active = {c.statement.target.casefold() for c in formulas}
+    if any(t.casefold() not in active for t in frozen_formula_targets):
+        headings.clear()
     targets = {c.statement.target.casefold() for c in legacy_formulas} | set(all_targets or ())
     legacy_groups = _equivalent_formula_groups(legacy_formulas)
     candidates = []
@@ -1216,7 +1295,9 @@ def document_variants(
             candidate.corroborating = others
             candidates.append(candidate)
     if not candidates:
-        _attach_aggregate_metadata(claims, formula_groups, structured, rejected_ids, text=text)
+        _attach_aggregate_metadata(
+            claims, formula_groups, structured, rejected_ids, text=text, headings=headings
+        )
         return structured, ambiguous_peers
     if mixed:
         # Legacy inference has document-wide scope and cannot establish separate
@@ -1298,7 +1379,8 @@ def document_variants(
             restricted_identifiers,
         ))
     _attach_aggregate_metadata(
-        claims, formula_groups, [*structured, *candidates], rejected_ids, text=text
+        claims, formula_groups, [*structured, *candidates], rejected_ids,
+        text=text, headings=headings,
     )
     return [*structured, *candidates], ambiguous_peers
 
