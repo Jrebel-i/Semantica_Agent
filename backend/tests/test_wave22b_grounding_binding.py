@@ -306,3 +306,25 @@ def test_paired_conditions_preserve_result_ownership():
             replace(claim, exceptions=(second, first)),
         ):
             assert check(source, bad, obligation)
+
+
+def test_stage1_filter_mention_without_formula_attribute_does_not_crash():
+    from types import SimpleNamespace
+
+    from semantica_agent.semantic_audit.grounding import plain_structured_defects
+
+    source = "| col_t >= F('A', col_a) | 条件甲（值仅示例） |"
+    ok = SimpleNamespace(
+        statement_type="filter",
+        summary_claim="col_t >= F('A', col_a) | 条件甲，值仅示例",
+        conditions=[],
+        exceptions=[],
+    )
+    bad = SimpleNamespace(
+        statement_type="filter",
+        summary_claim="col_t <= F('a', col_a) | 条件甲，值仅示例",
+        conditions=[],
+        exceptions=[],
+    )
+    assert not plain_structured_defects(source, ok.summary_claim, claims=[ok], raw_source=source)
+    assert plain_structured_defects(source, bad.summary_claim, claims=[bad], raw_source=source)

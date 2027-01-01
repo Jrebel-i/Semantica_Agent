@@ -1213,18 +1213,31 @@ def _qualified_row(source, claims):
         return None
     predicate, qualification = cells
     if (
-        len(claims) == 1 and getattr(claims[0], "statement_type", None) == "filter"
-        and claims[0].formula and _extract_calls(predicate)
+        len(claims) == 1
+        and getattr(claims[0], "statement_type", None) == "filter"
+        and getattr(claims[0], "formula", None)
+        and _extract_calls(predicate)
         and _filter_note_preserved(qualification, predicate, claims[0])
     ):
         return _facts_plain(qualification)[1]
+    candidate_text = (
+        claims[0]
+        if len(claims) == 1 and isinstance(claims[0], str)
+        else (
+            getattr(claims[0], "summary_claim", None)
+            if len(claims) == 1 and not hasattr(claims[0], "assertion")
+            else None
+        )
+    )
     if (
-        len(claims) == 1 and isinstance(claims[0], str) and source != claims[0]
+        isinstance(candidate_text, str)
+        and source != candidate_text
         and _extract_calls(predicate)
-        and _PROSE_REGION.fullmatch(qualification) and _outer_annotation_calls(qualification)
-        and "|" in claims[0]
+        and _PROSE_REGION.fullmatch(qualification)
+        and _outer_annotation_calls(qualification)
+        and "|" in candidate_text
     ):
-        rendered = row_cells(claims[0])
+        rendered = row_cells(candidate_text)
         if len(rendered) != 2 or rendered[0] != predicate or not _ordered_annotations(
             qualification, rendered[1]
         ):
