@@ -15,6 +15,7 @@ from .grounding import (
     _CALENDAR_PARTS,
     _COMPARISON,
     _extract_calls,
+    _sql_annotations,
     _strip_assignment,
     plain_structured_defects,
 )
@@ -1288,27 +1289,67 @@ def _matches_positive_condition(original, conditions):
     return False
 
 
+def _backtick_calls(text: str) -> set[str]:
+    return {m.group(1).casefold() for m in re.finditer(r"`([^`]+)`\s*\(", text)}
+
+
 def _filter_call_preserved(original, linked):
     calls = _extract_calls(original)
     if not calls:
         return False
     # Locate the complete predicate even if the evidence also contains a
     # separate table cell or sentence describing the filter.
-    spans = [
-        part
+    clauses = [
+        (part.strip(), _extract_calls(part))
         for part in _split_top_level_clauses(original, sentences=True)
-        if calls <= _extract_calls(part)
     ]
+    has_ascii_call = any(name.isascii() for _, name, _ in calls)
+    annotations = set(_sql_annotations(original)) - calls if has_ascii_call else set()
+    annotation_clauses = {
+        part
+        for part, found in clauses
+        if found and found <= annotations and found.isdisjoint(calls)
+    }
+    spans = [part for part, found in clauses if calls <= found]
     if len(spans) != 1:
         return False
     expected = _sql_expression(spans[0])
+    if annotation_clauses and expected is None:
+        return False
+    extra_predicates = []
+    for part, _ in clauses:
+        if part == spans[0] or part in annotation_clauses:
+            continue
+        expr = _sql_expression(part)
+        if isinstance(expr, (exp.Predicate, exp.Connector, exp.Not)):
+            extra_predicates.append(expr)
+    orig_bt_calls = _backtick_calls(original)
     preserved = False
     for claim in linked:
         if claim.statement_type not in {"filter", "condition", "boundary"} or claim.formula:
             continue
-        for field in (*claim.filters, *claim.conditions, claim.assertion):
+        claim_fields = (*claim.filters, *claim.conditions, claim.assertion)
+        claim_clauses = []
+        for field in claim_fields:
+            if not field:
+                continue
+            if _backtick_calls(field) - orig_bt_calls:
+                return False
+            if annotation_clauses and re.search(r"\|\|", field):
+                return False
+            field_annotations = set(_sql_annotations(field)) if annotation_clauses else set()
             for part in _split_top_level_clauses(field, sentences=True):
-                if not _extract_calls(part):
+                stripped = part.strip()
+                claim_clauses.append(stripped)
+                part_calls = _extract_calls(part)
+                if not part_calls:
+                    continue
+                if (
+                    annotations
+                    and part_calls <= annotations
+                    and part_calls <= field_annotations
+                    and stripped in annotation_clauses
+                ):
                     continue
                 if part != spans[0]:
                     actual = _sql_expression(part)
@@ -1318,11 +1359,21 @@ def _filter_call_preserved(original, linked):
                             isinstance(expected, exp.Func)
                             and isinstance(actual, exp.Predicate)
                             and actual.this == expected
-                            and _extract_calls(part) == calls
+                            and part_calls == calls
                         )
                     ):
                         return False
+                elif expected is None and annotation_clauses:
+                    return False
                 preserved = True
+        if extra_predicates and preserved:
+            seen_exprs = [
+                expr
+                for clause in claim_clauses
+                if (expr := _sql_expression(clause)) is not None
+            ]
+            if not all(any(expr == req for expr in seen_exprs) for req in extra_predicates):
+                return False
     return preserved
 
 
