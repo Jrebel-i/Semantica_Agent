@@ -14,6 +14,7 @@ from itertools import product
 from urllib.parse import unquote
 
 from pydantic import ValidationError
+from sqlglot import exp
 
 from semantica_agent.modules.semantics.batch_validator import BatchFileChangeInput
 from semantica_agent.modules.semantics.extensions import rule_has_expression
@@ -27,7 +28,8 @@ from semantica_agent.modules.semantics.native import (
     validate_tree,
 )
 from semantica_agent.modules.semantics.topics import parse_topic
-from semantica_agent.semantic_audit.grounding import validate_public_content
+from semantica_agent.semantic_audit.binding import _sql_expression
+from semantica_agent.semantic_audit.grounding import unwrap_markdown_sql, validate_public_content
 from semantica_agent.semantic_audit.public_text import (
     has_sensitive_content,
     has_unsafe_source_scalar,
@@ -46,6 +48,8 @@ from .evidence_identity import (
 from .feedback import digest
 from .field_label_evidence import (
     PublicFieldResolver,
+    _original,
+    _verified_lines,
     candidate_identifiers,
     declared_identifiers,
     has_explicit_mapping,
@@ -61,7 +65,9 @@ from .metric_admission import AdmissionOutcome, evaluate_metric_admission
 from .migration_mappings import BindingOutcome, assess_definition_binding
 from .migration_topics import process_units, route_processes, topic_key
 from .public_projection import (
+    _rendered,
     _restricted,
+    _unsafe_attributed_text,
     attributed_definition,
     attributed_fields_safe,
     exposes_identifier,
@@ -69,6 +75,7 @@ from .public_projection import (
     project_grouping,
     project_public_prose,
 )
+from .semantic_decision import _conditional, _fallback_annotation
 from .sql_variant_admission import (
     AdmissionBlocker,
     PinnedZoneBCatalog,
@@ -81,6 +88,7 @@ from .sql_variant_admission import (
 )
 from .sql_variant_plan import (
     _BULLET,
+    _MANDATORY_NOTE_HINT,
     VariantConflict,
     _equivalent_formula_groups,
     contains_abbreviated_aggregate,
@@ -311,6 +319,76 @@ def _section_scope(rule, candidate, lines, number, formulas, chains, allowed):
     )
 
 
+def _declaration_identifiers(rule):
+    if rule.statement_type == "filter" and "\n" in rule.assertion:
+        rule = rule.model_copy(update={"statement_type": "definition"})
+    return set(declared_identifiers(rule))
+
+
+def _complete_filter_locations(claim, lines, document_lines):
+    expected = [s.strip() for s in claim.statement.assertion.splitlines() if s.strip()]
+    for source in claim.sources:
+        excerpt = _original(source, lines)
+        if [s.strip() for s in excerpt.splitlines() if s.strip()] != expected:
+            continue
+        verified = _verified_lines(
+            claim, lines, document_lines, public_only=True, source_only=source
+        )
+        rows = [(line, span.start_line) for line, span in verified if line]
+        if [line for line, _ in rows] != expected:
+            continue
+        numbers = tuple(n for _, n in rows)
+        if numbers and numbers[-1] - numbers[0] + 1 == len(numbers):
+            yield numbers
+
+
+def _requires_filter_proof(public):
+    if public.exceptions:
+        return True
+    for line in public.assertion.splitlines():
+        text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", _rendered(line)))
+        if _MANDATORY_NOTE_HINT.search(text):
+            return True
+        if re.fullmatch(
+            r"(?:时间过滤:)?(?:继承|沿用)(?:外层(?:查询|WHERE)?|\w段指定)的(?:时间范围条件|区间)。?",
+            text,
+            re.I,
+        ):
+            continue
+        if is_substantive_note_condition(line):
+            return True
+    return False
+
+
+def _combined_filter(rule):
+    """Split a structural declaration from prose without changing the frozen evidence."""
+    lines = [line.strip() for line in rule.assertion.splitlines() if line.strip()]
+    if len(lines) < 2 or rule.formula is not None:
+        return None
+    declaration = rule.model_copy(
+        update={"statement_type": "definition", "conditions": [], "exceptions": []}
+    )
+    field = None
+    prose = []
+    for line in lines:
+        if line.startswith("#"):
+            if field or prose or not presentation_heading(line, structural=True):
+                return None
+            continue
+        single = declaration.model_copy(update={"assertion": line})
+        if column := structural_field(single):
+            if field:
+                return None
+            field = column
+        elif any(declared_identifiers(single)):
+            return None
+        else:
+            prose.append(_BULLET.sub("", line).strip())
+    if field and prose and all(prose):
+        return field, rule.model_copy(update={"assertion": "\n".join(prose)})
+    return None
+
+
 def _project(text, source_text, restricted, *, allow_expression=False, strict_sql=True):
     prose = project_public_prose(
         text,
@@ -351,6 +429,98 @@ def _public_rule(rule, source_text, restricted):
             assertion=projected[0], conditions=projected[1:split], exceptions=projected[split:]
         )
     )
+
+
+def _branch_fragment(value):
+    text = unicodedata.normalize("NFKC", _rendered(value))
+    text = re.sub(r"/\*.*?\*/|<!--.*?-->", " ", text, flags=re.S)
+    text = " ".join(re.sub(r"[*`_~]", "", text).split())
+    return re.search(
+        r"\b(?:CASE\s+WHEN\b|WHEN\b.*?\bTHEN\b|THEN(?:\s+[\d'\"(-]|\b.*?\bEND\b)|ELSE(?:\b|\d))",
+        text,
+        re.I | re.ASCII,
+    )
+
+
+_SQL_COMMENT = re.compile(r"/\*|\*/|--")
+_BAD_ANNOTATION = re.compile(r"/\*|\*/|--|;|\(\s*[,)]|,\s*[,)]")
+
+
+def _exact_expression(text, expected):
+    parsed = _sql_expression(text)
+    return (
+        parsed is not None
+        and parsed == expected
+        and not any(node.comments for node in parsed.walk())
+        and parsed.sql(dialect="doris") == expected.sql(dialect="doris")
+    )
+
+
+def _public_formula_annotations(rule, *, admitted=False):
+    """Only the executable formula carries proved branch metadata."""
+    if not rule.formula or not (rule.conditions or rule.exceptions):
+        return rule
+    sql = unwrap_markdown_sql(rule.formula)
+    executable_sql = admitted or is_sql_metric_expression(sql)
+    branch = _conditional(sql)
+    if not branch or not executable_sql:
+        return None if (not executable_sql and _branch_fragment(sql)) else rule
+    if _BAD_ANNOTATION.search(sql):
+        return None
+    predicate, test, fallback, _, _, case = branch
+    inverse = None
+    if isinstance(test, exp.Not):
+        inverse = test.this.unnest()
+    elif isinstance(test, exp.NEQ):
+        inverse = exp.EQ(this=test.this.copy(), expression=test.expression.copy())
+    elif isinstance(test, (exp.In, exp.EQ)):
+        inverse = exp.Not(this=test.copy())
+    matched = 0
+    unmatched = 0
+    for items, expected in ((rule.conditions, test), (rule.exceptions, inverse)):
+        for item in items:
+            if _SQL_COMMENT.search(item):
+                return None
+            if _BAD_ANNOTATION.search(item) or re.search(r"[^\S \t\r\n]", item):
+                if re.search(r"[A-Za-z_]", item):
+                    return None
+                unmatched += 1
+                continue
+            if _fallback_annotation(item, predicate, fallback, test):
+                matched += 1
+                continue
+            if expected is test and re.search(r"\bTHEN\b", item, re.I):
+                if _exact_expression(f"CASE WHEN {item} ELSE {fallback} END", case):
+                    matched += 1
+                    continue
+            if expected is not None and _exact_expression(item, expected):
+                matched += 1
+                continue
+            if _branch_fragment(item):
+                return None
+            unmatched += 1
+    if not matched:
+        return rule
+    if unmatched or unwrap_markdown_sql(rule.assertion) != sql:
+        return None
+    return rule.model_copy(update={"conditions": [], "exceptions": []})
+
+
+def _unsafe_branch(rule):
+    values = [rule.target, rule.display_label, rule.applicable_scope, rule.business_domain]
+    if isinstance(rule, Rule):
+        values.extend(
+            (rule.object, rule.grain, rule.unit, rule.precision, *rule.conditions, *rule.exceptions)
+        )
+    # Only the proved SQL itself is private. Still inspect its Markdown wrapper
+    # or assignment for unrelated fragments that could reach the description.
+    assertion = rule.assertion
+    if isinstance(rule, Rule) and rule.statement_type == "formula" and rule.formula:
+        _, sql = split_top_level_assignment(unwrap_markdown_sql(rule.formula))
+        if sql and is_sql_metric_expression(sql) and not _BAD_ANNOTATION.search(sql):
+            assertion = assertion.replace(sql, " ", 1)
+    values.append(assertion)
+    return any(_branch_fragment(value) for value in values if value)
 
 
 def _metric_description(rule, excerpts, restricted):
@@ -1976,11 +2146,11 @@ class NativePlan:
             (*pair, number, number), self.excluded_spans.get(rule.target.casefold(), ())
         )
 
-    def _prepare_public_fields(self, verified, variants):
+    def _prepare_public_fields(self, candidates, variants):
         # Freeze disclosure restrictions before independently routed claims are checked.
         self._public_rules.clear()
         owners = defaultdict(list)
-        for candidate, _, _ in verified:
+        for candidate in candidates:
             # Keep physical dimension contributions on the variant. Route the
             # assertion separately so missing ownership or labels fail validation.
             grouping_peers = {
@@ -2006,7 +2176,8 @@ class NativePlan:
         attributions = {}
         declarations = set()
         for claim in self.claims:
-            identifiers = set(declared_identifiers(claim.statement))
+            rule = claim.statement
+            identifiers = _declaration_identifiers(rule)
             if identifiers:
                 declarations.add(id(claim))
                 self.restricted_identifiers.update(identifiers)
@@ -2023,7 +2194,15 @@ class NativePlan:
             rule = claim.statement
             if id(claim) in variants:
                 continue
-            role = structural_field(rule)
+            if _unsafe_branch(rule):
+                declarations.add(id(claim))
+                continue
+            combined = None
+            if rule.statement_type == "filter" and id(claim) in declarations:
+                combined = _combined_filter(rule)
+                if not combined:
+                    continue
+            role = combined[0] if combined else structural_field(rule)
             field = role or grouping_field(rule)
             attribution = attributions.get(id(claim))
             if not field and not attribution:
@@ -2038,9 +2217,12 @@ class NativePlan:
                 lines = self.document_texts.get(pair, "").splitlines()
                 documents[pair] = lines, _heading_chains(lines)
             lines, chains = documents[pair]
+            document_lines = self.document_lines.get(pair, {})
             locations = set(
-                verified_declaration_lines(
-                    claim, lines, self.document_lines.get(pair, {}), table_row=bool(attribution),
+                _complete_filter_locations(claim, lines, document_lines)
+                if combined
+                else verified_declaration_lines(
+                    claim, lines, document_lines, table_row=bool(attribution),
                     grouping=field if not role else None,
                 )
             )
@@ -2092,6 +2274,27 @@ class NativePlan:
                 # A private dependency needs column proof, never a guessed public label.
                 table = resolver.pinned_table()
                 count = sum(1 for c in table.columns if c.casefold() == field) if table else 0
+                if combined:
+                    public = combined[1]
+                    values = (public.assertion, *public.conditions, *public.exceptions)
+                    prose = set(public.assertion.splitlines())
+                    if any(value.strip() not in prose for value in values[1:]):
+                        continue
+                    if count != 1 or any(
+                        _SQL_COMMENT.search(value)
+                        or _unsafe_attributed_text(value)
+                        or _restricted(value, self.restricted_identifiers)
+                        for value in values
+                    ):
+                        continue
+                    if _business_compatible(
+                        public,
+                        restricted=self.restricted_identifiers,
+                        source_text=self._source_excerpts(claim),
+                    ):
+                        self._public_rules[id(claim)] = public
+                        candidate.external_restrictions.append(claim)
+                    continue
                 if count > 1:
                     continue
                 if count == 1 or any(
@@ -2259,6 +2462,8 @@ class NativePlan:
         facts = candidate.filter_facts
 
         def public_detail(text, *, resolved_label=False):
+            if text and _branch_fragment(text):
+                raise VariantConflict(_RESTRICTIONS.code, _RESTRICTIONS.message, "restrictions")
             return (
                 text
                 and not text.startswith(("#", "详见", "参见", "请参阅", "具体计算依据见"))
@@ -2293,6 +2498,8 @@ class NativePlan:
         if rule.grain != "不适用":
             scope_candidates.append(_scope(rule.model_copy(update={"grain": "不适用"})))
         for candidate_scope in scope_candidates:
+            if _branch_fragment(candidate_scope):
+                raise VariantConflict(_RESTRICTIONS.code, _RESTRICTIONS.message, "restrictions")
             if _contains_restricted_or_sensitive(candidate_scope, restricted):
                 continue
             try:
@@ -2360,6 +2567,11 @@ class NativePlan:
             paragraphs[key] = f"{label}为{text}。"
             spans[key].extend(origins)
 
+        for claim in candidate.external_restrictions:
+            if public := self._public_rules.get(id(claim)):
+                for line in public.assertion.splitlines():
+                    label = "业务例外" if line in public.exceptions else "适用条件"
+                    supplement(label, line, list(claim.spans()), claim)
         for claim in candidate.restrictions:
             label = "业务例外" if claim.statement.statement_type == "exception" else "适用条件"
             roles[id(claim)] = claim.statement.statement_type
@@ -2371,6 +2583,10 @@ class NativePlan:
             if statement.assertion in candidate.unresolved_exclusions:
                 roles[id(claim)] = "exception"
                 supplement("业务例外", statement.assertion, list(claim.spans()), claim)
+            if statement.statement_type == "formula":
+                statement = _public_formula_annotations(statement)
+                if statement is None:
+                    raise VariantConflict(_RESTRICTIONS.code, _RESTRICTIONS.message, "restrictions")
             for condition in statement.conditions:
                 if any(
                     owner is claim and condition.strip().strip("`") in (row.predicate, *row.notes)
@@ -2604,6 +2820,11 @@ class NativePlan:
         public_rule = rule.model_copy(update={"target": _public_name(rule)})
         try:
             metric, topic = variant_metric(public_rule, admitted, dimensions, facts)
+            scalars = [metric["display_name"], metric["description"], rule.unit]
+            if topic:
+                scalars.append(topic[1]["markdown"])
+            if any(_branch_fragment(value) for value in scalars):
+                raise VariantConflict(_RESTRICTIONS.code, _RESTRICTIONS.message, "restrictions")
         except Invalid as exc:
             raise VariantConflict("PUBLIC_TEXT_UNSAFE", "专题内容不安全", "knowledge") from exc
         ref = admitted.metric_ref
@@ -2704,7 +2925,9 @@ class NativePlan:
             bucket = exceptions if rule.statement_type == "exception" else conditions
             bucket.append(rule.assertion)
         for restriction in candidate.external_restrictions:
-            rule = restriction.statement
+            rule = self._public_rules.get(id(restriction), restriction.statement)
+            if rule is not restriction.statement and not _requires_filter_proof(rule):
+                continue
             bucket = exceptions if rule.statement_type == "exception" else conditions
             bucket.append(rule.assertion)
             exceptions.extend(rule.exceptions)
@@ -2721,18 +2944,28 @@ class NativePlan:
                 ]
             )
         ) or any(unsafe_public_text(note) for row, _, _ in candidate.rows for note in row.notes)
+        unsafe |= any(_unsafe_branch(c.statement) for c in candidate.external_restrictions)
         for claim in candidate.claims:
             rule = claim.statement
             source_text = self._source_excerpts(claim)
+            if rule.statement_type != "formula":
+                unsafe |= _unsafe_branch(rule)
             if not _public_label_ok(
                 _public_name(rule), self.restricted_identifiers, enforce_restricted=True
             ):
                 unsafe = True
             if not isinstance(rule, Rule):
+                # A dimension row contributes physical evidence, never public prose.
+                # Preserve the input restrictions it had before field discovery.
+                dimension = any(
+                    owner is claim and row.dimension for row, _, owner in candidate.rows
+                )
                 assertion = _project(
                     rule.assertion,
                     source_text,
-                    self.restricted_identifiers,
+                    self._input_restrictions | self._evidence_identifiers
+                    if dimension
+                    else self.restricted_identifiers,
                     allow_expression=True,
                     strict_sql=False,
                 )
@@ -2756,6 +2989,9 @@ class NativePlan:
             if rule.statement_type == "formula":
                 description = _metric_description(rule, source_text, self.restricted_identifiers)
                 unsafe |= description is None
+                public = _public_formula_annotations(rule, admitted=bool(proof.admitted))
+                unsafe |= public is None or _unsafe_branch(public)
+                rule = public or rule
             unsafe |= any(
                 _project(value, source_text, self.restricted_identifiers) is None
                 for value in rule.exceptions
@@ -2839,7 +3075,14 @@ class NativePlan:
             public_text_unsafe=unsafe,
         )
 
-    def _plan_variants(self):
+    def _plan_variants(self, *, rejected_declarations=None):
+        # Structural filters need a unique owner and complete frozen proof before
+        # either document-local or cross-document restriction routing.
+        structural = {
+            id(c)
+            for c in self.claims
+            if c.statement.statement_type == "filter" and _declaration_identifiers(c.statement)
+        }
         all_targets = set()
         owner_aliases = {}
         for c in self.claims:
@@ -2858,6 +3101,8 @@ class NativePlan:
                     all_targets.add(claim.statement.target.casefold())
         documents = defaultdict(list)
         for claim in self.claims:
+            if id(claim) in structural:
+                continue
             for pair in source_pairs(claim) or {None}:
                 documents[pair].append(claim)
         candidates = []
@@ -2903,7 +3148,9 @@ class NativePlan:
                 routed.add(id(peer))
         # Only document-local siblings can contribute SQL proof. Other verified
         # restrictions remain obligations, even when they carry only prose or synonyms.
-        associated = routed | {id(c) for candidate in candidates for c in candidate.claims}
+        associated = structural | routed | {
+            id(c) for candidate in candidates for c in candidate.claims
+        }
         owners = defaultdict(list)
         for candidate in candidates:
             for key in self._expand_synonyms(_target_keys(candidate.claim.statement)):
@@ -2967,7 +3214,7 @@ class NativePlan:
                     candidate.restrictions.append(claim)
                 if len(matching) > 1:
                     candidate.ambiguous = True
-        verified = []
+        proofs = []
         # An empty lookup never proves a binding but still checks syntax and sources.
         catalog = self.zone_b_catalog or PinnedZoneBCatalog(b_snapshot_ref="unavailable")
         for candidate in candidates:
@@ -3009,7 +3256,6 @@ class NativePlan:
                 )
                 continue
             proof = prove_sql_variant(evidence, catalog)
-            decision = self._admission(candidate, proof)
             # Wave G permits an unsupported formula to remain pending. Independently
             # verified, competing source declarations require ownership review.
             if candidate.composed_sources:
@@ -3028,6 +3274,16 @@ class NativePlan:
             ):
                 self._review_variant(group, evidence, [_METRIC_COLLISION])
                 continue
+            proofs.append((candidate, proof))
+
+        rejected = self._prepare_public_fields((c for c, _ in proofs), routed)
+        if rejected_declarations is not None:
+            rejected_declarations.update(rejected)
+        verified = []
+        for candidate, proof in proofs:
+            evidence = candidate.evidence
+            group = candidate.claims
+            decision = self._admission(candidate, proof)
             if decision.outcome in (AdmissionOutcome.CONFLICT, AdmissionOutcome.REVIEW_REQUIRED):
                 blockers = [b for b in proof.blockers if b.code in decision.blocking_codes]
                 if "BUSINESS_CONFLICT" in decision.blocking_codes:
@@ -3475,8 +3731,12 @@ class NativePlan:
         # the exact logical field occurrence in an admitted executable fact.
         self._input_restrictions = self.restricted_identifiers.copy()
         self.restricted_identifiers.update(self._evidence_identifiers)
-        variants, verified = self._plan_variants() if self.warehouse else (set(), [])
-        rejected_declarations = self._prepare_public_fields(verified, variants)
+        if self.warehouse:
+            rejected_declarations = set()
+            variants, verified = self._plan_variants(rejected_declarations=rejected_declarations)
+        else:
+            variants, verified = set(), []
+            rejected_declarations = self._prepare_public_fields([], variants)
         self._derived_identifiers = self.restricted_identifiers - self._input_restrictions
         for claim in self.claims:
             rule = self._public_rules.get(id(claim), claim.statement)
