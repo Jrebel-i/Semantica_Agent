@@ -1215,30 +1215,40 @@ def _predicate_field(field, expected, forms, fields):
     return accepted, accepted
 
 
-_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_FENCE_RE = re.compile(r"^\s*(?P<item>(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)?(?P<run>`{3,}|~{3,})")
 _EXTRA_EXEC = re.compile(
     r"\b(?:AND|OR|NOT|IN|IS|LIKE|BETWEEN|CASE|WHEN|WHERE)\b|[=<>!≠≤≥]|'(?:''|[^'])*'|\d",
     re.I,
 )
 
 
+def _fenced_lines(numbered_lines):
+    fence = None
+    for number, line in numbered_lines:
+        match = _FENCE_RE.match(line)
+        if fence is None:
+            if not match or (match["run"][0] == "`" and "`" in line[match.end() :]):
+                continue
+            indent = len(line[: match.start("run")].expandtabs(4))
+            if not match["item"] and indent > 3:
+                continue
+            max_indent = (indent if match["item"] else 0) + 3
+            fence = (max_indent, match["run"])
+        else:
+            max_indent, delimiter = fence
+            if (
+                match
+                and not match["item"]
+                and len(line[: match.start("run")].expandtabs(4)) <= max_indent
+                and match["run"].startswith(delimiter)
+                and not line[match.end() :].strip()
+            ):
+                fence = None
+        yield number
+
+
 def _line_in_fence(lines, index):
-    fence_char = None
-    fence_len = 0
-    for pos in range(index + 1):
-        match = _FENCE_RE.match(lines[pos])
-        if not match:
-            continue
-        marker = match.group(1)
-        if fence_char is None:
-            fence_char, fence_len = marker[0], len(marker)
-        elif (
-            marker[0] == fence_char
-            and len(marker) >= fence_len
-            and not lines[pos][match.end() :].strip()
-        ):
-            fence_char, fence_len = None, 0
-    return fence_char is not None
+    return index in _fenced_lines((i, lines[i]) for i in range(index + 1))
 
 
 def _is_pipe_table_line(line):
@@ -1263,17 +1273,21 @@ def _table_header(lines, index, width):
         if _is_delimiter_cells(cells):
             if not _is_pipe_table_line(lines[pos - 1]):
                 break
-            header = table_cells(lines[pos - 1], strict=True)
-            if (
-                len(header) == width
-                and all(header)
-                and len(set(header)) == width
-                and not _is_delimiter_cells(header)
+            # Any preceding pipe line joins this candidate to an earlier block.
+            if pos >= 2 and (
+                _is_pipe_table_line(lines[pos - 2])
+                or (
+                    "|" in lines[pos - 2]
+                    and len(table_cells(lines[pos - 2], strict=True)) >= 2
+                )
             ):
-                if pos >= 2 and _is_pipe_table_line(lines[pos - 2]):
-                    above = table_cells(lines[pos - 2], strict=True)
-                    if len(above) == width and _is_delimiter_cells(above):
-                        break
+                break
+            header = table_cells(lines[pos - 1], strict=True)
+            labels = [_cell_content(cell).strip() for cell in header]
+            if (
+                len(header) == width and all(labels) and len(set(labels)) == width
+                and not _is_delimiter_cells(labels)
+            ):
                 return header
             break
     return None
@@ -1294,34 +1308,72 @@ def _complete_row(cells, header):
     return re.compile(rf"(?:{'|'.join(layouts)})[。.]?")
 
 
+_FLAT_SEPARATORS = (re.compile(r"[ \t]+"), re.compile(r"[ \t]*[|,，;；:：][ \t]*"))
+_PROSE_SEPARATORS = (*_FLAT_SEPARATORS, re.compile(r" ?的 ?"))
+_LABEL_SEPARATORS = (re.compile(r"[ \t]+"), re.compile(r"[ \t]*[:：][ \t]*"))
+
+
+def _value_end(field, pos, value):
+    if field.startswith(value, pos):
+        return pos + len(value)
+    code = _CODE_PREFIX.match(field, pos)
+    if code and code[2].strip() == value:
+        return code.end()
+    return None
+
+
+def _matches_header_prose(field, cells, header, *, allow_flat) -> bool:
+    if not header or len(header) != len(cells) or len(header) > 128:
+        return False
+    # Keep duplicate positions, even across layouts. Only one parse may finish.
+    positions = [(0, True)]
+    if allow_flat:
+        positions.append((0, False))
+    budget = 256
+    for index, (label, cell) in enumerate(zip(header, cells, strict=True)):
+        value = _cell_content(cell)
+        if not label or not value:
+            return False
+        counts = ()
+        if re.fullmatch(r"[0-9]+", value) and re.fullmatch(r"[\u3400-\u9fff]{2,}数", label):
+            counts = tuple(
+                label[:-2] + left + value + right + label[-2]
+                for left in ("", " ") for right in ("", " ")
+            )
+        starts = positions if not index else [
+            (match.end(), labeled) for pos, labeled in positions
+            for separator in (_PROSE_SEPARATORS if labeled else _FLAT_SEPARATORS)
+            if (match := separator.match(field, pos))
+        ]
+        budget -= len(starts)
+        if budget < 0:
+            return False
+        positions = []
+        for pos, labeled in starts:
+            if not labeled:
+                if (end := _value_end(field, pos, value)) is not None:
+                    positions.append((end, False))
+                continue
+            if field.startswith(label, pos):
+                for separator in _LABEL_SEPARATORS:
+                    match = separator.match(field, pos + len(label))
+                    if match and (end := _value_end(field, match.end(), value)) is not None:
+                        positions.append((end, True))
+            for count in counts:
+                if field.startswith(count, pos):
+                    positions.append((pos + len(count), True))
+        if not positions:
+            return False
+    return sum(field[pos:] in ("", "。", ".") for pos, _ in positions) == 1
+
+
 def _fenced_line_numbers(spans):
-    fenced = set()
-    fence_char = None
-    fence_len = 0
-    seen = set()
+    lines = {}
     ordered = sorted(spans, key=lambda s: (s.start_line, s.start_offset or 0))
     for sp in ordered:
-        for idx, line in enumerate(sp.text.splitlines()):
-            line_no = sp.start_line + idx
-            if line_no in seen:
-                continue
-            seen.add(line_no)
-            match = _FENCE_RE.match(line)
-            if match:
-                marker = match.group(1)
-                if fence_char is None:
-                    fence_char, fence_len = marker[0], len(marker)
-                    fenced.add(line_no)
-                elif (
-                    marker[0] == fence_char
-                    and len(marker) >= fence_len
-                    and not line[match.end() :].strip()
-                ):
-                    fenced.add(line_no)
-                    fence_char, fence_len = None, 0
-            elif fence_char is not None:
-                fenced.add(line_no)
-    return fenced
+        for number, line in enumerate(sp.text.splitlines(), sp.start_line):
+            lines.setdefault(number, line)
+    return set(_fenced_lines(lines.items()))
 
 
 def _row_layout(cells, lines, index, span, line_number, fenced_lines=None):
@@ -1375,6 +1427,99 @@ def _claim_owns_row(claim, anchor, raw_line, line_number, *, single_line=False):
         if c_start > 0 or (c_end - c_start) < len(raw_line):
             return False
     return True
+
+
+def _owned_physical_row(claim, anchor, span, line_number, raw_line):
+    # Stage1Mention is scoped by the per-source claims map in _decide.
+    if span is None or line_number is None or not hasattr(anchor, "start_line"):
+        return False
+    if not (
+        anchor.start_line == anchor.end_line == line_number == claim.end_line
+        and span.start_line <= claim.start_line <= line_number <= span.end_line
+        and anchor.source_id == span.source_id == getattr(claim, "source_id", span.source_id)
+        and anchor.section_id == span.section_id == claim.section_id
+        and anchor.text == raw_line
+        and not _anchor_is_partial_line(anchor, raw_line, line_number, span)
+    ):
+        return False
+    for item in (anchor, claim):
+        offsets = (item.start_offset, item.end_offset)
+        if offsets != (None, None) and not (
+            item.start_line == line_number and offsets == (0, len(raw_line))
+        ):
+            return False
+    lines = span.text.splitlines()
+    pos = line_number - span.start_line
+    return pos < len(lines) and lines[pos] == raw_line and not _line_in_fence(lines, pos)
+
+
+def _owns_header_and_one_row(claim, lines, pos, width):
+    # Physical ownership and the contiguous header have already been checked.
+    delimiter = table_cells(lines[pos - 1], strict=True)
+    return (
+        claim.start_line == claim.end_line - 2 and len(delimiter) == width
+        and _is_delimiter_cells(delimiter)
+    )
+
+
+def _without_scope_or_exceptions(claim):
+    return not (
+        claim.exceptions or claim.statement_type == "exception" or claim.applicable_scope
+        or claim.effective_from or claim.effective_to
+    )
+
+
+def _owned_typed_prose_annotation(source, linked, anchor, span, *, excluded) -> str | None:
+    """Recognize the evidence shape independently of the claimed predicate."""
+    if excluded or len(linked) != 1 or "'" not in source or "|" not in source:
+        return None
+    claim = linked[0]
+    if not (
+        _without_scope_or_exceptions(claim) and len(claim.conditions) == 1
+        and claim.start_line == claim.end_line
+        and _owned_physical_row(claim, anchor, span, claim.start_line, source)
+    ):
+        return None
+    cells = table_cells(source, strict=True)
+    if len(cells) != 2:
+        return None
+    predicate, note = map(_cell_content, cells)
+    outside = _QUOTED_LITERAL.sub(" ", predicate).replace("`", "")
+    forms, comparison = _annotation_forms(note)
+    if (
+        "'" in predicate and "'" not in outside and _COMPARISON.search(outside)
+        and comparison != note and _annotation_matches(claim.conditions[0], forms)
+    ):
+        return predicate
+    return None
+
+
+def _matches_owned_table_claim(claim, anchor, span, line_number, raw_line, fenced_lines):
+    if (
+        claim.conditions or not _without_scope_or_exceptions(claim)
+        or not _owned_physical_row(claim, anchor, span, line_number, raw_line)
+        or (fenced_lines and not fenced_lines.isdisjoint(range(claim.start_line, line_number + 1)))
+    ):
+        return False
+    # Match both sides before Markdown projection can erase identifier characters.
+    field = claim.summary_claim.strip()
+    cells = table_cells(raw_line, strict=True)
+    if not cells or len(cells) > 128 or not all(map(_cell_content, cells)):
+        return False
+    lines = span.text.splitlines()
+    pos = line_number - span.start_line
+    header = _table_header(lines, pos, len(cells))
+    if not header:
+        return False
+    include_header = claim.start_line != line_number
+    if include_header:
+        if not _owns_header_and_one_row(claim, lines, pos, len(cells)):
+            return False
+        if field.startswith("|") and field.endswith("|"):
+            return list(map(_cell_content, table_cells(field, strict=True))) == list(
+                map(_cell_content, cells)
+            )
+    return _matches_header_prose(field, cells, header, allow_flat=include_header)
 
 
 def _repeated_literal(cells, index, predicate):
@@ -1450,21 +1595,26 @@ def _predicate_annotations(
             if not is_two_cell and not repeated:
                 if _anchor_is_partial_line(anchor, raw_line, line_number, span):
                     return original, True
-                layout = (
-                    _row_layout(cells, raw_lines, n, span, line_number, fenced_lines)
-                    if all(cells)
-                    else None
-                )
+                layout = None
                 covered = False
                 for claim, fields in visible:
                     owns = _claim_owns_row(claim, anchor, raw_line, line_number, single_line=True)
+                    # Compile the compatibility regex only for a single-line owner.
+                    if owns and layout is None and all(cells):
+                        layout = _row_layout(cells, raw_lines, n, span, line_number, fenced_lines)
                     opposite = claim.conditions if excluded else claim.exceptions
                     if opposite:
                         return original, True
                     for field in fields:
                         key = (id(claim), field)
-                        if owns and (
+                        matched = owns and (
                             field == row.strip() or (layout is not None and layout.fullmatch(field))
+                        )
+                        if matched or (
+                            len(linked) == 1 and not excluded and all(cells)
+                            and _matches_owned_table_claim(
+                                claim, anchor, span, line_number, raw_line, fenced_lines
+                            )
                         ):
                             covered = True
                             accepted.add(key)
@@ -1644,7 +1794,17 @@ def trace_defects(
                 lit_norm = ""
         structured_source = original
         drift = False
-        if not legacy and o.kind in {"FILTER", "CONDITION", "FORMULA"}:
+        typed_predicate = None
+        if not legacy and getattr(anchor(o.id), "start_line", None) not in (fenced_lines or ()):
+            typed_predicate = _owned_typed_prose_annotation(
+                o.source_span, linked, anchor(o.id), span, excluded=o.polarity == "EXCLUDED"
+            )
+        if typed_predicate is not None:
+            summary = _cell_content(linked[0].summary_claim.strip())
+            drift = _PREDICATE_TOKEN.findall(typed_predicate) != _PREDICATE_TOKEN.findall(summary)
+        if not legacy and not drift and (
+            o.kind in {"FILTER", "CONDITION", "FORMULA"} or typed_predicate is not None
+        ):
             structured_source, drift = _predicate_annotations(
                 visible_source,
                 original,
