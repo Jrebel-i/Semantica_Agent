@@ -2,6 +2,7 @@
 
 import base64
 import json
+import logging
 import math
 import re
 import unicodedata
@@ -23,6 +24,7 @@ from .evidence_identity import (
 )
 from .synthesis import serialize
 
+_logger = logging.getLogger(__name__)
 _CONFLICT = "规则存在冲突，需回读双方原文"
 _LIMIT = "规则组超出归并窗口，需人工核实"
 _BUDGET = "归并预算或额度不足，请核对后重试"
@@ -244,29 +246,33 @@ def covers_reference(rule, dep):
     )
 
 
-def _unresolved(
+def _unresolved(rule, definitions, **options):
+    return _resolution_failure(rule, definitions, **options) is not None
+
+
+def _resolution_failure(
     rule, definitions, *, defer_cross_target_refs=False, verified_siblings=(), sibling_check=False
-):
+) -> str | None:
     analysis = analyze_business_formula(rule, verified_siblings=verified_siblings)
     if analysis.kind == FormulaClass.INVALID:
-        return True
+        return "invalid_formula"
     for name, kind in analysis.occurrences():
         ctx = (name, rule.business_domain, rule.object, rule.applicable_scope)
         candidates = definitions.get(ctx, ())
         if not defer_cross_target_refs and not sibling_check:
             if not any(covers_reference(rule, dep) for dep in candidates):
-                return True
+                return "unresolved_dependency"
             continue
         # Never defer self-references, unmarked dotted identifiers or a local mismatch.
         if name == rule.target:
-            return True
+            return "unresolved_dependency"
         if defer_cross_target_refs and kind == "explicit" and not any(
             key[0] == name for key in definitions
         ):
             continue
         if sum(covers_reference(rule, dep) for dep in candidates) != 1:
-            return True
-    return False
+            return "unresolved_dependency"
+    return None
 
 
 def reduce_rules(
@@ -1559,15 +1565,13 @@ def reduce_rules_v2(
                 continue
             definitions[context].append(rule)
     blocked = {}
-    unresolved = _unresolved
-    if defer_cross_target_refs:
-        unresolved = partial(_unresolved, defer_cross_target_refs=True)
-    pending = {key for key, rule in rules.items() if unresolved(rule, definitions)}
+    failure = partial(_resolution_failure, defer_cross_target_refs=defer_cross_target_refs)
+    pending = {key: cause for key, rule in rules.items() if (cause := failure(rule, definitions))}
     if verified_mentions and pending:
         # Only independently resolved survivors may supply evidence. Never chain
         # proofs or let a deferred dependency count as resolved.
         groups = _qualification_groups(
-            rules, origins, representatives, review, verified_mentions, pending.copy()
+            rules, origins, representatives, review, verified_mentions, set(pending)
         )
         eligible = {}
         for key, compatible in groups:
@@ -1575,14 +1579,26 @@ def reduce_rules_v2(
                 if k not in eligible:
                     eligible[k] = not _unresolved(rules[k], survivors, sibling_check=True)
             siblings = tuple(rules[k] for k in compatible if eligible[k])
-            if siblings and not unresolved(rules[key], definitions, verified_siblings=siblings):
-                pending.remove(key)
+            if siblings:
+                cause = failure(rules[key], definitions, verified_siblings=siblings)
+                if cause:
+                    pending[key] = cause
+                else:
+                    del pending[key]
         # Never export an unresolved formula to another source. Keep its
         # independently validated original when the winning rule lacks proof.
         invalid_reps = {id(rules[k]) for k in pending if rules[k].statement_type == "formula"}
         for key, rep in representatives.items():
             if id(rep) in invalid_reps:
                 representatives[key] = rules[key]
+    # Report only final counts after sibling proof, without source text or reference names.
+    counts = Counter(cause for k, cause in pending.items() if review.get(k) != _CONFLICT)
+    if counts:
+        _logger.info(
+            "UNRESOLVED_REFERENCE invalid_formula=%d unresolved_dependency=%d",
+            counts["invalid_formula"],
+            counts["unresolved_dependency"],
+        )
     for key in rules:
         if key in pending and review.get(key) != _CONFLICT:
             review[key] = "UNRESOLVED_REFERENCE"
