@@ -273,4 +273,3 @@ def test_blind_projection_strips_nested_and_physical_context():
     )
     assert leaked == {bad_source["id"]}
     assert good_source["id"] not in leaked
-

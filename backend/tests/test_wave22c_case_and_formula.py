@@ -264,4 +264,3 @@ def test_w22c_r1_review_regressions():
             expected="EXCEPTION_OMISSION",
             applies_to=bad_scope,
         )
-

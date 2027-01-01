@@ -311,4 +311,3 @@ def test_w22e_r1_review_regressions(warehouse, sources):
             },
         )()
         assert not draft._component_role(dep, src, table_lines)
-
