@@ -1778,18 +1778,62 @@ def validate_primary_v2(
             if ids:
                 record(ids)
     restricted = set(extra_restricted) | grounded
-    if validate_public and _public_leaks_by_source(batch, restricted, indexed):
+    if validate_public and _public_leaks_by_source(batch, restricted, indexed, target=target):
         raise ValueError("PHYSICAL_LEAK")
     return batch
 
 
-def _public_leaks_by_source(batch, restricted, indexed):
+_UNGROUNDED_PHYSICAL_TOKEN_RE = re.compile(
+    r"`[^`\r\n]+`"
+    r"|(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+(?![A-Za-z0-9_])"
+    r"|\b(?:select\b[^\r\n]*\bfrom\b|where\b[^\r\n]*[=<>]|group\s+by\b|order\s+by\b|case\s+when\b)",
+    re.I,
+)
+
+
+def _public_leaks_by_source(batch, restricted, indexed, *, target=""):
     leaks = _isolation_check(restricted)
-    return {
-        key
-        for key, claims in batch.grouped().items()
-        if any(leaks(claim.rule, indexed[key]["text"]) for claim in claims)
-    }
+    folded_target = unicodedata.normalize("NFKC", target or "").casefold().strip()
+    flagged = set()
+    for key, claims in batch.grouped().items():
+        source = indexed[key]
+        raw_text = source["text"]
+        folded_text = unicodedata.normalize("NFKC", raw_text).casefold()
+        doc_ctx = (source.get("readonly_context") or {}).get("document_context")
+        subject = doc_ctx.get("subject") if isinstance(doc_ctx, dict) else None
+        folded_subject = (
+            unicodedata.normalize("NFKC", subject).casefold().strip()
+            if isinstance(subject, str) and subject.strip()
+            else ""
+        )
+        check_subject = bool(
+            folded_subject
+            and folded_subject != folded_target
+            and folded_subject not in folded_text
+        )
+        for claim in claims:
+            if leaks(claim.rule, raw_text):
+                flagged.add(key)
+                break
+            public_values = tuple(_strings(_rule_public_dump(claim.rule)))
+            if any(
+                token.casefold() not in folded_text
+                and not _identifier_present(token.strip("`").casefold(), folded_text)
+                for value in public_values
+                for token in _UNGROUNDED_PHYSICAL_TOKEN_RE.findall(
+                    unicodedata.normalize("NFKC", value)
+                )
+            ):
+                flagged.add(key)
+                break
+            if check_subject and any(
+                folded_subject in unicodedata.normalize("NFKC", value).casefold()
+                for value in public_values
+            ):
+                flagged.add(key)
+                break
+    return flagged
 
 
 def _isolation_check(restricted):
@@ -2118,10 +2162,22 @@ def _extract_retry(
         else _EXTRACT_CORRECTIONS
     )
     instruction = corrections.get(reason)
+    if reason == "invalid_pending":
+        instruction = (
+            "Cover each permitted source_id with one or more supported claims OR exactly one "
+            "pending entry with a reason. Never use both, duplicate pending or add other IDs."
+        )
+    elif reason == "empty_mention_list":
+        instruction = _MENTION_GUIDANCE
     if not instruction:
         return None
     correction = dict(failure_code=reason, instruction=instruction)
-    if reason == "physical_formula_mismatch":
+    if reason == "invalid_pending":
+        correction.update(
+            allowed_source_ids=[s["id"] for s in group],
+            coverage_constraints=dict(complete=True, claims_xor_pending=True, unique_pending=True),
+        )
+    elif reason == "physical_formula_mismatch":
         correction["source_line_bounds"] = {
             s["id"]: [s["anchor"]["start_line"], s["anchor"]["end_line"]] for s in group
         }
@@ -2135,6 +2191,17 @@ def extract_batch(target, group, primary, *, review_hint=None, correction=None, 
     if guidance:
         payload["guidance"] = _TARGET_GUIDANCE + _MENTION_GUIDANCE
     if correction:
+        if correction["failure_code"] in {"invalid_mention_link", "empty_mention_list"}:
+            correction = repair_correction(
+                payload,
+                correction["failure_code"],
+                correction["instruction"],
+                mention_constraints=True,
+            )
+            for key, ids in correction["allowed_mention_aliases"].items():
+                if len(ids) == 1:
+                    correction["singleton_example"] = dict(source_id=key, mention_ids=ids)
+                    break
         payload["correction"] = correction
     prompt = _EXTRACT
     if review_hint:
@@ -2199,6 +2266,10 @@ def inventory_prompt(model):
 
 
 _INVENTORY_CORRECTIONS = {
+    "coverage_incomplete": (
+        "Return exactly one inventory for every expected source_id, including sources with "
+        "no obligations. Use no other IDs. Preserve every supported obligation."
+    ),
     "duplicate_value_source": (
         "value_ref and value_or_operator are mutually exclusive. Populate at most one and "
         "set the other to null (set both to null if no exact literal applies). "
@@ -2223,6 +2294,11 @@ def _inventory_retry(target, group, prompt, model, reason):
         sources=_wire(group, blind=True),
         correction=dict(failure_code=reason, instruction=instruction),
     )
+    if reason == "coverage_incomplete":
+        payload["correction"].update(
+            expected_source_ids=[s["id"] for s in group],
+            coverage_constraints=dict(exactly_once_per_source=True, no_extra_sources=True),
+        )
     packet = request(model, prompt, payload, InventoryWireV3, audit=True, stage="inventory")
     model.window.check_audit(packet)
     return packet
@@ -2447,6 +2523,12 @@ def _audit(
     )
     if obligation_map is not None:
         obligation_map.update(attribution)
+        obligation_map["dispositions"] = {
+            (role, row.source_id, item.obligation_id): item
+            for role, rows in votes.items()
+            for row in rows
+            for item in row.dispositions
+        }
     return decision
 
 
@@ -2701,7 +2783,7 @@ def _primary_tree(
     leak_reason = "核验未通过 · PHYSICAL_LEAK"
 
     def attribute(part):
-        leaking = _public_leaks_by_source(part, restricted, indexed)
+        leaking = _public_leaks_by_source(part, restricted, indexed, target=target)
         issues.update(dict.fromkeys(leaking, leak_reason))
         return leaking
 

@@ -41,7 +41,10 @@ from semantica_agent.modules.documents.statements import (
     unfenced_rows,
     variant_header_titles,
 )
-from semantica_agent.modules.documents.structural_index import build_structural_index
+from semantica_agent.modules.documents.structural_index import (
+    build_structural_index,
+    is_physical_document_subject,
+)
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.models import AuthAuditLog
 from semantica_agent.modules.iam.usecases import resolve_job_actor
@@ -53,6 +56,7 @@ from semantica_agent.modules.warehouse.publication import (
     scope_reset_since,
 )
 from semantica_agent.modules.warehouse.usecases import _scope
+from semantica_agent.semantic_audit.grounding import validate_public_content
 
 from . import frozen_sources
 from .mapping_evidence import CandidateIndex
@@ -341,7 +345,7 @@ def _iter_sources(
                         structural_index = build_structural_index(
                             data["lines"], headings, file_format
                         )
-                    except (AppError, KeyError, TypeError, AttributeError):
+                    except (AppError, KeyError, TypeError, AttributeError, ValueError):
                         structural_index = None
                 if semantic_annotations:
                     section_titles = {
@@ -417,6 +421,15 @@ def _iter_sources(
             context = structural_index.readonly_context(
                 data["lines"], anchor["start_line"], anchor["end_line"]
             )
+            subject = context.get("document_context")
+            if subject and (
+                is_physical_document_subject(subject.get("subject", ""))
+                or validate_public_content([subject.get("subject", "")])
+                or scan_sensitive_content(
+                    [ParsedLine(subject["line"], subject["subject"], anchor["section_id"])]
+                )
+            ):
+                context.pop("document_context")
             if context:
                 mention = dict(mention, _readonly_context=context)
         if candidates:

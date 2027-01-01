@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 from itertools import pairwise
 
+import yaml
 from sqlglot import Dialect, ErrorLevel, exp
 from sqlglot.jsonpath import parse as parse_json_path
 from sqlglot.tokens import TokenType as T
@@ -17,6 +18,18 @@ from .statements import table_cells
 
 _DENSE_FACTOR = 1.25  # One bounded allowance, even for slices overlapping several regions.
 _MAX_READONLY_CONTEXT_BYTES = 4096
+_PHYSICAL_SUBJECT_RE = re.compile(
+    r"`|\$\{|[=<>]"
+    r"|(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+(?![A-Za-z0-9_])"
+    r"|\b(?:select|from|where|group\s+by|order\s+by|case\s+when)\b",
+    re.I,
+)
+
+
+def is_physical_document_subject(value: str) -> bool:
+    """Reject SQL/table/column-shaped strings as attribution-only document subjects."""
+    return not isinstance(value, str) or bool(_PHYSICAL_SUBJECT_RE.search(value))
 
 
 @dataclass(frozen=True)
@@ -49,6 +62,8 @@ class StructuralIndex:
     tables: tuple[TableRegion, ...] = ()
     sql_blocks: tuple[SqlBlockRegion, ...] = ()
     heading_path_starts: tuple[tuple[int, tuple[int, ...]], ...] = ()
+    frontmatter_end: int = 0
+    subject_hints: tuple[tuple[int, str, str], ...] = ()
 
     @property
     def is_empty(self) -> bool:
@@ -107,11 +122,25 @@ class StructuralIndex:
             if size <= _MAX_READONLY_CONTEXT_BYTES:
                 result[key] = rows
 
+        if first == 1 and 1 <= start_line <= self.frontmatter_end:
+            # YAML comments can look like Markdown headings. Never inherit them.
+            if end_line <= self.frontmatter_end:
+                for number, kind, value in self.subject_hints:
+                    if not start_line <= number <= end_line:
+                        result["document_context"] = dict(
+                            kind=kind, line=number, subject=value, attribution_only=True
+                        )
+                        break
+            return result
+
         pos = bisect_right(self.heading_path_starts, start_line, key=lambda entry: entry[0])
         if pos:
             include(
                 "heading_path",
-                tuple(n for n in self.heading_path_starts[pos - 1][1] if n < start_line),
+                tuple(
+                    n for n in self.heading_path_starts[pos - 1][1]
+                    if self.frontmatter_end < n < start_line
+                ),
             )
         pos = bisect_right(self.tables, start_line, key=lambda table: table.start_line)
         if pos:
@@ -461,6 +490,70 @@ def _field(record, key):
     return record[key] if isinstance(record, Mapping) else getattr(record, key)
 
 
+def _frontmatter_end(rows):
+    if not rows or rows[0].line_no != 1 or rows[0].text.rstrip() != "---":
+        return 0
+    return next((r.line_no for r in rows[1:258] if r.text.rstrip() in {"---", "..."}), 0)
+
+
+def _subject_hints(rows, end, h1_lines):
+    """Accept only agreeing, single-line identities from a bounded YAML mapping and leading H1."""
+    if not end or len(h1_lines) > 1:
+        return ()
+    body = [row.text for row in rows[1 : end - 1]]
+    if sum(map(len, body)) > 32768:
+        return ()
+    try:
+        root = yaml.compose("\n".join(body), Loader=yaml.SafeLoader)
+    except (yaml.YAMLError, RecursionError, ValueError, OverflowError):
+        return ()
+    if not isinstance(root, yaml.MappingNode):
+        return ()
+    hints = []
+    seen = set()
+    for key, value in root.value:
+        if not isinstance(key, yaml.ScalarNode) or key.value == "<<":
+            return ()
+        field = key.value.casefold()
+        if field not in {"title", "name"}:
+            continue
+        if (
+            field in seen
+            or key.start_mark.column != 0
+            or not isinstance(value, yaml.ScalarNode)
+            or value.tag != "tag:yaml.org,2002:str"
+            or key.start_mark.line != value.start_mark.line
+            or value.start_mark.line != value.end_mark.line
+        ):
+            return ()
+        seen.add(field)
+        hints.append((key.start_mark.line + 2, field, value.value.strip()))
+    if h1_lines:
+        number = h1_lines[0]
+        heading = _MD_HEADING_RE.match(rows[number - 1].text)[2]
+        if len(heading) > 512:
+            return ()
+        h1_value = re.sub(r"\s+#+$", "", heading).strip()
+        if not h1_value:
+            return ()
+        # Any body H1 conflicting with frontmatter title/name must fail closed.
+        if hints and any(value != h1_value for _, _, value in hints):
+            return ()
+        if not any(rows[i].text.strip() for i in range(end, number - 1)):
+            hints.append((number, "h1", h1_value))
+    if len({value for _, _, value in hints}) != 1:
+        return ()
+    subject = hints[0][2]
+    if (
+        not subject
+        or not subject.isprintable()
+        or len(subject.encode()) > 512
+        or is_physical_document_subject(subject)
+    ):
+        return ()
+    return tuple(hints)
+
+
 def build_structural_index(
     lines: Sequence[Mapping | ParsedLine],
     sections: Sequence[Mapping | ParsedSection],
@@ -490,7 +583,10 @@ def build_structural_index(
     heading_starts: list[tuple[int, tuple[int, ...]]] = []
     tables = []
     blocks = []
-    pos = 0
+    frontmatter_end = _frontmatter_end(rows)
+    h1_lines = []
+    # Isolate Markdown comment/fence/heading state from YAML frontmatter lines.
+    pos = frontmatter_end
     in_comment = False
     while pos < len(rows):
         row = rows[pos]
@@ -516,7 +612,9 @@ def build_structural_index(
                 pos += 1
             pos += 1
             continue
-        if _MD_HEADING_RE.match(row.text):
+        if heading := _MD_HEADING_RE.match(row.text):
+            if frontmatter_end and row.line_no > frontmatter_end and heading[1] == "#":
+                h1_lines.append(row.line_no)
             # The parser also creates synthetic sections without a Markdown heading.
             if level := levels.get(row.line_no):
                 while path and path[-1][0] >= level:
@@ -529,4 +627,10 @@ def build_structural_index(
                 tables.append(table)
             continue
         pos += 1
-    return StructuralIndex(tuple(tables), tuple(blocks), tuple(heading_starts))
+    return StructuralIndex(
+        tuple(tables),
+        tuple(blocks),
+        tuple(heading_starts),
+        frontmatter_end,
+        _subject_hints(rows, frontmatter_end, h1_lines),
+    )
