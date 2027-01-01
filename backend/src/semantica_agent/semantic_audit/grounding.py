@@ -1015,10 +1015,11 @@ def _unpacked_note_drift(source, candidate, claims, *, allow_subset):
         candidate = _complete_claim(claims[0])
     if source == candidate or "|" in source:
         return False
-    end = 0
+    end = note_count = 0
     standalone = True
     sql_ctx = bool(_SQL_CONTEXT.search(unicodedata.normalize("NFKC", source)))
     for head, inner, stop in _outer_notes(source):
+        note_count += 1
         if "(" in inner or "（" in inner:
             if not sql_ctx:
                 return True
@@ -1051,10 +1052,26 @@ def _unpacked_note_drift(source, candidate, claims, *, allow_subset):
             # A repeated substring alone cannot prove order or scope when
             # the entire evidence consists of annotations.
             if standalone and (not claims or len(claims) == 1):
-                if norm_source_note == norm_candidate:
+                stage2_claim = bool(claims and hasattr(claims[0], "assertion"))
+                target_text = (
+                    project_markdown(claims[0].assertion).strip()
+                    if stage2_claim
+                    else norm_candidate
+                )
+                if _PERCENT_NOTE.fullmatch(inner):
+                    target_text = target_text.replace("≥", ">=").replace("≤", "<=")
+                if norm_source_note == target_text:
+                    continue
+                if (
+                    stage2_claim
+                    and note_count == 1
+                    and norm_source_note in target_text
+                    and not re.search(r"[。.]{2}", target_text)
+                    and _CLAUSE_NEGATION.findall(target_text) == _CLAUSE_NEGATION.findall(source)
+                ):
                     continue
                 key = _annotation_sequence(source)
-                return not key or key != _annotation_sequence(candidate)
+                return not key or key != _annotation_sequence(target_text)
             continue
         if claims and len(claims) != 1:
             # A shared span may link an independent predicate and a complete
