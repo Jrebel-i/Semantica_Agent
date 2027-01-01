@@ -244,8 +244,11 @@ def _separate_parallel_annotations(text):
     return "".join(chars)
 
 
-def _extract_calls(text, *, include_annotations=False, outer_only=False):
-    text = unicodedata.normalize("NFKC", text)
+def _extract_calls(text, *, include_annotations=False, outer_only=False, raw=False):
+    if raw:
+        text = text.translate(str.maketrans("（），", "(),"))
+    else:
+        text = unicodedata.normalize("NFKC", text)
     if "(" not in text or not _CALL_START.search(text):
         return set()
     text = _separate_parallel_annotations(text)
@@ -642,6 +645,26 @@ def _balanced_code_spans(inner):
     return True
 
 
+def _ordinal_rendering(source, candidate):
+    heading = re.match(r"^[ \t]*#+[ \t]+", source)
+    if not heading:
+        return False
+    note = _PROSE_REGION.fullmatch(source[heading.end():].strip())
+    if not note or not _CJK_HEAD.fullmatch(note[1]) or not re.fullmatch(
+        r"[\u4e00-\u9fff①-⑳,，]+", note[2]
+    ) or not re.search(r"[\u4e00-\u9fff]", note[2]):
+        return False
+    if re.search(r"[①-⑳]{2}", note[2]):
+        return False
+    body = _render_list_numbers(note[2])
+    rendered = re.sub(r"^#+[ \t]+", "", candidate.strip())
+    return body != note[2] and _ordered_annotations(f"{note[1]}（{body}）", rendered)
+
+
+def _render_list_numbers(inner):
+    return re.sub(r"[①-⑳]", lambda m: str(int(unicodedata.numeric(m[0]))), inner)
+
+
 def _ordered_annotations(source, candidate):
     """Match the entire line in order. Only outer calls can be discharged."""
     norm_source = unicodedata.normalize("NFKC", source)
@@ -979,6 +1002,7 @@ def structured_defects(
         allow_prose_parenthetical=allow_prose_parenthetical,
         claims=claims,
         raw_source=project_markdown(raw_source) if raw_source is not None else None,
+        heading_lines=(raw_source if raw_source is not None else text, candidate),
     )
 
 
@@ -1015,6 +1039,13 @@ def _unpacked_note_drift(source, candidate, claims, *, allow_subset):
         candidate = _complete_claim(claims[0])
     if source == candidate or "|" in source:
         return False
+    if not claims and any(name.isascii() for _, name, _ in _extract_calls(source)):
+        # A suppressed trailing annotation must leave the entire executable span intact.
+        sql_notes = set(_sql_annotations(source))
+        for note in _PROSE_REGION.finditer(source):
+            if (False, note[1], (note[2],)) in sql_notes and not source[note.end():].strip():
+                sql = source[:note.start()].strip()
+                return candidate.removesuffix(note[0]).strip() != sql
     end = note_count = 0
     standalone = True
     sql_ctx = bool(_SQL_CONTEXT.search(unicodedata.normalize("NFKC", source)))
@@ -1099,9 +1130,8 @@ def _unpacked_note_drift(source, candidate, claims, *, allow_subset):
             and re.search(r"[,，]", inner)
             and not re.search(r"['\"`]|->|<-|-[ \t]+[<>]|![ \t]+=", inner)
         ):
-            # Only Chinese lists can render circled ordinals as list numbers.
-            if re.fullmatch(r"[\u4e00-\u9fff①-⑳,，]+", inner):
-                inner = re.sub(r"[①-⑳]", lambda m: str(int(unicodedata.numeric(m[0]))), inner)
+            if re.fullmatch(r"[\u4e00-\u9fff①-⑳,，]+", inner) and not re.search(r"[①-⑳]{2}", inner):
+                inner = _render_list_numbers(inner)
             if _owned_rendering(label, _compound_prose(inner), _compound_prose(candidate)):
                 continue
         return True
@@ -1142,6 +1172,63 @@ def _qualified_row(source, claims):
     return set()
 
 
+def _case_note_calls(source, candidate, claims):
+    # Prove the typed ELSE operand against a single intact CASE before
+    # discounting a repeated prose suffix in the reverse call comparison.
+    sql = source.strip()
+    if not candidate.startswith(sql) or re.search(r"--|/\*|#", sql):
+        return set()
+    tree = _parse_expression_tree(sql, allow_placeholder=False)
+    case = tree.this if isinstance(tree, exp.Sum) else tree
+    if not isinstance(case, exp.Case) or len(list(case.find_all(exp.Case))) != 1:
+        return set()
+    fallback = case.args.get("default")
+    if len(case.args["ifs"]) != 1 or not isinstance(fallback, (exp.Literal, exp.Boolean, exp.Null)):
+        return set()
+    literal = fallback.sql()
+    tail = candidate[len(sql):].strip()
+    if claims and len(claims) == 1 and hasattr(claims[0], "assertion"):
+        claim = claims[0]
+        if claim.formula and claim.formula.strip() != sql:
+            return set()
+        non_default_unit = (
+            claim.unit and "unit" not in claim.defaulted_fields and claim.unit != "不适用"
+        )
+        if claim.filters or non_default_unit or any(claim.interval):
+            return set()
+        else_notes = [
+            entry.strip()
+            for entry in (*claim.conditions, *claim.exceptions)
+            if re.search(r"[（(]\s*ELSE\b", entry, re.I)
+        ]
+        if claim.assertion.strip() == sql and len(else_notes) == 1:
+            tail = else_notes[0]
+        elif claim.assertion.startswith(sql) and not else_notes:
+            tail = claim.assertion[len(sql):].strip()
+        else:
+            return set()
+    value = re.escape(literal)
+    suffix = re.fullmatch(
+        rf"(?:[^=<>+*/()（）\n]*?时[,，]?\s*)?(?:每行以\s*{value}\s*)?"
+        rf"(参与求和|参与加总|取值|默认值)[（(]ELSE\s+{value}[）)][。.]?",
+        tail,
+    )
+    if not suffix or ("求和" in suffix[1] or "加总" in suffix[1]) and not isinstance(tree, exp.Sum):
+        return set()
+    return _facts_plain(suffix[0])[1]
+
+
+_COMPAT_DIGIT = re.compile(r"[①-⑳¹²³⁰⁴-⁹]")
+
+
+def _raw_executable_calls(text):
+    return {
+        (neg, name, args)
+        for neg, name, args in _extract_calls(text, raw=True, include_annotations=True)
+        if not _CJK_HEAD.fullmatch(name)
+    }
+
+
 def plain_structured_defects(
     text,
     candidate,
@@ -1153,13 +1240,28 @@ def plain_structured_defects(
     source_facts=None,
     candidate_facts=None,
     raw_source=None,
+    heading_lines=None,
 ):
     codes = []
     annotations = False
     before, calls = source_facts or _facts_plain(text)
     after, expressions = candidate_facts or _facts_plain(candidate)
+    if (
+        allow_prose_parenthetical and expressions - calls
+        and re.search(r"[（(]\s*ELSE\b", candidate, re.I)
+    ):
+        expressions = expressions - _case_note_calls(text, candidate, claims)
+        if expressions - calls:
+            codes.append("FORMULA_OR_UNIT_DRIFT")
     if before and after and not after <= before:
         codes.append("FORMULA_OR_UNIT_DRIFT")
+    # Preserve raw arguments at every nesting depth before NFKC can merge tokens.
+    original = raw_source if raw_source is not None else text
+    if calls & expressions and _COMPAT_DIGIT.search(original + candidate):
+        raw_src = _raw_executable_calls(original)
+        raw_cand = _raw_executable_calls(candidate)
+        if not (raw_cand <= raw_src if allow_subset else raw_src == raw_cand):
+            codes.append("FORMULA_OR_UNIT_DRIFT")
     if allow_prose_parenthetical and any(not name.isascii() for _, name, _ in calls):
         original = raw_source if raw_source is not None else text
         local = _local_qualification(original, claims)
@@ -1171,7 +1273,12 @@ def plain_structured_defects(
         if not local and row is None and (not claims or len(claims) == 1):
             rendered = _complete_claim(claims[0]) if claims else candidate
             if original != rendered:
-                annotations = _ordered_annotations(original, rendered)
+                left, right = heading_lines or (original, rendered)
+                annotations = (
+                    _ordered_annotations(original, rendered)
+                    or _ordinal_rendering(left, rendered)
+                    or (not claims and _ordinal_rendering(right, original))
+                )
         if row is not None:
             if not row:
                 codes.append("FORMULA_OR_UNIT_DRIFT")
