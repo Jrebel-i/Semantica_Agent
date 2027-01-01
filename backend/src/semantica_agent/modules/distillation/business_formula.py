@@ -505,7 +505,30 @@ _PROSE_TRAILING_CONTINUATION = re.compile(
     r"^(?:[\w.`．]|[ \t]*(?:[+\-*/=<>!≠≤≥]|\b(?:AND|OR|IN|IS|LIKE|BETWEEN)\b))",
     re.IGNORECASE,
 )
+_PROSE_NEGATION_ANY = re.compile(
+    r"(?:不|非|未|无|勿|莫|否|不得|不可|不能|不应|无需|禁止|严禁|不再|不要|避免|免于|"
+    r"不允许|不可以|不应当|不准|不必|免予|"
+    r"\b(?:not|no|never|without|except|exclude)\b)",
+    re.IGNORECASE,
+)
 _PROSE_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]{0,127}"
+_SUMMARY_ACTION = r"(?:使用|采用|按|按照|以|取|对)"
+_SUMMARY_VERB = r"(?:汇总|求和|合计|计算|计数|求平均)"
+_SUMMARY_OPERAND = rf"(?:{_PROSE_IDENTIFIER}|`{_PROSE_IDENTIFIER}`)"
+_SUMMARY_START = re.compile(
+    rf"{_SUMMARY_ACTION}\s+(?:{_PROSE_IDENTIFIER}|`{_PROSE_IDENTIFIER}(?:\.{_PROSE_IDENTIFIER})?`)"
+    rf"(?:\s*[,，、/+\-*×÷]\s*\S+|\s+)"
+)
+_SUMMARY_SHAPE = re.compile(
+    rf"^{_SUMMARY_ACTION}\s+(?:{_PROSE_IDENTIFIER}|`{_PROSE_IDENTIFIER}(?:\.{_PROSE_IDENTIFIER})?`)"
+    rf"(?:\s*[,，、/+\-*×÷]\s*\S+|\s+).*?{_SUMMARY_VERB}",
+    re.S,
+)
+_SUMMARY_CALC_CLAUSE = re.compile(r"(?:加|减|乘|除|另取|再取|加上|减去|扣除|剔除|累加|合并)")
+_IDENTIFIER_SUMMARY = re.compile(
+    rf"(?P<words>{_SUMMARY_ACTION})[ \t]+(?P<operand>{_SUMMARY_OPERAND})"
+    rf"[ \t]+{_SUMMARY_VERB}"
+)
 _IDENTIFIER_PROSE = re.compile(
     rf"(?P<words>(?:{_PROSE_WORD}[ \t]+){{1,8}})"
     rf"(?P<operand>{_PROSE_IDENTIFIER}|`{_PROSE_IDENTIFIER}(?:\.{_PROSE_IDENTIFIER})?`)"
@@ -591,9 +614,10 @@ def _sibling_clauses(rule: Rule, sibling: Rule, trailing: list[str]) -> set[str]
 def _grounded_identifier_prose(
     rule: Rule, text: str, verified_siblings: tuple[Rule, ...] = ()
 ) -> bool:
-    # Only the final, explicitly delimited identifier may contain SQL punctuation.
+    # Summary verbs may follow one operand, with a bounded affirmative prefix.
     phrase = text.strip()
-    match = _IDENTIFIER_PROSE.fullmatch(phrase)
+    summary = _SUMMARY_START.search(phrase)
+    match = (_IDENTIFIER_SUMMARY if summary else _IDENTIFIER_PROSE).fullmatch(phrase)
     if not match or _SQL_CLAUSE.search(phrase):
         return False
     words = match["words"]
@@ -624,6 +648,24 @@ def _grounded_identifier_prose(
         after = rule.assertion[found.end() :]
         if _PROSE_NEGATION_BEFORE.search(before):
             continue
+        if summary:
+            before_clause = re.split(r"[,，;；。.\n]+", before)[-1].strip()
+            if (
+                _CLAUSE_NEGATION.search(before_clause.casefold())
+                or _PROSE_NEGATION_ANY.search(before_clause)
+                or re.search(r"[+\-*/×÷=<>!≠≤≥]", before_clause)
+                or re.search(_PROSE_IDENTIFIER, before_clause)
+            ):
+                continue
+            if (
+                re.match(r"^[ \t]*(?:[A-Za-z0-9_`]|[+\-*/×÷=<>!≠≤≥])", after)
+                or _unsafe_qualifications(after)
+                or any(
+                    re.search(_PROSE_IDENTIFIER, clause) or _SUMMARY_CALC_CLAUSE.search(clause)
+                    for clause in _qualification_clauses(after)
+                )
+            ):
+                continue
         if _PROSE_TRAILING_CONTINUATION.match(after):
             continue
         trailing = _qualification_clauses(after)
@@ -658,7 +700,9 @@ def _grounded_prose(
 ) -> bool:
     if rule.statement_type != "formula":
         return False
-    if not _PROSE.fullmatch(normalized.strip()):
+    # A second identifier after a summary cannot become the final operand
+    # of the more general prose grammar, even if the first has no underscore.
+    if not _PROSE.fullmatch(normalized.strip()) or _SUMMARY_START.search(normalized.strip()):
         return text == normalized and _grounded_identifier_prose(rule, text, verified_siblings)
     if _SQL_CLAUSE.search(normalized) or unsafe_business_formula(text):
         return False
@@ -799,6 +843,14 @@ def analyze_business_formula(
     if physical:
         return FormulaAnalysis(FormulaClass.PHYSICAL_SQL, names, dotted)
     if any(match[2] and match[2].count(".") > 1 for match in refs):
+        return _INVALID
+    if _SUMMARY_SHAPE.match(rhs.strip()):
+        if (
+            rule.statement_type == "formula"
+            and text == normalized
+            and _grounded_identifier_prose(rule, text, verified_siblings)
+        ):
+            return FormulaAnalysis(FormulaClass.BUSINESS_COMPOSITION, ())
         return _INVALID
     if _arithmetic(rhs):
         return FormulaAnalysis(FormulaClass.ARITHMETIC, names, dotted)

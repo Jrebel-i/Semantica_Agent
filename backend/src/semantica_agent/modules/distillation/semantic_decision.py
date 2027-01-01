@@ -232,8 +232,11 @@ _AGGREGATE_NOUNS = {
     "MIN": ("最小值",),
     "MAX": ("最大值",),
 }
+_FALSE_PROSE = r"(?:为假|不成立|未成立|未满足)"
+_UNKNOWN_PROSE = r"(?:为)?未知"
 _FALLBACK_PROSE = (
-    r"(?:(?i:WHEN)\s+)?(?:(?P<subject>\w*?)(?:为假|不成立)或(?:为)?未知时"
+    r"(?:(?i:WHEN)\s+)?(?:(?P<subject>\w*?)"
+    rf"(?:{_FALSE_PROSE}或{_UNKNOWN_PROSE}|{_UNKNOWN_PROSE}或{_FALSE_PROSE})时"
     r"|不满足(?:上述|该|此)?条件或(?:为)?未知时"
     r"|(?P<label>\w*?)条件(?:未判定为真|不为真)时)"
 )
@@ -308,7 +311,11 @@ def prove_case_fallback(
     if not quoted and not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?|(?i:NULL)", fallback):
         return None
     outside = item.replace(fallback, " ") if quoted else item
-    if re.search(r"[^\S \t\r\n]", item) or re.search(r"/\*|\*/|--|;", outside):
+    if (
+        re.search(r"[^\S \t\r\n]", item)
+        or re.search(r"/\*|\*/|--|#|;", outside)
+        or _clean_sql_tokens(item) is None
+    ):
         return None
     item = item.strip()
     if re.fullmatch(rf"(?i:ELSE)\s+{value}", item):
@@ -319,26 +326,30 @@ def prove_case_fallback(
         return None
     result = item[match.end() :]
     coverage = "partial" if match["single"] else "complete"
-    if match["outcome"] and re.fullmatch(
-        rf"(?:(?i:ELSE)\s+|(?:该行)?(?:贡献|取|返回)\s*)?{value}", result
-    ):
+    if match["outcome"] and re.fullmatch(rf"(?:(?i:ELSE)\s+)?{value}", result):
         return coverage
-    if match["label"] is not None and re.fullmatch(
-        rf"(?:该行)?取\s*{value}\s*(?:（(?i:ELSE)\s+{value}）|\((?i:ELSE)\s+{value}\))", result
-    ):
+    if coverage == "complete":
+        # A parenthesized ELSE may only repeat the same typed literal. The
+        # preceding action still has to prove its own value and ownership.
+        result = re.sub(
+            rf"(?:（(?i:ELSE)\s+{value}）|\((?i:ELSE)\s+{value}\))。?$", "", result
+        ).rstrip()
+    if re.fullmatch(rf"(?:该记录|该行)?(?:取值为|取|计为|记为|返回)\s*{value}\s*。?", result):
+        return coverage
+    # COUNT(ELSE 0) still increments the count. Gate every contribution form,
+    # including outcome shorthand, separately from literal branch returns.
+    if agg_kind not in (None, "SUM"):
+        return None
+    if match["outcome"] and re.fullmatch(rf"(?:该行)?贡献\s*{value}", result):
         return coverage
     prose = re.fullmatch(
-        rf"(?:该记录|该行)?(?:取值为|取|计为|记为|返回|对(?P<owner>.+?)的贡献(?:为|取|计为|记为))"
+        rf"(?:(?:该记录|该行)的?|(?:该记录|该行)?对(?P<owner>.+?)的)贡献(?:为|取|计为|记为)"
         rf"\s*{value}\s*。?",
         result,
     )
     if not prose:
         return None
     if prose["owner"] is not None:
-        # Row-level contribution of a literal fallback is additive only for SUM
-        # (or bare CASE). In SQL, COUNT(ELSE 0) still increments the count by 1.
-        if agg_kind is not None and agg_kind != "SUM":
-            return None
         if not any(
             prose["owner"] == owner + noun
             for owner in ("", target or "", object_name or "")
@@ -395,6 +406,30 @@ def _looks_like_fallback(item):
         item.strip(),
         re.I | re.S,
     )
+
+
+def _matches_case_inverse(text, inverse_expr):
+    if inverse_expr is None or not _clean_sql_tokens(text):
+        return False
+    parsed = _sql_expression(text)
+    return (
+        parsed == inverse_expr
+        and parsed.sql() == inverse_expr.sql()
+        and not any(node.comments for node in parsed.walk())
+    )
+
+
+def prove_case_complementary_prose(
+    item, inverse_expr, then_expr, fallback, *, agg_kind=None
+) -> bool:
+    """Prove a FALSE-only exclusion for the exact additive THEN operand."""
+    if fallback != "0" or agg_kind not in (None, "SUM") or not isinstance(then_expr, exp.Column):
+        return False
+    if then_expr.is_star or any(node.comments for node in then_expr.walk()):
+        return False
+    operand = then_expr.sql(dialect="doris")
+    match = re.fullmatch(rf"(.+?)\s*时不计入\s*{re.escape(operand)}", item.strip(), re.S)
+    return bool(match and _matches_case_inverse(match[1], inverse_expr))
 
 
 def _conditional_view(text, claim, allowed_subjects=frozenset()):
@@ -469,12 +504,12 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
         ):
             continue
         # A complementary predicate describes FALSE only. UNKNOWN still takes ELSE.
+        if prove_case_complementary_prose(
+            item, inverse, case.args["ifs"][0].args["true"], fallback, agg_kind=agg_kind
+        ):
+            complements += 1
+            continue
         expression = item.strip()
-        if fallback == "0" and isinstance(case.args["ifs"][0].args["true"], exp.Column):
-            operand = case.args["ifs"][0].args["true"].sql(dialect="doris")
-            expression = re.sub(rf"\s*时不计入\s*{re.escape(operand)}$", "", expression)
-        if not _clean_sql_tokens(expression):
-            return _BranchBinding(claim, drift=True, inverted=True)
         if (
             not negated
             and conditions == claim.conditions
@@ -482,13 +517,7 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
             and re.fullmatch(r"(?i:else)\s+-?\d+(?:\.\d+)?", expression)
         ):
             return _BranchBinding(claim, drift=True, inverted=True, legacy_else_mismatch=True)
-        parsed = _sql_expression(expression)
-        if (
-            inverse is None
-            or parsed != inverse
-            or parsed.sql() != inverse.sql()
-            or any(node.comments for node in parsed.walk())
-        ):
+        if not _matches_case_inverse(expression, inverse):
             return _BranchBinding(claim, drift=True, inverted=True)
         complements += 1
     if complements > 1:
