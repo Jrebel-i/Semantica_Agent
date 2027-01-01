@@ -252,8 +252,8 @@ def _verified_lines(claim, raw_lines, document_lines, *, public_only=False, sour
             yield line.strip(), span
 
 
-def _field_declaration(line, confirmed=()):
-    """Return (column, table, possible label) only for one complete declaration."""
+def _raw_field_declaration(line, confirmed=()):
+    """Syntactically parse one complete declaration without affirmative proof."""
     text = _BULLET.sub("", line.strip())
     if "|" in text:
         body = text.removeprefix("|").removesuffix("|")
@@ -299,6 +299,22 @@ def _field_declaration(line, confirmed=()):
     return field.casefold(), table or None, label
 
 
+def _field_declaration(line, confirmed=()):
+    """Return (column, table, possible label) only with affirmative field proof."""
+    confirmed_folded = {c.casefold() for c in confirmed}
+    parsed = _raw_field_declaration(line, confirmed_folded)
+    if not parsed:
+        return None
+    field, table, label = parsed
+    if not table and field not in confirmed_folded:
+        text = _BULLET.sub("", line.strip())
+        if not _standalone_field_label(
+            label, field, from_pipe="|" in text
+        ) and not _flattened_declaration(text):
+            return None
+    return field, table, label
+
+
 _ROLE = r"依赖|来源|关联|涉及|引用|筛选|过滤|条件|分组|输出|输入|维度|物理|分区"
 _EN_ROLE = (
     r"dependency|dependencies|dependent|source|related|relation|association|associated|involved|"
@@ -330,6 +346,44 @@ _ASCII_FUNC_CALL = re.compile(r"[a-z_][a-z0-9_]*\s*\(", re.ASCII)
 
 def _structural_caption(text):
     return _STRUCTURAL_ROLE.fullmatch(re.sub(r"[\s_-]+", "", _fold(text)))
+
+
+_METADATA_KEY_TAIL = re.compile(
+    r"(?:^|[\s:：_-])(?:fingerprint|hash|digest|checksum|version|revision|id|uuid|token|type|"
+    r"kind|method|mode|status|format|key|tag|slug)$|"
+    r"(?:类型|方式|状态|版本号?|指纹|摘要|编号|编码|标识|聚合方式|聚合类型)$"
+)
+_AGG_METHOD_VALUE = re.compile(r"sum|avg|count|min|max")
+_OPAQUE_METADATA_VALUE = re.compile(
+    r"(?:fp|fingerprint|hash|digest|checksum|sha\d*|md5)_[a-z0-9]+|"
+    r"(?:id|uuid|job|run|build|task|req|trace|ver|rev|rel)_(?:[0-9][a-z0-9]*|[a-f]{3,})|"
+    r"v\d+(?:[_.-]\d+)*|[a-f0-9]{8,}"
+)
+_METADATA_VALUE = re.compile(
+    rf"(?:{_AGG_METHOD_VALUE.pattern})|(?:{_OPAQUE_METADATA_VALUE.pattern})"
+)
+
+
+def _standalone_field_label(label, field, *, from_pipe=False):
+    # Structural roles can name real columns even when their names resemble metadata.
+    if not label:
+        return False
+    if _structural_caption(_plain_caption(label)):
+        return True
+    rendered = re.sub(r"\[([^\[\]\r\n]+)\]\([^()\r\n]+\)", r"\1", _rendered(label)).strip()
+    caption = _fold(rendered)
+    human_word = bool(
+        re.search(r"[\u3400-\u9fff]", caption)
+        or re.fullmatch(r"[^\W\d_]+(?: +[^\W\d_]+)+", caption)
+        or (from_pipe and re.fullmatch(r"[A-Z][a-z]{2,}", rendered))
+    )
+    return bool(
+        not _METADATA_VALUE.fullmatch(field)
+        and not _METADATA_KEY_TAIL.search(caption)
+        and _SAFE_LABEL_TEXT.fullmatch(caption)
+        and human_word
+        and not _SQL_CLAUSE.search(caption)
+    )
 
 
 def _ambiguous_token(token):
@@ -529,17 +583,34 @@ def declared_identifiers(rule):
     if rule.statement_type != "definition":
         return
     for line in rule.assertion.splitlines():
+        emitted = False
         for _, value in _caption_fields(line):
             for token in re.findall(_REF, _rendered(value)):
-                yield from token.casefold().split(".")
+                for part in token.casefold().split("."):
+                    emitted = True
+                    yield part
         if "|" in line:
             cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
             if len(cells) > 2 and any(_structural_caption(_plain_caption(cell)) for cell in cells):
                 for cell in cells:
                     if not _structural_caption(_plain_caption(cell)) and re.fullmatch(_TOKEN, cell):
-                        yield from cell.strip("`").casefold().split(".")
+                        for part in cell.strip("`").casefold().split("."):
+                            emitted = True
+                            yield part
         if row := re.match(rf"\s*\|\s*`?({_NAME})`?\s*\|\s*[✅❌]", line):
+            emitted = True
             yield row[1].casefold()
+        # Retain broad disclosure discovery for plausible physical identifiers that
+        # lack affirmative proof to bind a variant column.
+        if not emitted and (parsed := _raw_field_declaration(line)) and not _field_declaration(
+            line
+        ):
+            field, table, _ = parsed
+            if table:
+                yield from table.casefold().split(".")
+                yield field
+            elif not _METADATA_VALUE.fullmatch(field):
+                yield field
 
 
 def structural_field(rule):
