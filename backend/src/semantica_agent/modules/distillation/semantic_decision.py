@@ -184,6 +184,8 @@ class _BranchBinding:
     drift: bool = False
     fallback_exception: str | None = None
     unique_fallback: bool = False
+    stripped_numeric_fallback: str | None = None
+    then_operand: str | None = None
 
 
 def _conjuncts(node):
@@ -320,6 +322,8 @@ def _conditional_view(text, claim):
     conditions = tuple(
         c for c in claim.conditions if not _fallback_annotation(c, predicate, fallback, test)
     )
+    has_then = any(re.search(r"\bTHEN\b", c, re.I) for c in conditions)
+    then_operand = case.args["ifs"][0].args["true"].sql(dialect="doris") if has_then else None
     view = replace(
         claim, conditions=conditions, exceptions=(predicate,) if complements and negated else ()
     )
@@ -328,6 +332,13 @@ def _conditional_view(text, claim):
         fallback if complements and exclusive_fallback else None,
         fallback_exception=fallback if fallbacks == 1 and claim.conditions else None,
         unique_fallback=unique_fallback,
+        stripped_numeric_fallback=(
+            fallback
+            if (fallbacks or len(conditions) < len(claim.conditions))
+            and re.fullmatch(r"-?\d+(?:\.\d+)?", fallback)
+            else None
+        ),
+        then_operand=then_operand,
     )
 
 
@@ -480,6 +491,28 @@ def _validate_binding(
         fallback_view = replace(branch.view, exceptions=(f"ELSE {branch.fallback_exception}",))
         return validate_semantic_binding(obl, [fallback_view], anchor, related_claims=peers)
     bound = validate_semantic_binding(obl, [branch.view], anchor, related_claims=peers)
+    if (
+        branch.stripped_numeric_fallback
+        and branch.unique_fallback
+        and not branch.drift
+        and not branch.inverted
+        and obl.kind == "CONDITION"
+        and obl.polarity != "EXCLUDED"
+        and [d.code for d in bound] == ["FORMULA_OR_UNIT_DRIFT"]
+        and (literal := (obl.value_or_operator or "").strip())
+        and not extract_plain_numeric_facts(literal)
+        and (
+            (branch.then_operand is not None and literal == branch.then_operand)
+            or any(literal == condition.strip() for condition in branch.view.conditions)
+        )
+    ):
+        # A non-numeric condition is checked against all quantities in the source.
+        # Restore only the unique, annotated fallback while keeping the proved branch intact.
+        view = replace(
+            branch.view,
+            conditions=(*branch.view.conditions, f"ELSE {branch.stripped_numeric_fallback}"),
+        )
+        return validate_semantic_binding(obl, [view], anchor, related_claims=peers)
     if (
         branch.fallback_quantity
         and not branch.drift
