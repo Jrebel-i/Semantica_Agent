@@ -1846,20 +1846,40 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, qua
                 )
             failures = [(live, exc)]
             if warehouse and not live.proposal_id and len(runs) > 1:
-                failures = []
-                for peer in runs:
-                    single = _claims(db, [peer])
-                    if texts:
-                        single = _separate_variants(single, texts)
-                    try:
-                        _build_plan(
-                            single,
-                            {peer.target.casefold(): excluded.get(peer.target.casefold(), set())},
-                        )
-                    except ValueError as error:
-                        failures.append((peer, error))
-                if not failures:
-                    failures = [(peer, exc) for peer in runs]
+                matched = []
+                if isinstance(exc, PlanBlocker) and exc.target:
+                    wanted = exc.target.casefold()
+                    matched = [peer for peer in runs if peer.target.casefold() == wanted]
+                    if not matched:
+                        matched = [
+                            peer
+                            for peer in runs
+                            if any(
+                                c.statement.target.casefold() == wanted
+                                for c in _claims(db, [peer])
+                            )
+                        ]
+                if matched:
+                    failures = [(peer, exc) for peer in matched]
+                else:
+                    failures = []
+                    for peer in runs:
+                        single = _claims(db, [peer])
+                        if texts:
+                            single = _separate_variants(single, texts)
+                        try:
+                            _build_plan(
+                                single,
+                                {
+                                    peer.target.casefold(): excluded.get(
+                                        peer.target.casefold(), set()
+                                    )
+                                },
+                            )
+                        except ValueError as error:
+                            failures.append((peer, error))
+                    if not failures:
+                        failures = [(peer, exc) for peer in runs]
             for peer, error in failures:
                 if isinstance(error, PlanBlocker):
                     set_run_blocker(
