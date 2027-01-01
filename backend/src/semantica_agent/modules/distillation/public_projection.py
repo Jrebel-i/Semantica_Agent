@@ -67,7 +67,14 @@ def _rendered(text):
     return re.sub(r"\\([!-/:-@\[-`{-~])", r"\1", decoded)
 
 
+def inline_physical_identifiers(text: str) -> set[str]:
+    """Inline SQL identifiers are evidence even when no SQL peer survives."""
+    return set(re.findall(r"`\s*([a-z_][a-z0-9_]*_[a-z0-9]+)\s*`", _fold(_rendered(text))))
+
+
 def _restricted(text: str, identifiers: Collection[str]) -> bool:
+    if ("`" in text or "&" in text or "｀" in text) and inline_physical_identifiers(text):
+        return True
     if not identifiers:
         return False
     raw = _fold(text)

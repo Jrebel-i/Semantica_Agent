@@ -1,11 +1,12 @@
 """S16 project-scoped inspection of a frozen evidence ledger."""
 
+import re
 from contextlib import contextmanager
 from typing import Literal
 
 from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
 from semantica_agent.core.errors import AppError
@@ -30,6 +31,7 @@ from .migration_readability import (
     run_verification_summary,
     verification_summaries,
 )
+from .public_projection import _restricted
 from .synthesis_control import (
     MigrationReviewCommand,
     SynthesisCommand,
@@ -235,10 +237,13 @@ def _public_target(db, run, *, restricted=None):
                 and rule["target"] == run.target
                 and label
                 and label.strip()
+                and not _restricted(label, restricted)
                 and is_safe_public_label(run.target, label, restricted=restricted)
             ):
                 return label
-    if validate_public_content(run.target, restricted_identifiers=restricted):
+    if _restricted(run.target, restricted) or validate_public_content(
+        run.target, restricted_identifiers=restricted
+    ):
         return "待核实业务名称"
     return run.target
 
@@ -386,16 +391,40 @@ class SynthesisEvidencePage(PaginatedData[SynthesisEvidenceItem]):
     runs: list[SynthesisRunDetail] = []
 
 
-def _run_restricted(db, run_ids) -> set[str]:
+def _formula_restrictions(formula, *, source_text):
+    from .business_formula import _arithmetic
+    from .formula_syntax import split_top_level_assignment
+    from .semantic_verify import _physical_formula_identifiers
+
+    # The SQL parser also accepts simple business equations as column arithmetic.
+    # Only exclude plain symbols in that grammar. Qualified, quoted and snake_case
+    # identifiers, calls, catalog columns and physical receipts remain restricted.
+    if formula:
+        _, rhs = split_top_level_assignment(formula)
+        if _arithmetic(rhs):
+            # Decimal points are not qualification, and grouping is not a call.
+            plain = re.sub(r"\$\{([A-Za-z][A-Za-z0-9]*)\}", r"\1", rhs)
+            if re.fullmatch(r"[A-Za-z0-9\s()+*/%^.-]+", plain) and not re.search(
+                r"[A-Za-z]\w*\s*\(|[A-Za-z]\.|\.[A-Za-z]", plain
+            ):
+                return set()
+            formula = re.sub(r"\$\{[A-Za-z][A-Za-z0-9]*\}", "0", formula)
+    return _physical_formula_identifiers(formula, source_text=source_text)
+
+
+def _run_restricted(db, run_ids, *, catalog=None) -> set[str]:
+    from .evidence_identity import parse_statement
+    from .field_label_evidence import declared_identifiers
+    from .public_projection import inline_physical_identifiers
     from .semantic_verify import (
         BatchSemanticExtractV2,
-        _batch_restricted,
+        _physical_formula_identifiers,
         collect_restricted_from_links,
     )
+    from .sql_variant_admission import PinnedZoneBCatalog
     from .synthesis_records import (
         BatchRecord,
         digest,
-        eligible_ancestor_run_ids,
         extract_attempt_restricted_identifiers,
     )
 
@@ -403,16 +432,81 @@ def _run_restricted(db, run_ids) -> set[str]:
     if not run_ids:
         return restricted
     all_run_ids: set[str] = set()
+    pins = set()
+    snapshots = []
+    referenced_tables = set()
     for run in db.scalars(select(Run).where(Run.run_id.in_(run_ids))):
-        all_run_ids.update(eligible_ancestor_run_ids(db, run))
+        # A successful retry acquires a proposal that its blocked parent never had.
+        ancestor = run
+        while ancestor and ancestor.run_id not in all_run_ids:
+            if (
+                ancestor.project_id != run.project_id
+                or ancestor.source != run.source
+                or ancestor.target != run.target
+                or ancestor.frozen != run.frozen
+            ):
+                break
+            all_run_ids.add(ancestor.run_id)
+            ancestor = db.get(Run, ancestor.previous_id) if ancestor.previous_id else None
+        pin = run.frozen.get("b_snapshot_ref")
+        if pin and run.frozen.get("project_type") == "warehouse":
+            pins.add((run.project_id, pin))
+    for project_id, pin in pins:
+        snapshot = catalog
+        if not snapshot or (snapshot.project_id, snapshot.b_snapshot_ref) != (project_id, pin):
+            snapshot = PinnedZoneBCatalog.from_session(db, project_id, pin)
+        snapshots.append(snapshot)
+        for table in snapshot.tables:
+            restricted.update(
+                column
+                for column in table.columns
+                if re.fullmatch(r"[a-z][a-z0-9_]*_[a-z0-9]+", column)
+            )
+    # Keep evidence from excluded siblings of this task and its frozen ancestors.
+    tasks = select(Run.project_id, Run.task_id).where(
+        Run.run_id.in_(all_run_ids), Run.source == "migration"
+    )
+    all_run_ids.update(
+        db.scalars(
+            select(Run.run_id).where(
+                Run.source == "migration", tuple_(Run.project_id, Run.task_id).in_(tasks)
+            )
+        )
+    )
     if not all_run_ids:
         all_run_ids = set(run_ids)
-    for rules in db.scalars(
-        select(Evidence.rules)
+
+    def collect_links(links, *, retained=None):
+        def classify(formula, *, source_text):
+            physical = _formula_restrictions(formula, source_text=source_text)
+            if retained:
+                # Only undo legacy parser hits from this verified attempt.
+                legacy = _physical_formula_identifiers(formula, source_text=source_text)
+                retained.difference_update(legacy - physical)
+            return physical
+
+        restricted.update(collect_restricted_from_links(links, formula_ids=classify))
+        for link in links or ():
+            for physical in link.get("physical_evidence", ()):
+                referenced_tables.update(physical.get("source_tables", ()))
+            raw = link.get("rule")
+            if isinstance(raw, dict):
+                restricted.update(inline_physical_identifiers(raw.get("assertion") or ""))
+                if raw.get("statement_type") == "definition":
+                    restricted.update(declared_identifiers(parse_statement(raw)))
+
+    for rules, mentions in db.execute(
+        select(Evidence.rules, Evidence.mentions)
         .where(Evidence.run_id.in_(all_run_ids))
         .execution_options(yield_per=128)
     ):
-        restricted.update(collect_restricted_from_links(rules))
+        collect_links(rules)
+        for mention in mentions or ():
+            for candidate in mention.get("physical_candidates", ()):
+                if column := candidate.get("proposed_column"):
+                    restricted.add(column)
+                if table := candidate.get("proposed_table_ref"):
+                    referenced_tables.add(table)
     for rec in db.scalars(
         select(BatchRecord)
         .where(
@@ -421,7 +515,7 @@ def _run_restricted(db, run_ids) -> set[str]:
         )
         .execution_options(yield_per=32)
     ):
-        restricted.update(extract_attempt_restricted_identifiers(rec.attempts, strict=True))
+        retained = extract_attempt_restricted_identifiers(rec.attempts, strict=True)
         if rec.state == "verified":
             if (
                 not isinstance(rec.result, dict)
@@ -431,7 +525,25 @@ def _run_restricted(db, run_ids) -> set[str]:
             ):
                 raise AppError.conflict("A_EVIDENCE_STALE", "请重新核对来源")
             parsed = BatchSemanticExtractV2.model_validate(rec.result)
-            restricted.update(_batch_restricted(parsed, source_texts=None, require_quote=False))
+            # Earlier attempts have independent receipts but no replayable results.
+            restricted.update(extract_attempt_restricted_identifiers(rec.attempts[:-1]))
+            links = [
+                {"physical_evidence": [item.model_dump() for item in parsed.physical_evidence]}
+            ]
+            for group in (
+                parsed.core_definitions,
+                parsed.formulas_and_grains,
+                parsed.filters_and_exclusions,
+                parsed.exceptions_and_boundaries,
+            ):
+                links.extend({"rule": claim.rule.model_dump()} for claim in group)
+            collect_links(links, retained=retained)
+        restricted.update(retained)
+    for snapshot in snapshots:
+        for source in referenced_tables:
+            for table in snapshot.table_candidates(source):
+                restricted.update(table.table_fqn.split("."))
+                restricted.update(table.columns)
     return restricted
 
 
@@ -441,7 +553,11 @@ def _safe_conflict_quote(rule, restricted) -> str | None:
     assertion = rule.get("assertion")
     if not assertion:
         return None
-    if restricted is None or validate_public_content(assertion, restricted_identifiers=restricted):
+    if (
+        restricted is None
+        or _restricted(assertion, restricted)
+        or validate_public_content(assertion, restricted_identifiers=restricted)
+    ):
         return (
             "公式口径存在业务分歧，请回读原文核对"
             if rule.get("statement_type") == "formula"
@@ -455,7 +571,11 @@ def _safe_scope(raw_scope, restricted) -> str | None:
 
     if not raw_scope:
         return None
-    if restricted is None or validate_public_content(raw_scope, restricted_identifiers=restricted):
+    if (
+        restricted is None
+        or _restricted(raw_scope, restricted)
+        or validate_public_content(raw_scope, restricted_identifiers=restricted)
+    ):
         return "适用范围待核对原文"
     return raw_scope
 
