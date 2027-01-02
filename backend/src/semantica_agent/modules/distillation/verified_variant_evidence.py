@@ -316,10 +316,13 @@ def _source_grain(text, cell, full_line):
     return names
 
 
-def _dimension(number, text, assertion):
+def _dimension(number, text, assertion, *, placeholder=False):
     if _NEGATIVE.search(text) or _NEGATIVE.search(assertion):
         return None
-    row = _dimension_row(number, [], _cells(text))
+    cells = _cells(text)
+    row = _dimension_row(number, [], cells)
+    if placeholder and cells[1:3] == ["✅", "字段推断"]:
+        row = VariantRow(number, cells, dimension=cells[0])
     if row and re.fullmatch(_IDENTIFIER, row.dimension) and _contains(assertion, row.dimension):
         return row
     if (match := _GROUP.search(text)) and _contains(assertion, match[1]):
@@ -568,10 +571,68 @@ def _line_span(source, number):
                       start_line=number, end_line=number)
 
 
-def _contribution(claim, raw_lines, rows, dropped, sections, relationship_rows=None, *,
-                  verified=None, document_lines=None):
+def _placeholder_row(claim, verified, raw_lines):
+    """Validate a copied placeholder row and consume only its empty-cell explanation."""
+    assertion = claim.statement.assertion
+    if not assertion.lstrip().startswith("|") and assertion.count("|") < 2:
+        return assertion
+    if not claim.sources:
+        return None
+    if any(assertion == text for text, _ in verified):
+        return assertion
+    for source in claim.sources:
+        anchor = source.anchor
+        s_line, e_line = anchor.get("start_line"), anchor.get("end_line")
+        if type(s_line) is int and type(e_line) is int and 1 <= s_line <= e_line <= len(raw_lines):
+            span_lines = raw_lines[s_line - 1 : e_line]
+            if assertion in span_lines or assertion == "\n".join(span_lines):
+                return assertion
+    anchor = claim.sources[0].anchor
+    start = anchor.get("start_line")
+    if type(start) is not int or not 1 <= start <= len(raw_lines):
+        return None
+    raw_line = raw_lines[start - 1]
+    if len(claim.sources) != 1 or len(verified) != 1 or start != anchor.get("end_line"):
+        return None
+    row, _ = verified[0]
+    if raw_line != row or not assertion.startswith(raw_line) or not raw_line.startswith("|"):
+        return None
+    dash = re.search(r"\|\s*([—-])\s*\|$", raw_line)
+    if not dash:
+        return None
+    cells = _cells(raw_line)
+    if not cells or not re.fullmatch(_IDENTIFIER, cells[0]):
+        return None
+    column = re.escape(cells[0])
+    if len(cells) == 3 and _QUALIFIED.fullmatch(cells[1]):
+        restatement = rf"{column}\s*的来源表为\s*{re.escape(cells[1])}"
+        note = "用途未注明"
+    elif len(cells) == 4 and cells[1] == "✅" and cells[2] in ("GROUP BY", "字段推断"):
+        restatement = rf"可按\s*{column}\s*维度拆解\s*[，,]\s*来源为\s*{re.escape(cells[2])}"
+        note = rf"(?:限制栏(?:为\s*{dash[1]}\s*[，,]?\s*)?未(?:列出|列明|注明)限制|无限制说明)"
+    else:
+        return None
+    suffix = assertion[len(raw_line) :]
+    if re.fullmatch(rf"\s*[；;]\s*(?:{restatement}\s*[，,]\s*)?{note}[。.]?\s*", suffix):
+        return row
+    return None
+
+
+def _contribution(
+    claim,
+    raw_lines,
+    rows,
+    dropped,
+    sections,
+    relationship_rows=None,
+    *,
+    verified=None,
+    document_lines=None,
+    declaration=None,
+):
     rule = claim.statement
-    statements = [rule.assertion]
+    assertion = declaration or rule.assertion
+    statements = [assertion]
     if isinstance(rule, Rule):
         statements.extend(rule.conditions)
     result = _Contribution()
@@ -604,7 +665,7 @@ def _contribution(claim, raw_lines, rows, dropped, sections, relationship_rows=N
                     result.rows.append((row, span))
                     continue
             formula = rule.statement_type == "formula"
-            negative = _NEGATIVE.search(rule.assertion)
+            negative = _NEGATIVE.search(assertion)
             if not negative or asserted:
                 cell = bool(expected and sections.get(number) in ("物理粒度", "粒度"))
                 names = _source_grain(text, cell, full_line)
@@ -661,13 +722,16 @@ def _contribution(claim, raw_lines, rows, dropped, sections, relationship_rows=N
                     )
                 )
             result.tables.extend((table, span) for table in tables)
-            if not formula and (row := _dimension(number, text, rule.assertion)):
+            if not formula and (
+                row := _dimension(number, text, assertion, placeholder=assertion != rule.assertion)
+            ):
                 result.rows.append((row, span))
     return result
 
 
-def _typed_part(claim, raw_lines, rows, dropped, sections, relationships, lines, restricted=(),
-                confirmed=()):
+def _typed_part(
+    claim, raw_lines, rows, dropped, sections, relationships, lines, restricted=(), confirmed=()
+):
     """Augment existing physical proofs only with claim-local, complete declarations."""
     rule = claim.statement
     part = _Contribution()
@@ -688,6 +752,19 @@ def _typed_part(claim, raw_lines, rows, dropped, sections, relationships, lines,
     ):
         return part
     private = DeliveryKind.PRIVATE_BINDING_EVIDENCE
+    assertion = rule.assertion
+    if rule.statement_type == "definition":
+        assertion = _placeholder_row(claim, verified, raw_lines)
+        if (
+            not assertion
+            or rule.conditions
+            or rule.exceptions
+            or any(
+                _has_qualification(value) or (_NEGATIVE.search(value) and not _grain_clause(value))
+                for value in (assertion, *(text for text, _ in verified))
+            )
+        ):
+            return _Contribution()
     part = _contribution(
         claim,
         raw_lines,
@@ -697,6 +774,7 @@ def _typed_part(claim, raw_lines, rows, dropped, sections, relationships, lines,
         relationships,
         verified=verified,
         document_lines=lines,
+        declaration=assertion,
     )
     if rule.statement_type != "definition":
         # Keep the complete row as evidence and the visible restriction as a note.
@@ -744,11 +822,6 @@ def _typed_part(claim, raw_lines, rows, dropped, sections, relationships, lines,
                         row.notes = [prose.text]
         _record_roles(part, verified, key, restricted)
         return part
-    if rule.conditions or rule.exceptions or any(
-        _has_qualification(value) or (_NEGATIVE.search(value) and not _grain_clause(value))
-        for value in (rule.assertion, *(text for text, _ in verified))
-    ):
-        return _Contribution()
     if rule.effective_from or rule.effective_to:
         # Dated source/grain declarations participate in the owner's interval check.
         # Never turn a dated field declaration into private binding evidence.
