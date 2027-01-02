@@ -397,3 +397,13 @@ def test_exclusion_ancestors_block_inherited_scope_recovery(ancestor):
     assert not extract(source).core_definitions
     source["mentions"][0]["applicable_scope"] = "章节甲"
     assert not extract(source).core_definitions
+
+
+def test_production_source_without_target_key_recovers_only_on_exact_match():
+    exact = heading("# 口径变体：指标甲", "指标甲", target=None)
+    assert "target" not in exact
+    assert len(pending(exact, target="指标甲").core_definitions) == 1
+    mismatched = heading("# XQZ", "XQZ", target=None)
+    batch = pending(mismatched, target="xqz")
+    assert not batch.core_definitions
+    assert batch.source_coverage[0].pending_reason == "仅有标题"

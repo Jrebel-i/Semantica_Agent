@@ -1690,14 +1690,16 @@ def materialize_stage2_extract_v3(
     discovered=None,
     validate_public: bool = True,
 ):
-    index = Stage2EvidenceIndex(sources)
+    index = Stage2EvidenceIndex(sources, target=target)
     if isinstance(raw_answer, Stage2ExtractWireV3):
         raw_answer = raw_answer.model_dump()
     harvested = harvest_wire_physical(raw_answer, sources=index)
     if discovered is not None:
         discovered.update(harvested)
     wire = Stage2ExtractWireV3.model_validate(raw_answer)
-    normalized, validation_candidate = normalize_extract_with_validation(wire, index)
+    normalized, validation_candidate = normalize_extract_with_validation(
+        wire, index, target=target
+    )
     if validation_candidate is not None:
         validate_primary_v2(
             target,

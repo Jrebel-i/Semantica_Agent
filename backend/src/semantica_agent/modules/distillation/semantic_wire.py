@@ -812,6 +812,7 @@ def _recover_heading_identity(wire, index, *, target: str | None = None):
     if (
         not effective_target
         or label != effective_target
+        or (term is None and not wire.claims)
         or (term and term != effective_target)
         or any(c.rule.target != effective_target for c in wire.claims)
     ):

@@ -3244,7 +3244,8 @@ class NativePlan:
             prose_names = set()
             if (isinstance(rule, Rule) and not rule.formula
                     and rule.statement_type in ("definition", "boundary", "exception")
-                    and id(claim) not in declarations):
+                    and id(claim) not in declarations
+                    and "|" not in rule.assertion):
                 prose_names = {
                     token for text in (rule.assertion, *rule.conditions, *rule.exceptions)
                     for token in physical_prose_names(text, restricted_folded())

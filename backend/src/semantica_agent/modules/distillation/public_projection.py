@@ -313,8 +313,8 @@ def physical_prose_names(text, restricted):
         )
         if (
             "_" in folded
-            or folded in restricted
-            or (explicit_column and (match[1] or any(c.islower() for c in raw)))
+            or (match[1] and (folded in restricted or explicit_column))
+            or (explicit_column and (folded in restricted or any(c.islower() for c in raw)))
             or direct_column
         ):
             names.add(folded)

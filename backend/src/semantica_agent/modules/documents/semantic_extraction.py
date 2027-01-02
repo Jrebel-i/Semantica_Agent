@@ -1446,7 +1446,7 @@ _ALIAS_OWNER = r"((?<![\u4e00-\u9fff])[\u4e00-\u9fff]+|(?<![A-Za-z_0-9])[A-Za-z_
 _ALIAS_NAME = r"([A-Za-z_][A-Za-z_0-9]*)"
 _PAREN_ALIAS = re.compile(rf"{_ALIAS_OWNER}[(（]{_ALIAS_NAME}[)）]")
 _FLAT_ALIAS = re.compile(rf"{_ALIAS_OWNER}[ \t]+{_ALIAS_NAME}")
-_PROSE_ALIAS = re.compile(rf"(?<=[\u4e00-\u9fff])\({_ALIAS_NAME}\)(?![A-Za-z0-9_])")
+_PROSE_ALIAS = re.compile(rf"(?<=[\u4e00-\u9fff])[(（]{_ALIAS_NAME}[)）](?![A-Za-z0-9_])")
 
 
 def _alias_drift(source, rendered):
@@ -1467,7 +1467,9 @@ def _alias_drift(source, rendered):
             *(
                 m
                 for m in _FLAT_ALIAS.finditer(text)
-                if not m[1].isascii() and text[m.end():m.end() + 1] not in {"(", "（"}
+                if not m[1].isascii()
+                and text[m.end():m.end() + 1] not in {"(", "（"}
+                and not text[m.end():].lstrip().startswith("类型")
             ),
         ]
         matches.sort(key=lambda m: m.start())
@@ -1476,6 +1478,17 @@ def _alias_drift(source, rendered):
     source_paren = [(m[1], m[2]) for m in _PAREN_ALIAS.finditer(source) if not m[1].isascii()]
     rendered_paren = [(m[1], m[2]) for m in _PAREN_ALIAS.finditer(rendered) if not m[1].isascii()]
     if source_paren == rendered_paren:
+        return False
+    # Only flag alias drift when a parenthetical alias actually converts to/from a flat form.
+    if [a for _, a in source_paren] == [a for _, a in rendered_paren]:
+        return False
+    if any(
+        re.search(rf"(?<![A-Za-z0-9_]){re.escape(alias)}\s*类型", rendered if src_has else source)
+        for (_, alias), src_has in (
+            *((p, True) for p in source_paren if p not in rendered_paren),
+            *((p, False) for p in rendered_paren if p not in source_paren),
+        )
+    ):
         return False
     return ordered_pairs(source) != ordered_pairs(rendered)
 
@@ -3685,8 +3698,8 @@ def trace_defects(
                     # views only for a complete, presentation-only restatement.
                     if not alias_drift and actual == _normalize_bounds(summary) and (
                         preserved or (
-                            _PROSE_ALIAS.search(expected + actual)
-                            and _prose_restatement(expected, actual)
+                            _PROSE_ALIAS.search(raw_src + summary)
+                            and _prose_restatement(raw_src, summary)
                         )
                     ):
                         actual = expected
