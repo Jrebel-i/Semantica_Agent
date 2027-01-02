@@ -282,10 +282,13 @@ def _grounded_subject(match, test, allowed_subjects):
 
 
 _TAKE = re.compile(r"(?:当\s*)?(.+?)\s*时取\s*(.+)")
+_NOT_TRUE = r"(?:未为真|未判定?为真|不为真)"
+_FALSE_AND_NULL = r"(?:包括|含)\s*FALSE\s*和\s*NULL"
 _SUM_FALLBACK = re.compile(
-    r"(?:(?i:WHEN)\s+条件|(?P<column>.+?)\s*的\s*(?i:IN)\s*判定)"
-    r"(?:未为真|未判定?为真|不为真)时\s*[,，]\s*"
-    r"(?P<action>.+)"
+    rf"(?:(?i:WHEN)\s+条件(?:{_NOT_TRUE}|为假或未知)"
+    rf"|(?P<column>.+?)\s*的\s*(?i:IN)\s*判[断定]"
+    rf"(?:{_NOT_TRUE}|未返回\s*TRUE\s*(?:（{_FALSE_AND_NULL}）|\({_FALSE_AND_NULL}\))))"
+    r"时\s*[,，]\s*(?P<action>.+)"
 )
 _NON_TRUE = re.compile(
     r"(?:当\s*|(?i:WHEN)\s+)(.+?)\s*(?:未判定?为真|不为真|未成立或为未知)时\s*[,，]\s*(.+)"
@@ -329,7 +332,10 @@ def prove_case_fallback(
     ):
         return None
     item = item.strip()
-    if re.fullmatch(rf"(?i:ELSE)\s+{value}", item):
+    clause = rf"(?i:ELSE)\s+{value}"
+    if re.fullmatch(clause, item) or re.fullmatch(
+        rf"(?i:WHEN)\s+条件{_NOT_TRUE}时\s*[,，]\s*{clause}。?", item
+    ):
         return "complete"
     # The caller has isolated one searched WHEN. A named IN must describe
     # the entire test, never an operand of NOT or a compound predicate.
@@ -343,9 +349,9 @@ def prove_case_fallback(
             and annotation["column"] == test.this.sql(dialect="doris")
         ):
             return None
-        clause = rf"(?i:ELSE)\s+{value}"
         if re.fullmatch(
-            rf"(?:(?:该行)?(?:以|按)\s*{value}\s*计入求和|单行贡献为\s*{value})"
+            rf"(?:(?:该行)?(?:以|按)\s*{value}\s*计入求和|"
+            rf"(?:(?:该行的)?求和项|单行贡献|(?:该记录对求和的)?贡献值?)为\s*{value})"
             rf"\s*(?:（{clause}）|\({clause}\))?。?",
             annotation["action"],
         ):
@@ -373,7 +379,6 @@ def prove_case_fallback(
     # 未成立 alone says nothing about UNKNOWN. Only the matching ELSE
     # clause can complete this trigger, and the action must prove its own value.
     if match["needs_else"]:
-        clause = rf"(?i:ELSE)\s+{value}"
         if (
             agg_kind == "SUM"
             and not quoted
@@ -500,13 +505,22 @@ def prove_case_complementary_prose(
     item, inverse_expr, then_expr, fallback, *, agg_kind=None
 ) -> bool:
     """Prove a FALSE-only exclusion for the exact additive THEN operand."""
-    if fallback != "0" or agg_kind not in (None, "SUM") or not isinstance(then_expr, exp.Column):
+    if agg_kind not in (None, "SUM") or not isinstance(then_expr, exp.Column):
         return False
     if then_expr.is_star or any(node.comments for node in then_expr.walk()):
         return False
-    operand = then_expr.sql(dialect="doris")
-    match = re.fullmatch(rf"(.+?)\s*时不计入\s*{re.escape(operand)}", item.strip(), re.S)
-    return bool(match and _matches_sql_expression(match[1], inverse_expr))
+    operand = re.escape(then_expr.sql(dialect="doris"))
+    match = re.fullmatch(
+        rf"(.+?)\s*(?:时不计入\s*{operand}|的记录不计入\s*{operand}"
+        r"(?:\s*[,，]\s*其贡献值?为\s*(?P<value>-?[0-9]+(?:\.[0-9]+)?))?[。.]?)",
+        item.strip(),
+        re.S,
+    )
+    if not match or not _matches_sql_expression(match[1], inverse_expr):
+        return False
+    if match["value"] is not None:
+        return agg_kind == "SUM" and match["value"] == fallback
+    return fallback == "0"
 
 
 def _conditional_view(text, claim, allowed_subjects=frozenset()):
@@ -521,6 +535,7 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
             _looks_like_fallback(e)
             or _SUM_FALLBACK.fullmatch(e.strip())
             or _NON_TRUE.fullmatch(e.strip())
+            or (_sql_expression(e) is None and re.search(r"(?:时|的记录)不计入\s*\S+", e))
             or (_sql_expression(e) is None and _TAKE.fullmatch(e.strip()))
             for e in (*claim.exceptions, *claim.conditions)
         ):
@@ -562,14 +577,12 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
     elif isinstance(test, (exp.In, exp.EQ)):
         inverse = exp.Not(this=test.copy())
     fallbacks = complements = 0
-    complete_fallback = False
     for item in claim.exceptions:
         coverage = coverage_of(item)
         if coverage == "partial":
             # A one-sided annotation cannot discharge an excluded-member obligation.
             return _BranchBinding(replace(claim, exceptions=()), drift=True, inverted=True)
         if coverage:
-            complete_fallback = True
             fallbacks += 1
             continue
         # An exact COALESCE repetition may accompany the WHEN condition (Wave 18).
@@ -602,9 +615,10 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
         if not _matches_sql_expression(expression, inverse):
             return _BranchBinding(claim, drift=True, inverted=True)
         complements += 1
-    if complements > 1 or (
-        complements and negated and not complete_fallback and conditions == claim.conditions
-    ):
+    # Only complete annotations were stripped from conditions. A repeat in
+    # exceptions describes the same ELSE, even when an exclusion is present.
+    complete_fallback = fallbacks > 0 or len(conditions) < len(claim.conditions)
+    if complements > 1 or (complements and negated and not complete_fallback):
         return _BranchBinding(claim, drift=True, inverted=True)
     has_then = any(
         _has_then(c) or (_sql_expression(c) is None and _TAKE.fullmatch(c.strip()))
@@ -638,12 +652,13 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
         col_name=col_name,
         identifiers=identifiers,
         complete_fallback=complete_fallback,
-        fallback_exception=fallback if fallbacks == 1 and claim.conditions else None,
+        fallback_exception=(
+            fallback if conditions and complete_fallback and fallbacks <= 1 else None
+        ),
         unique_fallback=unique_fallback,
         stripped_numeric_fallback=(
             fallback
-            if (fallbacks or len(conditions) < len(claim.conditions))
-            and re.fullmatch(r"-?\d+(?:\.\d+)?", fallback)
+            if complete_fallback and re.fullmatch(r"-?\d+(?:\.\d+)?", fallback)
             else None
         ),
         then_operand=then_operand,
@@ -898,7 +913,8 @@ def _validate_binding(
                 source_text=full_text,
             )
         ):
-            return validate_semantic_binding(obl, [claim], anchor, related_claims=peers)
+            fallback_view = replace(branch.view, exceptions=(f"ELSE {branch.fallback_exception}",))
+            return validate_semantic_binding(obl, [fallback_view], anchor, related_claims=peers)
         target_view = [branch.view] if (branch.view is not claim or branch.drift) else linked
         bound = validate_semantic_binding(obl, target_view, anchor, related_claims=peers)
         if branch.drift and not any(d.code == "FORMULA_OR_UNIT_DRIFT" for d in bound):
