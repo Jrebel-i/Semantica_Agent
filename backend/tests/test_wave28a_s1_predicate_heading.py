@@ -43,6 +43,73 @@ def test_condition_requires_both_original_cells(summary):
     assert DRIFT in check_row(PREDICATE, NOTE, summary, NOTE, kind="CONDITION")
 
 
+@pytest.mark.parametrize(
+    "summary,valid",
+    [
+        ("{pred} | {note}", True),
+        ("| {pred} | {note}", False),
+        ("{pred} | {note} |", False),
+        ("{pred} || {note}", False),
+        ("{pred} | 甲 | {note}", False),
+        ("{note} | {pred}", False),
+    ],
+)
+def test_condition_summary_without_outer_pipes_requires_exactly_two_cells(summary, valid):
+    note = "时间筛选(值仅示例)"
+    rendered = summary.format(pred=PREDICATE, note=note)
+    codes = check_row(PREDICATE, note, rendered, note, kind="CONDITION")
+    assert not codes if valid else DRIFT in codes
+
+
+@pytest.mark.parametrize(
+    "bad_pred,bad_note",
+    [
+        (PREDICATE.replace("<=", ">="), "时间筛选(值仅示例)"),
+        (PREDICATE.replace("col_t", "col_b"), "时间筛选(值仅示例)"),
+        (PREDICATE, "时间筛选(值固定)"),
+    ],
+)
+def test_unframed_summary_rejects_cell_mutations(bad_pred, bad_note):
+    note = "时间筛选(值仅示例)"
+    assert DRIFT in check_row(
+        PREDICATE, note, f"{bad_pred} | {bad_note}", note, kind="CONDITION"
+    )
+
+
+@pytest.mark.parametrize(
+    "malformed_note",
+    ["时间筛选(值仅示例", "时间筛选(值仅示例）", "时间筛选(值仅示例))"],
+)
+def test_malformed_parenthetical_note_is_rejected_even_with_exact_cells(malformed_note):
+    for literal in (malformed_note, None, "时间筛选", "值仅示例"):
+        assert DRIFT in check_row(
+            PREDICATE,
+            malformed_note,
+            f"{PREDICATE} | {malformed_note}",
+            literal,
+            kind="CONDITION",
+        )
+        assert DRIFT in check_row(
+            PREDICATE,
+            malformed_note,
+            f"| {PREDICATE} | {malformed_note} |",
+            literal,
+            kind="CONDITION",
+        )
+
+
+def test_numeric_parenthetical_note_stays_accepted_with_balanced_parens():
+    note = "时间筛选(最近7天)"
+    assert not check_row(PREDICATE, note, f"| {PREDICATE} | {note} |", note, kind="CONDITION")
+    assert not check_row(PREDICATE, note, f"{PREDICATE} | {note}", note, kind="CONDITION")
+
+
+def test_prose_summary_with_embedded_pipe_literal_stays_accepted():
+    note = "时间筛选(值仅示例)"
+    pred = r"col_a = 'A\|B'"
+    assert not check_row(pred, note, f"{note}: `{pred}`", note, kind="CONDITION")
+
+
 def test_predicate_only_summary_cannot_borrow_note_from_conditions():
     assert DRIFT in check_row(PREDICATE, NOTE, PREDICATE, NOTE, [NOTE], kind="CONDITION")
 

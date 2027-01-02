@@ -2883,11 +2883,34 @@ def _presentations(owner, content):
     }
 
 
+def _has_malformed_parens(text: str) -> bool:
+    pairs = {"(": ")", "（": "）"}
+    closers = {")", "）"}
+    stack = []
+    for ch in text:
+        if ch in pairs:
+            stack.append(pairs[ch])
+        elif ch in closers:
+            if not stack or stack.pop() != ch:
+                return True
+    return bool(stack)
+
+
 def _complete_predicate_note(summary, predicate, note):
     if "\n" in summary or "\r" in summary:
         return False
+    if _has_malformed_parens(note):
+        return False
     if summary.startswith("|") and summary.endswith("|"):
         return tuple(map(_cell_content, table_cells(summary, strict=True))) == (predicate, note)
+    if (
+        not summary.startswith("|")
+        and not summary.endswith("|")
+        and "|" in summary
+        and tuple(map(_cell_content, table_cells(f"| {summary} |", strict=True)))
+        == (predicate, note)
+    ):
+        return True
     if not (parts := _annotation_parts(note)):
         return False
     owner, inner = parts
@@ -3895,25 +3918,24 @@ def trace_defects(
         # A header may precede the data row, but multiple data rows cannot
         # authenticate a single annotation by their combined text.
         proved_note = False
-        if rendering is not None and note_value:
+        if rendering is not None:
             ev = anchor(o.id)
             row = rows.get(ev.end_line)
-            if (
-                row is not None
-                and ev.start_line in row.starts
-                and len(row.cells) == 2
-                and _matches_note_value(_cell_content(row.cells[1]), note_value)
-            ):
-                if not _complete_comparison(row.cells[0]):
-                    if o.kind == "CONDITION":
-                        drift = True
-                else:
-                    proved_note = all(
-                        _complete_predicate_note(
-                            claim.summary_claim.strip(), *map(_cell_content, row.cells)
+            if row is not None and ev.start_line in row.starts and len(row.cells) == 2:
+                note_text = _cell_content(row.cells[1])
+                if re.search(r"筛选|过滤", note_text) and _has_malformed_parens(note_text):
+                    drift = True
+                elif note_value and _matches_note_value(note_text, note_value):
+                    if not _complete_comparison(row.cells[0]):
+                        if o.kind == "CONDITION":
+                            drift = True
+                    else:
+                        proved_note = all(
+                            _complete_predicate_note(
+                                claim.summary_claim.strip(), *map(_cell_content, row.cells)
+                            )
+                            for claim in predicate_claims
                         )
-                        for claim in predicate_claims
-                    )
         literal_source = lit_norm
         if len(linked) == 1 and (o.id, id(linked[0]), o.source_span) in authenticated_headings:
             body = _HEADING_PREFIX.sub("", o.source_span).strip()
