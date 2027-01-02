@@ -30,25 +30,36 @@ _RULE_SQL = re.compile(
 # Leave the right operand available for the next operator in a chain.
 _RULE_BINARY = re.compile(r"(\b\w+|\))(\s*[-−+*/×÷^]\s*)(?=(\w+|\())")
 _SQL_ALIAS = re.compile(r"[ \t]+as[ \t]+[^\s,;|()]+", re.I)
-# Require a compact pair of structural labels (no calculation/formula phrasing).
+_SIGNED_DIVISOR = re.compile(r"/\s*[+-]\s*[\w(]")
+# Letter suffixes are structural only when both labels share the same noun.
+_STRUCTURAL_PAIR = (
+    r"(?:[\u3400-\u9fff]{1,6}/[\u3400-\u9fff]{1,6}"
+    r"|(?P<noun>类型|分类|类别|维度|分组|方案|阶段|场景)[A-Za-z]/(?P=noun)[A-Za-z])"
+)
 _PROSE_SLASH_HEADING = re.compile(
-    r"#{1,6}[ \t]+[\u3400-\u9fff]{1,6}[A-Za-z]?/[\u3400-\u9fff]{1,6}[A-Za-z]?"
-    r"(?:维度|分组|分类|类别|标题|说明){1,2}[：:]?"
+    r"#{1,6}[ \t]+" + _STRUCTURAL_PAIR + r"(?:维度|分组|分类|类别|标题|说明){1,2}"
 )
-_PROSE_SLASH_TITLE = re.compile(
-    r"[\u3400-\u9fff]{1,6}[A-Za-z]?/[\u3400-\u9fff]{1,6}[A-Za-z]?"
-    r"(?:维度|分组|分类|类别|标题)(?:说明)?[：:]?"
-)
+_PROSE_SLASH_TITLE = re.compile(_STRUCTURAL_PAIR + r"(?:维度|分组|分类|类别|标题)(?:说明)?")
 
-_CALC_HINT = re.compile(r"(?:计算|公式|除以|比值|比率|相除)")
+_CALC_HINT = re.compile(
+    r"计算|公式|除以|比值|比率|相除|之比|占比|合计|分子|分母|"
+    r"乘以|加上|减去|之商|相乘|相加|相减|求商|求积|求和|"
+    r"[加减乘除][零〇一二三四五六七八九十百千万亿两]"
+)
+_CJK_NUMBER = re.compile(r"[零〇一二三四五六七八九十百千万亿两]+")
 _MEASURE_SUFFIX = re.compile(r"(?:[值额数率量]|分子|分母)$")
 _LABEL = r"[\u3400-\u9fff]{1,8}[A-Za-z]?"
 _TAXONOMY_PREFIX = re.compile(r"^(?:维度|度量|分类|类别|类型|字段|属性|分组|标志|指标)-")
 _FLAG_PAIR = re.compile(r"[\u3400-\u9fff]*(?:Y/N|T/F|是/否)[\u3400-\u9fff]*")
 _LABEL_ITEM = re.compile(rf"{_LABEL}[\u3400-\u9fff]{{0,4}}|[A-Z]{{2,6}}")
-_PROSE_SLASH_CONTEXT = re.compile(
-    rf"(?:按|根据|仅按)?(?P<left>{_LABEL})/(?P<right>{_LABEL})"
-    r"(?:范围(?:统计|内)?|条件|类字段(?:说明)?|字段说明|类别说明)[。,:;，；]?"
+_CONTEXT_NOUN = r"范围(?:统计|内)?|条件|类字段(?:说明)?|字段说明|类别说明"
+_PROSE_SLASH_CONTEXT = re.compile(rf"(?:按|根据|仅按)?{_LABEL}/{_LABEL}(?:{_CONTEXT_NOUN})")
+_CJK_LABEL = re.compile(r"[\u3400-\u9fff]{1,8}")
+_LIST_PREFIX = re.compile(r"^(?:看某|按某|针对|区分|覆盖)")
+_PAIR_FRAME = re.compile(r"的?(?:常见说法|说法|口径|视角|场景|维度|习惯)$")
+_LIST_TAIL = re.compile(
+    rf"的?(?:{_CONTEXT_NOUN}|明细|分析|情况|数据|"
+    r"表现|信息|结果|记录|列表|统计|(?:维度|分组|分类|类别|标题|说明){1,2})$"
 )
 _SQL_LABELS = frozenset(
     token
@@ -103,19 +114,44 @@ def _is_prose_slash_label(ctx: _SlashContext) -> bool:
     if _CALC_HINT.search(segment):
         return False
     compact = re.sub(r"[ \t]*/[ \t]*", "/", segment)
-    if _PROSE_SLASH_HEADING.fullmatch(compact) or _PROSE_SLASH_TITLE.fullmatch(compact):
-        return True
-    if prose_ctx := _PROSE_SLASH_CONTEXT.fullmatch(compact):
-        return not (
-            _MEASURE_SUFFIX.search(prose_ctx["left"]) or _MEASURE_SUFFIX.search(prose_ctx["right"])
-        )
     if _FLAG_PAIR.fullmatch(compact):
         return True
-    # Only strip an explicit structural taxonomy prefix on a verified header or structured cell.
+    # Only verified headers and structured cells may carry a taxonomy prefix.
+    labels, prefixed = compact, 0
     if structured or category_header:
         labels, prefixed = _TAXONOMY_PREFIX.subn("", compact)
-    else:
-        labels, prefixed = compact, 0
+
+    # Check the exposed operands before accepting any heading, title or prose frame.
+    heading = _PROSE_SLASH_HEADING.fullmatch(labels)
+    title = _PROSE_SLASH_TITLE.fullmatch(labels)
+    operands = labels.split(maxsplit=1)[1] if heading else labels
+    operands, introduced = _LIST_PREFIX.subn("", operands)
+    framed = trailing = 0
+    while True:
+        operands, hit_frame = _PAIR_FRAME.subn("", operands)
+        operands, hit_tail = _LIST_TAIL.subn("", operands)
+        framed += hit_frame
+        trailing += hit_tail
+        if not (hit_frame or hit_tail):
+            break
+    parts = operands.split("/")
+    if any(_CJK_NUMBER.fullmatch(word) for word in parts):
+        return False
+    if (introduced or framed or trailing) and any(_MEASURE_SUFFIX.search(word) for word in parts):
+        return False
+    if heading or title or introduced or framed:
+        if compact != segment or "的" in parts[-1]:
+            return False
+        if heading or title:
+            return True
+        return (len(parts) == 2 or (introduced > 0 and len(parts) == 3)) and all(
+            _CJK_LABEL.fullmatch(word) for word in parts
+        )
+    if _PROSE_SLASH_CONTEXT.fullmatch(compact):
+        return True
+    # A rejected letter-suffixed title must not fall through to generic label hints.
+    if trailing and any(re.search(r"[A-Za-z]$", word) for word in parts):
+        return False
     parts = labels.split("/")
     if len(parts) not in (2, 3) or any(
         not _LABEL_ITEM.fullmatch(word) or word.upper() in _SQL_LABELS for word in parts
@@ -167,6 +203,8 @@ def _is_prose_slash_label(ctx: _SlashContext) -> bool:
 
 def _is_arithmetic(match: re.Match) -> bool:
     left, operator, right = match.groups()
+    if "\n" in operator or "\r" in operator:
+        return True
     operator = operator.strip()
     if operator == "-" and match[2] != operator:
         return True
@@ -198,10 +236,14 @@ def rule_has_expression(value: str) -> bool:
         "'" in text and "-" in text and _QUOTED_SUBTRACTION.search(text)
     ):
         return True
+    if "`" in text and re.search(r"`\s*/|/\s*`", text):
+        return True
     if "(" in text and any(
         name.upper() in Doris.Parser.FUNCTIONS
         for name in re.findall(r"([A-Za-z_][A-Za-z_0-9]*)\s*\(", text)
     ):
+        return True
+    if _SIGNED_DIVISOR.search(text):
         return True
     text = _MD_BULLET.sub(" ", text)
     text = _CALENDAR_DATE.sub(" ", _RULE_CODE.sub("CODE", text))
