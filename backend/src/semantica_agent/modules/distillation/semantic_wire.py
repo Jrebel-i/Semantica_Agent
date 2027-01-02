@@ -9,8 +9,15 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 
+from semantica_agent.modules.documents.parser import _MD_HEADING_RE
 from semantica_agent.modules.documents.statements import _MD_TABLE_SEP_RE, table_cells
-from semantica_agent.modules.documents.structural_index import is_physical_document_subject
+from semantica_agent.modules.documents.structural_index import (
+    _MAX_READONLY_CONTEXT_BYTES,
+    fits_readonly_context,
+    is_table_header,
+    is_yaml_parent_line,
+    safe_context_line,
+)
 from semantica_agent.semantic_audit.contracts import Key, Record, Text
 from semantica_agent.semantic_audit.grounding import validate_public_content
 from semantica_agent.semantic_audit.wire import (
@@ -135,9 +142,49 @@ def _span(source):
 _CONTEXT_FIELDS = ("business_domain", "applicable_scope")
 
 
-def _context_fragments(source: dict) -> tuple[str, ...]:
-    headings = (source.get("readonly_context") or {}).get("heading_path") or ()
-    return (source["text"], *(text for _, text in headings))
+def _line_pair(row) -> bool:
+    return (
+        isinstance(row, list | tuple)
+        and len(row) == 2
+        and type(row[0]) is int
+        and row[0] >= 1
+        and isinstance(row[1], str)
+        and bool(row[1].strip())
+        and "\n" not in row[1]
+        and "\r" not in row[1]
+    )
+
+
+def _context_fragments(source: dict):
+    raw = source.get("readonly_context") or {}
+    raw = raw if isinstance(raw, Mapping) else {}
+    subject = _project_document_context(raw.get("document_context"))
+    attribution = [subject["subject"]] if subject else []
+    affirmative = [source["text"]]
+    exclusions = []
+    rows = raw.get("heading_path")
+    if not isinstance(rows, list | tuple):
+        rows = ()
+    # Evaluate exclusions per heading, even when a sibling or the combined wire
+    # budget prevents publishing the path. Legacy sources may store bare labels.
+    for row in rows:
+        if not _line_pair(row) or len(row[1]) > _MAX_READONLY_CONTEXT_BYTES:
+            continue
+        text = row[1]
+        if not safe_context_line(text, heading=True) or validate_public_content([text]):
+            continue
+        if is_yaml_parent_line(text):
+            attribution.append(text)
+            continue
+        heading = _MD_HEADING_RE.fullmatch(text)
+        if not heading and ":" in text:
+            continue
+        if raw.get("document_context") and (not heading or heading[1] == "#"):
+            exclusions.append(text)
+            attribution.append(text)
+        else:
+            affirmative.append(text)
+    return tuple(affirmative), tuple(exclusions), tuple(attribution)
 
 
 _DOC_CONTEXT_KINDS = frozenset({"title", "name", "h1"})
@@ -156,7 +203,8 @@ def _project_document_context(raw) -> dict | None:
     line = raw.get("line")
     subject = raw.get("subject")
     if (
-        kind not in _DOC_CONTEXT_KINDS
+        not isinstance(kind, str)
+        or kind not in _DOC_CONTEXT_KINDS
         or type(line) is not int
         or line < 1
         or not isinstance(subject, str)
@@ -168,7 +216,7 @@ def _project_document_context(raw) -> dict | None:
         not cleaned
         or not cleaned.isprintable()
         or len(cleaned.encode()) > 512
-        or is_physical_document_subject(cleaned)
+        or not safe_context_line(cleaned)
         or validate_public_content([cleaned])
     ):
         return None
@@ -186,21 +234,44 @@ def _project_readonly_context(raw) -> dict:
     if not isinstance(raw, Mapping):
         return {}
     projected = {}
+    fields = {}
+    if subject := _project_document_context(raw.get("document_context")):
+        fields["document_context"] = subject
     for key in _READONLY_CONTEXT_KEYS:
         rows = raw.get(key)
         if not isinstance(rows, list | tuple):
             continue
-        valid_rows = [
-            [row[0], row[1]]
-            for row in rows
-            if isinstance(row, list | tuple)
-            and len(row) == 2
-            and type(row[0]) is int
-            and row[0] >= 1
-            and isinstance(row[1], str)
-        ]
-        if valid_rows:
-            projected[key] = valid_rows
+        valid_rows = []
+        chars = 0
+        for row in rows:
+            if not _line_pair(row) or (valid_rows and row[0] <= valid_rows[-1][0]):
+                break
+            chars += len(row[1]) + 1
+            if (
+                chars > _MAX_READONLY_CONTEXT_BYTES
+                or not safe_context_line(row[1], heading=key == "heading_path")
+                or validate_public_content([row[1]])
+            ):
+                break
+            valid_rows.append([row[0], row[1]])
+        else:
+            if not valid_rows:
+                continue
+            if key == "table_header":
+                if (
+                    len(valid_rows) != 2
+                    or valid_rows[1][0] != valid_rows[0][0] + 1
+                    or not is_table_header(valid_rows[0][1], valid_rows[1][1])
+                ):
+                    continue
+            elif not (
+                all(is_yaml_parent_line(t) for _, t in valid_rows)
+                or all(_MD_HEADING_RE.fullmatch(t) for _, t in valid_rows)
+            ):
+                continue
+            candidate = {**projected, key: valid_rows}
+            if fits_readonly_context({**fields, "readonly_context": candidate}):
+                projected = candidate
     return projected
 
 
@@ -212,10 +283,17 @@ class Stage2EvidenceIndex(EvidenceIndex):
             s["id"]: {f"u{i}": m["mention_id"] for i, m in enumerate(s["mentions"], 1)}
             for s in sources
         }
-        self.context_fragments = {s["id"]: _context_fragments(s) for s in sources}
-        self.table_context = {
-            s["id"]: bool((s.get("readonly_context") or {}).get("table_header")) for s in sources
-        }
+        self.context_fragments = {}
+        self.exclusions = {}
+        self.attribution = {}
+        self.table_context = {}
+        for source in sources:
+            key = source["id"]
+            raw = source.get("readonly_context")
+            self.table_context[key] = isinstance(raw, Mapping) and bool(raw.get("table_header"))
+            self.context_fragments[key], self.exclusions[key], self.attribution[key] = (
+                _context_fragments(source)
+            )
         self.mention_context = {
             (s["id"], m["mention_id"]): {field: m.get(field) for field in _CONTEXT_FIELDS}
             for s in sources
@@ -246,6 +324,7 @@ class Stage2EvidenceIndex(EvidenceIndex):
         return _specific(value) and _grounded_context_value(
             value,
             *self.context_fragments[source_id],
+            exclusion_only=self.exclusions[source_id],
             source_in_table=self.table_context.get(source_id, False),
         )
 
@@ -315,7 +394,9 @@ def _is_ascii_ident(ch: str) -> bool:
     return bool(ch) and ch.isascii() and (ch.isalnum() or ch == "_")
 
 
-def _grounded_context_value(value, source_text, *headings, source_in_table: bool = False):
+def _grounded_context_value(
+    value, source_text, *headings, source_in_table: bool = False, exclusion_only=()
+):
     folded_value = unicodedata.normalize("NFKC", value).casefold().strip()
     if not folded_value:
         return False
@@ -326,7 +407,9 @@ def _grounded_context_value(value, source_text, *headings, source_in_table: bool
             return False
         if match is True:
             grounded = True
-    return grounded
+    return grounded and not any(
+        _context_match(folded_value, text) is False for text in exclusion_only
+    )
 
 
 def _visible_context_text(fragment: str) -> str:
@@ -402,7 +485,13 @@ def _context_match(folded_value: str, fragment: str, *, in_table: bool = False) 
 def _resolve_rule_context(data, source_id, mention_ids, index):
     resolved = dict(data)
     for field in _CONTEXT_FIELDS:
-        if _specific(resolved.get(field)):
+        value = resolved.get(field)
+        if _specific(value):
+            folded = unicodedata.normalize("NFKC", value).casefold().strip()
+            if any(
+                _context_match(folded, hint) is not None for hint in index.attribution[source_id]
+            ) and not index.grounds_context(source_id, value):
+                resolved[field] = None
             continue
         values = []
         for mention_id in mention_ids or ():

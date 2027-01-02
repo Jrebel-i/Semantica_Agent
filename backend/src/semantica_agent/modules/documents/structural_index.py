@@ -2,6 +2,7 @@
 
 import json
 import re
+import unicodedata
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -13,23 +14,51 @@ from sqlglot import Dialect, ErrorLevel, exp
 from sqlglot.jsonpath import parse as parse_json_path
 from sqlglot.tokens import TokenType as T
 
-from .parser import _MD_HEADING_RE, ParsedLine, ParsedSection
+from semantica_agent.semantic_audit.public_text import contains_sql_qualified_ref
+
+from .parser import _MD_HEADING_RE, ParsedLine, ParsedSection, scan_sensitive_content
 from .statements import table_cells
 
 _DENSE_FACTOR = 1.25  # One bounded allowance, even for slices overlapping several regions.
 _MAX_READONLY_CONTEXT_BYTES = 4096
-_PHYSICAL_SUBJECT_RE = re.compile(
+_PHYSICAL_TOKEN_RE = re.compile(
     r"`|\$\{|[=<>]"
     r"|(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+(?![A-Za-z0-9_])"
-    r"|(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+(?![A-Za-z0-9_])"
-    r"|\b(?:select|from|where|group\s+by|order\s+by|case\s+when)\b",
+    r"|(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+(?![A-Za-z0-9_])",
     re.I,
 )
+_SQL_KEYWORD_RE = re.compile(r"\b(?:select|from|where|group\s+by|order\s+by|case\s+when)\b", re.I)
 
 
 def is_physical_document_subject(value: str) -> bool:
     """Reject SQL/table/column-shaped strings as attribution-only document subjects."""
-    return not isinstance(value, str) or bool(_PHYSICAL_SUBJECT_RE.search(value))
+    if not isinstance(value, str):
+        return True
+    normalized = unicodedata.normalize("NFKC", value)
+    return bool(_SQL_KEYWORD_RE.search(normalized) or _physical_token(normalized))
+
+
+def _physical_token(text: str) -> bool:
+    return bool(_PHYSICAL_TOKEN_RE.search(text) or contains_sql_qualified_ref(text))
+
+
+def safe_context_line(text: str, *, heading: bool = False) -> bool:
+    normalized = unicodedata.normalize("NFKC", text)
+    if heading and _MD_HEADING_RE.fullmatch(text):
+        # Markdown labels can describe SQL clauses. Only mask relative file extensions.
+        visible = re.sub(r"(\]\(\./(?:\S*?/)?[\w-]+)\.md(?=\))", r"\1", normalized)
+        physical = _physical_token(visible)
+    else:
+        physical = is_physical_document_subject(normalized)
+    return not physical and not scan_sensitive_content([ParsedLine(1, normalized, "")])
+
+
+def is_yaml_parent_line(text: str) -> bool:
+    return bool(re.fullmatch(r" *[\w-]+: *", text))
+
+
+def fits_readonly_context(context: dict) -> bool:
+    return len(json.dumps(context, ensure_ascii=False).encode()) <= _MAX_READONLY_CONTEXT_BYTES
 
 
 @dataclass(frozen=True)
@@ -64,6 +93,8 @@ class StructuralIndex:
     heading_path_starts: tuple[tuple[int, tuple[int, ...]], ...] = ()
     frontmatter_end: int = 0
     subject_hints: tuple[tuple[int, str, str], ...] = ()
+    yaml_paths: tuple[tuple[int, ...], ...] = ()
+    metadata_lines: tuple[int, ...] = ()
 
     @property
     def is_empty(self) -> bool:
@@ -113,24 +144,40 @@ class StructuralIndex:
                 if not 0 <= offset < len(lines) or _field(lines[offset], "line_no") != number:
                     return
                 text = _field(lines[offset], "text")
+                markdown_heading = key == "heading_path" and not in_yaml
+                if len(text) > _MAX_READONLY_CONTEXT_BYTES or not safe_context_line(
+                    text, heading=markdown_heading
+                ):
+                    if markdown_heading:
+                        # An unsafe descendant cannot erase a safe ancestor's exclusion.
+                        continue
+                    return
                 char_lower_bound += len(text)
                 if char_lower_bound > _MAX_READONLY_CONTEXT_BYTES:
                     return
                 rows.append([number, text])
-            candidate = {**result, key: rows}
-            size = len(json.dumps(candidate, ensure_ascii=False).encode())
-            if size <= _MAX_READONLY_CONTEXT_BYTES:
+            if rows and fits_readonly_context({**result, key: rows}):
                 result[key] = rows
 
-        if first == 1 and 1 <= start_line <= self.frontmatter_end:
-            # YAML comments can look like Markdown headings. Never inherit them.
-            if end_line <= self.frontmatter_end:
-                for number, kind, value in self.subject_hints:
-                    if not start_line <= number <= end_line:
-                        result["document_context"] = dict(
-                            kind=kind, line=number, subject=value, attribution_only=True
-                        )
-                        break
+        in_yaml = 1 <= start_line <= self.frontmatter_end
+        if first == 1 and self.subject_hints and (
+            (in_yaml and end_line <= self.frontmatter_end)
+            or (start_line in self.metadata_lines and end_line in self.metadata_lines)
+        ):
+            for number, kind, value in self.subject_hints:
+                if not start_line <= number <= end_line:
+                    result["document_context"] = dict(
+                        kind=kind, line=number, subject=value, attribution_only=True
+                    )
+                    break
+        if in_yaml:
+            # Only the parsed YAML ancestry is eligible. Comments are not headings.
+            if (
+                first == 1
+                and end_line <= self.frontmatter_end
+                and start_line < len(self.yaml_paths)
+            ):
+                include("heading_path", self.yaml_paths[start_line])
             return result
 
         pos = bisect_right(self.heading_path_starts, start_line, key=lambda entry: entry[0])
@@ -202,6 +249,23 @@ def _closes_structural_fence(text, marker):
     )
 
 
+def is_table_header(header: str, separator: str) -> bool:
+    if "|" not in separator or _INDENTED_CODE.match(separator) or _INDENTED_CODE.match(header):
+        return False
+    delimiters = table_cells(separator, strict=True)
+    return _separator(delimiters) and _valid_header_cells(header, delimiters)
+
+
+def _valid_header_cells(header, delimiters):
+    cells = table_cells(header, strict=True)
+    return (
+        len(cells) == len(delimiters)
+        and any(cells)
+        and not _separator(cells)
+        and (len(cells) > 1 or header.strip().startswith("|"))
+    )
+
+
 def _table(rows, pos, headings):
     header = rows[pos]
     sep = rows[pos + 1]
@@ -210,10 +274,8 @@ def _table(rows, pos, headings):
     delimiters = table_cells(sep.text, strict=True)
     if not _separator(delimiters):
         return None, pos + 1
-    cells = table_cells(header.text, strict=True)
     width = len(delimiters)
-    valid = len(cells) == width and any(cells) and not _separator(cells)
-    valid &= width > 1 or header.text.strip().startswith("|")
+    valid = _valid_header_cells(header.text, delimiters)
     cursor = pos + 2
     # Validate the entire run before publishing even its first row.
     while cursor < len(rows):
@@ -496,18 +558,78 @@ def _frontmatter_end(rows):
     return next((r.line_no for r in rows[1:258] if r.text.rstrip() in {"---", "..."}), 0)
 
 
-def _subject_hints(rows, end, h1_lines):
-    """Accept only agreeing, single-line identities from a bounded YAML mapping and leading H1."""
-    if not end or len(h1_lines) > 1:
-        return ()
+def _frontmatter_mapping(rows, end):
+    if not end:
+        return None
     body = [row.text for row in rows[1 : end - 1]]
     if sum(map(len, body)) > 32768:
-        return ()
+        return None
     try:
         root = yaml.compose("\n".join(body), Loader=yaml.SafeLoader)
     except (yaml.YAMLError, RecursionError, ValueError, OverflowError):
+        return None
+    return root if isinstance(root, yaml.MappingNode) else None
+
+
+def _yaml_paths(rows, end, root):
+    """Index plain block mapping parents once, without expanding aliases or scalar text."""
+    if root is None:
         return ()
-    if not isinstance(root, yaml.MappingNode):
+    paths = [()] * end
+
+    def visit(node, path, parent_column):
+        if node.flow_style:
+            return
+        if isinstance(node, yaml.SequenceNode):
+            for item in node.value:
+                number = item.start_mark.line + 2
+                if path[-1] < number < end:
+                    marker = re.match(r"^( +)-(?:$|\s)", rows[number - 1].text)
+                    if marker and len(marker[1]) > parent_column:
+                        paths[number] = path
+            return
+        for key, value in node.value:
+            if not isinstance(key, yaml.ScalarNode):
+                continue
+            number = key.start_mark.line + 2
+            column = key.start_mark.column
+            if not 2 <= number < end or column <= parent_column or (path and number <= path[-1]):
+                continue
+            # Nested identity fields remain ambiguous under the document subject contract.
+            if path and key.value.casefold() not in {"title", "name"}:
+                paths[number] = path
+            if (
+                isinstance(value, yaml.MappingNode | yaml.SequenceNode)
+                and value.start_mark.line > key.start_mark.line
+                and is_yaml_parent_line(rows[number - 1].text)
+            ):
+                visit(value, (*path, number), column)
+
+    visit(root, (), -1)
+    return tuple(paths)
+
+
+def _leading_metadata(rows, end):
+    """Only a leading run of key/value lines, optionally following a single H1."""
+    if not end:
+        return ()
+    numbers = []
+    for row in rows[end : end + 256]:
+        if not row.text.strip():
+            if numbers:
+                break
+            continue
+        if not numbers and (heading := _MD_HEADING_RE.match(row.text)) and heading[1] == "#":
+            continue
+        if not re.match(r"^[\w-]+(?:：|:(?:\s|$))", row.text):
+            break
+        numbers.append(row.line_no)
+    return tuple(numbers)
+
+
+def _subject_hints(rows, end, h1_lines, root):
+    """Accept only agreeing, single-line identities from a bounded YAML mapping and leading H1."""
+    if root is None or len(h1_lines) > 1:
         return ()
     hints = []
     seen = set()
@@ -548,7 +670,7 @@ def _subject_hints(rows, end, h1_lines):
         not subject
         or not subject.isprintable()
         or len(subject.encode()) > 512
-        or is_physical_document_subject(subject)
+        or not safe_context_line(subject)
     ):
         return ()
     return tuple(hints)
@@ -627,10 +749,13 @@ def build_structural_index(
                 tables.append(table)
             continue
         pos += 1
+    root = _frontmatter_mapping(rows, frontmatter_end)
     return StructuralIndex(
         tuple(tables),
         tuple(blocks),
         tuple(heading_starts),
         frontmatter_end,
-        _subject_hints(rows, frontmatter_end, h1_lines),
+        _subject_hints(rows, frontmatter_end, h1_lines, root),
+        _yaml_paths(rows, frontmatter_end, root),
+        _leading_metadata(rows, frontmatter_end),
     )
