@@ -32,8 +32,11 @@ from .filter_facts import conflicting_filter_labels, is_filter_role_label, make_
 from .formula_syntax import split_top_level_assignment
 from .public_projection import project_public_prose
 from .semantic_verify import (
+    _formula_grounding,
+    _FormulaGrounding,
     _grounded_filter_expression,
     _grounded_formula_expression,
+    _has_continuation_after,
     _is_required_predicate,
     _parse_doris,
 )
@@ -1022,9 +1025,19 @@ def _compatible(
     return scope == " ".join(owner.applicable_scope.split()) or scope in ("全部", "不适用")
 
 
-def _filter_coordinates(f, excerpt, first):
+def _filter_coordinates(f, excerpt, first, *, proof=None):
+    if proof and (offsets := proof.predicate_offsets(f.expression, f.source_span)):
+        start = excerpt.index(proof.span)
+        block_first = first + excerpt.count("\n", 0, start)
+        for offset in offsets:
+            yield block_first + offset
+        return
     source = f.source_span.strip()
     pin = _PIN.fullmatch(source)
+    if proof and proof.qualifications and not pin and (
+        f.kind != "EXPLANATORY" or _is_required_predicate(f.expression)
+    ) and not _grounded_filter_expression(f.expression, source):
+        return
     for number, line in enumerate(excerpt.splitlines(), first):
         if pin and number != int(pin[1]):
             continue
@@ -1135,6 +1148,11 @@ def _formula_grounded(expression, excerpt, *, qualifications=None):
     has_clauses = len(lines) > 1 and any(_EQUATION_CLAUSE.fullmatch(line) for line in lines)
     if has_clauses:
         return _equation_grounded(expression, excerpt, qualifications)
+    if any(line.startswith("+") for line in lines[1:]):
+        strict = qualifications[0] if isinstance(qualifications, tuple) else qualifications
+        proof = _formula_grounding(expression, excerpt, qualifications=strict)
+        if proof and proof.qualifications:
+            return True
     if len(lines) > 1 and _equation_grounded(expression, excerpt, qualifications):
         return True
     if len(lines) <= 1 and _grounded_formula_expression(expression, excerpt):
@@ -1158,20 +1176,29 @@ def _expression_columns(expression):
     return {col.name.casefold() for col in tree.find_all(exp.Column)} if tree is not None else set()
 
 
+def _receipt_grounding(item, excerpt, rule):
+    if item.formula_span not in excerpt or _has_continuation_after(item.formula_span, excerpt):
+        return None
+    qualifications = _positive_qualifications(rule, item.filters)
+    proof = _formula_grounding(
+        item.formula, item.formula_span, source_text=excerpt, qualifications=rule.conditions,
+        required_filters=(f.expression for f in item.filters if f.kind == "REQUIRED"),
+    )
+    if proof is None:
+        if "\n" not in item.formula_span or not _equation_grounded(
+            item.formula, item.formula_span, qualifications,
+        ):
+            return None
+        proof = _FormulaGrounding(item.formula_span)
+    if proof.qualifications:
+        return proof
+    if not _formula_grounded(item.formula, excerpt, qualifications=qualifications):
+        return None
+    return proof
+
+
 def _receipt_part(source, item, excerpt, raw_lines, sections, rule, relationship_rows=None,
                   *, alternatives=()):
-    qualifications = _positive_qualifications(rule, item.filters)
-    if (
-        item.formula_span not in excerpt
-        or not (
-            _grounded_formula_expression(item.formula, item.formula_span)
-            or ("\n" in item.formula_span and _equation_grounded(
-                item.formula, item.formula_span, qualifications,
-            ))
-        )
-        or not _formula_grounded(item.formula, excerpt, qualifications=qualifications)
-    ):
-        return None
     linked_info = _linked_evidence(source, rule)
     linked, blocked, has_blocked = linked_info.tables, linked_info.blocked, linked_info.has_blocked
     sliced = (
@@ -1305,6 +1332,10 @@ def _candidate(
                 for sibling in siblings if sibling.formula == item.formula
                 for table in sibling.source_tables
             }
+            proof = _receipt_grounding(item, excerpt, issuer)
+            if proof is None:
+                rejected.extend(group)
+                return None
             part = _receipt_part(
                 source, item, excerpt, raw_lines, sections, issuer, relationship_rows,
                 alternatives=alternatives,
@@ -1317,7 +1348,9 @@ def _candidate(
                 return None
             parts.append(part)
             for f in item.filters:
-                coordinates = list(_filter_coordinates(f, excerpt, source.anchor["start_line"]))
+                coordinates = list(_filter_coordinates(
+                    f, excerpt, source.anchor["start_line"], proof=proof,
+                ))
                 if not coordinates:
                     rejected.extend(group)
                     return None

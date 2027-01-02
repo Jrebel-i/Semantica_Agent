@@ -6,7 +6,7 @@ import sys
 import unicodedata
 from collections import defaultdict, deque
 from collections.abc import Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import cache, lru_cache, partial
 from hashlib import sha256
 from itertools import chain, zip_longest
@@ -774,13 +774,17 @@ def _assignment_rhs(text: str) -> str:
     )
 
 
+_SCOPE_ASSIGNMENT = re.compile(r"(?:数据|统计|快照|分区|口径)范围[ \t]*=")
 _QUALIFICATION_PROSE = re.compile(
     r"[\u3400-\u9fff]{2,}(?:/[\u3400-\u9fff]{2,})*(?:条件|要求|限制|约束)"
+    # A slash may join Chinese range nouns, never SQL operands.
+    rf"|{_SCOPE_ASSIGNMENT.pattern}[ \t]*[\u3400-\u9fff]{{2,}}"
+    r"(?:/[\u3400-\u9fff]{2,}范围)?(?:（[\w `，、]+）)?"
 )
 
 
 def _qualification_predicate(body: str) -> bool:
-    if not re.search(r"[=<>]", body):
+    if _SCOPE_ASSIGNMENT.match(body) or not re.search(r"[=<>]", body):
         return False
     tree = _parse_doris(body)
     return (
@@ -792,42 +796,99 @@ def _qualification_predicate(body: str) -> bool:
 
 
 def _grounded_formula_expression(formula: str, span: str, *, qualifications=None) -> bool:
-    if _grounded_sql(formula, span, predicate=False):
-        return True
-    # The arithmetic occurrence guard remains authoritative outside this exact
-    # block shape. Prove the entire RHS and every subsequent line independently.
+    return _formula_grounding(formula, span, qualifications=qualifications) is not None
+
+
+@dataclass(frozen=True)
+class _FormulaGrounding:
+    span: str
+    predicates: frozenset[str] = frozenset()
+    qualifications: frozenset[str] = frozenset()
+
+    def predicate_offsets(self, expression: str, span: str) -> list[int]:
+        text = expression.strip()
+        if text not in self.predicates:
+            return []
+        return [
+            offset
+            for offset, line in enumerate(map(str.strip, self.span.splitlines()))
+            if line.startswith("+")
+            and line[1:].strip() == text
+            and (span == self.span or span.strip() in (line, text))
+        ]
+
+
+def _has_continuation_after(span: str, source_text: str | None) -> bool:
+    return bool(
+        source_text is not None
+        and source_text != span
+        and re.search(re.escape(span.rstrip()) + r"[^\S\r\n]*\r?\n[^\S\r\n]*\+", source_text)
+    )
+
+
+def _clause_predicate(text: str) -> bool:
+    return _is_required_predicate(re.sub(r"^(?i:(?:WHERE|HAVING)\s+)", "", text.strip()))
+
+
+def _formula_grounding(
+    formula: str, span: str, *, source_text=None, qualifications=None, required_filters=()
+) -> _FormulaGrounding | None:
+    """Check the frozen boundary before either form of SQL evidence can succeed."""
+    if _has_continuation_after(span, source_text):
+        return None
+    proof = _qualified_aggregate_predicates(formula, span)
+    if proof is None:
+        return _FormulaGrounding(span) if _grounded_sql(formula, span, predicate=False) else None
+    if qualifications is not None:
+        conditions = {q.strip() for q in qualifications}
+        retained = conditions | {q.strip() for q in required_filters}
+        if not proof.qualifications.issubset(retained):
+            return None
+        if any(_clause_predicate(q) for q in conditions - proof.qualifications):
+            return None
+    return proof
+
+
+def _qualified_aggregate_predicates(formula: str, span: str) -> _FormulaGrounding | None:
+    # Prove the entire RHS and every continuation before accepting any predicate.
     if "\n" not in span or "+" not in span:
-        return False
+        return None
     lines = [line.strip() for line in span.strip().splitlines()]
     start = next((i for i, line in enumerate(lines) if line.startswith("+")), 0)
-    if start not in (1, 2):
-        return False
+    if start not in (1, 2) or (start == 2 and not lines[1].startswith("=")):
+        return None
     prefix = "\n".join(lines[:start])
-    lhs, rhs = split_top_level_assignment(prefix)
-    if start == 2 and not lines[1].startswith("="):
-        return False
-    if lhs is None or not lhs.strip() or not re.fullmatch(r"[\w \t]+", lhs):
-        return False
-    # A suffix alone cannot distinguish prose from a column or a ratio. Require
-    # an independent comparison and account for every line on the owning claim.
-    retained = None if qualifications is None else {q.strip() for q in qualifications}
-    has_predicate = False
-    for line in lines[start:]:
-        if not line.startswith("+"):
-            return False
-        body = line[1:].strip()
-        if retained is not None and body not in retained:
-            return False
-        if _qualification_predicate(body):
-            has_predicate = True
-        elif not _QUALIFICATION_PROSE.fullmatch(body):
-            return False
-    return (
-        has_predicate
-        and rhs == formula.strip()
+    if prefix.startswith("="):
+        rhs = prefix[1:].strip()
+        prefix = rhs
+    else:
+        lhs, rhs = split_top_level_assignment(prefix)
+        if not lhs or not re.fullmatch(r"[\w \t]+", lhs):
+            return None
+    if not (
+        rhs == formula.strip()
         and is_bare_aggregate(_parse_doris(rhs))
         and _grounded_sql(formula, prefix, predicate=False)
-    )
+    ):
+        return None
+    predicates = set()
+    qualifications = set()
+    explicit_scope = False
+    for line in lines[start:]:
+        if not line.startswith("+"):
+            return None
+        body = line[1:].strip()
+        qualifications.add(body)
+        if _qualification_predicate(body):
+            predicates.add(body)
+        elif _QUALIFICATION_PROSE.fullmatch(body):
+            explicit_scope |= bool(_SCOPE_ASSIGNMENT.match(body))
+        else:
+            return None
+    # A suffix alone could still be a column or ratio.
+    if not predicates and not explicit_scope:
+        return None
+    return _FormulaGrounding(span, frozenset(predicates), frozenset(qualifications))
 
 
 def _grounded_filter_expression(expression: str, span: str) -> bool:
@@ -1725,11 +1786,14 @@ def validate_primary_v2(
         seen.add(claim.id)
         source = indexed[claim.source_id]
         validate_quote(source, item.formula_span)
-        if not _grounded_formula_expression(
+        proof = _formula_grounding(
             item.formula,
             item.formula_span,
-            qualifications=(*claim.rule.conditions, *(f.expression for f in item.filters)),
-        ):
+            source_text=source["text"],
+            qualifications=claim.rule.conditions,
+            required_filters=(f.expression for f in item.filters if f.kind == "REQUIRED"),
+        )
+        if proof is None:
             raise ValueError("物理公式不符")
         # A lone aggregate over a column cannot establish an extra filter.
         # Leave conditional expressions and prose to the independent verifiers.
@@ -1748,11 +1812,28 @@ def validate_primary_v2(
             record(_identifier_parts(value))
         for f in item.filters:
             validate_quote(source, f.source_span)
-            if f.kind == "EXPLANATORY":
+            if f.kind == "EXPLANATORY" and not (
+                proof.qualifications and _is_required_predicate(f.expression)
+            ):
                 if not _exact_occurrence(f.expression, f.source_span):
                     raise ValueError("筛选依据不符")
             else:
-                if not _grounded_filter_expression(f.expression, f.source_span):
+                if not proof.predicate_offsets(f.expression, f.source_span) and not (
+                    _grounded_filter_expression(f.expression, f.source_span)
+                    and (
+                        f.source_span == source["text"]
+                        or next(
+                            _iter_occurrences(
+                                f.source_span.strip(),
+                                source["text"],
+                                semantic_expr=True,
+                                reject_negation=True,
+                            ),
+                            None,
+                        )
+                        is not None
+                    )
+                ):
                     raise ValueError("筛选依据不符")
                 if f.kind == "REQUIRED" and not _is_required_predicate(f.expression):
                     raise ValueError("必需筛选必须是布尔条件")

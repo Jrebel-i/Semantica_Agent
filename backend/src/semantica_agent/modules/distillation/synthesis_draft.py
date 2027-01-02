@@ -1705,7 +1705,7 @@ def _dependency_index(assets):
     return index
 
 
-def _component_role(dep, source, lines):
+def _component_role(dep, source, lines, *, rule=None):
     excerpt = _original(source, lines).strip()
     if dep.statement_type != "definition" or not excerpt:
         return False
@@ -1760,11 +1760,30 @@ def _component_role(dep, source, lines):
         and header[0] in {"组件", "组成项", "组成部分", "子项", "component"}
     ):
         return False
-    role_label = r"(?:业务角色|角色|组件说明|组成项说明|核心定位|定位|说明|role|description)"
-    roles = [row[i] for i, title in enumerate(header[1:], 1) if re.fullmatch(role_label, title)]
-    if len(roles) != 1 or not roles[0]:
+    role_label = (
+        r"(?:业务角色|组合角色|组件角色|角色|组件说明|组成项说明|核心定位|定位|说明|role|description)"
+    )
+    roles = [i for i, title in enumerate(header[1:], 1) if re.fullmatch(role_label, title, re.I)]
+    if len(roles) != 1:
         return False
-    cell = roles[0]
+    cell = row[roles[0]]
+    if not cell or (rule and _denies_membership(rule, dep, cell, implicit_child=True)):
+        return False
+    if len(row) == 3:
+        identifier = 2 if roles[0] == 1 else 1
+        if not re.fullmatch(r"场景\s*ID|标识|编号|编码|代码|id|code", header[identifier], re.I):
+            return False
+        if not re.fullmatch(r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*", row[identifier]):
+            return False
+    # Only the authenticated first-cell link may lose its Markdown wrapper.
+    # Keep the identifier, role, delimiters and spacing byte-for-byte.
+    if (
+        len(row) == 3
+        and source.anchor["start_line"] == source.anchor["end_line"]
+        and row[0] != dep.target
+        and assertion == excerpt.replace(row[0], dep.target, 1)
+    ):
+        return True
     return assertion in (excerpt, cell, f"{dep.target}：{cell}") or bool(
         re.fullmatch(
             rf"(?:{child}\s*的?\s*)?{role_label}\s*(?:是|为|[:：])\s*{re.escape(cell)}",
@@ -1773,12 +1792,13 @@ def _component_role(dep, source, lines):
     )
 
 
-def _denies_membership(rule, dep, text=None):
+def _denies_membership(rule, dep, text=None, *, implicit_child=False):
     parent, child = re.escape(rule.target), re.escape(dep.target)
+    subject = rf"(?:{child})?" if implicit_child else child
     negative = (
-        rf"(?<!\w)(?:{child}(?:并)?(?:不(?:再)?(?:是|为|属于|构成|计入|纳入)|非|排除){parent}"
+        rf"(?<!\w)(?:{subject}(?:并)?(?:不(?:再)?(?:是|为|属于|构成|计入|纳入)|非|排除于?|独立于){parent}"
         rf"|{parent}(?:并)?(?:不(?:再)?(?:包含|包括)|排除){child})"
-        rf"(?:的(?:组成部分|组成项|组件|子项))?(?!\w)"
+        rf"(?:的?(?:组成部分|组成项|组件|子项))?(?!\w)"
     )
     raw = text or dep.assertion
     return any(
@@ -1803,7 +1823,7 @@ def _compatible(rule, dep, *, composite=False, shared_role=False):
     parent = re.escape(rule.target)
     child = re.escape(dep.target)
     membership = rf"{parent}的(?:组成部分|组成项|组件|子项)"
-    if _denies_membership(rule, dep):
+    if _denies_membership(rule, dep, implicit_child=dep.target != rule.target):
         return False
     return bool(
         _context(rule)[1:] == _context(dep)[1:]
@@ -1880,7 +1900,8 @@ def _formula_dependencies(
         return index
 
     def denies(rule, dep):
-        if _denies_membership(rule, dep):
+        implicit = dep.target != rule.target
+        if _denies_membership(rule, dep, implicit_child=implicit):
             return True
         if not route_sources or not document_lines:
             return False
@@ -1900,7 +1921,7 @@ def _formula_dependencies(
                     line = lines[source.anchor["start_line"] - 1]
                     if line.lstrip().startswith("|"):
                         excerpt = line
-                if _denies_membership(rule, dep, excerpt):
+                if _denies_membership(rule, dep, excerpt, implicit_child=implicit):
                     return True
         return False
 
@@ -1915,7 +1936,7 @@ def _formula_dependencies(
                 continue
             lines = document_lines(pair)
             if source.anchor.get("project_id") != project_id or not _component_role(
-                dep, source, lines
+                dep, source, lines, rule=rule
             ):
                 continue
             for parent in route_sources.get(semantic_fingerprint(rule), ()):
