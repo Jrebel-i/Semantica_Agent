@@ -3,6 +3,11 @@
 import pytest
 from test_wave19d_stage2_decision import evaluate, rule
 
+from semantica_agent.modules.distillation.semantic_decision import (
+    _conditional_view,
+    prove_case_fallback,
+)
+from semantica_agent.semantic_audit.binding import SemanticClaimView
 from semantica_agent.semantic_audit.case_proof import (
     parse_case_spec,
     parse_condition_case_branch,
@@ -12,6 +17,10 @@ from semantica_agent.semantic_audit.case_proof import (
 
 PRED = "col_a IN ('VAL_A', 'VAL_B')"
 NEGATED = f"NOT {PRED}"
+TAKE = f"{NEGATED} 时计入 col_b"
+EXPLICIT_SUM = f"当 {PRED} 未判定为真时，该行按 0 计入求和。"
+ROW_SUM = "CASE 条件未判定为真时逐行贡献为 0"
+CLARIFIED_SUM = "CASE 条件未判定为真时，包括条件为假或未知时，逐行贡献为 0"
 BRANCH = f"WHEN {NEGATED} THEN col_b ELSE 0"
 NOTE = "col_a 不在指定集合内或为 NULL 时，未进入 CASE 的 THEN 分支，该行以 0 计入 SUM。"
 
@@ -29,6 +38,7 @@ def decide(
     obligation_kind="EXCEPTION",
     extra_conditions=(),
     candidate=None,
+    value="0",
 ):
     source = source or formula(predicate)
     claim = rule(
@@ -36,9 +46,9 @@ def decide(
         "formula",
         target="指标甲",
         conditions=[condition, *extra_conditions],
-        exceptions=[exception],
+        exceptions=[exception] if exception is not None else [],
     )
-    result, _ = evaluate(source, [claim], value="0", obligation_kind=obligation_kind)
+    result, _ = evaluate(source, [claim], value=value, obligation_kind=obligation_kind)
     return result
 
 
@@ -46,6 +56,10 @@ def decide(
     "predicate,condition,exception",
     [
         (PRED, PRED, NOTE),
+        (PRED, PRED, EXPLICIT_SUM),
+        (NEGATED, TAKE, "ELSE 0"),
+        (NEGATED, NEGATED, ROW_SUM),
+        (NEGATED, NEGATED, CLARIFIED_SUM),
         (NEGATED, BRANCH, PRED),
         (PRED, BRANCH.replace(NEGATED, PRED), NEGATED),
         (NEGATED, NEGATED, f"{PRED} OR col_a IS NULL"),
@@ -196,6 +210,189 @@ def assert_drift(result):
 @pytest.mark.parametrize("predicate,inverse", [(PRED, NEGATED), (NEGATED, PRED)])
 def test_complement_alone_does_not_discharge_else(kind, predicate, inverse):
     assert_drift(decide(predicate, predicate, inverse, obligation_kind=kind))
+
+
+def test_paired_sum_exclusion_covers_false_and_unknown():
+    result = decide(
+        NEGATED, TAKE, f"{PRED} 时不计入 col_b；{CLARIFIED_SUM}", extra_conditions=(ROW_SUM,)
+    )
+    assert "s" in result.accepted_source_ids
+    assert not {d.code for d in result.defects_by_source["s"]} & {
+        "FORMULA_OR_UNIT_DRIFT",
+        "NEGATION_INVERSION",
+    }
+
+
+@pytest.mark.parametrize("allow,expected", [(False, None), (True, "complete")])
+def test_case_row_sum_requires_opt_in(allow, expected):
+    test = parse_case_spec(formula(NEGATED)).predicate
+    proof = prove_case_fallback(
+        ROW_SUM, NEGATED, "0", test, agg_kind="SUM", allow_case_wording=allow
+    )
+    assert proof == expected
+
+
+@pytest.mark.parametrize(
+    "predicate,condition,exception",
+    [(PRED, PRED, EXPLICIT_SUM), (NEGATED, TAKE, "ELSE 0"), (NEGATED, NEGATED, ROW_SUM)],
+)
+@pytest.mark.parametrize("aggregate", ["AVG", "COUNT", "MIN", "MAX", None])
+def test_sum_wording_requires_sum(predicate, condition, exception, aggregate):
+    sql = formula(predicate)
+    source = sql.replace("SUM", aggregate) if aggregate else sql[4:-1]
+    assert_drift(decide(predicate, condition, exception, source=source))
+
+
+@pytest.mark.parametrize(
+    "predicate,condition,exception",
+    [(PRED, PRED, EXPLICIT_SUM), (NEGATED, TAKE, PRED), (NEGATED, NEGATED, ROW_SUM)],
+)
+def test_sum_wording_requires_one_when(predicate, condition, exception):
+    source = formula(predicate).replace("ELSE", "WHEN col_c = 1 THEN col_b ELSE")
+    assert_drift(decide(predicate, condition, exception, source=source))
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        TAKE.replace(NEGATED, PRED),
+        TAKE.replace("col_b", "col_c"),
+        TAKE.replace("col_a", "col_c"),
+        TAKE.replace("VAL_B", "VAL_C"),
+        TAKE + " /* col_c */",
+        TAKE + ";",
+    ],
+)
+def test_sum_take_requires_exact_when_and_then(condition):
+    assert_drift(decide(NEGATED, condition, "ELSE 0"))
+
+
+def test_sum_take_does_not_prove_unknown():
+    assert_drift(decide(NEGATED, TAKE, PRED))
+
+
+@pytest.mark.parametrize(
+    "predicate,condition,exception",
+    [(PRED, PRED, EXPLICIT_SUM), (NEGATED, TAKE, "ELSE 0"), (NEGATED, NEGATED, ROW_SUM)],
+)
+def test_sum_wording_accepts_matching_nonzero_numeric_else(predicate, condition, exception):
+    source = formula(predicate).replace("ELSE 0", "ELSE 5")
+    result = decide(
+        predicate,
+        condition,
+        exception.replace("0", "5"),
+        source=source,
+        value="5",
+    )
+    assert "s" in result.accepted_source_ids
+
+
+@pytest.mark.parametrize(
+    "predicate,condition,exception,fallback",
+    [
+        (PRED, PRED, EXPLICIT_SUM.replace("0", "'0'"), "'0'"),
+        (PRED, PRED, EXPLICIT_SUM.replace("0", "NULL"), "NULL"),
+        (NEGATED, NEGATED, ROW_SUM.replace("0", "'0'"), "'0'"),
+        (NEGATED, NEGATED, ROW_SUM.replace("0", "NULL"), "NULL"),
+        (NEGATED, TAKE, "ELSE '0'", "'0'"),
+        (NEGATED, TAKE, "ELSE NULL", "NULL"),
+    ],
+)
+def test_sum_action_rejects_matching_nonnumeric_else(predicate, condition, exception, fallback):
+    source = formula(predicate).replace("ELSE 0", f"ELSE {fallback}")
+    assert_drift(decide(predicate, condition, exception, source=source, value=fallback))
+
+
+@pytest.mark.parametrize("predicate,note", [(PRED, EXPLICIT_SUM), (NEGATED, ROW_SUM)])
+@pytest.mark.parametrize("fallback", ["1", "'0'", "NULL"])
+def test_sum_action_requires_matching_numeric_else(predicate, note, fallback):
+    source = formula(predicate).replace("ELSE 0", f"ELSE {fallback}")
+    assert_drift(decide(predicate, predicate, note, source=source))
+
+
+@pytest.mark.parametrize(
+    "predicate,note",
+    [
+        (PRED, EXPLICIT_SUM.replace("0", "1")),
+        (PRED, EXPLICIT_SUM.replace("VAL_B", "VAL_C")),
+        (PRED, EXPLICIT_SUM.replace("col_a", "col_c")),
+        (PRED, EXPLICIT_SUM.replace("('VAL_A'", "(,'VAL_A'")),
+        (PRED, EXPLICIT_SUM + "另加 col_c。"),
+        (PRED, EXPLICIT_SUM.replace(PRED, PRED + " /* col_c */")),
+        (NEGATED, ROW_SUM.replace("0", "1")),
+        (NEGATED, ROW_SUM + ";"),
+        (NEGATED, CLARIFIED_SUM.replace("或未知", "")),
+        (NEGATED, CLARIFIED_SUM.replace("假或", "")),
+    ],
+)
+def test_sum_fallback_requires_exact_proof(predicate, note):
+    assert_drift(decide(predicate, predicate, note))
+
+
+@pytest.mark.parametrize("kind", ["FORMULA", "FACT"])
+def test_multi_when_rejects_compact_take_without_exceptions(kind):
+    source = formula(PRED).replace("ELSE", "WHEN col_c = 1 THEN col_b ELSE")
+    assert_drift(
+        decide(PRED, f"{PRED} 时计入col_b", None, source=source, obligation_kind=kind)
+    )
+
+
+@pytest.mark.parametrize("verb", ["时取", "时计入"])
+def test_quoted_take_verb_inside_literal_does_not_split_predicate(verb):
+    predicate = "NOT col_a IN ('VAL_A时计入X', 'VAL_B')"
+    result = decide(predicate, f"{predicate} {verb} col_b", "ELSE 0")
+    assert "s" in result.accepted_source_ids
+
+
+def test_take_preserves_adjacent_quoted_literals_and_backtick_operands():
+    eq_pred = "col_a = 'VAL_A'"
+    assert "s" in decide(eq_pred, f"{eq_pred} 时取 col_b", "ELSE 0").accepted_source_ids
+    bt_sql = formula(PRED).replace("col_b", "`col_b`")
+    for verb in ("时取", "时计入"):
+        res = decide(PRED, f"{PRED} {verb} `col_b`", "ELSE 0", source=bt_sql)
+        assert "s" in res.accepted_source_ids
+    multi_bt = bt_sql.replace("ELSE", "WHEN col_c = 1 THEN col_d ELSE")
+    for kind in ("FACT", "FORMULA"):
+        assert_drift(
+            decide(PRED, f"{PRED} 时计入`col_b`", None, source=multi_bt, obligation_kind=kind)
+        )
+
+
+@pytest.mark.parametrize(
+    "paired",
+    [
+        f"{PRED} 时不计入 col_b;{ROW_SUM}",
+        f"{ROW_SUM};{PRED} 时不计入 col_b",
+        f"{PRED} 时不计入 col_b;{CLARIFIED_SUM}",
+    ],
+)
+def test_paired_exception_rejects_ascii_semicolon_for_new_wording(paired):
+    assert_drift(decide(NEGATED, TAKE, paired))
+
+
+@pytest.mark.parametrize("space", ["\v", "\f", "\r", "\u00a0"])
+def test_sum_wording_rejects_nonstandard_whitespace(space):
+    assert_drift(decide(PRED, PRED, EXPLICIT_SUM.replace(" 0", space + "0")))
+    assert_drift(decide(NEGATED, TAKE.replace(" col_b", space + "col_b"), "ELSE 0"))
+    assert_drift(decide(NEGATED, NEGATED, ROW_SUM.replace("时", "时" + space)))
+    assert_drift(decide(NEGATED, NEGATED, f"{PRED} 时不计入 col_b；{space}{CLARIFIED_SUM}"))
+    for predicate, condition, exception in (
+        (PRED, PRED, EXPLICIT_SUM),
+        (NEGATED, TAKE, "ELSE 0"),
+        (NEGATED, NEGATED, ROW_SUM),
+    ):
+        bad_sql = formula(predicate).replace("ELSE 0", f"ELSE{space}0")
+        assert_drift(decide(predicate, condition, exception, source=bad_sql))
+    for boundary in (space + TAKE, TAKE + space):
+        claim = SemanticClaimView(
+            "formula",
+            formula(NEGATED),
+            (boundary,),
+            ("ELSE 0",),
+            formula(NEGATED),
+            target="指标甲",
+        )
+        assert _conditional_view(formula(NEGATED), claim).drift
 
 
 def test_implicit_else_does_not_discharge_unknown():
