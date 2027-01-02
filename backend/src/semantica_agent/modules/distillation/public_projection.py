@@ -245,6 +245,19 @@ class InferredDimension(str):
     """Unconfirmed declaration. Preserve origin through the planner's set copies."""
 
 
+def disclosure_identifiers(*groups):
+    """Resolve provenance before equal str and InferredDimension values can collapse."""
+    confirmed, inferred = set(), set()
+    for group in groups:
+        for name in group:
+            if isinstance(name, InferredDimension):
+                inferred.add(name.casefold())
+            else:
+                confirmed.add(name)
+    inferred.difference_update(name.casefold() for name in confirmed)
+    return confirmed | {InferredDimension(name) for name in inferred}
+
+
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 _PHYSICAL_REF = re.compile(rf"{_NAME}(?:\.{_NAME})*")
 _QUOTED_PART = re.compile(rf'([`"\'])({_NAME})\1')
@@ -410,16 +423,37 @@ def _public_qualifier(token, restricted):
             and token[2] not in _SQL_LABELS and re.fullmatch(r"[A-Z]{2,6}", token[2]))
 
 
+def _column_syntax(token):
+    if token[1] or "_" in token[2]:
+        return True
+    left = token.string[:token.start()].rstrip()
+    right = token.string[token.end():].lstrip()
+    return bool(left.endswith((".", "字段", "列")) or right.startswith((".", "字段", "列"))
+                or re.search(r"\b(?:field|column)$", left, re.I | re.ASCII)
+                or re.match(r"(?:field|column)\b", right, re.I | re.ASCII))
+
+
+def _ordinary_word(token):
+    return re.fullmatch(r"[A-Z][a-z]+", token[2]) and not _column_syntax(token)
+
+
 def physical_prose_names(text, restricted):
     # A qualified metadata key has a separate proof path. It cannot supply a column.
     rendered = _KEY_PATH.sub(" ", unicodedata.normalize("NFKC", _rendered(text)))
-    explicit_column = _COLUMN_WORD.search(rendered)
+    restricted = disclosure_identifiers(restricted)
+    # Keep confirmed names visible even within codes. An inferred name only
+    # participates when it occurs independently of a complete document ID.
+    tentative = {str(name) for name in restricted if isinstance(name, InferredDimension)}
     names = set()
     for match in _PROSE_COLUMN.finditer(rendered):
-        if _public_qualifier(match, restricted):
+        if match[2].casefold() in tentative and not _restricted(
+            rendered, (InferredDimension(match[2].casefold()),)
+        ):
+            continue
+        if _ordinary_word(match) or _public_qualifier(match, restricted):
             continue
         folded = match[2].casefold()
-        if folded in restricted or "_" in folded or explicit_column:
+        if folded in restricted or _column_syntax(match):
             names.add(folded)
     return names
 
@@ -449,29 +483,33 @@ def project_column_prose(rule, excerpts, restricted, resolve):
                 and not all(raw.strip() == rule.assertion.strip() for raw in excerpts))):
         return None
     projected = []
-    labels = {}
-    for text in (rule.assertion, *rule.conditions, *rule.exceptions):
+    substituted = False
+    for index, text in enumerate((rule.assertion, *rule.conditions, *rule.exceptions)):
+        if index == 0 and all(raw.strip() == text.strip() for raw in excerpts):
+            text = _LIST_MARKER.sub("", text)
         normalized = unicodedata.normalize("NFKC", _rendered(text))
         if (not re.search(r"[\u3400-\u9fff]{2}", text) or _column_expression(normalized)
                 or any(_PROSE_COLUMN.search(m[0]) for m in _LITERAL.finditer(normalized))):
             return None
+        replacements = {}
         for token in _PROSE_COLUMN.finditer(text):
             name = token[2].casefold()
-            if _public_qualifier(token, restricted):
+            if _ordinary_word(token) or _public_qualifier(token, restricted):
                 continue
-            if name not in restricted:
+            if name not in restricted or not (_column_syntax(token) or token[2].isupper()):
                 return None
             label = resolve(name)
             if not label or not re.search(r"[\u3400-\u9fff]", label):
                 return None
-            labels[name] = label
-        value = _PROSE_COLUMN.sub(lambda m: labels.get(m[2].casefold(), m[0]), text)
+            replacements[token.start()] = label
+            substituted = True
+        value = _PROSE_COLUMN.sub(lambda m, refs=replacements: refs.get(m.start(), m[0]), text)
         normalized = unicodedata.normalize("NFKC", _rendered(value))
         if (_column_expression(normalized) or unsafe_public_text(normalized)
                 or validate_public_content(normalized, restricted_identifiers=restricted)):
             return None
         projected.append(value)
-    return _projected_rule(rule, projected, restricted) if labels else None
+    return _projected_rule(rule, projected, restricted) if substituted else None
 
 
 def attributed_definition(rule) -> AttributedDefinition | None:

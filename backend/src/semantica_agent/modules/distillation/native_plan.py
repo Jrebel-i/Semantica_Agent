@@ -31,6 +31,13 @@ from semantica_agent.modules.semantics.native import (
 from semantica_agent.modules.semantics.physical import matches_value_type
 from semantica_agent.modules.semantics.topics import parse_topic
 from semantica_agent.semantic_audit.binding import _sql_expression
+from semantica_agent.semantic_audit.case_proof import (
+    has_case_fallback_hint,
+    parse_case_spec,
+    parse_condition_case_branch,
+    prove_case_exception_coverage,
+    prove_case_fallback_prose,
+)
 from semantica_agent.semantic_audit.grounding import unwrap_markdown_sql, validate_public_content
 from semantica_agent.semantic_audit.public_text import (
     has_sensitive_content,
@@ -50,7 +57,9 @@ from .evidence_identity import (
 from .feedback import digest
 from .field_label_evidence import (
     _OBSERVATION,
+    TERM_HEADERS,
     PublicFieldResolver,
+    _consistent_grouping_table,
     _fence_states,
     _indented_code,
     _inside_fence,
@@ -71,7 +80,9 @@ from .field_label_evidence import (
     project_dictionary,
     project_dictionary_group,
     structural_field,
+    term_reference,
     unique_dictionary_label,
+    verified_claim_line,
     verified_declaration_lines,
     verified_field_labels,
 )
@@ -89,6 +100,7 @@ from .migration_topics import (
 from .public_projection import (
     _COLUMN_WORD,
     _DIMENSION_HEADER,
+    InferredDimension,
     _identifier_forms,
     _rendered,
     _restricted,
@@ -96,6 +108,7 @@ from .public_projection import (
     _unsafe_attributed_text,
     attributed_definition,
     attributed_fields_safe,
+    disclosure_identifiers,
     equivalent_definition,
     exposes_identifier,
     frontmatter_mapping,
@@ -528,7 +541,7 @@ def _distribution_heading(rule, raw, restricted):
 
 
 def _inferred_dimension(rule):
-    if rule.statement_type != "definition":
+    if rule.statement_type not in ("definition", "boundary"):
         return None
     parts = rule.assertion.strip().splitlines()
     if parts and presentation_heading(parts[0], structural=True):
@@ -569,9 +582,10 @@ def _private_lines(claim, lines, document_lines, heading_only, restricted):
             actual = actual[1:]
         if len(actual) == 3 and re.fullmatch(r"\|(?:\s*:?-+:?\s*\|){4}", actual[1]):
             del actual[1]
-        if len(actual) != 2 or not _DIMENSION_HEADER.fullmatch(actual[0]):
-            return
-        actual = actual[1:]
+        if len(actual) == 2 and _DIMENSION_HEADER.fullmatch(actual[0]):
+            actual = actual[1:]
+        elif claim.statement.statement_type != "boundary" or len(rows) != 1:
+            return  # A row-only boundary still has to prove its frozen capability header.
     if len(actual) == len(expected) + 1 and re.fullmatch(r"\|(?:\s*:?-+:?\s*\|){4}", actual[-2]):
         del actual[-2]
     if actual == expected:
@@ -676,17 +690,33 @@ def _unique_field_label(resolver, reference, *, require_pinned=False):
     return label
 
 
-def _grouping_explanation_matches(declaration, label, field):
+def _project_capability(rule, declaration, label, field):
+    public = project_grouping(rule, field, label)
     if not declaration or declaration.mode != "explained":
-        return True
+        return public
+    name, flag, method, limit = (s.strip() for s in declaration.row[1:-1].split("|"))
+    name = name.strip("`")
     explanation = declaration.explanation.removesuffix("。")
-    return any(
-        re.fullmatch(
-            rf"(?:(?:支持|可)按\s*{re.escape(name)}\s*(?:分组|拆解)|"
-            rf"{re.escape(name)}\s*可(?:分组|拆解))", explanation,
-        )
-        for name in (label, field, f"`{field}`")
+    verb = r"(?:支持|可)" if flag == "✅" else r"(?:不支持|不可|不能)"
+    if limit in ("—", "无"):
+        limitation = r"(?:限制栏未列出额外限制|无额外限制)"
+    elif limit and not _unsafe_attributed_text(limit):
+        limitation = rf"(?:限制(?:栏)?(?:为|[:：])\s*)?{re.escape(limit)}"
+    else:
+        return None
+    match = re.fullmatch(
+        rf"[ \t]*(?:[:：；;]|\r?\n)[ \t]*(?P<body>{re.escape(rule.target)}\s*{verb}按\s*"
+        rf"(?P<column>(?P<tick>`?){re.escape(name)}(?P=tick))\s*(?:维度)?(?:拆解|分组)[，,]\s*"
+        rf"来源为\s*(?P<method>{method})[，,]\s*{limitation})", explanation,
     )
+    if match:
+        # Render the SQL clause as business prose, preserving every verified qualifier.
+        text = (explanation[match.start("body"):match.start("column")] + label
+                + explanation[match.end("column"):match.start("method")]
+                + ("分组子句" if method == "GROUP BY" else method)
+                + explanation[match.end("method"):] + "。")
+        return public.model_copy(update={"assertion": text})
+    return None
 
 
 def _declaration_identifiers(rule):
@@ -1149,7 +1179,7 @@ def _paired_exclusion(text):
 def _fallback_prose(item):
     text = _SQL_STRING_LITERAL.sub("", item).strip()
     return bool(_CASE_NOTE.match(text) or _SUM_NOTE.search(text) or _NATIVE_SUM_NOTE.search(text)
-                or _paired_exclusion(text))
+                or _paired_exclusion(text) or has_case_fallback_hint(text))
 
 
 def _literal_in_membership(test, column=None):
@@ -1326,6 +1356,10 @@ def _public_formula_annotations(rule, *, admitted=False, allowed_subjects=None, 
     operand = case.args["ifs"][0].args["true"]
     matched = 0
     unmatched = 0
+    spec = parse_case_spec(sql)
+    explicit_else = False
+    complete_fallback = False
+    complement = False
     for items, expected in ((rule.conditions, test), (rule.exceptions, inverse)):
         for item in items:
             if _SQL_COMMENT.search(item):
@@ -1359,6 +1393,7 @@ def _public_formula_annotations(rule, *, admitted=False, allowed_subjects=None, 
                             or not _complete_fallback(second, rule, branch, allowed_subjects,
                                                       agg_kind, pinned_pair=pinned_pair)):
                         return None
+                    complement = complete_fallback = True
                     matched += 1
                     continue
                 name = re.escape(operand.sql(dialect="doris"))
@@ -1377,26 +1412,42 @@ def _public_formula_annotations(rule, *, admitted=False, allowed_subjects=None, 
                 if (not exclusion or not _clean_sql_tokens(exclusion[1])
                         or not _exact_expression(exclusion[1], inverse)):
                     return None
+                complement = True
+                matched += 1
+                continue
+            if has_case_fallback_hint(outside):
+                if (expected is test or not pinned_pair or not spec
+                        or not prove_case_fallback_prose(spec, item)):
+                    return None
+                complete_fallback = True
                 matched += 1
                 continue
             if _complete_fallback(
                 item, rule, branch, allowed_subjects, agg_kind, pinned_pair=pinned_pair,
             ):
+                complete_fallback = True
                 matched += 1
                 continue
-            if _fallback_prose(item):
+            if expected is test and re.search(r"\bTHEN\b", outside, re.I):
+                condition = parse_condition_case_branch(item, default_else=fallback)
+                if not spec or not condition or not condition.matches(spec):
+                    return None
+                if condition.explicit_else:
+                    if (not pinned_pair or agg_kind != "SUM"
+                            or not re.match(r"WHEN(?:\s|\()", item.strip(), re.I)):
+                        return None
+                    explicit_else = complete_fallback = True
+                matched += 1
+                continue
+            if expected is not test and spec and prove_case_exception_coverage(
+                spec, item, condition_has_explicit_else=explicit_else,
+            ):
+                complement = True
+                complete_fallback = True
+                matched += 1
+                continue
+            if _fallback_prose(item) or "不在指定集合内" in outside:
                 return None
-            if expected is test and re.search(r"\bTHEN\b", item, re.I):
-                branch_body = re.sub(r"^(?i:WHEN)(?:\s+|(?=\())", "", item.strip(), count=1)
-                annotated = f"CASE WHEN {branch_body} ELSE {fallback} END"
-                exact = _exact_expression(annotated, case)
-                if not exact and branch_body.startswith("(") and not isinstance(test, exp.Paren):
-                    wrapped = case.copy()
-                    wrapped.args["ifs"][0].set("this", exp.Paren(this=test.copy()))
-                    exact = _exact_expression(annotated, wrapped)
-                if exact:
-                    matched += 1
-                    continue
             if "时不计入" in item:
                 if (
                     expected is not inverse or inverse is None or fallback != "0"
@@ -1409,9 +1460,11 @@ def _public_formula_annotations(rule, *, admitted=False, allowed_subjects=None, 
                     return None
                 if not _exact_expression(expression, inverse):
                     return None
+                complement = True
                 matched += 1
                 continue
             if expected is not None and _exact_expression(item, expected):
+                complement |= expected is inverse
                 matched += 1
                 continue
             if _branch_fragment(item) or re.search(
@@ -1421,6 +1474,8 @@ def _public_formula_annotations(rule, *, admitted=False, allowed_subjects=None, 
             unmatched += 1
     if not matched:
         return rule
+    if complement and not complete_fallback:
+        return None
     if unmatched or unwrap_markdown_sql(rule.assertion) != sql:
         return None
     return rule.model_copy(update={"conditions": [], "exceptions": []})
@@ -1911,8 +1966,8 @@ class NativePlan:
         self.excluded_spans = excluded_spans or {}
         self._excluded_indexes = {}
         self.dropped_filter_lines = dropped_filter_lines or {}
-        self.restricted_identifiers = set(restricted_identifiers or ())
-        self._evidence_identifiers = frozenset(evidence_identifiers)
+        self.restricted_identifiers = disclosure_identifiers(restricted_identifiers or ())
+        self._evidence_identifiers = frozenset(disclosure_identifiers(evidence_identifiers))
         self._derived_identifiers = set()
         self._public_rules = {}
         self._metadata_owners = {}
@@ -3260,7 +3315,9 @@ class NativePlan:
             )
         return not is_span_excluded((*pair, number, number), excluded, index)
 
-    def _equivalent_excerpts(self, claim, *, check_excluded=True, single_line=True):
+    def _equivalent_excerpts(
+        self, claim, *, check_excluded=True, single_line=True, claim_line=None,
+    ):
         project = claim.sources[0].anchor.get("project_id")
         if not isinstance(project, str) or not project.strip():
             return ()
@@ -3286,7 +3343,10 @@ class NativePlan:
             if not rows or rows != [line.strip() for line in original.splitlines()]:
                 return ()
             if single_line and len(rows) != 1:
-                return ()
+                if (not claim_line or not check_excluded or len(claim.sources) != 1
+                        or verified_claim_line(claim, source, lines) != claim_line):
+                    return ()
+                original = lines[claim_line - 1]
             excerpts.append(original.strip())
         return excerpts
 
@@ -3355,7 +3415,7 @@ class NativePlan:
         if public:
             self._public_rules[id(claim)] = public
 
-    def _corroborated_table(self, rule, pair, lines, names):
+    def _corroborated_table(self, rule, pair, lines, names, term_owners, chain):
         """Use complete frozen declarations only for label lookup, never as a mapping."""
         ident = r"[A-Za-z_][A-Za-z_0-9]*"
         table = rf"{ident}(?:\.{ident}){{1,2}}"
@@ -3424,6 +3484,29 @@ class NativePlan:
                 return True
             if not all(eligible(n) for n, _ in rows):
                 return False
+            if tuple(rows[0][1]) in TERM_HEADERS:
+                subject = (rule.target, rule.business_domain, rule.applicable_scope)
+                if (len(rows) < 3 or len(rows[1][1]) != 2
+                        or any(not lines[n - 1].strip().startswith("|") for n, _ in rows)
+                        or not all(re.fullmatch(r":?-{3,}:?", c) for c in rows[1][1])):
+                    return False
+                for n, row in rows[2:]:
+                    if len(row) != 2 or not all(row):
+                        return False
+                    if not any(t.casefold() in names for t in re.findall(ident, row[1])):
+                        continue
+                    owners = term_owners.get((pair, n), ())
+                    if len(owners) != 1:
+                        return False
+                    declared, ancestry = next(iter(owners))
+                    if (declared != subject or (not ancestry and chain)
+                            or chain[:len(ancestry)] != ancestry
+                            or not qualified.fullmatch(row[1])
+                            or not record({"target": row[0], "column": row[1]})):
+                        return False
+                return True
+            if any((pair, n) in term_owners for n, _ in rows):
+                return False
             header = [roles.get(key.casefold()) for key in rows[0][1]]
             if "column" in header and all(header):
                 if len(set(header)) != len(header) or len(rows) == 1:
@@ -3437,12 +3520,14 @@ class NativePlan:
                         return False
                 return True
             values = {}
-            for _, row in rows:
+            for n, row in rows:
                 if len(row) != 2:
                     return False
                 key, value = row
                 role = roles.get(key.casefold())
                 if not role and qualified.fullmatch(value):
+                    if "|" in lines[n - 1] and "scope" not in values:
+                        return False
                     if values.get("target", key) != key:
                         return False
                     values["target"] = key
@@ -3503,7 +3588,8 @@ class NativePlan:
             return catalog_names().union(name.casefold() for name in self.restricted_identifiers)
 
         def claim_restricted(claim) -> frozenset[str]:
-            active = {name.casefold() for name in self.restricted_identifiers}
+            active = {name.casefold() for name in self.restricted_identifiers
+                      if not isinstance(name, InferredDimension)}
             for pair in source_pairs(claim):
                 active.update(doc_catalog_names(pair))
             for item in claim.mapping_evidence:
@@ -3512,7 +3598,10 @@ class NativePlan:
                     for table in self.zone_b_catalog.table_candidates(ref):
                         active.update(table.table_fqn.casefold().split("."))
                         active.update(c.casefold() for c in table.columns)
-            return frozenset(active)
+            return frozenset(disclosure_identifiers(
+                active, (name for name in self.restricted_identifiers
+                         if isinstance(name, InferredDimension)),
+            ))
 
         def project_columns(claim, excerpts, resolver):
             if public := project_column_prose(
@@ -3524,6 +3613,11 @@ class NativePlan:
         # Freeze disclosure restrictions before independently routed claims are checked.
         self._public_rules.clear()
         self._metadata_owners.clear()
+        # A str subclass compares equal to an ordinary string. Defer tentative
+        # names until all stronger candidate, declaration and catalog proofs exist.
+        inferred_names = {s.casefold() for s in self.restricted_identifiers
+                          if isinstance(s, InferredDimension)}
+        self.restricted_identifiers.difference_update(inferred_names)
         owners = defaultdict(list)
         for candidate in candidates:
             # Keep physical dimension contributions on the variant. Route the
@@ -3592,8 +3686,17 @@ class NativePlan:
         group_subjects = defaultdict(set)
         dictionaries = {}
         declarations = set()
+        term_owners = defaultdict(set)
+        term_rows = {}
+        documents = {}
         for claim in self.claims:
             rule = claim.statement
+            dimension = _inferred_dimension(rule)
+            if dimension:
+                if dimension[1]:
+                    self.restricted_identifiers.add(dimension[2].casefold())
+                else:
+                    inferred_names.add(dimension[2].casefold())
             if catalog_names():
                 doc_active = set()
                 for pair in source_pairs(claim):
@@ -3612,11 +3715,33 @@ class NativePlan:
                         if doc_active:
                             self.restricted_identifiers.update(doc_active.intersection(tokens))
                         if physical_prose_names(text, frozenset()):
-                            self.restricted_identifiers.update(catalog_names().intersection(tokens))
+                            # Keep catalog collisions visible to disclosure checks, but
+                            # authenticate each occurrence before treating it as a column.
+                            candidates_in_text = catalog_names().intersection(tokens)
+                            physical = physical_prose_names(text, candidates_in_text)
+                            self.restricted_identifiers.update(candidates_in_text & physical)
             identifiers = _declaration_identifiers(rule)
             if identifiers:
                 declarations.add(id(claim))
+                if dimension and not dimension[1]:
+                    identifiers.discard(dimension[2].casefold())
                 self.restricted_identifiers.update(identifiers)
+            if self.zone_b_catalog and (reference := term_reference(claim)):
+                declarations.add(id(claim))
+                source = claim.sources[0]
+                pair = source.anchor.get("doc_id"), source.anchor.get("version_id")
+                lines = self._mapping_lines(pair)
+                if (source.anchor.get("project_id") == self.zone_b_catalog.project_id
+                        and (n := verified_claim_line(claim, source, lines))
+                        and self._equivalent_excerpts(claim, claim_line=n) == [rule.assertion]):
+                    if pair not in documents:
+                        documents[pair] = lines, _heading_chains(lines)
+                    chain = documents[pair][1][n]
+                    if all(self._structural_line_allowed(rule, pair, h) for _, h, _ in chain):
+                        term_owners[pair, n].add(
+                            ((rule.target, rule.business_domain, rule.applicable_scope), chain)
+                        )
+                        term_rows[id(claim)] = reference, chain
             attribution = attributed_definition(rule)
             if (
                 rule.statement_type == "definition" and not rule.formula
@@ -3654,7 +3779,11 @@ class NativePlan:
                 for pair in source_pairs(claim):
                     formulas[pair].append(claim)
 
-        documents = {}
+        confirmed = catalog_names() | {s.casefold() for s in self.restricted_identifiers}
+        self.restricted_identifiers.update(confirmed.intersection(inferred_names))
+        self.restricted_identifiers.update(
+            InferredDimension(name) for name in inferred_names - confirmed
+        )
         resolvers = {}
         dictionary_labels = defaultdict(lambda: defaultdict(set))
         verified_rows = {}
@@ -3761,6 +3890,23 @@ class NativePlan:
                 )) and not _contains_provenance(public):
                     self._public_rules[id(claim)] = public
                 continue
+            if id(claim) in term_rows:
+                reference, chain = term_rows[id(claim)]
+                pair = next(iter(source_pairs(claim)))
+                lines = self._mapping_lines(pair)
+                name = reference.rsplit(".", 1)[1].casefold()
+                source = self._corroborated_table(rule, pair, lines, {name}, term_owners, chain)
+                if source:
+                    resolver = PublicFieldResolver(
+                        None, (), {}, lines, restricted_folded(), self.zone_b_catalog,
+                        standalone=(claim, source),
+                    )
+                    label = _unique_field_label(resolver, reference, require_pinned=True)
+                    if label:
+                        self._public_rules[id(claim)] = rule.model_copy(
+                            update={"assertion": f"{rule.target}：{label}"},
+                        )
+                continue
             observation = None
             heading_only = _distribution_candidate(claim, self._mapping_lines)
             inferred = _inferred_dimension(rule)
@@ -3793,8 +3939,8 @@ class NativePlan:
                     continue
             role = combined[0] if combined else structural_field(rule)
             declaration = grouping_declaration(rule)
-            pinned_group = declaration is not None and declaration.mode in {"table", "prose"}
-            if pinned_group:
+            pinned_group = declaration is not None
+            if declaration:
                 declarations.add(id(claim))
                 if not self.zone_b_catalog:
                     continue
@@ -3812,6 +3958,7 @@ class NativePlan:
                 self._project_attribution(claim, attribution)
                 continue
             if field:
+                self.restricted_identifiers.discard(field)
                 self.restricted_identifiers.add(field)
             pairs = source_pairs(claim)
             if len(pairs) != 1:
@@ -3824,11 +3971,17 @@ class NativePlan:
             document_lines = self.document_lines.get(pair, {})
             excerpts = ()
             if column_prose:
-                excerpts = self._equivalent_excerpts(claim)
-                if not excerpts or _inside_fence(lines, claim.sources[0].anchor["start_line"]):
+                source = claim.sources[0]
+                number = source.anchor["start_line"]
+                if number != source.anchor["end_line"]:
+                    number = verified_claim_line(claim, source, lines)
+                    if not number:
+                        continue
+                excerpts = self._equivalent_excerpts(claim, claim_line=number)
+                if not excerpts or _inside_fence(lines, number):
                     continue
             locations = set(
-                [(claim.sources[0].anchor["start_line"],)] if column_prose else
+                [(number,)] if column_prose else
                 _private_lines(
                     claim, lines, document_lines, heading_only, self.restricted_identifiers
                 )
@@ -3846,10 +3999,12 @@ class NativePlan:
             if len(locations) != 1:
                 continue
             numbers = locations.pop()
-            if declaration and declaration.needs_header and not capability_header(
-                lines, numbers[-1], partial(self._structural_line_allowed, rule, pair),
-            ):
-                continue
+            if declaration and (declaration.needs_header or declaration.mode == "explained"):
+                if not capability_header(
+                    lines, numbers[-1], partial(self._structural_line_allowed, rule, pair),
+                    explained=declaration.mode == "explained",
+                ):
+                    continue
             if not all(self._label_line_allowed(rule, pair, n) for n in numbers):
                 continue
             if attribution:
@@ -3867,6 +4022,16 @@ class NativePlan:
             rooted = bool(chain and chain[0][0] == 1)
             if inferred:
                 if not rooted:
+                    continue
+                if rule.statement_type == "boundary" and (
+                    rule.object.strip("`") != inferred[2]
+                    or rule.applicable_scope != "维度可拆解性"
+                    or not capability_header(lines, numbers[-1], allowed)
+                    or not _consistent_grouping_table(
+                        lines, numbers[-1], inferred[2].casefold(), inferred[0],
+                    )
+                    or _inside_fence(lines, numbers[-1])
+                ):
                     continue
             elif heading_only and rule.statement_type == "boundary" and rooted and len(chain) > 1:
                 # The boundary is complete on this line. Never inspect adjacent rows
@@ -3888,11 +4053,11 @@ class NativePlan:
                 if heading_only and heading != numbers[-1]:
                     continue
             if field and not role and not formulas[pair] and len(claim.sources) == 1:
-                if pinned_group:
+                if declaration:
                     continue
                 labels = dictionary_labels[dictionary_context(claim, pair)]
                 label = unique_dictionary_label(labels, field, self.restricted_identifiers)
-                if label and _grouping_explanation_matches(declaration, label, field):
+                if label:
                     self._public_rules[id(claim)] = project_grouping(rule, field, label)
                 continue
             if column_prose and not formulas[pair]:
@@ -3906,7 +4071,7 @@ class NativePlan:
                 ):
                     continue
                 source = tables[0].table_fqn if len(tables) == 1 else self._corroborated_table(
-                    rule, pair, lines, prose_names,
+                    rule, pair, lines, prose_names, term_owners, chain,
                 )
                 if not source:
                     continue
@@ -4043,8 +4208,8 @@ class NativePlan:
                     variants.add(id(claim))
                 continue
             label = _unique_field_label(resolver, field, require_pinned=pinned_group)
-            if label and _grouping_explanation_matches(declaration, label, field):
-                self._public_rules[id(claim)] = project_grouping(rule, field, label)
+            if label and (public := _project_capability(rule, declaration, label, field)):
+                self._public_rules[id(claim)] = public
 
         # Field resolution may have added restrictions since dictionary projection.
         restricted_folded.cache_clear()
@@ -4964,7 +5129,7 @@ class NativePlan:
                 assertion = _project(
                     rule.assertion,
                     source_text,
-                    self._input_restrictions | self._evidence_identifiers
+                    disclosure_identifiers(self._input_restrictions, self._evidence_identifiers)
                     if dimension
                     else self.restricted_identifiers,
                     allow_expression=True,
@@ -5808,7 +5973,9 @@ class NativePlan:
         # Extraction also discovers physical names. Only explicit restrictions veto
         # the exact logical field occurrence in an admitted executable fact.
         self._input_restrictions = self.restricted_identifiers.copy()
-        self.restricted_identifiers.update(self._evidence_identifiers)
+        self.restricted_identifiers = disclosure_identifiers(
+            self._input_restrictions, self._evidence_identifiers
+        )
         if self.warehouse:
             rejected_declarations = set()
             variants, verified = self._plan_variants(rejected_declarations=rejected_declarations)
