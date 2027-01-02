@@ -8,11 +8,13 @@ from typing import Annotated, Literal, Self
 from unicodedata import normalize
 
 from pydantic import Field, PrivateAttr, model_validator
+from sqlglot import exp
 
 from semantica_agent.semantic_audit.contracts import AuditDefect, Key, Record, Text
 from semantica_agent.semantic_audit.coverage import index_sources
 from semantica_agent.semantic_audit.grounding import (
     _extract_calls,
+    _parse_expression_tree,
     claim_local_prose_fragment_preserved,
     extract_plain_calendar_date_list,
     extract_plain_numeric_facts,
@@ -590,7 +592,10 @@ def _only_declared_identifiers(raw_text, table, column):
     def unquote_declared(match):
         return match[1] if _fold(match[1]) in allowed else match[0]
 
-    text = _QUOTED_PATH.sub(unquote_declared, raw_text)
+    # Only original ASCII capitals can form acronyms. Compatibility letters
+    # still participate in the case-insensitive physical identifier check.
+    text = re.sub(r"[^\x00-\x7f]+", lambda m: normalize("NFKC", m[0]).lower(), raw_text)
+    text = _QUOTED_PATH.sub(unquote_declared, text)
     text = _QUOTED_IDENTIFIER.sub(unquote_declared, text)
     return "`" not in text and all(
         _fold(token[0]) in allowed or _SHORT_ACRONYM.match(text, token.start())
@@ -615,10 +620,17 @@ def _valid_definition_rows(candidate, evidence, span):
     """A metadata binding must cite the whole declaration, in either field order."""
     if not (candidate.proposed_table_ref or candidate.proposed_column):
         return True
-    lines = span.text.splitlines()
+    records = getattr(span, "lines", None)
+    lines = [r["text"] for r in records] if records is not None else span.text.splitlines()
     start = candidate.start_line - span.start_line
     end = candidate.end_line - span.start_line
     if not 0 <= start <= end < len(lines):
+        return False
+    # An empty endpoint has no text to authenticate it independently. Require
+    # the citation to own the section containing that physical line.
+    if records is not None and not lines[end] and (
+        getattr(candidate, "section_id", None) != span.section_id
+    ):
         return False
     if not any("|" in line for line in lines[start : end + 1]):
         return True
@@ -686,7 +698,7 @@ def _valid_definition_rows(candidate, evidence, span):
         cells = table_cells(lines[start], strict=True)
         if start != end or len(cells) != 2 or not table or not column:
             return False
-        value = _fold(cells[1])
+        paths = set(_IDENTIFIER.findall(_unquote_identifier(_fold(cells[1]))))
         return (
             _fold(_cell_content(cells[0])) == _fold(candidate.term or "")
             and all(
@@ -694,8 +706,7 @@ def _valid_definition_rows(candidate, evidence, span):
                 and _only_declared_identifiers(cell, table, column)
                 for cell in cells
             )
-            and _matches_mapping(table, value, identifier=True)
-            and _matches_mapping(column, value, identifier=True)
+            and (f"{table}.{column}" in paths or (table != column and {table, column} <= paths))
         )
     if unsafe or any(len(roles.get(role, ())) != 1 for role in _DEFINITION_KEYS):
         return False
@@ -1431,6 +1442,61 @@ def _inline_originals(source):
     return originals
 
 
+_ALIAS_OWNER = r"((?<![\u4e00-\u9fff])[\u4e00-\u9fff]+|(?<![A-Za-z_0-9])[A-Za-z_][A-Za-z_0-9]*)"
+_ALIAS_NAME = r"([A-Za-z_][A-Za-z_0-9]*)"
+_PAREN_ALIAS = re.compile(rf"{_ALIAS_OWNER}[(（]{_ALIAS_NAME}[)）]")
+_FLAT_ALIAS = re.compile(rf"{_ALIAS_OWNER}[ \t]+{_ALIAS_NAME}")
+_PROSE_ALIAS = re.compile(rf"(?<=[\u4e00-\u9fff])\({_ALIAS_NAME}\)(?![A-Za-z0-9_])")
+
+
+def _alias_drift(source, rendered):
+    """An ASCII call is never a noun phrase, even with the same argument."""
+    source, rendered = (text.strip().rstrip("。.") for text in (source, rendered))
+    if source == rendered or not any(c in source or c in rendered for c in "(（"):
+        return False
+
+    def ascii_calls(text):
+        return [(m[1].casefold(), m[2]) for m in _PAREN_ALIAS.finditer(text) if m[1].isascii()]
+
+    if ascii_calls(source) != ascii_calls(rendered):
+        return True
+
+    def ordered_pairs(text):
+        matches = [
+            *(m for m in _PAREN_ALIAS.finditer(text) if not m[1].isascii()),
+            *(
+                m
+                for m in _FLAT_ALIAS.finditer(text)
+                if not m[1].isascii() and text[m.end():m.end() + 1] not in {"(", "（"}
+            ),
+        ]
+        matches.sort(key=lambda m: m.start())
+        return [(m[1], m[2]) for m in matches]
+
+    source_paren = [(m[1], m[2]) for m in _PAREN_ALIAS.finditer(source) if not m[1].isascii()]
+    rendered_paren = [(m[1], m[2]) for m in _PAREN_ALIAS.finditer(rendered) if not m[1].isascii()]
+    if source_paren == rendered_paren:
+        return False
+    return ordered_pairs(source) != ordered_pairs(rendered)
+
+
+def _prose_restatement(source, rendered):
+    """Compare the complete assertion, including its governor and clause separators."""
+    source, rendered = (text.rstrip("。.") for text in (source, rendered))
+    if _alias_drift(source, rendered):
+        return False
+
+    def canonical(text):
+        if _ASSERTION_CALL.search(text):
+            return text
+        text = _PROSE_ALIAS.sub(r" \1", text)
+        return text.replace("不要", "不得")
+
+    return source != rendered and _outside_inline(source, canonical) == _outside_inline(
+        rendered, canonical
+    )
+
+
 def _assertion_form(part):
     def normalize_clause(text):
         text = re.sub(r"并不是|并非", "不是", text)
@@ -1640,55 +1706,53 @@ def _assertion_view(text):
     return _outside_inline(text, visible)
 
 
-def _is_negative_desc_value(value):
-    parts = list(_assertion_parts(value))
-    if (
-        len(parts) == 3
-        and value == ",".join(parts)
-        and _IDENTIFIER.fullmatch(_fold(parts[0]))
-        and parts[1].startswith("表示")
-        and parts[2].startswith(("不是", "并非"))
-    ):
-        return True
-    return (
-        len(parts) == 2
-        and value == ";".join(parts)
-        and parts[1].startswith("不在本场景声明")
-        and bool(re.fullmatch(r"以\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*为([\u4e00-\u9fff]+)", parts[0]))
-    )
+_EXCLUSION_KEYS = {"不包含", "不包括", "不含", "排除", "剔除"}
 
 
 def _negative_row_forms(cells):
-    """Exact single-sentence alternatives for a complete two-cell assertion."""
+    """None leaves ordinary rows to the clause checks. Otherwise require a full row."""
     if len(cells) != 2 or not all(cells):
-        return set()
+        return None
     key, value = cells
-    if key in {"不包含", "不包括", "不含", "排除", "剔除"}:
+    if key in _EXCLUSION_KEYS:
         return {key + sep + value for sep in ("", ":", ": ")}
-    if (
-        not re.fullmatch(r"[\u4e00-\u9fff]+", key)
-        or _NEGATION.search(key)
-        or _RESTRICTION_LOGIC.search(key)
-        or re.search(r"在|期间|场景|范围|条件|除|成立|[时下中内前后]$", key)
+    value = value.rstrip("。.").rstrip()
+    plain = value
+    if value.count("`") == 2 and _QUOTED_IDENTIFIER.search(value):
+        plain = _inline_text(value)
+
+    # Recognize the protected shape independently of the exact renderings.
+    # A spacing variant must never fall through to isolated clause matching.
+    shape = re.sub(r"\s+", "", value)
+    if not (
+        re.search(r",表示.+,(?:不是|并非)", shape)
+        or re.search(r";(?:不在本场景声明|不据此声明)", shape)
     ):
-        return set()
-    # Only a nominal label may be detached. Keep the identifier, both
-    # arguments and their order when joining the descriptive clauses.
-    parts = list(_assertion_parts(value))
-    if (
+        return None
+    forms = {key + sep + v for sep in (":", ": ") for v in (value, plain)}
+    # Only explicit nominal labels with an optional enumeration may detach.
+    if not re.fullmatch(r"(?:字段|属性|名称|项)[甲乙丙丁戊己庚辛壬癸一二三四五六七八九十]?", key):
+        return forms
+    parts = list(_assertion_parts(plain))
+    description = (
         len(parts) == 3
-        and value == ",".join(parts)
+        and plain == ",".join(parts)
         and _IDENTIFIER.fullmatch(_fold(parts[0]))
         and parts[1].startswith("表示")
         and parts[2].startswith(("不是", "并非"))
-    ):
-        return {f"{parts[0]} {parts[1]},{verb}{parts[2][2:]}" for verb in ("不是", "并非")}
-    if len(parts) == 2 and value == ";".join(parts) and parts[1].startswith("不在本场景声明"):
-        match = re.fullmatch(r"以\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*为([\u4e00-\u9fff]+)", parts[0])
-        if match and key.startswith(match[2]):
-            conclusion = parts[1].removeprefix("不在本场景")
-            return {f"{match[2]}为 {match[1]},不据此{conclusion}"}
-    return set()
+    )
+    declaration = (
+        len(parts) == 2
+        and plain == ";".join(parts)
+        and parts[1].startswith("不在本场景声明")
+        and re.fullmatch(r"以\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*为([\u4e00-\u9fff]+)", parts[0])
+    )
+    if description:
+        forms.update(f"{parts[0]} {parts[1]},{verb}{parts[2][2:]}" for verb in ("不是", "并非"))
+    elif declaration and key.startswith(declaration[2]):
+        conclusion = parts[1].removeprefix("不在本场景")
+        forms.add(f"{declaration[2]}为 {declaration[1]},不据此{conclusion}")
+    return forms
 
 
 def _assertion_polarity(assertion, src, linked, anchor, span, proved_rows, fenced_lines, sections):
@@ -1767,9 +1831,6 @@ def _assertion_polarity(assertion, src, linked, anchor, span, proved_rows, fence
         ):
             continue
         row_forms = _negative_row_forms(cells)
-        require_full_row = bool(row_forms) or (
-            len(cells) == 2 and all(cells) and _is_negative_desc_value(cells[1])
-        )
         proved = False
         for claim in linked:
             owns = (
@@ -1782,6 +1843,8 @@ def _assertion_polarity(assertion, src, linked, anchor, span, proved_rows, fence
                 for v in (summary, *claim.conditions, *claim.exceptions)
                 if v
             ]
+            if owns and not cells and _prose_restatement(line, substantive[0]):
+                substantive[0] = line
             scope = claim.applicable_scope
             if scope:
                 title = _assertion_view(scope).strip()
@@ -1805,8 +1868,15 @@ def _assertion_polarity(assertion, src, linked, anchor, span, proved_rows, fence
                 for v in (scope, claim.effective_from, claim.effective_to)
                 if v
             ]
-            if owns and require_full_row:
-                if row_forms and len(fields) == 1 and substantive[0] in row_forms:
+            if owns and row_forms is not None:
+                rendered = substantive[0]
+                subject = getattr(claim, "normalized_term", "")
+                if (
+                    cells[0] in _EXCLUSION_KEYS and subject and rendered not in row_forms
+                    and rendered.startswith(subject)
+                ):
+                    rendered = rendered[len(subject):]
+                if len(fields) == 1 and rendered in row_forms:
                     proved = True
                     continue
                 if substantive[0] != line or any(value not in context[1:] for value in fields[1:]):
@@ -1996,6 +2066,46 @@ def _assertion_polarity(assertion, src, linked, anchor, span, proved_rows, fence
     return True
 
 
+def _searched_case_polarity(source, anchor, span, linked):
+    """Only an intact searched CASE supplies implicit polarity without a marker."""
+    sql = source.strip()
+    if not re.match(r"(?:SUM\s*\(\s*)?CASE\s+WHEN\b", sql, re.I):
+        return None
+    if (
+        span is None
+        or len(linked) != 1
+        or getattr(anchor, "text", None) != source
+        or re.search(r"--|/\*|#|;", sql)
+    ):
+        return False
+    claim = linked[0]
+    if not (
+        anchor.source_id == span.source_id
+        and anchor.section_id == span.section_id == claim.section_id
+        and claim.start_line == anchor.start_line
+        and claim.end_line == anchor.end_line
+        and claim.start_offset == anchor.start_offset
+        and claim.end_offset == anchor.end_offset
+        and _contains(span, claim)
+        and _anchored(claim, span) == anchor.text
+        and claim.summary_claim.strip() == sql
+        and not (
+            claim.conditions or claim.exceptions or claim.applicable_scope
+            or claim.effective_from or claim.effective_to
+        )
+    ):
+        return False
+    tree = _parse_expression_tree(sql, allow_placeholder=False)
+    case = tree.this if isinstance(tree, exp.Sum) else tree
+    return (
+        isinstance(case, exp.Case)
+        and case.this is None
+        and len(list(case.find_all(exp.Case))) == 1
+        and len(case.args.get("ifs", ())) == 1
+        and isinstance(case.args.get("default"), (exp.Literal, exp.Boolean, exp.Null))
+    )
+
+
 def _negation_preserved(
     src,
     linked,
@@ -2006,6 +2116,7 @@ def _negation_preserved(
     proved_rows=(),
     fenced_lines=None,
     sections=None,
+    case_source=None,
 ):
     if assertion:
         result = _assertion_polarity(
@@ -2013,6 +2124,10 @@ def _negation_preserved(
         )
         if result is not None:
             return result
+    if case_source and not _NEGATION.search(case_source):
+        polarity = _searched_case_polarity(case_source, anchor, span, linked)
+        if polarity is not None:
+            return polarity
     terms = _terms(src)
 
     def related(value):
@@ -3062,6 +3177,31 @@ def _heading_ordinal_preserved(source, summary):
         rendered = rendered[:-1]
     if body == rendered:
         return True
+
+    def presentation(text):
+        # Preserve the complete argument list of every executable call. Only
+        # prose parentheses and the spaces touching a circled ordinal may vary.
+        chunks = []
+        depth = start = 0
+        for token in re.finditer(r"[A-Za-z_][A-Za-z_0-9]*[ \t]*[(（]|[()（）]", text):
+            if not depth and len(token[0]) > 1:
+                chunks.append(prose(text[start:token.start()]))
+                start = token.start()
+                depth = 1
+            elif depth:
+                depth += 1 if token[0][-1] in "(（" else -1
+                if not depth:
+                    chunks.append(text[start:token.end()])
+                    start = token.end()
+        chunks.append(text[start:] if depth else prose(text[start:]))
+        return "".join(chunks)
+
+    def prose(text):
+        text = text.translate(str.maketrans("（）", "()"))
+        return re.sub(r"[ \t]*([①-⑳])[ \t]*", r"\1", text)
+
+    if _outside_inline(body, presentation) == _outside_inline(rendered, presentation):
+        return True
     if re.search(r"[①-⑳]{2}", body) or any(
         _CIRCLED_ORDINAL.search(token[0]) for token in _INLINE_TOKEN.finditer(body)
     ):
@@ -3398,6 +3538,11 @@ def trace_defects(
             fenced_lines=fenced_lines,
             sections=sections,
             assertion=assertion,
+            case_source=(
+                o.source_span
+                if not legacy and (o.kind == "EXCEPTION" or o.polarity == "EXCLUDED")
+                else None
+            ),
         ):
             yield defect("NEGATION_INVERSION", quote=o.source_span)
         if (
@@ -3471,7 +3616,20 @@ def trace_defects(
                 )
             return
         norm_intervals = frozenset(intervals) if intervals else None
-        if lit_norm and _extract_calls(lit_norm):
+        # Coverage has proved both cells of each physical row, including all
+        # structured repetitions. A FACT about the note owns no sibling SQL calls.
+        proved_note = (
+            rendering is not None and o.kind == "FACT" and lit_norm
+            and any(
+                len(row.cells) == 2
+                and _COMPARISON.search(_predicate_syntax(_cell_content(row.cells[0])))
+                and _cell_content(row.cells[1]) == o.value_or_operator
+                for row in rows.values()
+            )
+        )
+        if proved_note:
+            calls = ((original, related_text, norm_intervals, related_claims),)
+        elif lit_norm and _extract_calls(lit_norm):
             calls = (
                 (lit_norm, local_text, None, linked),
                 (original, related_text, norm_intervals, related_claims),
@@ -3512,22 +3670,38 @@ def trace_defects(
             )
             results = structured_cache.get(key)
             if results is None:
+                ordinal = (
+                    raw_src is not None
+                    and _HEADING_PREFIX.match(o.source_span)
+                    and _CIRCLED_ORDINAL.search(o.source_span)
+                )
+                preserved = ordinal and heading_lines and _heading_ordinal_preserved(*heading_lines)
+                comparison_claims = claim_scope
+                alias_drift = False
+                if raw_src is not None and len(claim_scope) == 1:
+                    summary = project_markdown(claim_scope[0].summary_claim)
+                    alias_drift = _alias_drift(raw_src, summary)
+                    # The shared checker also reads claim fields. Restore both
+                    # views only for a complete, presentation-only restatement.
+                    if not alias_drift and actual == _normalize_bounds(summary) and (
+                        preserved or (
+                            _PROSE_ALIAS.search(expected + actual)
+                            and _prose_restatement(expected, actual)
+                        )
+                    ):
+                        actual = expected
+                        comparison_claims = [raw_src]
                 results = tuple(
                     structured_defects(
                         expected,
                         actual,
                         intervals=call_intervals,
-                        claims=claim_scope,
+                        claims=comparison_claims,
                         raw_source=raw_src,
                         heading_lines=heading_lines,
                     )
                 )
-                if (
-                    raw_src is not None
-                    and _HEADING_PREFIX.match(o.source_span)
-                    and _CIRCLED_ORDINAL.search(o.source_span)
-                    and (not heading_lines or not _heading_ordinal_preserved(*heading_lines))
-                ):
+                if alias_drift or (ordinal and not preserved):
                     results += (defect("FORMULA_OR_UNIT_DRIFT", quote=o.source_span),)
                 structured_cache[key] = results
             for item in results:
