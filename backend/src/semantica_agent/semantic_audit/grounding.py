@@ -1208,6 +1208,11 @@ def _malformed_filter_annotation(source, literal):
     for cell in source.strip().removeprefix("|").split("|")[1:]:
         note = cell.strip()
         match = _PROSE_REGION.fullmatch(note)
+        if (
+            not match and re.search(r"筛选|过滤", note) and any(ch in note for ch in "()（）")
+            and (not literal or literal == source or literal in note or note in literal)
+        ):
+            return True
         if match and re.search(r"筛选|过滤", match[1]) and (
             literal == source or _annotation_literal(note, match[2], literal)
         ):
@@ -1292,19 +1297,41 @@ def _annotation_heading(scope, target):
     return bool(heading and heading[1] == target and _safe_heading_label(target))
 
 
+def _predicate_column_name(predicate: str) -> str | None:
+    expr = _sql_expression(predicate)
+    if expr is None:
+        return None
+    inner = expr.unnest()
+    if isinstance(inner, exp.Not):
+        inner = inner.this.unnest()
+    if not isinstance(inner, exp.Predicate) or not isinstance(inner.this, exp.Column):
+        return None
+    cols = list(expr.find_all(exp.Column))
+    if len(cols) != 1 or cols[0] is not inner.this or not inner.this.name:
+        return None
+    if any("." in part.name for part in inner.this.parts):
+        return None
+    return ".".join(part.name for part in inner.this.parts)
+
+
 def _annotation_owner_matches(claim, target, predicate):
     if claim.target and claim.target != target:
         return False
     name = claim.object_name.strip()
-    return not name or name == target or (
-        claim.statement_type == "definition" and name == predicate
+    if not name or name == target:
+        return True
+    if claim.statement_type == "definition" and name == predicate:
+        return True
+    return (
+        bool(target) and claim.target == target and claim.statement_type == "filter"
+        and name == _predicate_column_name(predicate)
     )
 
 
 def _annotation_role_matches(note, label):
     return not (
         re.search(r"默认|可选|示例", note)
-        and re.search(r"强制|必选|必填|必须|排除|非默认", label)
+        and re.search(r"强制|必选|必填|必须|应当|一律|禁止|不得|排除|非默认", label)
     )
 
 
@@ -1324,7 +1351,9 @@ def _filter_annotation_preserved(row, claims, *, source=None):
             or (
                 claim.conditions == (predicate,)
                 and source is not None
-                and claim.assertion.strip() == source.strip()
+                and claim.assertion.strip() in (
+                    source.strip(), source.strip().removeprefix("|").removesuffix("|").strip()
+                )
                 and (not claim.scope or _annotation_heading(claim.scope, claim.target))
             )
         )

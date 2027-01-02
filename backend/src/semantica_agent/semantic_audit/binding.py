@@ -36,6 +36,7 @@ from .grounding import (
     _filter_note_preserved,
     _malformed_filter_annotation,
     _outside_quotes,
+    _predicate_column_name,
     _safe_heading_label,
     _split_predicate_row,
     _sql_annotations,
@@ -2500,28 +2501,121 @@ _BOUND_DIRECTIONS = {
 _BOUND = re.compile("|".join(map(re.escape, _BOUND_DIRECTIONS)))
 
 
-def _bound_field_matches(prefix, column, note):
-    if not prefix:
-        return True
-    if not column.isascii():
-        return prefix == column
-    if prefix in {"筛选", "过滤"}:
-        return True
+def _bound_prose_field_matches(field, note):
     if not (
-        re.fullmatch(r"[\u4e00-\u9fff]{0,8}(?:时间|日期)", prefix)
-        and prefix[-2:] in note
-        and _safe_heading_label(prefix)
-        and not re.search(r"指标|主题|对象|的", prefix)
+        re.fullmatch(r"[\u4e00-\u9fff]{0,8}(?:时间|日期)", field)
+        and field[-2:] in note
+        and _safe_heading_label(field)
+        and not re.search(r"指标|主题|对象|的", field)
     ):
         return False
     note_head = re.split(r"[（(]", note, maxsplit=1)[0]
-    specific = re.search(r"([\u4e00-\u9fff]+(?:时间|日期))", note_head)
-    if specific and specific[1] not in {"时间", "日期"}:
-        return prefix in {specific[1], specific[1][-2:]}
+    specific = re.search(r"[\u4e00-\u9fff]+(?:时间|日期)", note_head)
+    return not specific or field in {specific[0], specific[0][-2:]}
+
+
+def _without_variant(label):
+    return re.sub(r"^(?:口径变体|指标变体)的?", "", label.strip()).strip()
+
+
+def _bound_field_matches(prefix, column, note):
+    cleaned = _without_variant(prefix).removesuffix("的").strip()
+    if not cleaned:
+        return True
+    if not column.isascii():
+        return cleaned == column
+    if re.search(r"[A-Za-z0-9_]", cleaned):
+        match = re.fullmatch(rf"{re.escape(column)}(?!\w)(?:\s*(.+))?", cleaned)
+        if not match:
+            return False
+        cleaned = (match[1] or "").strip().removesuffix("的").strip()
+    stem = re.sub(r"(?:筛选|过滤)$", "", cleaned).strip()
+    return not stem or _bound_prose_field_matches(stem, note)
+
+
+def _bound_role_matches(role, note):
+    if role in {"", "说明", "取值", "的取值"}:
+        return True
+    match = re.fullmatch(r"的?(取值|筛选|过滤|参数|示例|时间|日期)(说明|值)", role)
+    if not match:
+        return False
+    qualifier, head = match.groups()
+    if qualifier == "取值" and head == "值":
+        return False
+    return qualifier not in {"时间", "日期"} or qualifier in note
+
+
+def _neutral_annotation_rest(rest, note, *, require_note_category=True):
+    if not rest:
+        return True
+    note_head = re.split(r"[（(]", note, maxsplit=1)[0].strip()
+    if not _annotation_role_matches(note, rest):
+        return False
+    suffix = r"的?(?:条件|说明|取值|(?:取值|筛选|过滤|参数|示例)说明|(?:参数|筛选|过滤|示例)值)"
+    return bool(
+        rest == note_head
+        or (
+            note_head and rest.startswith(note_head)
+            and re.fullmatch(suffix, rest[len(note_head):])
+        )
+        or (
+            re.fullmatch(rf"(?:(?:时间|日期)?(?:筛选|过滤))?(?:{suffix})?", rest)
+            and (
+                not require_note_category
+                or all(word not in rest or word in note_head for word in ("时间", "日期"))
+            )
+        )
+    )
+
+
+def _column_annotation_facet(facet, predicate, note):
+    column = _predicate_column_name(predicate)
+    if not column:
+        return False
+    boundary = r"(?!\w)" if column.isascii() else ""
+    match = re.fullmatch(
+        rf"{re.escape(column)}{boundary}(?:\s*(.+))?", _without_variant(facet)
+    )
+    if not match:
+        return False
+    rest = (match[1] or "").strip().removeprefix("的").strip()
+    return _neutral_annotation_rest(rest, note, require_note_category=True)
+
+
+def _annotation_peers_valid(claim, target, cells, content, related):
+    predicate, note = cells
+    for peer in related:
+        if (
+            peer.target != target or (not target and (peer.object_name or peer.scope))
+            or not _annotation_owner_matches(peer, target, predicate)
+            or not _annotation_role_matches(note, peer.scope)
+            or peer.interval != claim.interval or (peer.scope and peer.scope != claim.scope)
+        ):
+            return False
+        if peer is claim:
+            continue
+        if peer.exceptions or any(field != predicate for field in peer.filters):
+            return False
+        same_row = _table_cells(peer.assertion) == cells
+        if peer.statement_type == "filter":
+            if peer.formula:
+                if not _filter_formula_preserved(" | ".join(cells), peer, ""):
+                    return False
+            elif not same_row or peer.conditions not in (cells, (predicate,), (predicate, content)):
+                return False
+        else:
+            note_only = peer.statement_type == "definition" and peer.assertion.strip() == note
+            if peer.formula or not (same_row or note_only):
+                return False
+            if peer.conditions not in (
+                (), (predicate,), (note,), (content,), cells, (predicate, content)
+            ):
+                return False
     return True
 
 
-def _annotation_owner(obligation, claim, cells, related):
+def _annotation_owner(obligation, claim, row, related):
+    cells, content = row
     owner = obligation.applies_to or ""
     target = claim.target
     predicate, note = cells
@@ -2535,36 +2629,54 @@ def _annotation_owner(obligation, claim, cells, related):
         elif label.endswith(target):
             facet = label[: -len(target)].removesuffix("的")
     bounds = _BOUND.findall(owner if facet is None else facet)
+    neutral = obligation.kind in {"CONDITION", "SCOPE"} and obligation.polarity == "NEUTRAL"
     if not bounds:
         # Only an unqualified owner can be inherited from a complete annotation.
-        if not target and not claim.scope and len(claim.conditions) == 2 and "的" not in owner:
-            return True
-        return _describes_target(owner, target)
-    if not target or facet is None or len(bounds) != 1:
-        return False
-    prefix, bound, role = facet.partition(bounds[0])
-    comparison = _sql_expression(predicate).unnest()
-    if not bound or not isinstance(comparison, _BOUND_DIRECTIONS[bound]):
-        return False
-    rhs = comparison.expression.unnest()
-    return (
-        obligation.kind == "FACT" and obligation.polarity != "EXCLUDED"
-        and isinstance(comparison.this, exp.Column)
-        and (
-            isinstance(rhs, (exp.Literal, exp.Func, exp.Placeholder, exp.Parameter))
-            or (isinstance(rhs, exp.Neg) and isinstance(rhs.this, exp.Literal))
-        )
-        and _bound_field_matches(prefix, comparison.this.name, note)
-        and (
-            role in {"", "说明"}
-            or re.fullmatch(r"的(?:取值|筛选|参数|示例)说明", role) is not None
-        )
-        and all(
-            _annotation_owner_matches(c, target, predicate)
-            and c.interval == claim.interval
-            and (not c.scope or c.scope == claim.scope)
-            for c in related
-        )
+        if not target:
+            if claim.scope or claim.object_name or len(claim.conditions) != 2:
+                return False
+            if owner and not (
+                re.fullmatch(r"[\u4e00-\u9fff]{1,16}", owner) and _safe_heading_label(owner)
+                and not re.search(r"的|强制|必填|必选|筛选|过滤|要求|应|须", owner)
+                and len(re.findall(r"指标|主题|对象", owner)) <= 1
+            ):
+                return False
+        elif owner not in {"", target, f"针对{target}"}:
+            if facet is None:
+                return False
+            if not (
+                (obligation.kind in {"FACT", "CLASSIFICATION"} or neutral)
+                and _column_annotation_facet(facet, predicate, note)
+            ) and not (
+                _describes_target(owner, target)
+                and _neutral_annotation_rest(
+                    _without_variant(facet), note, require_note_category=False
+                )
+            ):
+                return False
+    else:
+        if not target or facet is None or len(bounds) != 1:
+            return False
+        prefix, bound, role = facet.partition(bounds[0])
+        column = _predicate_column_name(predicate)
+        if not column:
+            return False
+        comparison = _sql_expression(predicate).unnest()
+        if not bound or not isinstance(comparison, _BOUND_DIRECTIONS[bound]):
+            return False
+        rhs = comparison.expression.unnest()
+        if not (
+            (obligation.kind == "FACT" or neutral)
+            and (
+                isinstance(rhs, (exp.Literal, exp.Func, exp.Placeholder, exp.Parameter))
+                or (isinstance(rhs, exp.Neg) and isinstance(rhs.this, exp.Literal))
+            )
+            and _bound_field_matches(prefix, column, note)
+            and _bound_role_matches(role, note)
+        ):
+            return False
+    return obligation.polarity != "EXCLUDED" and _annotation_peers_valid(
+        claim, target, cells, content, related
     )
 
 
@@ -2577,11 +2689,22 @@ def _filter_annotation_fact(row, claims, obligation, source, related) -> bool:
             obligation.kind == "FACT" and obligation.polarity != "EXCLUDED"
             and _definition_annotation_preserved(row, claim, related, source=source)
         )
+    elif claim.statement_type == "filter" and claim.formula:
+        (predicate, note), _ = row
+        preserved = (
+            obligation.kind in {"CONDITION", "SCOPE"} and obligation.polarity == "NEUTRAL"
+            and any(name.isascii() for _, name, _ in _extract_calls(predicate))
+            and _filter_formula_preserved(source, claim, "")
+            and not any(claim.interval)
+            and _annotation_owner_matches(claim, claim.target, predicate)
+            and _annotation_role_matches(note, claim.scope)
+            and _annotation_metadata_preserved(claim)
+        )
     else:
         preserved = _filter_annotation_preserved(
             row, claims, source=source
         ) and _annotation_metadata_preserved(claim)
-    return preserved and _annotation_owner(obligation, claim, row[0], related)
+    return preserved and _annotation_owner(obligation, claim, row, related)
 
 
 def _filter_formula_preserved(original, claim, literal):
@@ -4309,15 +4432,43 @@ def validate_semantic_binding(
         return defect("MISSING_OBLIGATION")
     line_start = evidence.start_offset in (None, 0)
     raw_literal = obligation.value_or_operator or ""
-    annotation = (
-        _filter_annotation_row(evidence.text, raw_literal)
-        if kind in {"FACT", "CLASSIFICATION"} else None
-    )
-    if (
-        annotation is None and kind == "FACT"
-        and _malformed_filter_annotation(evidence.text, raw_literal)
-    ):
-        return defect("FORMULA_OR_UNIT_DRIFT")
+    neutral_annotation = kind in {"CONDITION", "SCOPE"} and obligation.polarity == "NEUTRAL"
+    annotation = None
+    if kind in {"FACT", "CLASSIFICATION", "CONDITION", "SCOPE"} and "|" in evidence.text:
+        row = _filter_annotation_row(evidence.text, raw_literal)
+        row_any = row
+        if row_any is None and (cells := _table_cells(evidence.text)):
+            note_head = re.split(r"[（(]", cells[1], maxsplit=1)[0].strip()
+            if raw_literal in {"", evidence.text, cells[1], note_head}:
+                row_any = _filter_annotation_row(evidence.text, cells[1])
+        if kind in {"CONDITION", "SCOPE"} and (required or excluded) and row_any:
+            if excluded or not (
+                kind == "CONDITION"
+                and row is not None
+                and not re.search(r"可选|默认|不固定", row[0][1])
+                and any(c.statement_type == "filter" and c.formula for c in linked_claims)
+                and all(
+                    c.statement_type == "filter"
+                    and c.formula
+                    and _filter_formula_preserved(evidence.text, c, "")
+                    and _annotation_owner(obligation, c, row, related_claims)
+                    for c in linked_claims
+                )
+            ):
+                return defect("FORMULA_OR_UNIT_DRIFT")
+        if kind in {"FACT", "CLASSIFICATION"} or neutral_annotation:
+            annotation = row
+            if annotation is None and _malformed_filter_annotation(evidence.text, raw_literal):
+                return defect("FORMULA_OR_UNIT_DRIFT")
+            if annotation is None and row_any is not None and (
+                not raw_literal
+                or any(
+                    c.statement_type == "definition"
+                    or not _annotation_owner(obligation, c, row_any, related_claims)
+                    for c in linked_claims
+                )
+            ):
+                annotation = row_any
     if annotation is not None:
         cells, content = annotation
         if any(
@@ -5102,7 +5253,7 @@ def validate_semantic_binding(
                 trigger_proved = True
     if (
         kind == "CONDITION"
-        and not (selection or trigger_proved or filter_note)
+        and not (selection or trigger_proved or filter_note or annotation)
         and not excluded
         and literal
         and "|" in original
@@ -5128,7 +5279,7 @@ def validate_semantic_binding(
             for c in linked_claims
         ):
             return defect("CONDITION_OMISSION")
-    numeric_predicate = kind == "CONDITION" and literal_numbers and not excluded
+    numeric_predicate = kind == "CONDITION" and literal_numbers and not excluded and not annotation
     if numeric_predicate:
         text = _structured_predicates(linked_claims, visible_source, original)
         if not text:

@@ -1,4 +1,4 @@
-"""Synthetic FACT ownership checks for two-cell predicate rows."""
+"""Synthetic ownership checks for two-cell predicate rows."""
 
 from dataclasses import replace
 
@@ -400,3 +400,355 @@ def test_direction_word_inside_exact_target_name_is_not_treated_as_bound_facet(t
     claim = replace(time_filter("<="), target=target, scope=f"主题：{target}")
     assert not bind(item(claim.assertion, "FACT", EXAMPLE, target), claim)
     assert not bind(item(claim.assertion, "FACT", EXAMPLE, f"{target}的取值说明"), claim)
+
+
+@pytest.mark.parametrize(
+    "target,name,valid",
+    [
+        ("指标甲", "col_t", True),
+        ("指标甲", "col_b", False),
+        ("指标甲", "指标乙", False),
+        ("", "col_t", False),
+    ],
+)
+def test_filter_object_requires_its_target_and_exact_column(target, name, valid):
+    claim = replace(time_filter("<="), target=target, object_name=name, scope="")
+    obligation = item(claim.assertion, "FACT", EXAMPLE, "指标甲时间上界说明")
+    assert bool(bind(obligation, claim)) is not valid
+    defects = structured_defects(EXAMPLE, claim.text, raw_source=claim.assertion, claims=[claim])
+    assert bool(defects) is not valid
+
+
+def test_only_filter_can_name_the_predicate_column_in_a_pair():
+    witness = replace(FILTER, object_name="col_a")
+    obligation = item(ROW, "FACT", NOTE)
+    assert not bind(obligation, DEFINITION, related=(witness,))
+    assert not pair_defects(DEFINITION, witness)
+    definition = replace(DEFINITION, object_name="col_a")
+    assert bind(obligation, definition, related=(witness,))
+    assert pair_defects(definition, witness)
+
+
+@pytest.mark.parametrize(
+    "owner",
+    [
+        "指标甲口径变体的 col_t 筛选上界的时间值",
+        "指标甲时间筛选的上界参数值",
+        "指标甲时间筛选的上界取值",
+        "指标甲的时间筛选上界取值",
+        "指标甲的 col_t 上界筛选值",
+        "指标甲的 col_t 上限取值",
+        "指标甲的 col_t 时间筛选上界取值",
+        "指标甲的 col_t 时间上界取值",
+        "指标甲时间上界的筛选值",
+        "指标甲的完成时间上界取值",
+        "指标甲的完成时间筛选上界取值",
+        "指标甲指标变体的过滤上界的取值",
+    ],
+)
+@pytest.mark.parametrize("op,direction", [("<=", "上"), (">=", "下")])
+def test_qualified_bound_requires_matching_direction(owner, op, direction):
+    claim = time_filter(op)
+    for word in ("上", "下"):
+        obligation = item(claim.assertion, "FACT", "值仅示例", owner.replace("上", word))
+        assert bool(bind(obligation, claim)) == (word != direction)
+
+
+@pytest.mark.parametrize(
+    "facet",
+    [
+        "col_b 上界筛选值",
+        "col_t2 上界取值",
+        "col_t col_b 上界取值",
+        "时间筛选筛选上界",
+        "的筛选上界",
+        "col_t 上界取值值",
+        "col_t 上界的日期值",
+    ],
+)
+def test_bound_rejects_invalid_field_or_role(facet):
+    claim = time_filter("<=")
+    assert bind(item(claim.assertion, "FACT", EXAMPLE, f"指标甲的 {facet}"), claim)
+
+
+@pytest.mark.parametrize(
+    "predicate,head,facet,valid",
+    [
+        ("col_t <= 1", "业务筛选", "筛选上界的时间值", False),
+        ("col_t <= ?", "开始时间筛选", "结束时间上界取值", False),
+        ("col_t <= ?", "开始时间筛选", "开始时间上界取值", True),
+        ("col_t <= ?", "开始时间筛选", "时间上界取值", True),
+        ("col_t = ?", "开始时间筛选", "结束时间筛选", False),
+        ("col_t = ?", "开始时间筛选", "开始时间筛选说明", True),
+        ("col_t = ?", "开始时间筛选", "日期筛选", False),
+    ],
+)
+def test_column_qualifier_must_agree_with_note(predicate, head, facet, valid):
+    row = f"| {predicate} | {head}(值仅示例) |"
+    claim = Claim("filter", row, (predicate,), target="指标甲")
+    obligation = item(row, "FACT", "值仅示例", f"指标甲的 col_t {facet}")
+    assert bool(bind(obligation, claim)) is not valid
+
+
+@pytest.mark.parametrize("kind", ["CONDITION", "SCOPE"])
+@pytest.mark.parametrize("outer_pipes", [True, False])
+@pytest.mark.parametrize(
+    "claim,literal,owner",
+    [
+        (time_filter("<="), EXAMPLE, "指标甲口径变体的 col_t 筛选上界的时间值"),
+        (time_filter("<="), "值仅示例", "指标甲时间筛选的上界取值"),
+        (replace(FILTER, conditions=(PRED,)), "≥90%固定", "指标甲的 col_a 默认筛选"),
+    ],
+)
+def test_neutral_annotation_preserves_both_cells(kind, outer_pipes, claim, literal, owner):
+    row = claim.assertion
+    if not outer_pipes:
+        claim = replace(claim, assertion=row.strip("| "))
+    obligation = item(row, kind, literal, owner, "NEUTRAL")
+    assert not bind(obligation, claim)
+    assert bind(obligation, replace(claim, assertion=claim.assertion.replace(literal, "值乙")))
+    if literal == "≥90%固定":
+        for changed in ("≥80%固定", "≤90%固定"):
+            bad = replace(claim, assertion=claim.assertion.replace(literal, changed))
+            assert bind(obligation, bad)
+
+
+@pytest.mark.parametrize("kind", ["CONDITION", "SCOPE"])
+def test_neutral_annotation_rejects_malformed_predicate_and_definition(kind):
+    row = f"| col_t <= | {EXAMPLE} |"
+    claim = Claim("filter", row, ("col_t <=",), target="指标甲")
+    obligation = item(row, kind, "值仅示例", polarity="NEUTRAL")
+    assert [d.code for d in bind(obligation, claim)] == ["FORMULA_OR_UNIT_DRIFT"]
+    assert bind(item(ROW, kind, NOTE, polarity="NEUTRAL"), DEFINITION, related=(FILTER,))
+
+
+@pytest.mark.parametrize("kind", ["CONDITION", "SCOPE"])
+@pytest.mark.parametrize("polarity", ["REQUIRED", "EXCLUDED"])
+def test_bound_annotation_cannot_impose_a_constraint(kind, polarity):
+    claim = time_filter("<=")
+    assert bind(item(claim.assertion, kind, "值仅示例", "指标甲的 col_t 上界取值", polarity), claim)
+
+
+def test_column_annotation_requires_a_consistent_owner_and_role():
+    row = f"| {PRED} | 业务筛选(不固定) |"
+    claim = Claim("filter", row.strip("| "), (PRED,), target="指标甲", object_name="col_a")
+    owner = "指标甲的 col_a 业务筛选"
+    obligation = item(row, "CONDITION", "不固定", owner, "NEUTRAL")
+    assert not bind(obligation, claim, related=(claim,))
+    for peer in (
+        replace(claim, target="指标乙", object_name=""),
+        replace(claim, target=""),
+        replace(claim, object_name="col_b"),
+        replace(claim, scope="标题乙"),
+        replace(claim, interval=(None, "2025-01-01")),
+    ):
+        assert bind(obligation, claim, related=(claim, peer))
+    for facet in ("col_b 业务筛选", "col_a 规则说明", "col_a 必须筛选", "col_a 与指标乙筛选"):
+        assert bind(item(row, "CONDITION", "不固定", f"指标甲的 {facet}", "NEUTRAL"), claim)
+    for polarity in ("EXCLUDED", "REQUIRED"):
+        assert bind(item(row, "CONDITION", "不固定", owner, polarity), claim)
+    for kind in ("FACT", "CLASSIFICATION"):
+        assert not bind(item(row, kind, "不固定", owner), claim)
+        assert bind(item(row, kind, "不固定", owner, "EXCLUDED"), claim)
+
+
+@pytest.mark.parametrize(
+    "predicate,valid",
+    [
+        ("(NOT (col_a = 'VAL_A'))", True),
+        ("col_a = col_b", False),
+        ("fn_x(col_a) = 1", False),
+        ("col_a = 1 AND col_a = 2", False),
+    ],
+)
+def test_column_owner_requires_one_direct_predicate(predicate, valid):
+    row = f"| {predicate} | {NOTE} |"
+    claim = Claim("filter", row, (predicate,), target="指标甲", object_name="col_a")
+    assert bool(bind(item(row, "FACT", NOTE), claim)) is not valid
+    qualified = item(row, "FACT", NOTE, "指标甲口径变体的 col_a")
+    assert bool(bind(qualified, replace(claim, object_name=""))) is not valid
+
+
+@pytest.mark.parametrize(
+    "predicate,column,valid",
+    [
+        ("a.col_a = b.col_a", "col_a", False),
+        ("a.col_a = 1", "col_a", False),
+        ("a.col_a = 1", "a.col_a", True),
+        ("col_t <= col_t", "col_t", False),
+    ],
+)
+def test_column_identity_includes_qualifiers_and_counts_occurrences(predicate, column, valid):
+    row = f"| {predicate} | {NOTE} |"
+    claim = Claim("filter", row, (predicate,), target="指标甲", object_name=column)
+    assert bool(bind(item(row, "FACT", NOTE), claim)) is not valid
+    owner = f"指标甲的 {column} 默认筛选"
+    assert bool(bind(item(row, "FACT", NOTE, owner), replace(claim, object_name=""))) is not valid
+
+
+@pytest.mark.parametrize(
+    "predicate,column,valid",
+    [
+        ("col_t <= fn_x(col_b)", "col_t", False),
+        ("a.col_a <= 1", "col_a", False),
+        ("a.col_a <= 1", "a.col_a", True),
+    ],
+)
+def test_bound_requires_one_complete_column_identity(predicate, column, valid):
+    row = f"| {predicate} | {EXAMPLE} |"
+    claim = Claim("filter", row, (predicate,), target="指标甲")
+    owner = f"指标甲的 {column} 上界取值"
+    assert bool(bind(item(row, "FACT", EXAMPLE, owner), claim)) is not valid
+
+
+def test_annotation_rejects_double_outer_pipes():
+    claim = replace(FILTER, assertion=f"|{ROW}|", conditions=(PRED,))
+    assert bind(item(ROW, "FACT", NOTE), claim)
+
+
+@pytest.mark.parametrize("kind", ["CONDITION", "SCOPE"])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        dict(target="指标乙"),
+        dict(object_name="col_b"),
+        dict(scope="标题乙"),
+        dict(scope="强制筛选"),
+        dict(target="", object_name=""),
+        dict(conditions=("col_b = 1",)),
+        dict(statement_type="definition", conditions=("col_b = 1",)),
+        dict(statement_type="formula", formula="fn_x(2)"),
+        dict(exceptions=(PRED,)),
+        dict(assertion=ROW.replace("col_a", "col_b")),
+    ],
+)
+def test_plain_owner_requires_consistent_peers(kind, changes):
+    obligation = item(ROW, kind, NOTE, "指标甲", "NEUTRAL")
+    assert not bind(obligation, FILTER, related=(FILTER, DEFINITION))
+    assert bind(obligation, FILTER, related=(FILTER, replace(FILTER, **changes)))
+
+
+def test_targetless_inheritance_requires_an_unqualified_owner_and_consistent_peers():
+    claim = replace(FILTER, target="", scope="")
+    obligation = item(ROW, "FACT", NOTE)
+    assert not bind(obligation, claim, related=(claim,))
+    for owner in ("指标甲与指标乙", "指标甲应当筛选", "指标甲 col_a", "指标甲指标乙"):
+        assert bind(item(ROW, "FACT", NOTE, owner), claim)
+    for peer in (FILTER, replace(claim, conditions=("col_b = 1",)), replace(claim, scope="标题乙")):
+        assert bind(obligation, claim, related=(claim, peer))
+
+
+@pytest.mark.parametrize(
+    "facet", ["应当筛选", "一律筛选", "禁止筛选", "必须筛选", "非默认筛选", "规则说明"]
+)
+def test_column_role_cannot_add_modality(facet):
+    row = f"| {PRED} | 可选筛选(值仅示例) |"
+    claim = Claim("filter", row, (PRED,), target="指标甲")
+    assert bind(item(row, "FACT", "值仅示例", f"指标甲的 col_a {facet}"), claim)
+
+
+@pytest.mark.parametrize("facet", ["可选筛选", "可选筛选说明"])
+def test_column_role_can_repeat_the_note_heading(facet):
+    row = f"| {PRED} | 可选筛选(值仅示例) |"
+    claim = Claim("filter", row, (PRED,), target="指标甲")
+    assert not bind(item(row, "FACT", "值仅示例", f"指标甲的 col_a {facet}"), claim)
+
+
+@pytest.mark.parametrize("kind", ["CONDITION", "SCOPE"])
+@pytest.mark.parametrize("statement", ["filter", "definition"])
+@pytest.mark.parametrize("owner", [None, "指标甲", "指标甲的 col_a"])
+@pytest.mark.parametrize(
+    "note,polarity", [("可选筛选(值仅示例)", "REQUIRED"), ("默认筛选(不固定)", "EXCLUDED")]
+)
+def test_descriptive_annotation_cannot_impose_polarity(kind, statement, owner, note, polarity):
+    row = f"| {PRED} | {note} |"
+    claim = Claim(statement, row, (PRED, note), target="指标甲")
+    obligation = item(row, kind, note, owner, polarity)
+    assert [d.code for d in bind(obligation, claim)] == ["FORMULA_OR_UNIT_DRIFT"]
+
+
+@pytest.mark.parametrize("kind", ["FACT", "CONDITION", "SCOPE"])
+@pytest.mark.parametrize("owner", ["指标甲", "指标甲的 col_b"])
+def test_unterminated_annotation_never_falls_back_to_generic_binding(kind, owner):
+    note = "可选筛选(值仅示例"
+    row = f"| {PRED} | {note} |"
+    claim = Claim("filter", row, (PRED, note), target="指标甲")
+    for literal in ("值仅示例", "可选筛选", note, row, None):
+        obligation = item(row, kind, literal, owner, "NEUTRAL")
+        assert [d.code for d in bind(obligation, claim)] == ["FORMULA_OR_UNIT_DRIFT"]
+
+
+@pytest.mark.parametrize("kind", ["FACT", "CLASSIFICATION", "CONDITION", "SCOPE"])
+@pytest.mark.parametrize("whole_row", [False, True])
+def test_definition_needs_a_witness_for_heading_and_row(kind, whole_row):
+    row = f"| {PRED} | 可选筛选(值仅示例) |"
+    claim = Claim("definition", row, target="指标甲")
+    obligation = item(row, kind, row if whole_row else "可选筛选", polarity="NEUTRAL")
+    assert [d.code for d in bind(obligation, claim)] == ["FORMULA_OR_UNIT_DRIFT"]
+
+
+@pytest.mark.parametrize("kind", ["CONDITION", "SCOPE"])
+@pytest.mark.parametrize("outer_pipes", [True, False])
+def test_neutral_annotation_checks_populated_formula_and_ownership(kind, outer_pipes):
+    predicate = "col_t <= fn_x(1)"
+    row = f"| {predicate} | {EXAMPLE} |"
+    claim = Claim(
+        "filter", row if outer_pipes else row.strip("| "), (predicate, "值仅示例"),
+        formula="fn_x(1)", target="指标甲",
+    )
+    obligation = item(row, kind, "值仅示例", polarity="NEUTRAL")
+    assert not bind(obligation, claim, related=(claim,))
+    for bad in (replace(claim, formula="fn_x(2)"), replace(claim, scope="强制筛选")):
+        assert bind(obligation, bad)
+        assert bind(obligation, claim, related=(claim, bad))
+    assert bind(obligation, claim, related=(claim, replace(claim, target="指标乙")))
+    optional_row = f"| {predicate} | 可选筛选(值仅示例) |"
+    optional_claim = Claim(
+        "filter", optional_row, (predicate, "值仅示例"), formula="fn_x(1)", target="指标甲"
+    )
+    optional_req = item(optional_row, kind, "值仅示例", polarity="REQUIRED")
+    assert [d.code for d in bind(optional_req, optional_claim)] == ["FORMULA_OR_UNIT_DRIFT"]
+    assert [
+        d.code for d in bind(item(row, kind, "值仅示例", polarity="EXCLUDED"), claim)
+    ] == ["FORMULA_OR_UNIT_DRIFT"]
+    # Omitted literal (None) still enforces object ownership on populated formulas.
+    bad_obj = replace(claim, object_name="col_b")
+    assert bind(item(row, kind, None, polarity="NEUTRAL"), bad_obj, related=(bad_obj,))
+
+
+@pytest.mark.parametrize("kind", ["CONDITION", "SCOPE"])
+def test_omitted_heading_and_row_literals_enforce_polarity_witness_and_peers(kind):
+    opt_row = f"| {PRED} | 可选筛选(值仅示例) |"
+    def_row = f"| {PRED} | 默认筛选(不固定) |"
+    opt_claim = Claim("filter", opt_row, (PRED, "可选筛选(值仅示例)"), target="指标甲")
+    def_claim = Claim("filter", def_row, (PRED, "默认筛选(不固定)"), target="指标甲")
+    for literal in ("可选筛选", opt_row, None):
+        assert [
+            d.code for d in bind(item(opt_row, kind, literal, polarity="REQUIRED"), opt_claim)
+        ] == ["FORMULA_OR_UNIT_DRIFT"]
+    for literal in ("默认筛选", def_row, None):
+        assert [
+            d.code for d in bind(item(def_row, kind, literal, polarity="EXCLUDED"), def_claim)
+        ] == ["FORMULA_OR_UNIT_DRIFT"]
+    bare_def = Claim("definition", opt_row, target="指标甲")
+    assert [
+        d.code for d in bind(item(opt_row, kind, None, polarity="NEUTRAL"), bare_def)
+    ] == ["FORMULA_OR_UNIT_DRIFT"]
+    other_peer = replace(opt_claim, target="指标乙")
+    assert bind(
+        item(opt_row, kind, None, polarity="NEUTRAL"), opt_claim, related=(opt_claim, other_peer)
+    )
+
+
+@pytest.mark.parametrize("kind", ["CONDITION", "SCOPE"])
+def test_non_ascii_column_owner_enforces_whitelist_and_modality(kind):
+    src = "| 列甲 = 'VAL_A' | 可选筛选(值仅示例) |"
+    claim = Claim("filter", src, ("列甲 = 'VAL_A'", "值仅示例"), target="指标甲")
+    assert not bind(item(src, kind, "值仅示例", "指标甲的列甲筛选", "NEUTRAL"), claim)
+    for owner in (
+        "指标甲的列甲应当筛选",
+        "指标甲的列甲禁止筛选",
+        "指标甲的列乙筛选",
+        "指标甲的禁止筛选",
+    ):
+        assert bind(item(src, kind, "值仅示例", owner, "NEUTRAL"), claim)
