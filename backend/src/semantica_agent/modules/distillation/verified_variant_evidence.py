@@ -56,6 +56,7 @@ from .sql_variant_plan import (
     _apply_structured_filters,
     _cells,
     _column,
+    _composite_heading_path,
     _dimension_row,
     _document,
     _document_rows,
@@ -618,6 +619,24 @@ def _placeholder_row(claim, verified, raw_lines):
     return None
 
 
+def _grounded_annotation(rule, text):
+    """Match complete declarations or cells, never a substring of a restriction."""
+    line = _unwrap_cell(_BULLET.sub("", text.strip()))
+    values = {line, *_cells(line)}
+    if _unwrap_cell(_BULLET.sub("", rule.assertion.strip())) not in values:
+        return False
+    if "|" not in line:
+        # A labelled annotation may repeat its entire value as a condition.
+        parts = re.split(r"[:：]", line, maxsplit=1)
+        if len(parts) == 2 and parts[0].strip():
+            values.add(_unwrap_cell(parts[1]))
+    values.discard("")
+    return all(
+        _unwrap_cell(_BULLET.sub("", clause.strip())) in values
+        for clause in (*rule.conditions, *rule.exceptions)
+    )
+
+
 def _contribution(
     claim,
     raw_lines,
@@ -635,6 +654,11 @@ def _contribution(
     statements = [assertion]
     if isinstance(rule, Rule):
         statements.extend(rule.conditions)
+    composite_filter = (
+        verified is not None
+        and rule.statement_type in ("filter", "exception", "boundary")
+        and _composite_heading_path(rule.applicable_scope)
+    )
     result = _Contribution()
     relationship_rows = relationship_rows or {}
     expected = _grain({}, getattr(rule, "grain", ""))[0]
@@ -655,6 +679,10 @@ def _contribution(
                 continue
             full_line = raw_lines[number - 1] if sliced else text
             span = _line_span(source, number)
+            if composite_filter and (
+                (text.strip(), span) not in verified or not _grounded_annotation(rule, text)
+            ):
+                continue
             if rule.statement_type in ("filter", "exception", "boundary"):
                 row = _filter(number, text, statements, rows.get(number))
                 if _exclusion(rule, text, row):

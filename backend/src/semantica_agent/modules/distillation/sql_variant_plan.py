@@ -396,7 +396,12 @@ def _blocked_line(anchor, number, dropped, excluded):
     )
 
 
+_SCOPE_SEPARATOR = re.compile(r"[；;/]")
+
+
 def _requires_heading_proof(headings, scope, *, claims=()):
+    if any(_SCOPE_SEPARATOR.search(c.statement.applicable_scope) for c in claims):
+        return True
     if scope.casefold() in _CAPTION_SCOPES:
         return True
     # Legacy document-wide declarations may have flat H2 sections without an H1,
@@ -476,6 +481,16 @@ def _adjacent_formula(raw_lines, heading, start, end, rule):
     )
 
 
+def _composite_heading_path(scope: str) -> tuple[str, str] | None:
+    parts = _SCOPE_SEPARATOR.split(scope or "")
+    if len(parts) != 2:
+        return None
+    outer, leaf = (part.strip() for part in parts)
+    if outer and _presentation_title(leaf):
+        return outer, leaf
+    return None
+
+
 def _presentation_peer(
     peer,
     formulas,
@@ -507,9 +522,15 @@ def _presentation_peer(
         names.add(owner.display_label.casefold())
     if peer.statement.target.casefold() not in names:
         return False
+    rule = peer.statement
+    path = _composite_heading_path(rule.applicable_scope)
+    if _SCOPE_SEPARATOR.search(rule.applicable_scope) and path is None:
+        return False
     # A document-wide scope names no title. It still needs one unambiguous H1
     # and the same verified ancestry for every occurrence.
-    document_wide = scope in ("全部", "不适用") and peer.statement.applicable_scope == scope
+    document_wide = scope in ("全部", "不适用") and (
+        rule.applicable_scope == scope or path is not None
+    )
     if multiple:
         return False
     qualified_roots = [
@@ -529,14 +550,6 @@ def _presentation_peer(
         root = roots[0]
         # A caption identifies the formula section, never the document owner.
         # Require the target itself as the title or its whole qualified suffix.
-        rule = peer.statement
-        if (
-            len(formulas) != 1
-            or rule.target != owner.target
-            or getattr(rule, "effective_from", None) != owner.effective_from
-            or getattr(rule, "effective_to", None) != owner.effective_to
-        ):
-            return False
         title = headings[root][1]
         prefix = re.split(r"[:：]| - |[（(]", title, maxsplit=1)[0]
         if title != owner.target and (
@@ -545,6 +558,21 @@ def _presentation_peer(
             return False
     else:
         return False
+    if (caption or path) and (
+        len(formulas) != 1
+        or rule.target != owner.target
+        or getattr(rule, "effective_from", None) != owner.effective_from
+        or getattr(rule, "effective_to", None) != owner.effective_to
+    ):
+        return False
+    if path:
+        outer = path[0]
+        if outer != headings[root][1] or rule.object != owner.object:
+            return False
+        if outer != owner.target and (
+            outer == "口径变体" or not structural_scope_matches("口径变体", outer, owner.target)
+        ):
+            return False
     formula_coords = set()
     for claim in [*formulas, peer]:
         if _blocked_source(claim, dropped, excluded):
@@ -554,7 +582,7 @@ def _presentation_peer(
                 return False
             anchor = source.anchor
             start, end = anchor["start_line"], anchor["end_line"]
-            if caption and claim is not peer:
+            if (caption or path) and claim is not peer:
                 formula_coords.add((anchor["doc_id"], anchor["version_id"], start, end))
                 if len(formula_coords) != 1:
                     return False
@@ -581,6 +609,8 @@ def _presentation_peer(
                 if level == 1:
                     if root != n:
                         return False
+                    if claim is peer and path and not child_scope:
+                        return False
                     if (
                         claim is peer
                         and not (document_wide or child_scope)
@@ -593,7 +623,9 @@ def _presentation_peer(
                 if level < 2 or not _presentation_title(title):
                     return False
                 if depth == 7:
-                    child_scope = title == peer.statement.applicable_scope
+                    child_scope = (
+                        (level, title) == (2, path[1]) if path else title == rule.applicable_scope
+                    )
                 depth = level
             else:
                 return False
