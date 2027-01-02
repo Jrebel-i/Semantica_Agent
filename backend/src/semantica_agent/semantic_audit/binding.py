@@ -760,6 +760,12 @@ def _clean_phrase(text):
     return _PHRASE_PUNCT.sub("", text).casefold()
 
 
+def _explicit_owners(claims):
+    return {
+        value.strip() for c in claims for value in (c.target, c.object_name) if value.strip()
+    }
+
+
 def _unqualified_reference(claim, *, allowed_owners=()):
     return (
         not (claim.conditions or claim.exceptions or claim.filters or claim.formula)
@@ -854,6 +860,8 @@ def _reference_preserved(
     # Explicit targets take precedence over paths, filenames and prose labels.
     linked = links
     visible_text = project_markdown(text)
+    source_row = None
+    complete_row = False
     if claim and len(all_links) == 1 and linked == all_links:
         mark, end, (label, _) = visible_links[0]
         rendered = original[: mark.start()] + label + original[end + 1 :]
@@ -882,18 +890,18 @@ def _reference_preserved(
                 and tuple(e.rstrip("。") for e in peer.exceptions) in ((), (clause,))
                 for peer in related
             )
-        row = _table_cells(rendered)
-        if label and row and row[1].removesuffix("。") == label and not _NEGATIVE.search(row[0]):
-            frames = (f"使用文档：{label}", f"{label}（使用文档）")
-            if row[0] == "使用文档" and assertion in frames:
-                return compatible
-            if any(
-                assertion in {row[0] + frame, f"{row[0]}，{frame}", f"{row[0]}：{frame}"}
-                or _table_cells(assertion) == (row[0], frame)
-                for frame in frames
-            ):
-                return compatible
-    if (_NEGATIVE.search(visible_text) and not _NEGATIVE.search(visible_src)) or not (
+        source_row = _table_cells(original)
+        complete_row = bool(
+            label and source_row and source_row[1] == original[mark.start():end + 1]
+        )
+        if complete_row:
+            owners = _explicit_owners([claim])
+            compatible = compatible and len(owners) <= 1 and (
+                not obligation_owner or not owners or owners == {obligation_owner}
+            )
+    if (
+        not complete_row and _NEGATIVE.search(visible_text) and not _NEGATIVE.search(visible_src)
+    ) or not (
         extract_numeric_facts(visible_text) <= extract_numeric_facts(visible_original)
     ):
         return False
@@ -903,6 +911,9 @@ def _reference_preserved(
     # Check bare destinations even when the assertion also contains a valid link.
     stripped = _REF_INTRO.sub(" ", visible_text)
     tokens = _REF_TOKEN_SEP.split(stripped)
+    if complete_row:
+        # Document frames may adjoin a filename without a token boundary.
+        tokens.extend(_REF_TOKEN_SEP.split(linked[0][0]))
     targets = {_LEADING_DOT_SLASH.sub("", url) for _, url in linked}
     basenames = {url.rsplit("/", 1)[-1] for url in targets}
     explicit = set()
@@ -946,6 +957,21 @@ def _reference_preserved(
             rendered = original[:mark.start()] + label + original[end + 1:]
             assertion = text.strip().removesuffix("。")
             row = _table_cells(rendered)
+            if complete_row and _table_cells(text) in (source_row, row):
+                return (
+                    compatible and (rendered.count(label) == 1 or text.strip() == original.strip())
+                    and assertion.startswith("|") == assertion.endswith("|")
+                )
+            if row and row[1].removesuffix("。") == label and not _NEGATIVE.search(row[0]):
+                frames = (f"使用文档：{label}", f"{label}（使用文档）")
+                if row[0] == "使用文档" and assertion in frames:
+                    return compatible
+                if any(
+                    assertion in {row[0] + frame, f"{row[0]}，{frame}", f"{row[0]}：{frame}"}
+                    or _table_cells(assertion) == (row[0], frame)
+                    for frame in frames
+                ):
+                    return compatible
             if row and label in row[1] and row[1].removesuffix("。") != label:
                 exact = text.strip() == original.strip() or (
                     not text.strip().endswith("。。")
@@ -982,13 +1008,24 @@ def _reference_preserved(
             if re.fullmatch(
                 rf"\|?\s*{re.escape(subject)}\s*(?:[|：:]\s*)?(?:使用|参考|详见)?\s*", left
             ):
-                return True
+                # A full document sentence binds the subject directly to the first cell.
+                return not complete_row or compatible or (
+                    literal == source_row[1] and subject == source_row[0]
+                    and _unqualified_reference(claim, allowed_owners=(obligation_owner,))
+                )
             # A row describing the link itself has no separate subject cell.
             # Require the inventory owner and the same label in both cells.
             return bool(
                 subject == owner and _bounded_label(subject)
                 and re.fullmatch(rf"\|\s*已[^\W\d_]{{1,3}}的{escaped}\s*\|", left)
                 and right == "|" and not _NEGATIVE.search(left)
+            )
+        if complete_row:
+            # A caption describing the link itself has no independent applicability.
+            return bool(
+                compatible and re.fullmatch(rf"已[^\W\d_]{{1,3}}的{escaped}", source_row[0])
+                and not _NEGATIVE.search(source_row[0])
+                and visible_text.strip() == "参见" + label
             )
         # Match one complete clause at the verified link coordinates. Only
         # spacing adjacent to the link is presentation, including its URL mask.
@@ -1208,15 +1245,15 @@ _ACTION_MODALITY = r"必须|不得|禁止|不可"
 _COORDINATED_RESULT = re.compile(rf"(?:{_ACTION_MODALITY}).+(?:并且?|且).+")
 _COORDINATING_AND = r"(?<![合吞兼归一])并(?![发行入非不未且存购])"
 _ACTION_PAIR = re.compile(
-    rf"({_ACTION_MODALITY})([^并，,；;]{{2,}}){_COORDINATING_AND}([^并，,；;]{{2,}})"
+    rf"({_ACTION_MODALITY})?([^并且，,；;]{{2,}})(?:{_COORDINATING_AND}|并且|且)([^并且，,；;]{{2,}})"
 )
 
 
-def _coordinated_actions(result):
+def _coordinated_actions(result, *, allow_bare=False):
     match = _ACTION_PAIR.fullmatch(result)
-    if not match:
+    if not match or (not match[1] and not allow_bare):
         return ()
-    modality, first, second = match.groups()
+    modality, first, second = match.groups("")
     verb = _ACTION_START.match(first)
     if not verb or not _ACTION_START.match(second):
         return ()
@@ -1245,6 +1282,16 @@ def _preserves_trigger(claim, original, trigger):
     prohibitions = negative and len(actions) > 1 and all(_NEGATIVE.search(a) for a in actions)
     if (disclosure or ordered_boundary or prohibitions) and not scoped:
         return False
+    if (
+        negative and branch and branch[0] == trigger and not claim.exceptions
+        and claim.statement_type in {"boundary", "definition"}
+        and _coordinated_actions(branch[1], allow_bare=bool(_explicit_owners([claim])))
+    ):
+        return (
+            claim.assertion == original and claim.conditions == (trigger,)
+            and not (claim.filters or claim.formula)
+            and (scoped or scope in {"全局", "全部", "不适用"})
+        )
     if negative and (claim.statement_type == "exception" or (boundary and claim.exceptions)):
         if not branch or branch[0] != trigger or claim.filters or claim.formula:
             return False
@@ -1309,20 +1356,33 @@ def _preserves_trigger(claim, original, trigger):
     )
 
 
+_ALTERNATIVE_SEPARATOR = re.compile(r"\s*(?:、或|、|或者?|/|，|,)\s*")
+
+
+def _ordered_items(cell):
+    items = _ALTERNATIVE_SEPARATOR.split(cell)
+    if len(items) == 1:
+        return None
+    if len(set(items)) != len(items) or not all(re.fullmatch(r"[\w.]+", v) for v in items):
+        return ()
+    return tuple(items)
+
+
 def _ordered_antecedent(cells, claim, header=""):
     cell, conditions = cells[0], claim.conditions
-    items = re.split(r"\s*(?:、|或者?|/|，|,)\s*", cell)
     tokens = []
-    if len(items) >= 2 and len(set(items)) == len(items) and all(
-        re.fullmatch(r"[\w.]+", item) for item in items
-    ):
-        for item in items:
-            value = re.escape(item)
-            tokens.append(rf'(?:{value}|“{value}”|‘{value}’|"{value}"|`{value}`)')
-    alternatives = r"\s*(?:、|或)\s*".join(tokens) if tokens else ""
+    for item in _ordered_items(cell) or ():
+        value = re.escape(item)
+        tokens.append(rf'(?:{value}|“{value}”|‘{value}’|"{value}"|`{value}`)')
+    alternatives = _ALTERNATIVE_SEPARATOR.pattern.join(tokens)
     scope = claim.scope.strip()
     if header and scope not in {"", "全局", "不适用", "全部", header} and not (
         alternatives and re.fullmatch(rf"{re.escape(header)}[为是]{alternatives}时", scope)
+    ):
+        return False
+    if len(conditions) > 1 and (
+        _table_cells(claim.assertion) != cells or claim.formula or claim.filters or claim.exceptions
+        or (scope not in {"", "全局", "不适用", "全部", header} and not _safe_heading_label(scope))
     ):
         return False
     if tuple(c.strip() for c in conditions) == (cell,):
@@ -1331,7 +1391,7 @@ def _ordered_antecedent(cells, claim, header=""):
     # cannot discharge an alternative and a token cannot stand for a prefix.
     if not tokens:
         return False
-    if re.fullmatch(r"\s*(?:、|[,，/]|或者?|、或)\s*".join(tokens), "、".join(conditions)):
+    if re.fullmatch(alternatives, "、".join(conditions)):
         return True
     if len(conditions) != 1 or _table_cells(claim.assertion) != cells or claim.formula:
         return False
@@ -2093,7 +2153,16 @@ def _default_override(original):
     return None
 
 
+def _override_view(claim):
+    return replace(
+        claim,
+        conditions=tuple(v.strip() for v in claim.conditions),
+        exceptions=tuple(v.strip() for v in claim.exceptions),
+    )
+
+
 def _preserved_override(parts, claim, *, require_exception=True):
+    claim = _override_view(claim)
     default, override, trigger = parts
     # Only the typographic quotation marks around a single subject are optional.
     bare = re.sub(r"^“([\w]+)”(?=默认)", r"\1", default)
@@ -2102,7 +2171,15 @@ def _preserved_override(parts, claim, *, require_exception=True):
     allowed = {trigger, default, bare}
     if first:
         allowed.add(first[0])
-    conditions = tuple(c.strip() for c in claim.conditions)
+    conditions = claim.conditions
+    # Compare a redundant full clause as its trigger only after both copies
+    # and the ordered assertion independently agree with the source.
+    if (
+        asserted == [default, override]
+        and conditions in ((override,), (default, override))
+        and claim.exceptions == (override,)
+    ):
+        conditions = (*conditions[:-1], trigger)
     return (
         bool(asserted)
         and asserted[0] in {default, bare}
@@ -2168,7 +2245,8 @@ def _positive_clause_inverted(
         and literal and literal in original
     ):
         actions = _split_top_level_clauses(branch[1], sentences=True)
-        if _COORDINATED_RESULT.match(branch[1]) or all(
+        pair = _coordinated_actions(branch[1], allow_bare=True)
+        if pair or _COORDINATED_RESULT.match(branch[1]) or all(
             not _NEGATIVE.search(a) or _DISCLOSURE.fullmatch(a) for a in actions
         ):
             return not all(_preserves_trigger(c, original, branch[0]) for c in linked_claims)
@@ -2560,14 +2638,25 @@ _GRAIN_VALUE = r"(?:(?:\d+|per)[ \t]+)?\w+(?:[.-]\w+)*"
 _QUOTED_GRAIN = "|".join(
     f"{left}{_GRAIN_VALUE}{right}" for left, right in ("``", "''", '""', "“”", "‘’")
 )
+_UNIT_VALUE = rf"(?:{_GRAIN_VALUE}|[%％‰])"
+_QUOTED_UNIT = "|".join(
+    f"{left}{_UNIT_VALUE}{right}" for left, right in ("``", "''", '""', "“”", "‘’")
+)
 _GRAIN_RELATION = (
     r"(?:不|未|非|等于|相同|相等|同于|异于|大于|小于|高于|低于|比|与|和|"
     r"not\b|differs?\b|equals?\b)"
 )
+_BY_GRAIN_RELATION = r"按\s*(?:相同|不同|相等|一致)\s*粒度"
+_GRAIN_PROSE = re.compile(
+    rf"{_BY_GRAIN_RELATION}[\u4e00-\u9fff]*|粒度(?!{_GRAIN_RELATION})[\u4e00-\u9fff]+"
+)
 _MEASUREMENT = re.compile(
     rf"(?:\bprecision\b|精度){_FIELD_SEPARATOR}(?P<precision>\d+(?:\.\d+)?(?:\s*{_DECIMALS})?)"
-    rf"|(?P<decimals>(?<![\w.])\d+\s*{_DECIMALS})"
-    rf"|(?:\bgrain\b|粒度)(?!\s*(?:is\s+)?{_GRAIN_RELATION}){_FIELD_SEPARATOR}(?!{_GRAIN_RELATION})"
+    rf"|(?P<decimals>(?:(?<![\w.])|(?<=保留))\d+\s*{_DECIMALS})"
+    rf"|单位\s*(?:为|是|[:：=])\s*(?P<unit>{_UNIT_VALUE}|{_QUOTED_UNIT})"
+    rf"|(?!{_BY_GRAIN_RELATION})按\s*(?P<by_grain>\w+?|{_QUOTED_GRAIN})\s*粒度"
+    rf"|(?:\bgrain\b|粒度(?=\s|[为:：=A-Za-z_0-9]|{_QUOTED_GRAIN}))"
+    rf"(?!\s*(?:is\s+)?{_GRAIN_RELATION}){_FIELD_SEPARATOR}(?!{_GRAIN_RELATION})"
     rf"(?:[^\W\d_A-Za-z]{{0,4}}[ \t]*(?P<quoted>{_QUOTED_GRAIN})"
     rf"|(?:[^\W\d_A-Za-z]{{1,4}}[ \t]+(?=[A-Za-z_]))?(?P<grain>{_GRAIN_VALUE}))",
     re.I,
@@ -3214,7 +3303,9 @@ def _described_owner(original, subject, linked, related, literal, *, count_row=N
         for c in candidates
     ):
         return None
-    grains = [m for m in _MEASUREMENT.finditer(original) if m["grain"] or m["quoted"]]
+    grains = [
+        m for m in _MEASUREMENT.finditer(original) if m["grain"] or m["quoted"] or m["by_grain"]
+    ]
     if grains and _contains_term(_grain_value(grains[0]), literal):
         if len(grains) != 1:
             return None
@@ -3232,8 +3323,12 @@ def _described_owner(original, subject, linked, related, literal, *, count_row=N
     return name
 
 
+def _measurement_operand(value):
+    return value[1:-1] if re.fullmatch(_QUOTED_UNIT, value, re.I) else value
+
+
 def _grain_value(match):
-    return match["grain"] or match["quoted"][1:-1]
+    return _measurement_operand(match["grain"] or match["by_grain"] or match["quoted"])
 
 
 def _grain_matches(value, match):
@@ -3281,6 +3376,13 @@ def _measurement_owners(original, subject, claims, unit, *, count_row=None):
     ] or claims
 
 
+_MEASUREMENT_CONTINUATION = re.compile(
+    r"^(?:且|并|并且|同时|另外|此外|其中|默认|若|如果|当|仅|须|应|必须|不得|不可|保留|取|按|以|"
+    r"其|该|此|本|统一|均|都|皆|仍|也|亦|and\b|or\b|with\b|where\b|when\b|if\b|while\b|default\b)",
+    re.I,
+)
+
+
 def _measurement_source(original, subject, claims):
     """Carry the current subject across qualifiers until a distinct peer subject starts."""
     if subject:
@@ -3322,6 +3424,14 @@ def _measurement_source(original, subject, claims):
                     peer = True
         elif any(_contains_term(s, clause) for s in subjects):
             peer = False
+        elif (
+            (m := _MEASUREMENT.search(clause))
+            and (owner := clause[: m.start()].strip().rstrip("的").strip())
+            and re.fullmatch(r"[\w.-]+(?:[ \t]+[\w.-]+)*", owner)
+            and not _MEASUREMENT_CONTINUATION.match(owner)
+            and not owner.endswith("时")
+        ):
+            peer = True
         if not peer:
             local.append(clause)
     if len(local) == len(clauses):
@@ -3404,21 +3514,48 @@ def _measurement_remainder(source, literal, owners, subject):
     parts = []
     start = 0
     covered = False
-    for match in _MEASUREMENT.finditer(source):
-        field = "grain" if match.lastgroup in {"grain", "quoted"} else "precision"
-        value = match[match.lastgroup]
+    if len(owners) > 1:
+        for field in ("unit", "grain", "precision"):
+            values = {}
+            for claim in owners:
+                explicit = getattr(claim, field).strip()
+                if explicit in {"", "不适用"}:
+                    continue
+                owner = subject or claim.object_name or claim.target
+                value = _measurement_operand(explicit).casefold()
+                if values.setdefault(owner, value) != value:
+                    return None
+    matches = list(_MEASUREMENT.finditer(source))
+    declarations = {m[0] for m in matches}
+    if any(
+        m[0] not in declarations
+        for c in owners
+        for text in (c.assertion, *c.conditions, *c.exceptions, c.scope, *c.filters)
+        for m in _MEASUREMENT.finditer(text)
+    ):
+        return None
+    for match in matches:
+        field = {"quoted": "grain", "by_grain": "grain", "decimals": "precision"}.get(
+            match.lastgroup, match.lastgroup
+        )
+        value = _measurement_operand(match[match.lastgroup])
         if field == "grain":
             if not _grain_context_preserved(source, match, owners, subject):
                 return None
             value = _grain_value(match)
-        if not any(
-            _contains_term(match[0], c.assertion)
-            if (explicit := (getattr(c, field) or "").strip()) in {"", "不适用"}
-            else _grain_matches(explicit, match)
-            if field == "grain"
-            else value.casefold() == explicit.casefold()
-            for c in owners
-        ):
+        preserved = False
+        for claim in owners:
+            explicit = (getattr(claim, field) or "").strip()
+            if explicit in {"", "不适用"}:
+                preserved |= _contains_term(match[0], claim.assertion)
+            elif (
+                _grain_matches(explicit, match) if field == "grain"
+                else value.casefold() == _measurement_operand(explicit).casefold()
+            ):
+                preserved = True
+            else:
+                return None
+        if not preserved:
             return None
         if literal.casefold() in {match[0].casefold(), value.casefold(), field} or (
             _NUMBER.fullmatch(literal) and _contains_term(literal, value)
@@ -4248,33 +4385,44 @@ def validate_semantic_binding(
     header = ""
     if required and kind in {"CONDITION", "CLASSIFICATION"} and "|" in original and not cells:
         lines = original.splitlines()
+        if len(lines) > 3 and any(
+            (row := _table_cells(line)) and _ordered_items(row[0]) and literal in line
+            for line in lines[2:]
+        ):
+            return defect("CONDITION_OMISSION")
         if len(lines) == 3:
             headers, separators, row = map(_table_cells, lines)
-            if (
-                headers
-                and separators
-                and row
-                and literal in row
-                and all(re.fullmatch(r":?-{3,}:?", part) for part in separators)
-                and re.search(r"、|或|[,，]", row[0])
-                and all(c.statement_type == "definition" for c in linked_claims)
-            ):
+            if row and (items := _ordered_items(row[0])) is not None:
+                if (
+                    not items or not headers or not separators or len(set(headers)) != 2
+                    or _TRIGGER_MARKER.match(row[0])
+                    or not all(re.fullmatch(r":?-{3,}:?", part) for part in separators)
+                    or literal not in (*row, *items)
+                    or (literal in items and literal in row[1])
+                    or not all(c.statement_type == "definition" for c in linked_claims)
+                ):
+                    return defect("CONDITION_OMISSION")
                 header, cells = headers[0], row
                 original = visible_source = lines[2]
     raw_row = evidence.text.splitlines()[-1] if header else evidence.text
-    if kind == "CONDITION" and required and cells:
+    inventory = None
+    if kind in {"CONDITION", "CLASSIFICATION"} and required and cells:
+        inventory = _ordered_items(cells[0])
         # Strip a presentation label only after proving the exact row and cell.
         row = cells
         local = []
         for claim in linked_claims:
-            label = (
-                re.fullmatch(r"([^：:]+)[：:](.+)", claim.conditions[0])
-                if len(claim.conditions) == 1
-                else None
-            )
-            if label and claim.conditions[0] not in row and label[2] == row[0]:
+            labels = [re.fullmatch(r"([^：:]+)[：:]\s*(.+)", c) for c in claim.conditions]
+            label = labels[0] if labels else None
+            if label and claim.conditions[0] not in row and (
+                (len(labels) == 1 and label[2] == row[0])
+                or (claim.statement_type == "definition" and inventory)
+            ):
+                values = tuple(m[2] for m in labels if m and m[1] == label[1])
                 if (
-                    claim.assertion.strip() != raw_row.strip()
+                    len(values) != len(labels)
+                    or claim.assertion.strip() != raw_row.strip()
+                    or not _ordered_antecedent(row, replace(claim, conditions=values), header)
                     or (header and label[1] != header)
                     or not (
                         claim.scope.strip() in {"", "全局", "全部", "不适用"}
@@ -4347,8 +4495,10 @@ def validate_semantic_binding(
         ):
             return defect("EXCEPTION_OMISSION")
     if required and (parts := _default_override(original)) and (
-        literal in parts[0] or kind in {"DEFINITION", "BOUNDARY"}
+        literal in parts[0] or kind in {"DEFINITION", "BOUNDARY", "CONDITION"}
+        or any(parts[1] in _override_view(c).conditions for c in linked_claims)
     ):
+        linked_claims = [_override_view(c) for c in linked_claims]
         # A separate boundary may spell out just the override. Pair it only
         # with an exact default under the same target, scope and interval.
         default, override, trigger = parts
@@ -4377,6 +4527,11 @@ def validate_semantic_binding(
         if not exceptions:
             return defect("EXCEPTION_OMISSION")
         if any(not any(_same_context(c, exc) for exc in exceptions) for c in linked_claims):
+            return defect("NEGATION_INVERSION")
+        if any(
+            override in c.conditions and not _same_context(c, peer)
+            for c in exceptions for peer in linked_claims
+        ):
             return defect("NEGATION_INVERSION")
         if not all(_preserved_override(parts, c, require_exception=False) for c in linked_claims):
             return defect("NEGATION_INVERSION")
@@ -4409,15 +4564,16 @@ def validate_semantic_binding(
                 if not excluded:
                     linked_claims = [replace(claim, exceptions=())]
     if (
-        cells and required and kind in {"CONDITION", "CLASSIFICATION"}
-        and cells[1] == literal and re.search(r"、|或|[,，]", cells[0])
+        cells and inventory and literal in (*cells, *inventory)
         and not _TRIGGER_MARKER.match(cells[0])
         and any(c.statement_type == "definition" for c in linked_claims)
     ):
         if not all(
-            c.statement_type == "definition" and _ordered_antecedent(cells, c, header)
+            c.statement_type == "definition" and not c.formula
+            and (not header or c.assertion.strip() == raw_row.strip())
+            and _ordered_antecedent(cells, c, header)
             and _definition_condition_consequence_preserved(
-                replace(c, conditions=cells[:1]), original=original, literal=literal
+                replace(c, conditions=cells[:1]), original=original, literal=cells[1]
             ) for c in linked_claims
         ):
             return defect("CONDITION_OMISSION")
@@ -4450,7 +4606,29 @@ def validate_semantic_binding(
     )
     if classifier is None:
         return defect("FORMULA_OR_UNIT_DRIFT")
-    measurement = _MEASUREMENT.search(original) if kind in {"FACT", "DEFINITION", "SCOPE"} else None
+    descriptive = kind in {"FACT", "DEFINITION", "SCOPE"}
+    measurement = _MEASUREMENT.search(original) if descriptive else None
+    if descriptive and not excluded and not measurement and "粒度" in original:
+        # Commas can carry the same subject into a sibling clause. A separate
+        # sentence about another subject cannot qualify this obligation.
+        subject = obligation.applies_to
+        for sentence in _sentences(original):
+            if literal and not _contains_term(literal, sentence):
+                continue
+            for compound in _GRAIN_PROSE.finditer(sentence):
+                if any(
+                    compound[0] not in c.assertion or c.formula
+                    or any(
+                        getattr(c, f) not in {"", "不适用"} for f in ("unit", "grain", "precision")
+                    )
+                    or (
+                        subject and subject in sentence[:compound.start()]
+                        and literal in compound[0]
+                        and _explicit_owners([c]) - {subject}
+                    )
+                    for c in linked_claims
+                ):
+                    return defect("FORMULA_OR_UNIT_DRIFT")
     if (
         measurement
         and (local := _obligation_clause(original, literal))
@@ -4631,14 +4809,17 @@ def validate_semantic_binding(
     }
     cells = _table_cells(original) if "|" in original else None
     branch = _trigger_result(cells[1] if cells else original)
-    coordinated = (
-        branch
-        and not cells
-        and (_NEGATIVE.search(branch[0]) or "缺失" in branch[0])
-        and _COORDINATED_RESULT.match(branch[1])
+    negative_branch = (
+        branch and not cells and (_NEGATIVE.search(branch[0]) or "缺失" in branch[0])
     )
-    if coordinated and (excluded or kind == "CONDITION"):
-        owners = {c.target for c in linked_claims if c.target}
+    # Unowned, non-modal rules use the original polarity check, which also
+    # accepts a bare predicate in place of the complete trigger.
+    action_pair = negative_branch and _coordinated_actions(
+        branch[1], allow_bare=bool(_explicit_owners(linked_claims))
+    )
+    coordinated = action_pair or (negative_branch and _COORDINATED_RESULT.match(branch[1]))
+    if coordinated and (excluded or kind == "CONDITION" or (required and action_pair)):
+        owners = _explicit_owners(linked_claims)
         competing = any(
             not _describes_target(obligation.applies_to, target, implicit=True) for target in owners
         )
@@ -4646,8 +4827,14 @@ def validate_semantic_binding(
             len(owners) > 1
             or competing
             or any(
-                c.statement_type in {"exception", "boundary"}
-                and (not c.exceptions or not _preserves_trigger(c, original, branch[0]))
+                c.statement_type in {"exception", "boundary", "definition"}
+                and (
+                    (
+                        not c.exceptions
+                        and (excluded or not action_pair or c.statement_type == "exception")
+                    )
+                    or not _preserves_trigger(c, original, branch[0])
+                )
                 for c in linked_claims
             )
         ):
