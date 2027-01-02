@@ -654,6 +654,8 @@ def _valid_definition_rows(candidate, evidence, span):
     # The citation may omit metadata, but competing bindings anywhere in this
     # table invalidate it. Only the leading header pair is structural.
     roles = {}
+    aggregate_rows = set()
+    aggregate_funcs = set()
     units = set()
     table = _unquote_identifier(_fold(candidate.proposed_table_ref or ""))
     column = _unquote_identifier(_fold(candidate.proposed_column or ""))
@@ -672,8 +674,12 @@ def _valid_definition_rows(candidate, evidence, span):
         key, value = map(_cell_content, cells)
         key = _fold(key).strip(" *_`:")
         folded = _fold(value)
-        aggregate = key in {"汇总方式", "聚合方式"} and _UNARY_AGGREGATE.fullmatch(folded)
+        aggregate = key in {"汇总方式", "聚合方式", "聚合"} and _UNARY_AGGREGATE.fullmatch(folded)
         if aggregate and column and _unquote_identifier(aggregate[1]) == column:
+            aggregate_rows.add(index)
+            aggregate_funcs.add(aggregate[0].split("(", 1)[0].strip().casefold())
+            if len(aggregate_funcs) > 1:
+                unsafe = True
             continue
         if _unsafe_definition_cell(key) or _unsafe_definition_cell(folded):
             unsafe = True
@@ -733,7 +739,7 @@ def _valid_definition_rows(candidate, evidence, span):
         ):
             return False
         for index in range(first, last + 1):
-            if has_header and index == first + 1:
+            if index in aggregate_rows or (has_header and index == first + 1):
                 continue
             key, value = table_cells(lines[index], strict=True)
             if not key or not value or not _only_declared_identifiers(value, table, column):
@@ -2217,16 +2223,22 @@ _COMPARISON = re.compile(
 
 
 def _complete_comparison_node(expr):
-    expr = expr.unnest()
-    if isinstance(expr, exp.Not):
-        return expr.this is not None and _complete_comparison_node(expr.this)
-    if isinstance(expr, exp.Connector):
-        return (
-            expr.this is not None
-            and expr.expression is not None
-            and _complete_comparison_node(expr.this)
-            and _complete_comparison_node(expr.expression)
-        )
+    stack = [expr]
+    while stack:
+        node = stack.pop()
+        if node is None:
+            return False
+        node = node.unnest()
+        if isinstance(node, exp.Not):
+            stack.append(node.this)
+        elif isinstance(node, exp.Connector):
+            stack.extend((node.expression, node.this))
+        elif not _complete_predicate_leaf(node):
+            return False
+    return True
+
+
+def _complete_predicate_leaf(expr):
     if not isinstance(expr, exp.Predicate) or expr.this is None:
         return False
     if isinstance(expr, exp.In):
@@ -2237,12 +2249,19 @@ def _complete_comparison_node(expr):
         operands = [expr.this, expr.args.get("low"), expr.args.get("high")]
     else:
         operands = [expr.this, expr.expression]
-    return all(
-        operand is not None
-        and not operand.is_star
-        and not (isinstance(operand.unnest(), exp.Tuple) and not operand.unnest().expressions)
-        for operand in operands
-    )
+    for raw in operands:
+        if raw is None:
+            return False
+        operand = raw.unnest()
+        if operand.is_star or (
+            isinstance(operand, exp.Tuple)
+            and (
+                not operand.expressions
+                or any(item.unnest().is_star for item in operand.expressions)
+            )
+        ):
+            return False
+    return True
 
 
 def _complete_comparison(predicate_cell):
@@ -2913,17 +2932,19 @@ def _prove_row_rendering(row, claim, span, *, excluded=False):
         return False
     if not excluded and (claim.exceptions or claim.statement_type == "exception"):
         return False
-    conditions = list(claim.exceptions if excluded else claim.conditions)
+    indexed = list(enumerate(claim.exceptions if excluded else claim.conditions))
     scope = project_markdown(claim.applicable_scope).strip() if claim.applicable_scope else None
     if claim.applicable_scope and not scope:
         return False
     if row.heading and _binding_heading(row.heading):
         if row.heading == scope:
             scope = ""
-        elif row.heading in conditions:
-            conditions.remove(row.heading)
         else:
-            return False
+            pos = next((i for i, (_, item) in enumerate(indexed) if item == row.heading), None)
+            if pos is None:
+                return False
+            indexed.pop(pos)
+    conditions = [item for _, item in indexed]
     if scope and scope not in row.titles:
         return False
     cells, header = row.cells, row.header
@@ -2952,8 +2973,7 @@ def _prove_row_rendering(row, claim, span, *, excluded=False):
                 return False
             return _PREDICATE_TOKEN.findall(_cell_content(value.strip())) == expected
 
-        # A complete summary can own the label for a repeated qualifier. Check
-        # each field independently so an extra condition cannot change the row.
+        # Only a complete summary can own a repeated qualifier or split note.
         parts = _annotation_parts(note)
         if (
             not excluded
@@ -2964,17 +2984,27 @@ def _prove_row_rendering(row, claim, span, *, excluded=False):
             # Legacy numeric prose may translate operators. Repetitions may not.
             repeated_forms = _numeric_annotation(note, exact_operator=True) or forms
 
-            def valid_repetition(field):
+            owner, inner = parts
+            fields = iter(indexed)
+            for idx, field in fields:
                 if "\n" in field or "\r" in field:
                     return False
                 value = _cell_content(field.strip())
-                return (
+                if (
                     same_predicate(field)
-                    or value == parts[1]
+                    or value == inner
                     or _annotation_matches(value, repeated_forms)
-                )
-
-            return all(valid_repetition(field) for field in conditions)
+                ):
+                    continue
+                if field != owner:
+                    return False
+                pair = next(fields, None)
+                if pair is None or pair[0] != idx + 1 or pair[1] != inner:
+                    return False
+            return True
+        # Split annotations require complete summary and predicate proof above.
+        if parts and any(field.strip() == parts[0] for field in conditions):
+            return False
 
         # The full row and its structured repetition must each stand on their own.
         if (
@@ -3333,13 +3363,15 @@ _HEADING_PREFIX = re.compile(r"^ {0,3}#{1,6}[ \t]+")
 _CIRCLED_ORDINAL = re.compile(r"[①-⑳]")
 
 
+_EXEC_HEADING_OWNER = re.compile(
+    r"(?:^|[\s.:：，,;；、—–=<>+\-*/])[A-Za-z_][A-Za-z_0-9]*\s*$"
+)
+
+
 def _heading_parts(body):
     """Find a single outer prose pair without splitting quoted or nested calls."""
     match = re.fullmatch(r"([^()（）\n]+)([（(])(.+)([）)])", body)
-    if not match or (
-        match[2] == "("
-        and re.search(r"(?:^|[\s.])[A-Za-z_][A-Za-z_0-9]*\s*$", match[1])
-    ):
+    if not match or (match[2] == "(" and _EXEC_HEADING_OWNER.search(match[1])):
         return None
     pairs = {"(": ")", "（": "）"}
     if pairs[match[2]] != match[4]:
@@ -3358,7 +3390,12 @@ def _heading_ordinal_preserved(source, summary):
     rendered = _HEADING_PREFIX.sub("", summary).strip()
     if parts := _heading_parts(body):
         owner, content = parts
+        if _EXEC_HEADING_OWNER.search(owner):
+            return rendered == body
         forms = _presentations(owner, content)
+        if not owner.endswith((" ", "\t")):
+            for gap in (" ", "\t"):
+                forms.update((f"{owner}{gap}({content})", f"{owner}{gap}（{content}）"))
         if rendered in forms:
             return True
         if rendered.endswith(("。", ".")):
