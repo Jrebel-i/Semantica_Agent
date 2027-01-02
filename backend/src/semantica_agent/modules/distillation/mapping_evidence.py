@@ -3,12 +3,14 @@
 import re
 from collections import defaultdict
 from copy import deepcopy
+from datetime import date
 from functools import cached_property
 
 from semantica_agent.modules.documents.semantic_extraction import (
     _DEFINITION_KEYS as _EXTRACTION_KEYS,
 )
 from semantica_agent.modules.documents.semantic_extraction import (
+    _ISO_DATE,
     MAPPING_FIELDS,
     _cell_content,
     _fold,
@@ -57,7 +59,8 @@ _ROLE = re.compile(
 )
 _FILTER = re.compile(r"筛选|过滤|仅限|(?<![a-z0-9_])(?:where|filter_predicate)(?![a-z0-9_])", re.I)
 _EXPRESSION = re.compile(
-    r"[+*/=×÷−<>≤≥≠]|%(?=\s*\S)|[\w)]\s*-\s*[\w(]|公式|操作数|引用|例外|\b(?:sum|avg|min|max|count)\s*\("
+    r'[+*/=×÷−<>≤≥≠]|%(?=\s*\S)|[\w)"\']\s*-\s*[\w(."\']|'
+    r"公式|操作数|引用|例外|\b(?:sum|avg|min|max|count)\s*\("
 )
 
 
@@ -66,8 +69,9 @@ def binding_expression(text):
 
 
 _UNSAFE_METADATA = re.compile(
-    r"表达式|计算|算法|条件|排除|或|"
-    r"(?<![a-z0-9_])(?:and|in|or|between|like|is\s+(?:not\s+)?null|formula|expression|filter|condition)(?![a-z0-9_])|"
+    r"表达式|计算|算法|条件|排除|或|减去|加上|乘以|除以|除外|二选一|任选其一|"
+    r"(?<![a-z0-9_])(?:and|in|or|between|like|is\s+(?:not\s+)?null|exclude|formula|expression|"
+    r"calculation|algorithm|filter|condition)(?![a-z0-9_])|"
     r"(?<![a-z0-9_])[a-z_][a-z0-9_]*\s*\(|"
     r"[a-z0-9_]\s*(?:[,;、|]|和|及|与)\s*[a-z_]"
 )
@@ -170,14 +174,21 @@ def definition_rows(text, *, full_lines=None, end_line=None, section_id=None):
     column = _unquote_identifier(values["column"])
     if not name or not _table_parts(table) or not _IDENTIFIER.fullmatch(column):
         raise ValueError("定义需要唯一来源表与单一物理列")
-    # Metadata may precede the column declaration. Only a standalone aggregate is exempt.
+    # Exempt only whole calendar dates and standalone aggregates of this column.
     for value in metadata:
+        folded = _fold(value)
+        if _ISO_DATE.fullmatch(folded):
+            try:
+                date.fromisoformat(folded)
+            except ValueError as exc:
+                raise ValueError("定义映射包含无效日期") from exc
+            continue
         aggregate = _AGGREGATE.fullmatch(value)
         if aggregate and aggregate[1] == column:
             continue
         # Keep Chinese annotations distinct from calls before NFKC folds their brackets.
         value = re.sub(r"（([\u4e00-\u9fff、，；\s]+)）", r"【\1】", value)
-        if unsafe_definition_value(value):
+        if "-" in _fold(value) or unsafe_definition_value(value):
             raise ValueError("定义映射包含表达式、条件或多个选项")
     return name, table, column
 

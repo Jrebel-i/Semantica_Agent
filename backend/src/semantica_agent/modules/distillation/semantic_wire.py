@@ -394,6 +394,17 @@ def _is_ascii_ident(ch: str) -> bool:
     return bool(ch) and ch.isascii() and (ch.isalnum() or ch == "_")
 
 
+def _identifier_neighbor(text: str, index: int, step: int) -> bool:
+    if not 0 <= index < len(text):
+        return False
+    char = text[index]
+    if char in ".-":
+        # A sentence-ending period or CJK-adjacent hyphen does not join two identifier components.
+        adjacent = index + step
+        return 0 <= adjacent < len(text) and _is_ascii_ident(text[adjacent])
+    return _is_ascii_ident(char)
+
+
 def _grounded_context_value(
     value, source_text, *headings, source_in_table: bool = False, exclusion_only=()
 ):
@@ -450,7 +461,13 @@ def _visible_context_text(fragment: str) -> str:
     return "".join(visible)
 
 
-def _context_match(folded_value: str, fragment: str, *, in_table: bool = False) -> bool | None:
+def _context_match(
+    folded_value: str,
+    fragment: str,
+    *,
+    in_table: bool = False,
+    strict_compound: bool = True,
+) -> bool | None:
     """Return None for no matching token, False for any exclusion, True for support."""
     token_start = _is_ascii_ident(folded_value[0])
     token_end = _is_ascii_ident(folded_value[-1])
@@ -458,12 +475,24 @@ def _context_match(folded_value: str, fragment: str, *, in_table: bool = False) 
     for unit in _context_units(fragment, in_table=in_table):
         folded_text = unicodedata.normalize("NFKC", _visible_context_text(unit)).casefold()
         for match in re.finditer(re.escape(folded_value), folded_text):
-            before = folded_text[match.start() - 1] if match.start() else ""
-            after = folded_text[match.end()] if match.end() < len(folded_text) else ""
-            if token_start and _is_ascii_ident(before):
-                continue
-            if token_end and _is_ascii_ident(after):
-                continue
+            if strict_compound:
+                if token_start and _identifier_neighbor(folded_text, match.start() - 1, -1):
+                    continue
+                if token_end and _identifier_neighbor(folded_text, match.end(), 1):
+                    continue
+            else:
+                if (
+                    token_start
+                    and match.start() > 0
+                    and _is_ascii_ident(folded_text[match.start() - 1])
+                ):
+                    continue
+                if (
+                    token_end
+                    and match.end() < len(folded_text)
+                    and _is_ascii_ident(folded_text[match.end()])
+                ):
+                    continue
             clause_start = 0
             for sep in _CONTEXT_CLAUSE_SEP.finditer(folded_text, 0, match.start()):
                 clause_start = sep.end()
@@ -489,7 +518,8 @@ def _resolve_rule_context(data, source_id, mention_ids, index):
         if _specific(value):
             folded = unicodedata.normalize("NFKC", value).casefold().strip()
             if any(
-                _context_match(folded, hint) is not None for hint in index.attribution[source_id]
+                _context_match(folded, hint, strict_compound=False) is not None
+                for hint in index.attribution[source_id]
             ) and not index.grounds_context(source_id, value):
                 resolved[field] = None
             continue
