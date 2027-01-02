@@ -1266,16 +1266,8 @@ def _case_note_calls(source, candidate, claims):
     # Prove the typed ELSE operand against a single intact CASE before
     # discounting a repeated prose suffix in the reverse call comparison.
     sql = source.strip()
-    if not candidate.startswith(sql) or re.search(r"--|/\*|#", sql):
+    if not candidate.startswith(sql):
         return set()
-    tree = _parse_expression_tree(sql, allow_placeholder=False)
-    case = tree.this if isinstance(tree, exp.Sum) else tree
-    if not isinstance(case, exp.Case) or len(list(case.find_all(exp.Case))) != 1:
-        return set()
-    fallback = case.args.get("default")
-    if len(case.args["ifs"]) != 1 or not isinstance(fallback, (exp.Literal, exp.Boolean, exp.Null)):
-        return set()
-    literal = fallback.sql()
     tail = candidate[len(sql):].strip()
     if claims and len(claims) == 1 and hasattr(claims[0], "assertion"):
         claim = claims[0]
@@ -1297,10 +1289,24 @@ def _case_note_calls(source, candidate, claims):
             tail = claim.assertion[len(sql):].strip()
         else:
             return set()
+    return _typed_case_note_calls(sql, tail)
+
+
+def _typed_case_note_calls(sql, tail):
+    if re.search(r"--|/\*|#", sql):
+        return set()
+    tree = _parse_expression_tree(sql, allow_placeholder=False)
+    case = tree.this if isinstance(tree, exp.Sum) else tree
+    if not isinstance(case, exp.Case) or len(list(case.find_all(exp.Case))) != 1:
+        return set()
+    fallback = case.args.get("default")
+    if len(case.args["ifs"]) != 1 or not isinstance(fallback, (exp.Literal, exp.Boolean, exp.Null)):
+        return set()
+    literal = fallback.sql()
     value = re.escape(literal)
     suffix = re.fullmatch(
-        rf"(?:[^=<>+*/()（）\n]*?时[,，]?\s*)?(?:每行以\s*{value}\s*)?"
-        rf"(参与求和|参与加总|取值|默认值)[（(]ELSE\s+{value}[）)][。.]?",
+        rf"(?:条件(?:未|不)成立时[,，]?[ \t]*)?(?:每行以[ \t]*{value}[ \t]*)?"
+        rf"(参与求和|参与加总|取值|默认值)(?:（ELSE[ \t]+{value}）|\(ELSE[ \t]+{value}\))[。.]?",
         tail,
     )
     if not suffix or ("求和" in suffix[1] or "加总" in suffix[1]) and not isinstance(tree, exp.Sum):
