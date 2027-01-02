@@ -1214,7 +1214,8 @@ def _filter_annotation_preserved(row, claims):
         return False
     claim = claims[0]
     return (
-        _table_cells(claim.assertion) == cells
+        not (claim.formula or claim.exceptions or claim.filters or any(claim.interval))
+        and _table_cells(claim.assertion) == cells
         and claim.conditions in (cells, (predicate, content))
         and _filter_note_preserved(note, predicate, claim)
     )
@@ -1392,12 +1393,27 @@ def plain_structured_defects(
     # A local qualifier has no SQL facts of its own. When the enclosing row
     # is available, verify both raw cells before comparing the fragment.
     if raw_source and (row := _filter_annotation_row(raw_source, text)):
+        cells, _ = row
         if claims:
-            preserved = _filter_annotation_preserved(row, claims)
+            claim = claims[0]
+            preserved = (
+                _filter_annotation_preserved(row, claims)
+                and candidate == _complete_claim(claim)
+                and (not heading_lines or heading_lines[1] == claim.text)
+            )
         else:
-            preserved = _table_cells(candidate) == row[0]
+            preserved = _table_cells(candidate) == cells
         if not preserved:
             codes.append("FORMULA_OR_UNIT_DRIFT")
+        else:
+            # Only the first cell and its exact condition duplicate are owned
+            # by the predicate. Recompute facts from all remaining fields.
+            remainder = [cells[1]]
+            if claims:
+                remainder.extend((claim.unit, claim.conditions[1], claim.scope))
+                if any(any(_facts_plain(field)) for field in (claim.unit, claim.scope)):
+                    codes.append("FORMULA_OR_UNIT_DRIFT")
+            candidate_facts = _facts_plain("\n".join(remainder))
     annotations = False
     before, calls = source_facts or _facts_plain(text)
     after, expressions = candidate_facts or _facts_plain(candidate)
