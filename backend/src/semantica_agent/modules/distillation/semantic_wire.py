@@ -4,6 +4,7 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, replace
 from functools import cache
 from types import SimpleNamespace
 from typing import Annotated, Literal
@@ -11,7 +12,7 @@ from typing import Annotated, Literal
 from pydantic import Field, field_validator, model_validator
 from sqlglot import exp
 
-from semantica_agent.modules.documents.parser import _MD_HEADING_RE
+from semantica_agent.modules.documents.parser import _MD_HEADING_RE, _MD_LINK_RE
 from semantica_agent.modules.documents.statements import _MD_TABLE_SEP_RE, table_cells
 from semantica_agent.modules.documents.structural_index import (
     _MAX_READONLY_CONTEXT_BYTES,
@@ -34,6 +35,7 @@ from semantica_agent.semantic_audit.wire import (
     EvidenceRef,
     LinePair,
     PositiveLine,
+    ResolvedEvidence,
     canonical_bytes,
     stable_id,
 )
@@ -692,8 +694,16 @@ def _materialize_payload(wire, index, entries, pending_context, sources_with_cla
     groups = {group: [] for group in legacy._GROUPS}
     routes = {kind: group for group, types in legacy._GROUPS.items() for kind in types}
     coverage = {key: dict(source_id=key, rule_ids=[]) for key in index.mentions}
-    cid_by_index = {claim_index: cid for claim_index, _, cid, *_ in entries}
-    for _claim_index, key, cid, item, ev, rule, mentions, ref_spans, defaulted_fields in entries:
+    counts = Counter()
+    cid_by_index = {}
+    for claim_index, item in entries.items():
+        key = item.source_id
+        ev = item.evidence
+        rule = statement_data(item.rule)
+        base = stable_id("claim", key, item.lines, rule, item.mention_ids)
+        cid = stable_id(f"r_{ev.start_line}_{ev.end_line}", base, counts[base])
+        counts[base] += 1
+        cid_by_index[claim_index] = cid
         coverage[key]["rule_ids"].append(cid)
         groups[routes[item.rule.statement_type]].append(
             dict(
@@ -701,9 +711,9 @@ def _materialize_payload(wire, index, entries, pending_context, sources_with_cla
                 source_id=key,
                 quote=ev.text,
                 rule=rule,
-                **({"defaulted_fields": defaulted_fields} if defaulted_fields else {}),
-                mention_ids=mentions,
-                source_evidence_spans=ref_spans,
+                **({"defaulted_fields": item.defaults} if item.defaults else {}),
+                mention_ids=item.mention_ids,
+                source_evidence_spans=item.ref_spans,
                 source_evidence_refs=[ref.model_dump() for ref in item.source_evidence_refs],
             )
         )
@@ -725,8 +735,8 @@ def _materialize_payload(wire, index, entries, pending_context, sources_with_cla
         claim_index = item.claim_index
         if claim_index not in cid_by_index:
             continue
-        key = wire.claims[claim_index].source_id
-        rule = wire.claims[claim_index].rule
+        key = entries[claim_index].source_id
+        rule = entries[claim_index].rule
         formula = (
             item.formula
             if item.formula is not None
@@ -1089,6 +1099,202 @@ def _normalize_single_claim(rule: WireStatement | Rule, source: dict) -> WireSta
     return rule.model_copy(update={"statement_type": "formula", "formula": text})
 
 
+_DEPENDENCY = re.compile(
+    r"参见|详见|依赖|引用|以.*为准|见.*文档|继承|参考|参照|依据|遵循|采用|沿用|按.*口径|"
+    r"\b(?:see|refer(?:s)? to|depends? on|inherits?|according to)\b",
+    re.I,
+)
+
+
+def _has_dependency(text):
+    visible = _visible_context_text(text)
+    return _DEPENDENCY.search(re.sub(r"[*`_~]", "", visible))
+
+
+def _navigation_row(source):
+    text = source["text"].strip()
+    anchor = source["anchor"]
+    if (
+        anchor["start_line"] != anchor["end_line"]
+        or anchor.get("start_offset") is not None
+        or anchor.get("end_offset") is not None
+        or not text.startswith("|")
+        or not text.endswith("|")
+        or text.count("[") != 1
+        or text.count("]") != 1
+        or _has_dependency(text)
+    ):
+        return None
+    cells = table_cells(text, strict=True)
+    link = _MD_LINK_RE.search(text)
+    if (
+        not link
+        or link[0] not in cells
+        or not link[1].strip()
+        or not re.fullmatch(r"[\w./~-]+(?:#[\w.-]+)?", link[2])
+        or not any(c.isalnum() for c in link[2])
+    ):
+        return None
+    return link, [link[1].strip() if cell == link[0] else cell for cell in cells if cell]
+
+
+def _navigation_only(assertion, row):
+    link, cells = row
+    text = assertion.strip().rstrip("。；;").strip()
+    if _has_dependency(text):
+        return False
+    rendered = text.replace(link[0], link[1])
+    if rendered in (link[1].strip(), link[2], link[2].rsplit("/", 1)[-1]):
+        return True
+    if "|" in rendered and [cell for cell in table_cells(rendered, strict=True) if cell] == cells:
+        return True
+    # Only accept navigation phrasing around the exact authored label/destination.
+    label = re.escape(link[1].strip())
+    path = re.escape(link[2].removeprefix("./"))
+    if link[2].startswith("./"):
+        path = rf"(?:\./)?{path}"
+    return bool(
+        re.fullmatch(
+            rf"(?:链接|导航|跳转|指向)(?:至|到|为|[:：])?\s*(?:{label}(?:文档)?|{path})|"
+            rf"{label}\s*(?:的)?(?:文档)?(?:链接|导航|跳转|指向)"
+            rf"(?:(?:至|到|为|指向|[:：])?\s*{path})?",
+            rendered,
+        )
+    )
+
+
+def _clauses(assertion):
+    return [s.strip() for s in re.split(r"[；;。]", assertion) if s.strip()]
+
+
+def _cell_fact(cell, label, target, rule, *, single_owner: bool):
+    # Only standalone values or complete subject/relation/value statements count.
+    text = _visible_context_text(rule.assertion).strip().rstrip("。；;")
+    owned = single_owner or rule.object in {label, target}
+    if text == cell:
+        return owned
+    if cell == label:
+        return owned and (
+            text == f"{target}包含{label}"
+            or bool(re.fullmatch(rf"{re.escape(label)}(?:是|为|属于)[^，。；;不非无若]+", text))
+        )
+    if owned:
+        attr = r"(?:(?:的|在[^，。；;不非无若]+?中的)[^，。；;不非无若]+?|编号)?"
+    else:
+        attr = rf"(?:的|在[^，。；;不非无若]+?中的){re.escape(rule.object)}"
+    return bool(re.fullmatch(rf"{re.escape(label)}{attr}(?:为|是|[:：])\s*{re.escape(cell)}", text))
+
+
+def _compatible(candidate, rule):
+    if not (
+        isinstance(rule, Rule)
+        and rule.target == candidate.target.strip()
+        and rule.business_domain == (candidate.business_domain or "").strip()
+        and rule.applicable_scope == (candidate.applicable_scope or "").strip()
+        and not rule.conditions
+        and rule.effective_from is None
+        and rule.effective_to is None
+        and rule.grain == "不适用"
+    ):
+        return False
+    if not rule.exceptions:
+        return True
+    # Only accept a structured exception on a skip witness when that exact
+    # prohibition text is already stated verbatim inside the skip assertion.
+    return candidate.statement_type == "skip" and all(
+        item.strip() and item.strip() in candidate.assertion for item in rule.exceptions
+    )
+
+
+def _claim_lines(claim):
+    if isinstance(claim, _PreparedClaim):
+        return claim.lines
+    # Materialized quotes can repeat on different lines. The wire ID retains the span.
+    match = re.fullmatch(r"r_(\d+)_(\d+)_[a-f0-9]{40}", claim.id)
+    return (int(match[1]), int(match[2])) if match else None
+
+
+def _covers_part(claim, witnesses, span, mentions):
+    # Keep the evidence and mention association on the same supporting claim.
+    for mention in mentions:
+        spans = sorted(
+            tuple(lines)
+            for c in witnesses
+            if mention in (c.mention_ids or ())
+            and all(ref in c.source_evidence_refs for ref in claim.source_evidence_refs)
+            and (lines := _claim_lines(c))
+        )
+        first, last = span
+        for start, end in spans:
+            if start <= first:
+                first = max(first, end + 1)
+        if first <= last:
+            return False
+    return True
+
+
+def _covered_skip(claim, witnesses, span, source):
+    clauses = _clauses(claim.rule.assertion)
+    first, last = span
+    offset = source["anchor"]["start_line"]
+    # Split ownership only for an exact ordered, one-clause-per-line transcription.
+    aligned = (
+        len(clauses) == last - first + 1
+        and len(claim.mention_ids) in (1, len(clauses))
+        and len(clauses) > 1
+        and source["text"].splitlines()[first - offset : last - offset + 1] == clauses
+    )
+    for i, clause in enumerate(clauses):
+        supporting = [c for c in witnesses if clause in _clauses(c.rule.assertion)]
+        lines = (first + i, first + i) if aligned else span
+        mentions = claim.mention_ids
+        if aligned and len(mentions) > 1:
+            mentions = [mentions[i]]
+        if not _covers_part(claim, supporting, lines, mentions):
+            return False
+    return bool(clauses)
+
+
+def _redundant_claims(claims, source):
+    """Fresh and cached candidates share the same validated Rule witnesses."""
+    removed = set()
+    for i, claim in claims.items():
+        rule = claim.rule
+        if rule.statement_type not in ("skip", "reference"):
+            continue
+        span = _claim_lines(claim)
+        ids = claim.mention_ids
+        if not span or not ids or len(set(ids)) != len(ids):
+            continue
+        witnesses = [c for c in claims.values() if _compatible(rule, c.rule)]
+        if not witnesses:
+            continue
+        if rule.statement_type == "skip":
+            if not rule.metric_names and _covered_skip(claim, witnesses, span, source):
+                removed.add(i)
+            continue
+        row = _navigation_row(source)
+        if not row or not _navigation_only(rule.assertion, row):
+            continue
+        link, cells = row
+        label = link[1].strip()
+        target = rule.target.strip()
+        if any(name.strip() not in {target, label} for name in rule.metric_names):
+            continue
+        single_owner = len({c.rule.object for c in witnesses}) == 1
+        for cell in cells:
+            supporting = [
+                c
+                for c in witnesses
+                if _cell_fact(cell, label, target, c.rule, single_owner=single_owner)
+            ]
+            if not _covers_part(claim, supporting, span, ids):
+                break
+        else:
+            removed.add(i)
+    return removed
+
+
 def claims_need_pre_audit_normalization(claims_by_source, indexed_sources) -> bool:
     """Check materialized claims without changing cached identities or evidence."""
     for key, claims in claims_by_source.items():
@@ -1096,71 +1302,116 @@ def claims_need_pre_audit_normalization(claims_by_source, indexed_sources) -> bo
             rule = claims[0].rule
             if _normalize_single_claim(rule, indexed_sources[key]) is not rule:
                 return True
+        elif len(claims) > 1 and _redundant_claims(dict(enumerate(claims)), indexed_sources[key]):
+            return True
     return False
+
+
+def _resolved_mentions(item, index):
+    aliases = index.mentions[item.source_id]
+    if item.mention_ids is None:
+        return list(aliases.values()) if len(aliases) == 1 else None
+    if not set(item.mention_ids) <= aliases.keys():
+        raise MentionValidationError("UNKNOWN_ALIAS", "unknown_mention_alias")
+    return [aliases[a] for a in item.mention_ids]
+
+
+@dataclass(frozen=True)
+class _PreparedClaim:
+    source_id: str
+    lines: LinePair
+    evidence: ResolvedEvidence
+    mention_ids: list[str] | None
+    source_evidence_refs: list[EvidenceRef]
+    ref_spans: list[str]
+    rule: Narrative | Rule
+    defaults: list[str]
+    unresolved: bool
+
+
+def _prepare_rule(rule, key, mentions, index):
+    if isinstance(rule, Narrative):
+        if rule.statement_type in ("skip", "reference"):
+            data = rule.model_dump()
+            for field in ("target", *_CONTEXT_FIELDS):
+                if data[field] is not None:
+                    data[field] = data[field].strip()
+            rule = Narrative.model_validate(data)
+        return rule, [], False
+    data = rule.model_dump()
+    defaults = []
+    for field in ("unit", "precision", "grain"):
+        if not (data[field] or "").strip():
+            data[field] = "不适用"
+            defaults.append(field)
+    data = _resolve_rule_context(data, key, mentions, index)
+    missing = [field for field in _CONTEXT_FIELDS if not _specific(data[field])]
+    for field in missing:
+        data[field] = "__unresolved_context__"
+    return Rule.model_validate(data), defaults, bool(missing)
+
+
+def _prepare_claim(item, index):
+    key = item.source_id
+    evidence = index.resolve(key, EvidencePointer(lines=item.lines))
+    mentions = _resolved_mentions(item, index)
+    spans = [index.resolve(key, ref).text for ref in item.source_evidence_refs]
+    rule, defaults, unresolved = _prepare_rule(item.rule, key, mentions, index)
+    return _PreparedClaim(
+        key,
+        item.lines,
+        evidence,
+        mentions,
+        item.source_evidence_refs,
+        spans,
+        rule,
+        defaults,
+        unresolved,
+    )
+
+
+def _normalize_singletons(entries, index, *, affected=None):
+    counts = Counter(c.source_id for c in entries.values())
+    for i, claim in entries.items():
+        key = claim.source_id
+        if counts[key] != 1 or (affected is not None and key not in affected):
+            continue
+        rule = _normalize_single_claim(claim.rule, index.sources[key])
+        if isinstance(rule, WireRule):
+            rule, defaults, unresolved = _prepare_rule(rule, key, claim.mention_ids, index)
+            entries[i] = replace(claim, rule=rule, defaults=defaults, unresolved=unresolved)
+        elif rule is not claim.rule:
+            entries[i] = replace(claim, rule=Rule.model_validate(rule.model_dump()))
+
+
+def _prune_redundant_claims(wire, index):
+    entries = {i: _prepare_claim(item, index) for i, item in enumerate(wire.claims)}
+    groups = {}
+    for i, item in entries.items():
+        if not item.unresolved:
+            groups.setdefault(item.source_id, {})[i] = item
+    bound = {p.claim_index for p in wire.physical_evidence}
+    for key, group in groups.items():
+        if len(group) > 1:
+            for i in _redundant_claims(group, index.sources[key]) - bound:
+                del entries[i]
+    return entries
 
 
 def normalize_extract_with_validation(
     wire: Stage2ExtractWireV3, index: Stage2EvidenceIndex, *, target: str | None = None
 ):
     original_count = len(wire.claims)
+    if any(item.claim_index >= original_count for item in wire.physical_evidence):
+        raise ValueError("INVALID_CLAIM_INDEX")
     wire = _recover_heading_identity(wire, index, target=target)
-    # Normalize before routing and hashing, for both extraction and repair.
-    per_source = Counter(item.source_id for item in wire.claims)
-    wire = wire.model_copy(update={"claims": list(wire.claims)})
-    prepared = []
-    counts = Counter()
-    unresolved = {}
-    sources_with_claims = set()
-    for claim_index, item in enumerate(wire.claims):
-        key = item.source_id
-        ev = index.resolve(key, EvidencePointer(lines=item.lines))
-        if per_source[key] == 1:
-            normalized_rule = _normalize_single_claim(item.rule, index.sources[key])
-            if normalized_rule is not item.rule:
-                item = item.model_copy(update={"rule": normalized_rule})
-                wire.claims[claim_index] = item
-        aliases = index.mentions[key]
-        if item.mention_ids is not None and not set(item.mention_ids) <= aliases.keys():
-            raise MentionValidationError("UNKNOWN_ALIAS", "unknown_mention_alias")
-        mentions = None if item.mention_ids is None else [aliases[a] for a in item.mention_ids]
-        if mentions is None and len(aliases) == 1:
-            mentions = list(aliases.values())
-        ref_spans = [index.resolve(key, ref).text for ref in item.source_evidence_refs]
-        sources_with_claims.add(key)
-        defaulted_fields = []
-        if isinstance(item.rule, WireRule):
-            data = item.rule.model_dump()
-            for name in ("unit", "precision", "grain"):
-                value = data.get(name)
-                if value is None or not value.strip():
-                    data[name] = "不适用"
-                    defaulted_fields.append(name)
-            data = _resolve_rule_context(data, key, mentions, index)
-            missing_domain = not _specific(data.get("business_domain"))
-            missing_scope = not _specific(data.get("applicable_scope"))
-            if missing_domain or missing_scope:
-                sentinel = dict(data)
-                if missing_domain:
-                    sentinel["business_domain"] = "__unresolved_context__"
-                if missing_scope:
-                    sentinel["applicable_scope"] = "__unresolved_context__"
-                rule = statement_data(Rule.model_validate(sentinel))
-                unresolved[claim_index] = key
-            else:
-                rule = statement_data(Rule.model_validate(data))
-        else:
-            rule = statement_data(item.rule)
-        base = stable_id("claim", key, item.lines, rule, mentions)
-        cid = stable_id(f"r_{ev.start_line}_{ev.end_line}", base, counts[base])
-        counts[base] += 1
-        prepared.append(
-            (claim_index, key, cid, item, ev, rule, mentions, ref_spans, defaulted_fields)
-        )
+    prepared = _prune_redundant_claims(wire, index)
+    _normalize_singletons(prepared, index)
+    sources_with_claims = {c.source_id for c in prepared.values()}
+    unresolved = {i: c.source_id for i, c in prepared.items() if c.unresolved}
 
     for item in wire.physical_evidence:
-        if item.claim_index >= original_count:
-            raise ValueError("INVALID_CLAIM_INDEX")
-        claim = wire.claims[item.claim_index]
+        claim = prepared[item.claim_index]
         key = claim.source_id
         index.resolve(key, item.evidence)
         if claim.rule.statement_type != "formula" or not claim.rule.formula:
@@ -1175,61 +1426,22 @@ def normalize_extract_with_validation(
     if unresolved:
         # Validate all claims before dropping sentinels, including their original bindings.
         validation_candidate = _materialize_payload(wire, index, prepared, (), sources_with_claims)
-        kept = [entry for entry in prepared if entry[0] not in unresolved]
+        kept = {i: c for i, c in prepared.items() if i not in unresolved}
         # Nonempty sources must still cover every mention. Keep source-level pending
         # atomic when an unresolved formula owns a physical binding.
         uncovered = {key: set(index.mentions[key].values()) for key in pending_context}
-        for _, key, _, _, _, _, mentions, *_ in kept:
-            if key in uncovered:
-                uncovered[key].difference_update(mentions or ())
+        for claim in kept.values():
+            if claim.source_id in uncovered:
+                uncovered[claim.source_id].difference_update(claim.mention_ids or ())
         atomic = {key for key, missing in uncovered.items() if missing}
         atomic.update(
             unresolved[item.claim_index]
             for item in wire.physical_evidence
             if item.claim_index in unresolved
         )
-        prepared = [entry for entry in kept if entry[1] not in atomic]
-        surviving = Counter(entry[1] for entry in prepared)
-        final_prepared = []
-        for entry in prepared:
-            claim_index, key, cid, item, ev, rule, mentions, ref_spans, defaulted_fields = entry
-            if surviving[key] == 1 and per_source[key] > 1:
-                normalized_rule = _normalize_single_claim(item.rule, index.sources[key])
-                if normalized_rule is not item.rule:
-                    item = item.model_copy(update={"rule": normalized_rule})
-                    wire.claims[claim_index] = item
-                    defaulted_fields = []
-                    if isinstance(item.rule, WireRule):
-                        data = item.rule.model_dump()
-                        for name in ("unit", "precision", "grain"):
-                            value = data.get(name)
-                            if value is None or not value.strip():
-                                data[name] = "不适用"
-                                defaulted_fields.append(name)
-                        data = _resolve_rule_context(data, key, mentions, index)
-                        if not _specific(data.get("business_domain")) or not _specific(
-                            data.get("applicable_scope")
-                        ):
-                            pending_context.add(key)
-                            continue
-                        rule = statement_data(Rule.model_validate(data))
-                    else:
-                        rule = statement_data(item.rule)
-                    base = stable_id("claim", key, item.lines, rule, mentions)
-                    cid = stable_id(f"r_{ev.start_line}_{ev.end_line}", base, 0)
-                    entry = (
-                        claim_index,
-                        key,
-                        cid,
-                        item,
-                        ev,
-                        rule,
-                        mentions,
-                        ref_spans,
-                        defaulted_fields,
-                    )
-            final_prepared.append(entry)
-        prepared = final_prepared
+        prepared = {i: c for i, c in kept.items() if c.source_id not in atomic}
+        _normalize_singletons(prepared, index, affected=pending_context)
+        prepared = {i: c for i, c in prepared.items() if not c.unresolved}
     normalized = _materialize_payload(wire, index, prepared, pending_context, sources_with_claims)
     return normalized, validation_candidate
 
