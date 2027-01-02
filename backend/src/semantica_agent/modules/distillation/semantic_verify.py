@@ -5,7 +5,6 @@ import re
 import sys
 import unicodedata
 from collections import defaultdict, deque
-from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from functools import cache, lru_cache, partial
 from hashlib import sha256
@@ -72,12 +71,20 @@ from .formula_syntax import (
 )
 from .semantic_batches import Batch
 from .semantic_decision import evaluate_sources
+from .semantic_wire import _PREFIX_ARITH as _PREFIX_ARITH
+from .semantic_wire import _PREFIX_NEGATOR as _PREFIX_NEGATOR
+from .semantic_wire import _SQL_REGIONS as _SQL_REGIONS
+from .semantic_wire import _SUFFIX_ARITH as _SUFFIX_ARITH
+from .semantic_wire import _SUFFIX_TRUTH_TEST as _SUFFIX_TRUTH_TEST
 from .semantic_wire import (
     UNRESOLVED_CONTEXT_REASON,
     MentionValidationError,
     Stage2EvidenceIndex,
     Stage2ExtractWireV3,
+    _iter_occurrences,
+    _scan_sql,
     candidate_payload,
+    claims_need_pre_audit_normalization,
     normalize_extract_with_validation,
     repair_correction,
     repair_payload,
@@ -409,10 +416,6 @@ def _formula_candidates(formula: str) -> list[str]:
     return _unique_nonempty(stripped, unwrap_markdown_sql(stripped))
 
 
-_PREFIX_NEGATOR = re.compile(r"(?:(?<![A-Za-z0-9_])not(?:\s*\()+|(?<![A-Za-z0-9_])not|!)\s*$", re.I)
-_PREFIX_ARITH = re.compile(r"[+\-*/%×÷]\s*(?:\(\s*)*$")
-_SUFFIX_ARITH = re.compile(r"(?:\s*\))*\s*(?:[+*/%×÷]|-(?=\s*[\w(.]))")
-_SUFFIX_TRUTH_TEST = re.compile(r"\s*(?:\)\s*)*is\s+(?:not\s+)?(?:false|true|unknown)\b", re.I)
 _CLAUSE_BREAK_CHARS = frozenset(";。，；：！？、")
 _SQL_CLAUSE_START = re.compile(
     r"^(?:SELECT|WHERE|HAVING|FROM|JOIN|ON|CASE|WHEN|AND|OR|NOT)\b", re.I
@@ -456,91 +459,10 @@ def _normalize_sql_parens(text: str) -> str:
     return "".join(out)
 
 
-# Preserve SQL offsets, including doubled delimiters and unterminated
-# regions. Only string literals interpret a backslash as an escape.
-_SQL_REGIONS = re.compile(
-    r"'(?:''|\\.|[^'\\]++)*+(?:'|\\?\Z)"
-    r'|"(?:""|\\.|[^"\\]++)*+(?:"|\\?\Z)'
-    r"|`(?:``|[^`]++)*+`?"
-    r"|--[^\r\n]*|#[^\r\n]*|/\*.*?(?:\*/|\Z)",
-    re.S,
-)
-
-
-def _scan_sql(text: str) -> tuple[str, bytearray]:
-    """Comments (1) block both endpoints. Literal bodies (2) only block the start."""
-    mask = bytearray(len(text))
-
-    def replace(match):
-        token = match[0]
-        if token[0] in ("'", '"', "`"):
-            if token[0] != "`" and len(token) > 2:
-                mask[match.start() + 1 : match.end() - 1] = b"\x02" * (len(token) - 2)
-            return token
-        mask[match.start() : match.end()] = b"\x01" * len(token)
-        return " " * len(token)
-
-    return _SQL_REGIONS.sub(replace, text), mask
-
-
 def _strip_sql_comments(text: str) -> str:
     if "#" not in text and "--" not in text and "/*" not in text:
         return text
     return _scan_sql(text)[0]
-
-
-def _iter_occurrences(
-    value: str,
-    text: str,
-    *,
-    semantic_expr: bool = False,
-    reject_negation: bool = False,
-    scan=_scan_sql,
-) -> Iterator[tuple[int, int]]:
-    if not value or not text or (index := text.find(value)) < 0:
-        return
-    if semantic_expr:
-        cleaned, mask = scan(text)
-    while index >= 0:
-        before = text[index - 1] if index else ""
-        after_index = index + len(value)
-        after = text[after_index] if after_index < len(text) else ""
-        before_is_identifier = before.isascii() and (before.isalnum() or before == "_")
-        after_is_identifier = after.isascii() and (after.isalnum() or after == "_")
-        before_is_decimal = before == "." and value[0].isdigit()
-        after_is_decimal = (
-            after == "."
-            and value[-1].isdigit()
-            and after_index + 1 < len(text)
-            and text[after_index + 1].isdigit()
-        )
-        ok = (
-            not before_is_identifier
-            and not after_is_identifier
-            and not before_is_decimal
-            and not after_is_decimal
-        )
-        if ok and semantic_expr and (mask[index] or mask[after_index - 1] == 1):
-            ok = False
-        if ok and semantic_expr:
-            # Prefixes end in whitespace and opening parentheses. The longest
-            # preceding operator is NOT. search(pos, endpos) keeps its lookbehind.
-            left = index
-            while left and (cleaned[left - 1] == "(" or cleaned[left - 1].isspace()):
-                left -= 1
-            pos = max(0, left - 3)
-            if _PREFIX_ARITH.search(cleaned, pos, index) or _SUFFIX_ARITH.match(
-                cleaned, after_index
-            ):
-                ok = False
-            elif reject_negation and (
-                _PREFIX_NEGATOR.search(cleaned, pos, index)
-                or _SUFFIX_TRUTH_TEST.match(cleaned, after_index)
-            ):
-                ok = False
-        if ok:
-            yield index, after_index
-        index = text.find(value, index + 1)
 
 
 def _matching_occurrences(value: str, text: str, **options) -> list[tuple[int, int]]:
@@ -1729,6 +1651,7 @@ def validate_primary_v2(
     extra_restricted=(),
     discovered=None,
     validate_public=True,
+    reject_unnormalized: bool = False,
     _harvest_raw=True,
 ):
     indexed = {s["id"]: s for s in sources}
@@ -1853,6 +1776,8 @@ def validate_primary_v2(
                 raise ValueError("INVALID_EVIDENCE")
         if c.rule.target != target:
             raise ValueError("目标无效")
+    if reject_unnormalized and claims_need_pre_audit_normalization(claims, indexed):
+        raise ValueError("缓存候选项需重新规范化")
     for c in by_id.values():
         if c.rule.statement_type == "formula":
             ids = _physical_formula_identifiers(
@@ -2827,7 +2752,7 @@ def _primary_tree(
         def can_inherit(result):
             try:
                 validate_primary_v2(
-                    target, group, result, extra_restricted=restricted, validate_public=True
+                    target, group, result, extra_restricted=restricted, reject_unnormalized=True
                 )
                 return True
             except ValueError:
@@ -2846,7 +2771,9 @@ def _primary_tree(
             repair_round=int(repair),
             candidate_digest=digest(prior) if repair else "",
             validate=validate,
-            validate_cached=partial(validate_primary_v2, target, group, validate_public=False),
+            validate_cached=partial(
+                validate_primary_v2, target, group, validate_public=False, reject_unnormalized=True
+            ),
             can_inherit=can_inherit,
             grounded_collector=record,
         )
@@ -2900,6 +2827,7 @@ def _primary_tree(
                 outcome.result,
                 extra_restricted=restricted,
                 discovered=part_grounded,
+                reject_unnormalized=outcome.cached,
                 validate_public=False,
                 _harvest_raw=False,
             )
