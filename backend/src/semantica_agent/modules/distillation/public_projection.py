@@ -362,10 +362,25 @@ def equivalent_definition(rule, excerpts) -> AttributedDefinition | None:
     return AttributedDefinition(description, reference)
 
 
+_DIMENSION_HEADER = re.compile(r"\|\s*维度\s*\|\s*可拆\s*\|\s*来源\s*\|\s*限制\s*\|")
+
+
+def grouping_table_row(assertion):
+    """Extract only the last row of a complete, single-row dimension table."""
+    parts = assertion.strip().splitlines()
+    if len(parts) == 4 and re.fullmatch(r"#{1,6}[ \t]+[^|\s][^|]*", parts[0]):
+        parts = parts[1:]
+    if (len(parts) == 3 and _DIMENSION_HEADER.fullmatch(parts[0].strip())
+            and re.fullmatch(r"\|(?:\s*:?-{3,}:?\s*\|){4}", parts[1].strip())
+            and (row := _GROUPING.fullmatch(parts[2].strip())) and row[3]):
+        return row
+    return None
+
+
 def grouping_field(rule, *, include_formula: bool = False):
     if rule.statement_type != "definition" or (rule.formula and not include_formula):
         return None
-    if row := _GROUPING.fullmatch(rule.assertion.strip()):
+    if row := _GROUPING.fullmatch(rule.assertion.strip()) or grouping_table_row(rule.assertion):
         # A three-cell capability row without field-specific ownership is physical dimension
         # evidence. Field-specific assertions and explicit four-cell declarations carry prose.
         if (

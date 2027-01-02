@@ -20,6 +20,7 @@ from .public_projection import (
     _GROUPING,
     _fold,
     _rendered,
+    grouping_table_row,
     identifier_tokens,
     project_public_prose,
 )
@@ -426,19 +427,13 @@ def _competing_row(line, expected, *, table_row, grouping):
     )
 
 
-_DIMENSION_HEADER = re.compile(r"\|\s*维度\s*\|\s*可拆\s*\|\s*来源\s*\|\s*限制\s*\|")
-
-
 def grouping_declaration(rule):
     """Keep the original statement for provenance, isolate the typed row for proof."""
     if rule.statement_type != "definition" or rule.formula:
         return None
-    parts = rule.assertion.strip().splitlines()
-    if len(parts) > 1:
-        if (len(parts) == 3 and _DIMENSION_HEADER.fullmatch(parts[0].strip())
-                and re.fullmatch(r"\|(?:\s*:?-{3,}:?\s*\|){4}", parts[1].strip())
-                and (match := _GROUPING.fullmatch(parts[2].strip())) and match[3]):
-            return match[2].casefold(), parts[2].strip(), None
+    if len(rule.assertion.strip().splitlines()) > 1:
+        if match := grouping_table_row(rule.assertion):
+            return match[2].casefold(), match[0], None
         return None
     row, sep, explanation = rule.assertion.strip().rpartition("|")
     if not sep or not explanation.strip():
@@ -529,44 +524,92 @@ def dictionary_group(rule):
     return category, {m.strip("`").casefold() for m in members}, detail
 
 
-def project_dictionary_group(rule, group, lines, number, allowed):
-    category, _, detail = group
-    if (not category or not detail or rule.conditions or rule.exceptions
-            or re.search(r"[`=<>]|[a-zA-Z]+_\w+", category + detail)):
+def _catalog_enumeration(category, detail, member_count):
+    from .migration_topics import has_obligation
+    if (member_count < 2 or re.search(r"[率比]$", category) or not re.fullmatch(
+        r"(?:维度|度量|分类|类别|类型|字段|属性|分组)-[\u3400-\u9fff]+|标志位|其他", category
+    )):
         return None
-    # Fenced Markdown examples cannot supply structural dictionary rows.
+    # The taxonomy separator is structural. Operators anywhere else veto the entire list.
+    if (has_obligation(detail) or re.search(
+        r"计算|公式|除以|比值|比率|相除|之比|占比|乘以|加上|减去|合计|分子|分母|"
+        r"\s/|/\s|[+*=<>^`0-9a-zA-Z_−×÷-]", category.replace("-", "") + detail,
+    )):
+        return None
+    clauses = detail.split("、")
+    for index, clause in enumerate(clauses):
+        if "/" not in clause or not rule_has_expression(f"{category}：{clause}"):
+            continue
+        if not re.fullmatch(r"[\u3400-\u9fff]{1,8}(?:/[\u3400-\u9fff]{1,8}){1,5}等?", clause):
+            return None
+        items = clause.removesuffix("等").split("/")
+        if any(not item or re.fullmatch(r"[零〇一二三四五六七八九十百千万亿]+", item)
+               for item in items):
+            return None
+        measures = [bool(re.search(r"[值额数率量]$", item)) for item in items]
+        if (
+            (category.startswith("度量-") and len(items) < 3)
+            or all(measures)
+            or (any(measures) and (len(items) == 2 or not clause.endswith("等")))
+        ):
+            return None
+        clauses[index] = clause.replace("/", "、")
+    rewritten = "、".join(clauses)
+    return None if rule_has_expression(f"{category}：{rewritten}") else rewritten
+
+
+def _fence_states(lines):
     fence = ""
-    for raw in lines[:number]:
+    for raw in lines:
         stripped = raw.strip()
         if fence:
             if stripped.startswith(fence) and not stripped.strip(fence[0]):
                 fence = ""
         elif marker := re.match(r"`{3,}|~{3,}", stripped):
             fence = marker[0]
-    if fence:
+        yield stripped, bool(fence)
+
+
+def _inside_fence(lines, number):
+    for index, (_, fenced) in enumerate(_fence_states(lines), 1):
+        if index == number:
+            return fenced
+    return False
+
+
+def dictionary_row_separators(lines, frozen):
+    """Index structural continuity only. Sibling cells never reach projection."""
+    result = {}
+    separator = None
+    for number, (line, fenced) in enumerate(_fence_states(lines), 1):
+        if fenced or not re.fullmatch(r"\|(?:[^|]+\|){3}", line) or not frozen(number):
+            separator = None
+        elif re.fullmatch(r"\|(?:\s*:?-+:?\s*\|){3}", line):
+            separator = number
+        elif separator is not None:
+            result[number] = separator
+    return result
+
+
+def project_dictionary_group(rule, group, lines, separator, allowed, *, catalog_verified=False):
+    category, members, detail = group
+    if (not category or not detail or rule.conditions or rule.exceptions
+            or re.search(r"[`=<>]|[a-zA-Z]+_\w+", category + detail)
+            or not separator or separator < 2
+            or not allowed(separator) or not allowed(separator - 1)
+            or not re.fullmatch(
+                r"\|\s*分类\s*\|\s*代表字段\s*\|\s*说明\s*\|", lines[separator - 2].strip()
+            )):
         return None
-    # Stay in the same contiguous table. Do not borrow a heading across a gap.
-    while number > 1:
-        number -= 1
-        line = lines[number - 1].strip()
-        if not allowed(number):
-            return None
-        if re.fullmatch(r"\|\s*分类\s*\|\s*代表字段\s*\|\s*说明\s*\|", line):
-            break
-        if re.fullmatch(r"\|(?:\s*:?-+:?\s*\|){3}", line):
-            if number < 2 or not re.fullmatch(
-                r"\|\s*分类\s*\|\s*代表字段\s*\|\s*说明\s*\|", lines[number - 2].strip()
-            ):
-                return None
-        if not re.fullmatch(r"\|(?:[^|]+\|){3}", line):
-            return None
-    else:
-        return None
-    # The middle cell enumerates members only. Public cells retain their operators.
     assertion = f"{category}：{detail}"
-    if rule_has_expression(assertion):
+    if not rule_has_expression(assertion):
+        return rule.model_copy(update={"assertion": assertion})
+    if not catalog_verified or "/" not in detail:
         return None
-    return rule.model_copy(update={"assertion": assertion})
+    rewritten = _catalog_enumeration(category, detail, len(members))
+    if not rewritten:
+        return None
+    return rule.model_copy(update={"assertion": f"{category}：{rewritten}"})
 
 
 def dictionary_context(claim, pair):
@@ -641,13 +684,14 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
             rows = list(_verified_lines(
                 claim, raw_lines, document_lines, public_only=True, source_only=source,
             ))
-            if (raw_lines and len(rows) == 3
+            if (raw_lines and len(rows) == len(expected)
                     and _original(source, raw_lines) == claim.statement.assertion
-                    and [line for line, _ in rows] == expected):
+                    and [line for line, _ in rows] == expected
+                    and not _inside_fence(raw_lines, rows[0][1].start_line)):
                 before = rows[0][1].start_line - 2
                 after = rows[-1][1].start_line
                 if any(
-                    0 <= index < len(raw_lines) and "|" in raw_lines[index].strip().strip("|")
+                    0 <= index < len(raw_lines) and raw_lines[index].count("|") >= 2
                     for index in (before, after)
                 ):
                     return
