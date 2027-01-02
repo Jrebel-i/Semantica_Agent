@@ -528,7 +528,7 @@ def test_navigation_reference_with_self_metric_and_attribute_objects():
     ref = claim(source, "reference", "项甲", metric_names=["项甲"])
     witnesses = [
         claim(source, "definition", "项甲是分类甲的依赖组件。", object="项甲"),
-        claim(source, "definition", "项甲的场景编号为 CODE-001。", object="场景编号"),
+        claim(source, "definition", "项甲的场景 ID 为 CODE-001。", object="场景 ID"),
         claim(source, "definition", "项甲在分类甲中的组合角色为角色说明甲。", object="组合角色"),
     ]
     assert round_trip(source, [ref, *witnesses]) == round_trip(source, witnesses)
@@ -543,5 +543,14 @@ def test_navigation_reference_with_self_metric_and_attribute_objects():
         claim(source, "definition", "项甲在分类甲中的组合角色为角色说明甲。", object="项丙"),
     ]
     assert round_trip(source, [ref, *bad_witnesses]).core_definitions[0].rule.statement_type == (
+        "reference"
+    )
+    # Changing the identifier value or adding extra tokens around the object must still preserve.
+    bad_value = [
+        witnesses[0],
+        claim(source, "definition", "项甲的场景 ID 为 CODE-002。", object="场景 ID"),
+        witnesses[2],
+    ]
+    assert round_trip(source, [ref, *bad_value]).core_definitions[0].rule.statement_type == (
         "reference"
     )

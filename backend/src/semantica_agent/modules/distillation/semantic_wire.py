@@ -1182,7 +1182,9 @@ def _cell_fact(cell, label, target, rule, *, single_owner: bool):
         attr = r"(?:(?:的|在[^，。；;不非无若]+?中的)[^，。；;不非无若]+?|编号)?"
     else:
         attr = rf"(?:的|在[^，。；;不非无若]+?中的){re.escape(rule.object)}"
-    return bool(re.fullmatch(rf"{re.escape(label)}{attr}(?:为|是|[:：])\s*{re.escape(cell)}", text))
+    return bool(
+        re.fullmatch(rf"{re.escape(label)}{attr}[ \t]*(?:为|是|[:：])[ \t]*{re.escape(cell)}", text)
+    )
 
 
 def _compatible(candidate, rule):
