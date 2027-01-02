@@ -3,11 +3,13 @@
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from functools import cache
 from types import SimpleNamespace
 from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
+from sqlglot import exp
 
 from semantica_agent.modules.documents.parser import _MD_HEADING_RE
 from semantica_agent.modules.documents.statements import _MD_TABLE_SEP_RE, table_cells
@@ -19,7 +21,13 @@ from semantica_agent.modules.documents.structural_index import (
     safe_context_line,
 )
 from semantica_agent.semantic_audit.contracts import Key, Record, Text
-from semantica_agent.semantic_audit.grounding import validate_public_content
+from semantica_agent.semantic_audit.grounding import (
+    _CJK_HEAD,
+    _PROSE_REGION,
+    _SQL_CONTEXT,
+    _sql_expression,
+    validate_public_content,
+)
 from semantica_agent.semantic_audit.wire import (
     EvidenceIndex,
     EvidencePointer,
@@ -838,11 +846,267 @@ def _recover_heading_identity(wire, index, *, target: str | None = None):
     )
 
 
+_PREFIX_NEGATOR = re.compile(r"(?:(?<![A-Za-z0-9_])not(?:\s*\()+|(?<![A-Za-z0-9_])not|!)\s*$", re.I)
+_PREFIX_ARITH = re.compile(r"[+\-*/%×÷]\s*(?:\(\s*)*$")
+_SUFFIX_ARITH = re.compile(r"(?:\s*\))*\s*(?:[+*/%×÷]|-(?=\s*[\w(.]))")
+_SUFFIX_TRUTH_TEST = re.compile(r"\s*(?:\)\s*)*is\s+(?:not\s+)?(?:false|true|unknown)\b", re.I)
+
+# Preserve SQL offsets, including doubled delimiters and unterminated
+# regions. Only string literals interpret a backslash as an escape.
+_SQL_REGIONS = re.compile(
+    r"'(?:''|\\.|[^'\\]++)*+(?:'|\\?\Z)"
+    r'|"(?:""|\\.|[^"\\]++)*+(?:"|\\?\Z)'
+    r"|`(?:``|[^`]++)*+`?"
+    r"|--[^\r\n]*|#[^\r\n]*|/\*.*?(?:\*/|\Z)",
+    re.S,
+)
+
+
+def _scan_sql(text: str) -> tuple[str, bytearray]:
+    """Comments (1) block both endpoints. Literal bodies (2) only block the start."""
+    mask = bytearray(len(text))
+
+    def replace(match):
+        token = match[0]
+        if token[0] in ("'", '"', "`"):
+            if token[0] != "`" and len(token) > 2:
+                mask[match.start() + 1 : match.end() - 1] = b"\x02" * (len(token) - 2)
+            return token
+        mask[match.start() : match.end()] = b"\x01" * len(token)
+        return " " * len(token)
+
+    return _SQL_REGIONS.sub(replace, text), mask
+
+
+def _iter_occurrences(
+    value: str,
+    text: str,
+    *,
+    semantic_expr: bool = False,
+    reject_negation: bool = False,
+    scan=_scan_sql,
+) -> Iterator[tuple[int, int]]:
+    if not value or not text or (index := text.find(value)) < 0:
+        return
+    if semantic_expr:
+        cleaned, mask = scan(text)
+    while index >= 0:
+        before = text[index - 1] if index else ""
+        after_index = index + len(value)
+        after = text[after_index] if after_index < len(text) else ""
+        before_is_identifier = before.isascii() and (before.isalnum() or before == "_")
+        after_is_identifier = after.isascii() and (after.isalnum() or after == "_")
+        before_is_decimal = before == "." and value[0].isdigit()
+        after_is_decimal = (
+            after == "."
+            and value[-1].isdigit()
+            and after_index + 1 < len(text)
+            and text[after_index + 1].isdigit()
+        )
+        ok = (
+            not before_is_identifier
+            and not after_is_identifier
+            and not before_is_decimal
+            and not after_is_decimal
+        )
+        if ok and semantic_expr and (mask[index] or mask[after_index - 1] == 1):
+            ok = False
+        if ok and semantic_expr:
+            # Prefixes end in whitespace and opening parentheses. The longest
+            # preceding operator is NOT. search(pos, endpos) keeps its lookbehind.
+            left = index
+            while left and (cleaned[left - 1] == "(" or cleaned[left - 1].isspace()):
+                left -= 1
+            pos = max(0, left - 3)
+            if _PREFIX_ARITH.search(cleaned, pos, index) or _SUFFIX_ARITH.match(
+                cleaned, after_index
+            ):
+                ok = False
+            elif reject_negation and (
+                _PREFIX_NEGATOR.search(cleaned, pos, index)
+                or _SUFFIX_TRUTH_TEST.match(cleaned, after_index)
+            ):
+                ok = False
+        if ok:
+            yield index, after_index
+        index = text.find(value, index + 1)
+
+
+_OPERATOR = r"(?:[=<>!~+*/%×÷-]|(?a:\b(?:IS|IN|BETWEEN|LIKE|ILIKE|AND|OR|NOT)\b))"
+_BEFORE_SQL = re.compile(_OPERATOR + r"[\s(（`]*$", re.I)
+_AFTER_SQL = re.compile(r"[\s)）`]*" + _OPERATOR, re.I)
+_FUNC_CALL_OPEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\s*$")
+_MISSING_ARGUMENT = re.compile(r"\(\s*,|,\s*[,)]")
+
+
+def _inside_sql_call(cleaned: str, start: int) -> bool:
+    depth = 0
+    for idx in range(start - 1, -1, -1):
+        ch = cleaned[idx]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            if depth == 0:
+                return bool(_FUNC_CALL_OPEN.search(cleaned, 0, idx))
+            depth -= 1
+        elif depth == 0 and ch in ";。；\n|":
+            return False
+    return False
+
+
+def _verbatim_sql(text: str, assertion: str, *, predicate=False) -> exp.Expression | None:
+    scan = cache(_scan_sql)
+    if not text or text not in assertion or ";" in text or 1 in scan(text)[1]:
+        return None
+    # The parser silently drops missing arguments. Ignore commas inside quoted values.
+    if _MISSING_ARGUMENT.search(_SQL_REGIONS.sub("?", text)):
+        return None
+    cleaned, mask = scan(assertion)
+    for start, end in _iter_occurrences(
+        text, assertion, semantic_expr=True, reject_negation=predicate, scan=scan
+    ):
+        if mask[start] or mask[end - 1]:
+            continue
+        if (
+            _BEFORE_SQL.search(cleaned, 0, start)
+            or _AFTER_SQL.match(cleaned, end)
+            or _inside_sql_call(cleaned, start)
+        ):
+            continue
+        return _sql_expression(text)
+    return None
+
+
+_NEGATABLE = (exp.In, exp.Is, exp.Between, exp.Like, exp.ILike)
+_PREDICATES = (
+    exp.EQ,
+    exp.NEQ,
+    exp.GT,
+    exp.GTE,
+    exp.LT,
+    exp.LTE,
+    *_NEGATABLE,
+    exp.RegexpLike,
+    exp.RegexpILike,
+)
+
+
+def _standalone_predicate(tree: exp.Expression | None) -> bool:
+    if tree is None:
+        return False
+    root = tree.unnest()
+    if isinstance(root, exp.Not):
+        if not isinstance(root.this, _NEGATABLE):
+            return False
+        root = root.this
+    if not isinstance(root, _PREDICATES):
+        return False
+    if root.find(exp.AggFunc, exp.Window, exp.Query, exp.Exists, exp.And, exp.Or):
+        return False
+    return all(node is root for node in root.find_all(exp.Predicate, *_PREDICATES, exp.Not))
+
+
+def _standalone_aggregate(tree: exp.Expression | None) -> bool:
+    if not isinstance(tree, exp.AggFunc) or tree.this is None or tree.expressions:
+        return False
+    if any(
+        node is not tree
+        for node in tree.find_all(exp.AggFunc, exp.Window, exp.Query, exp.Placeholder, exp.Lambda)
+    ):
+        return False
+    operand = tree.this
+    if isinstance(operand, exp.Star):
+        return isinstance(tree, exp.Count)
+    if isinstance(operand, exp.Distinct):
+        if len(operand.expressions) != 1:
+            return False
+        operand = operand.expressions[0]
+    return not isinstance(operand.unnest(), exp.Tuple) and operand.find(exp.Star) is None
+
+
+def _predicate_conditions(text: str, rule: WireRule | Rule) -> list[str] | None:
+    cells = table_cells(text, strict=True)
+    if len(cells) != 2 or not all(cells) or not 0 < len(rule.conditions) < 64:
+        return None
+    predicate, note = cells
+    allowed = {note}
+    if match := _PROSE_REGION.fullmatch(note):
+        if not _CJK_HEAD.fullmatch(match[1]):
+            return None
+        allowed.add(match[2])
+        content = match[2]
+    else:
+        content = note
+    if _SQL_CONTEXT.search(content) or not re.fullmatch(
+        r"[\w \t→←↔]+|(?:[<>]=?|[≥≤])?\d+(?:\.\d+)?%?[\u4e00-\u9fff]*", content
+    ):
+        return None
+    if isinstance(_sql_expression(content), (exp.Predicate, exp.Connector, exp.Not)):
+        return None
+    conditions = [c.strip() for c in rule.conditions]
+    if not all(conditions) or predicate in conditions or not allowed.issuperset(conditions):
+        return None
+    if not _standalone_predicate(_verbatim_sql(predicate, rule.assertion, predicate=True)):
+        return None
+    return [predicate, *conditions]
+
+
+def _normalize_single_claim(rule: WireStatement | Rule, source: dict) -> WireStatement | Rule:
+    anchor = source["anchor"]
+    if (
+        rule.statement_type in ("skip", "formula")
+        or anchor["start_line"] != anchor["end_line"]
+        or anchor.get("start_offset") is not None
+        or anchor.get("end_offset") is not None
+        or len(source["text"].splitlines()) != 1
+    ):
+        return rule
+    text = source["text"].strip()
+    if isinstance(rule, (WireRule, Rule)):
+        if rule.formula is not None or rule.exceptions:
+            return rule
+        if rule.conditions:
+            if rule.statement_type == "filter" and text.startswith("|") and text.endswith("|"):
+                if conditions := _predicate_conditions(text, rule):
+                    return rule.model_copy(update={"conditions": conditions})
+            return rule
+    if not text.endswith(")"):
+        return rule
+    if not _standalone_aggregate(_verbatim_sql(text, rule.assertion)):
+        return rule
+    if isinstance(rule, Narrative):
+        # Narrative has no object field. Never discard independent metric names.
+        if rule.metric_names:
+            return rule
+        return WireRule.model_validate(
+            dict(
+                rule.model_dump(exclude={"metric_names", "statement_type"}),
+                object=rule.target,
+                statement_type="formula",
+                formula=text,
+            )
+        )
+    return rule.model_copy(update={"statement_type": "formula", "formula": text})
+
+
+def claims_need_pre_audit_normalization(claims_by_source, indexed_sources) -> bool:
+    """Check materialized claims without changing cached identities or evidence."""
+    for key, claims in claims_by_source.items():
+        if len(claims) == 1:
+            rule = claims[0].rule
+            if _normalize_single_claim(rule, indexed_sources[key]) is not rule:
+                return True
+    return False
+
+
 def normalize_extract_with_validation(
     wire: Stage2ExtractWireV3, index: Stage2EvidenceIndex, *, target: str | None = None
 ):
     original_count = len(wire.claims)
     wire = _recover_heading_identity(wire, index, target=target)
+    # Normalize before routing and hashing, for both extraction and repair.
+    per_source = Counter(item.source_id for item in wire.claims)
+    wire = wire.model_copy(update={"claims": list(wire.claims)})
     prepared = []
     counts = Counter()
     unresolved = {}
@@ -850,6 +1114,11 @@ def normalize_extract_with_validation(
     for claim_index, item in enumerate(wire.claims):
         key = item.source_id
         ev = index.resolve(key, EvidencePointer(lines=item.lines))
+        if per_source[key] == 1:
+            normalized_rule = _normalize_single_claim(item.rule, index.sources[key])
+            if normalized_rule is not item.rule:
+                item = item.model_copy(update={"rule": normalized_rule})
+                wire.claims[claim_index] = item
         aliases = index.mentions[key]
         if item.mention_ids is not None and not set(item.mention_ids) <= aliases.keys():
             raise MentionValidationError("UNKNOWN_ALIAS", "unknown_mention_alias")
@@ -920,6 +1189,47 @@ def normalize_extract_with_validation(
             if item.claim_index in unresolved
         )
         prepared = [entry for entry in kept if entry[1] not in atomic]
+        surviving = Counter(entry[1] for entry in prepared)
+        final_prepared = []
+        for entry in prepared:
+            claim_index, key, cid, item, ev, rule, mentions, ref_spans, defaulted_fields = entry
+            if surviving[key] == 1 and per_source[key] > 1:
+                normalized_rule = _normalize_single_claim(item.rule, index.sources[key])
+                if normalized_rule is not item.rule:
+                    item = item.model_copy(update={"rule": normalized_rule})
+                    wire.claims[claim_index] = item
+                    defaulted_fields = []
+                    if isinstance(item.rule, WireRule):
+                        data = item.rule.model_dump()
+                        for name in ("unit", "precision", "grain"):
+                            value = data.get(name)
+                            if value is None or not value.strip():
+                                data[name] = "不适用"
+                                defaulted_fields.append(name)
+                        data = _resolve_rule_context(data, key, mentions, index)
+                        if not _specific(data.get("business_domain")) or not _specific(
+                            data.get("applicable_scope")
+                        ):
+                            pending_context.add(key)
+                            continue
+                        rule = statement_data(Rule.model_validate(data))
+                    else:
+                        rule = statement_data(item.rule)
+                    base = stable_id("claim", key, item.lines, rule, mentions)
+                    cid = stable_id(f"r_{ev.start_line}_{ev.end_line}", base, 0)
+                    entry = (
+                        claim_index,
+                        key,
+                        cid,
+                        item,
+                        ev,
+                        rule,
+                        mentions,
+                        ref_spans,
+                        defaulted_fields,
+                    )
+            final_prepared.append(entry)
+        prepared = final_prepared
     normalized = _materialize_payload(wire, index, prepared, pending_context, sources_with_claims)
     return normalized, validation_candidate
 
