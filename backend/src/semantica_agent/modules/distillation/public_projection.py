@@ -399,7 +399,10 @@ def attributed_fields_safe(rule, restricted):
 _PROSE_COLUMN = re.compile(rf"(?<![\w`])(`?)({_NAME})\1(?![\w`])", re.ASCII)
 
 
-_COLUMN_WORD = re.compile(r"字段|列名|物理列|数据列|\b(?:field|column)\b", re.I | re.ASCII)
+_COLUMN_WORD = re.compile(
+    r"字段|列名|物理列|数据列|来源表|数据表|数据库|(?<=[\s`A-Za-z0-9_])列|\b(?:field|column)\b",
+    re.I | re.ASCII,
+)
 
 
 def _public_qualifier(token, restricted):

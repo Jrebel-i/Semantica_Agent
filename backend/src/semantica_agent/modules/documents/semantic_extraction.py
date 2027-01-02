@@ -3002,9 +3002,15 @@ def _prove_row_rendering(row, claim, span, *, excluded=False):
                 if pair is None or pair[0] != idx + 1 or pair[1] != inner:
                     return False
             return True
-        # Split annotations require complete summary and predicate proof above.
+        # Split annotations require complete predicate and exact adjacent pair.
         if parts and any(field.strip() == parts[0] for field in conditions):
-            return False
+            if not _complete_comparison(row.cells[0]) or not (
+                len(indexed) == 2
+                and indexed[0][1] == parts[0]
+                and indexed[1][1] == parts[1]
+                and indexed[1][0] == indexed[0][0] + 1
+            ):
+                return False
 
         # The full row and its structured repetition must each stand on their own.
         if (

@@ -87,6 +87,7 @@ from .migration_topics import (
     topic_key,
 )
 from .public_projection import (
+    _COLUMN_WORD,
     _DIMENSION_HEADER,
     _identifier_forms,
     _rendered,
@@ -3495,9 +3496,21 @@ class NativePlan:
         def restricted_folded() -> frozenset[str]:
             return catalog_names().union(name.casefold() for name in self.restricted_identifiers)
 
+        def claim_restricted(claim) -> frozenset[str]:
+            active = {name.casefold() for name in self.restricted_identifiers}
+            for pair in source_pairs(claim):
+                active.update(doc_catalog_names(pair))
+            for item in claim.mapping_evidence:
+                ref = item.get("proposed_table_ref")
+                if ref and self.zone_b_catalog:
+                    for table in self.zone_b_catalog.table_candidates(ref):
+                        active.update(table.table_fqn.casefold().split("."))
+                        active.update(c.casefold() for c in table.columns)
+            return frozenset(active)
+
         def project_columns(claim, excerpts, resolver):
             if public := project_column_prose(
-                claim.statement, excerpts, restricted_folded(),
+                claim.statement, excerpts, claim_restricted(claim),
                 partial(_unique_field_label, resolver, require_pinned=True),
             ):
                 self._public_rules[id(claim)] = public
@@ -3545,6 +3558,28 @@ class NativePlan:
             for pair in source_pairs(candidate.claim):
                 owners[pair].append(candidate)
 
+        @cache
+        def doc_catalog_names(pair) -> frozenset[str]:
+            if not self.zone_b_catalog:
+                return frozenset()
+            lines = self._mapping_lines(pair)
+            if not lines:
+                return frozenset()
+            found = set()
+            for line in lines:
+                for match in re.finditer(
+                    r"(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*){1,2})(?![\w.])", line
+                ):
+                    ref = match[1]
+                    for candidate_ref in (ref, ref.rsplit(".", 1)[0]):
+                        if "." in candidate_ref:
+                            for table in self.zone_b_catalog.table_candidates(candidate_ref):
+                                found.update(table.table_fqn.casefold().split("."))
+                                found.update(c.casefold() for c in table.columns)
+                if _COLUMN_WORD.search(line):
+                    found.update(catalog_names().intersection(_tokens(_identifier_forms(line))))
+            return frozenset(found)
+
         formulas = defaultdict(list)
         attributions = {}
         dictionary_groups = {}
@@ -3554,12 +3589,24 @@ class NativePlan:
         for claim in self.claims:
             rule = claim.statement
             if catalog_names():
+                doc_active = set()
+                for pair in source_pairs(claim):
+                    doc_active.update(doc_catalog_names(pair))
+                for item in claim.mapping_evidence:
+                    ref = item.get("proposed_table_ref")
+                    if ref:
+                        for table in self.zone_b_catalog.table_candidates(ref):
+                            doc_active.update(table.table_fqn.casefold().split("."))
+                            doc_active.update(c.casefold() for c in table.columns)
                 for value in rule.model_dump(exclude={"statement_type"}).values():
                     for text in value if isinstance(value, list) else (value,):
-                        if isinstance(text, str):
-                            self.restricted_identifiers.update(
-                                catalog_names().intersection(_tokens(_identifier_forms(text)))
-                            )
+                        if not isinstance(text, str):
+                            continue
+                        tokens = _tokens(_identifier_forms(text))
+                        if doc_active:
+                            self.restricted_identifiers.update(doc_active.intersection(tokens))
+                        if physical_prose_names(text, frozenset()):
+                            self.restricted_identifiers.update(catalog_names().intersection(tokens))
             identifiers = _declaration_identifiers(rule)
             if identifiers:
                 declarations.add(id(claim))
@@ -3689,7 +3736,7 @@ class NativePlan:
                     and "|" not in rule.assertion):
                 prose_names = {
                     token for text in (rule.assertion, *rule.conditions, *rule.exceptions)
-                    for token in physical_prose_names(text, restricted_folded())
+                    for token in physical_prose_names(text, claim_restricted(claim))
                 }
                 if prose_names:
                     declarations.add(id(claim))

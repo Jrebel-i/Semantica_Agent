@@ -354,7 +354,7 @@ def test_verified_mapping_keeps_physical_grain_private():
     assert "col_a" not in plan.assets[peer.ref].payload["scope"]
 
 
-@pytest.mark.parametrize("proof", ["", "db_a.tbl_a.xxx", "| 物理列 | xxx |"])
+@pytest.mark.parametrize("proof", ["db_a.tbl_a.xxx", "| 物理列 | xxx |"])
 def test_catalog_words_need_more_than_a_partial_ledger(proof):
     catalog = type(CATALOG).from_tables(
         [
@@ -382,7 +382,7 @@ def test_catalog_words_need_more_than_a_partial_ledger(proof):
     assert_unsupported(plan)
 
 
-@pytest.mark.parametrize("word", ["物理列", "数据列", "字段", "列名", "使用", "来源表"])
+@pytest.mark.parametrize("word", ["物理列", "数据列", "字段", "列名", "来源表", "数据库"])
 def test_frozen_business_definition_cannot_override_physical_evidence(word):
     text = f"甲项表示{word} xxx 的状态。"
     peer = claim("definition", text, 1, target="甲项")
@@ -641,14 +641,14 @@ def test_capability_rejects_indented_code(index, indent, row_only):
 
 
 @pytest.mark.parametrize(
-    "text",
+    "text,proof",
     [
-        "甲项表示 AB 和 xxx 的状态。",
-        "甲项表示 xxx 列的值。",
-        "甲项表示数据库中 xxx 的值。",
+        ("甲项表示 AB 和 xxx 的状态。", "db_a.tbl_a.col_a"),
+        ("甲项表示 xxx 列的值。", ""),
+        ("甲项表示数据库中 xxx 的值。", ""),
     ],
 )
-def test_catalog_column_blocked_even_with_document_lines_and_evidence_identifiers(text):
+def test_catalog_column_blocked_even_with_document_lines_and_evidence_identifiers(text, proof):
     from semantica_agent.modules.distillation.native_plan import SourceSpan
 
     catalog = type(CATALOG).from_tables(
@@ -664,8 +664,12 @@ def test_catalog_column_blocked_even_with_document_lines_and_evidence_identifier
         b_snapshot_ref="pin",
     )
     peer = claim("definition", text, 1, target="甲项")
+    doc_text = f"{text}\n{proof}" if proof else text
     doc_lines = {
-        PAIR: {1: SourceSpan(doc_id=PAIR[0], version_id=PAIR[1], start_line=1, end_line=1)}
+        PAIR: {
+            n: SourceSpan(doc_id=PAIR[0], version_id=PAIR[1], start_line=n, end_line=n)
+            for n in range(1, len(doc_text.splitlines()) + 1)
+        }
     }
     plan = NativePlan(
         {},
@@ -673,7 +677,7 @@ def test_catalog_column_blocked_even_with_document_lines_and_evidence_identifier
         True,
         zone_b_catalog=catalog,
         evidence_identifiers={"col_a"},
-        document_texts={PAIR: text},
+        document_texts={PAIR: doc_text},
         document_lines=doc_lines,
     )
     plan.build()

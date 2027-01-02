@@ -76,10 +76,16 @@ def test_split_note_preserves_operator_and_threshold(changed):
 
 
 @pytest.mark.parametrize("value", [NOTE, INNER, None])
-@pytest.mark.parametrize("summary", [P, "col_t", ROW.replace("%H", "%h"), ROW.replace("<=", "<")])
+@pytest.mark.parametrize("summary", ["col_t", ROW.replace("%H", "%h"), ROW.replace("<=", "<")])
 @pytest.mark.parametrize("conditions", [[OWNER, INNER], [OWNER + " ", INNER], [P, OWNER, INNER]])
 def test_split_note_requires_complete_unchanged_summary(value, summary, conditions):
     assert DRIFT in check_row(P, NOTE, summary, value, conditions)
+
+
+@pytest.mark.parametrize("value", [NOTE, INNER, None])
+@pytest.mark.parametrize("conditions", [[OWNER + " ", INNER], [P, OWNER, INNER]])
+def test_predicate_only_summary_still_rejects_padded_or_extra_split_note(value, conditions):
+    assert DRIFT in check_row(P, NOTE, P, value, conditions)
 
 
 @pytest.mark.parametrize("value", [NOTE, INNER, None])
