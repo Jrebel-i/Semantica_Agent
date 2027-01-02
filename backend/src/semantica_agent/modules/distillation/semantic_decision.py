@@ -4,6 +4,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import cache
+from itertools import pairwise
 
 import sqlglot
 from sqlglot import exp
@@ -113,6 +114,15 @@ def _clean_sql_tokens(text):
     if any(
         t.comments or t.token_type == TokenType.SEMICOLON or text.startswith("*/", t.start)
         for t in tokens
+    ):
+        return None
+    if any(
+        (a.token_type == TokenType.L_PAREN and b.token_type == TokenType.COMMA)
+        or (
+            a.token_type == TokenType.COMMA
+            and b.token_type in (TokenType.COMMA, TokenType.R_PAREN)
+        )
+        for a, b in pairwise(tokens)
     ):
         return None
     return tokens
@@ -281,7 +291,8 @@ def _grounded_subject(match, test, allowed_subjects):
     )
 
 
-_TAKE = re.compile(r"(?:当\s*)?(.+?)\s*时取\s*(.+)")
+_TAKE_DELIM = re.compile(r"时(?:取|(?P<sum_verb>计入))")
+_NUMERIC_FALLBACK = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
 _NOT_TRUE = r"(?:未为真|未判定?为真|不为真)"
 _FALSE_AND_NULL = r"(?:包括|含)\s*FALSE\s*和\s*NULL"
 _CASE_CONDITION = r"(?i:WHEN|CASE)\s+条件"
@@ -336,7 +347,8 @@ _SUM_FALLBACK = re.compile(
     rf"(?:{_CASE_CONDITION}(?:{_NOT_TRUE}|为假或未知)"
     rf"|(?P<column>.+?)\s*的\s*(?i:IN)\s*判[断定]"
     rf"(?:{_NOT_TRUE}|未返回\s*TRUE\s*(?:（{_FALSE_AND_NULL}）|\({_FALSE_AND_NULL}\))))"
-    r"时\s*[,，]\s*(?P<action>.+)",
+    r"时\s*(?:[,，]\s*(?:(?:包括|含)(?:条件)?(?:为假或未知|为未知或假)时\s*[,，]\s*)?)?"
+    r"(?P<action>.+)",
     re.S,
 )
 _NON_TRUE = re.compile(
@@ -346,6 +358,38 @@ _OUTCOME = (
     r"(?i:FALSE\s*(?:或|OR|/)\s*UNKNOWN|UNKNOWN\s*(?:或|OR|/)\s*FALSE|(?P<single>FALSE|UNKNOWN))"
     r"\s*(?:时\s*[,，]?|->|→|=>)\s*"
 )
+
+
+def _parse_take(item: str) -> tuple[str, str, bool] | None:
+    stripped = item.strip()
+    if not stripped:
+        return None
+    # Mask quoted SQL spans with non-whitespace placeholders of identical length
+    # so quoted verbs never split and adjacent quoted expressions stay intact.
+    masked = _SQL_QUOTED_SPAN.sub(lambda m: "Q" * len(m[0]), stripped)
+    matches = list(_TAKE_DELIM.finditer(masked))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    raw_test = re.sub(r"^当\s*", "", stripped[: match.start()].strip())
+    operand = stripped[match.end() :].strip()
+    if not raw_test or not operand:
+        return None
+    return raw_test, operand, bool(match["sum_verb"])
+
+
+def _paired_ascii_semicolon_forbidden(item: str, note: str, exclusion: str) -> bool:
+    if ";" not in item:
+        return False
+    masked = _SQL_QUOTED_SPAN.sub(lambda m: " " * len(m[0]), item)
+    if ";" not in masked:
+        return False
+    return bool(
+        "时不计入" in exclusion
+        or "逐行贡献" in note
+        or re.search(r"(?:包括|含)(?:条件)?(?:为假或未知|为未知或假)时", note)
+        or _NON_TRUE.fullmatch(note)
+    )
 
 
 def _fallback_annotation(item, predicate, fallback, test, **context):
@@ -368,6 +412,7 @@ def prove_case_fallback(
     allowed_subjects=frozenset(),
     allow_named_column=False,
     allow_case_wording=False,
+    spec: CaseSpec | None = None,
 ) -> str | None:
     """Prove an entire annotation against one parsed CASE, including SQL UNKNOWN."""
     value = re.escape(fallback)
@@ -421,6 +466,7 @@ def prove_case_fallback(
         ):
             return "complete"
         return None
+    sum_action = rf"(?:该行)?(?:以|按)\s*{value}\s*计入求和"
     annotation = _SUM_FALLBACK.fullmatch(item)
     if annotation and agg_kind == "SUM" and not quoted and fallback.upper() != "NULL":
         if annotation["column"] is not None and not (
@@ -432,21 +478,25 @@ def prove_case_fallback(
         ):
             return None
         if re.fullmatch(
-            rf"(?:(?:该行)?(?:以|按)\s*{value}\s*计入求和|"
-            rf"(?:(?:该行的)?求和项|单行贡献|(?:该记录对求和的)?贡献值?)为\s*{value})"
+            rf"(?:{sum_action}|"
+            rf"(?:(?:该行的)?求和项|(?:单行|逐行)贡献|(?:该记录对求和的)?贡献值?)为\s*{value})"
             rf"\s*(?:（{clause}）|\({clause}\))?。?",
             annotation["action"],
         ):
             return "complete"
     explicit = _NON_TRUE.fullmatch(item)
-    if explicit and _matches_sql_expression(explicit[1], test):
+    if (
+        explicit
+        and _matches_sql_expression(explicit[1], test)
+        and (spec is None or spec.matches_predicate(explicit[1]))
+    ):
         if re.fullmatch(rf"(?i:ELSE)\s+{value}。?", explicit[2]):
             return "complete"
         if (
             agg_kind == "SUM"
             and not quoted
             and fallback.upper() != "NULL"
-            and re.fullmatch(rf"该行对求和的贡献为\s*{value}\s*。?", explicit[2])
+            and re.fullmatch(rf"(?:该行对求和的贡献为\s*{value}|{sum_action})\s*。?", explicit[2])
         ):
             return "complete"
         return None
@@ -523,7 +573,7 @@ def _has_then(text):
 
 
 def _condition_else_evidence(
-    conditions, test, fallback, case, spec: CaseSpec | None
+    conditions, test, fallback, case, spec: CaseSpec | None, agg_kind
 ) -> bool | None:
     """Return None for inconsistent conditions, otherwise whether they prove an ELSE."""
     explicit_else = False
@@ -546,19 +596,24 @@ def _condition_else_evidence(
         if spec is not None and spec.matches_predicate(item):
             parsed.append(test)
             continue
+        take = _parse_take(item)
+        if take:
+            take_test, take_operand, is_sum_verb = take
+            if (
+                (is_sum_verb and (agg_kind != "SUM" or not _NUMERIC_FALLBACK.fullmatch(fallback)))
+                or not valid_fallback_whitespace(item)
+                or not _matches_sql_expression(take_test, test)
+                or (spec is not None and not spec.matches_predicate(take_test))
+                or not _matches_sql_expression(take_operand, case.args["ifs"][0].args["true"])
+            ):
+                return None
+            parsed.append(test)
+            continue
         expr = _sql_expression(item)
         if expr is not None:
             if spec is not None or any(node.comments for node in expr.walk()):
                 return None
             parsed.append(expr.unnest())
-            continue
-        take = _TAKE.fullmatch(item.strip())
-        if take:
-            if not _matches_sql_expression(take[1], test) or not _matches_sql_expression(
-                take[2], case.args["ifs"][0].args["true"]
-            ):
-                return None
-            parsed.append(test)
             continue
         return None
     if all(expr == test and expr.sql() == test.sql() for expr in parsed):
@@ -583,7 +638,9 @@ def _matches_sql_expression(text, expected):
     if expected is None or not _clean_sql_tokens(text):
         return False
     parsed = _sql_expression(text)
-    if parsed is None or any(node.comments for node in parsed.walk()):
+    if parsed is None or any(
+        node.comments or isinstance(node, (exp.Alias, exp.Query)) for node in parsed.walk()
+    ):
         return False
     parsed_u = parsed.unnest()
     expected_u = expected.unnest()
@@ -640,7 +697,7 @@ def _multi_when_fallback_hint(item) -> bool:
         or _SUM_FALLBACK.fullmatch(stripped)
         or _NON_TRUE.fullmatch(stripped)
         or _EXCLUSION_PROSE_HINT.search(masked)
-        or (_sql_expression(item) is None and _TAKE.fullmatch(stripped))
+        or _parse_take(item) is not None
     )
 
 
@@ -661,7 +718,8 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
     unchanged = _BranchBinding(claim)
     if claim.statement_type != "formula":
         return unchanged
-    text = unwrap_markdown_sql(text)
+    raw_text = text
+    text = unwrap_markdown_sql(raw_text)
     branch = _conditional(text)
     if not branch:
         if re.search(r"\bcase\b", _SQL_STRING_LITERAL.sub("''", text), re.I) and any(
@@ -669,6 +727,12 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
         ):
             return _BranchBinding(claim, drift=True)
         return unchanged
+    if not (
+        valid_fallback_whitespace(raw_text)
+        and valid_fallback_whitespace(claim.assertion)
+        and valid_fallback_whitespace(claim.formula)
+    ):
+        return _BranchBinding(claim, drift=True, inverted=True)
     predicate, test, fallback, exclusive_fallback, unique_fallback, case = branch
     exact = (
         unwrap_markdown_sql(claim.assertion) == text and unwrap_markdown_sql(claim.formula) == text
@@ -694,10 +758,11 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
             allowed_subjects=allowed_subjects,
             allow_named_column=True,
             allow_case_wording=True,
+            spec=spec,
         )
 
     conditions = tuple(c for c in claim.conditions if coverage_of(c) != "complete")
-    explicit_else = _condition_else_evidence(conditions, test, fallback, case, spec)
+    explicit_else = _condition_else_evidence(conditions, test, fallback, case, spec, agg_kind)
     if (claim.conditions and not conditions) or explicit_else is None:
         return _BranchBinding(claim, drift=True, inverted=True)
     inverse = None
@@ -730,8 +795,10 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
     for item in claim.exceptions:
         clauses = _exception_clauses(item)
         if len(clauses) != 1:
-            if not clauses or not any(
-                coverage_of(note) == "complete" and paired_exclusion(exclusion)
+            if not clauses or not valid_fallback_whitespace(item) or not any(
+                not _paired_ascii_semicolon_forbidden(item, note, exclusion)
+                and coverage_of(note) == "complete"
+                and paired_exclusion(exclusion)
                 for note, exclusion in (clauses, clauses[::-1])
             ):
                 return _BranchBinding(claim, drift=True, inverted=True)
@@ -783,7 +850,7 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
     if complements > 1 or (complements and not complete_fallback):
         return _BranchBinding(claim, drift=True, inverted=True)
     has_then = any(
-        _has_then(c) or (_sql_expression(c) is None and _TAKE.fullmatch(c.strip()))
+        _has_then(c) or _parse_take(c) is not None
         for c in conditions
     )
     then_operand = then.sql(dialect="doris") if has_then else None
