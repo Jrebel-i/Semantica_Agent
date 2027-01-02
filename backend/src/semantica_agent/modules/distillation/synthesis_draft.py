@@ -7,6 +7,7 @@ from collections import defaultdict
 from dataclasses import asdict
 from functools import cache
 from graphlib import CycleError, TopologicalSorter
+from os.path import basename
 
 from sqlalchemy import func, select, tuple_
 
@@ -2558,6 +2559,17 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id, *, qua
                         peer, kind=_plan_kind(error.code), code=error.code, message=str(error)
                     )
                 else:
+                    tb = error.__traceback__
+                    while tb and tb.tb_next:
+                        tb = tb.tb_next
+                    logging.getLogger(__name__).warning(
+                        "NativePlan build failed with %s for run=%s at %s:%s (%s)",
+                        type(error).__name__,
+                        peer.run_id,
+                        basename(tb.tb_frame.f_code.co_filename) if tb else "unknown",
+                        tb.tb_lineno if tb else 0,
+                        tb.tb_frame.f_code.co_name if tb else "unknown",
+                    )
                     set_run_blocker(
                         peer,
                         kind="technical",
