@@ -287,6 +287,9 @@ _FALSE_AND_NULL = r"(?:包括|含)\s*FALSE\s*和\s*NULL"
 _CASE_CONDITION = r"(?i:WHEN|CASE)\s+条件"
 _CASE_PREFIX = re.compile(r"(?i:CASE)\s+条件")
 _SQL_STRING_LITERAL = re.compile(r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"")
+_SQL_QUOTED_SPAN = re.compile(
+    r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"|`(?:[^`]|``)*`"
+)
 _EXCLUSION_PROSE_HINT = re.compile(
     r"(?:时|的记录)不计入\s*\S+|的记录不按\s*(?:(?:[\w`]+\.)*`[^`]+`|\S+?)\s*计入"
 )
@@ -303,6 +306,32 @@ _LIST_MATCH_SUM = re.compile(
     rf"(?:当\s*)?(?P<column>`[A-Za-z_]\w*`|[A-Za-z_]\w*)\s*列表匹配条件(?:{_NOT_TRUE}|为假或未知)"
     rf"时\s*[,，]\s*(?:该记录|该行)(?:对\s*(?:(?P<owner>[^，,。\r\n]+?)\s*)?求和)?{_ROW_SUM_VALUE}"
 )
+_WHEN_SUM_TRIGGER = (
+    rf"(?:(?i:CASE)\s+)?(?i:WHEN)\s+条件(?:不为\s*(?i:TRUE)\s*|{_NOT_TRUE}|为假或未知)时"
+)
+_IN_SUM_TRIGGER = (
+    rf"(?:当\s*)?(?P<column>`[A-Za-z_]\w*`|[A-Za-z_]\w*)\s*的\s*(?i:IN)\s*"
+    rf"(?:条件|判[断定])(?:{_NOT_TRUE}|为假或未知)时"
+)
+_IN_SUM_HINT = (
+    rf"(?:当\s*)?`?[A-Za-z_]\w*`?\s*的\s*(?i:IN)\s*"
+    rf"(?:条件|判[断定])(?:{_NOT_TRUE}|为假或未知)时"
+)
+_SUM_TRIGGER_HINT = re.compile(rf"(?:{_WHEN_SUM_TRIGGER}|{_IN_SUM_HINT})", re.S)
+_SUM_ITEM = r"(?:对\s*(?:(?P<owner>[^，,。\r\n]+?)\s*)?(?:求和|汇总|总和)的?)?(?:求和项|贡献值?)"
+_SUM_NUMBER = r"\s*(?P<value>-?[0-9]+(?:\.[0-9]+)?)[。.]?"
+_WHEN_SUM = re.compile(
+    rf"{_WHEN_SUM_TRIGGER}\s*[,，]\s*(?:(?i:ELSE)\s+|(?:该记录|该行|记录)?{_SUM_ITEM}(?:为|取)){_SUM_NUMBER}"
+)
+_IN_SUM = re.compile(rf"{_IN_SUM_TRIGGER}\s*[,，]\s*(?:该记录|该行|记录){_SUM_ITEM}为{_SUM_NUMBER}")
+
+
+def _authorized_sum_owner(raw_owner, target, object_name, allowed_subjects) -> bool:
+    owner = (raw_owner or "").strip()
+    return (
+        "；" not in owner
+        and (not owner or owner in (target, object_name) or owner in allowed_subjects)
+    )
 _SUM_FALLBACK = re.compile(
     rf"(?:{_CASE_CONDITION}(?:{_NOT_TRUE}|为假或未知)"
     rf"|(?P<column>.+?)\s*的\s*(?i:IN)\s*判[断定]"
@@ -366,18 +395,29 @@ def prove_case_fallback(
         if allow_case_wording and agg_kind == "SUM" and branch["value"] == fallback:
             return "complete"
         return None
-    if membership := _LIST_MATCH_SUM.fullmatch(item):
-        owner = (membership["owner"] or "").strip() or None
+    # Keep legacy WHEN proofs available to callers without the new opt-in.
+    if allow_case_wording and (branch := _WHEN_SUM.fullmatch(item)):
+        if (
+            agg_kind == "SUM"
+            and branch["value"] == fallback
+            and _authorized_sum_owner(branch["owner"], target, object_name, allowed_subjects)
+        ):
+            return "complete"
+        if re.match(r"(?i:CASE\s+WHEN)\b", item) or re.search(r"不为\s*(?i:TRUE)", item):
+            return None
+    if membership := _IN_SUM.fullmatch(item) or _LIST_MATCH_SUM.fullmatch(item):
         if (
             allow_named_column
             and agg_kind == "SUM"
             and isinstance(test, exp.In)
             and bool(test.expressions)
+            and not test.args.get("query")
+            and not test.args.get("unnest")
             and isinstance(test.this, exp.Column)
             and not test.this.is_star
             and membership["column"].strip("`").casefold() == _single_column_name(test)
             and membership["value"] == fallback
-            and (owner is None or owner in (target, object_name) or owner in allowed_subjects)
+            and _authorized_sum_owner(membership["owner"], target, object_name, allowed_subjects)
         ):
             return "complete"
         return None
@@ -487,10 +527,16 @@ def _conditions_consistent(conditions, test, fallback, case) -> bool:
         return True
     parsed = []
     for item in conditions:
-        if not _clean_sql_tokens(item):
+        tokens = _clean_sql_tokens(item)
+        if not tokens:
             return False
         if _has_then(item):
-            fragment = _sql_expression(f"CASE WHEN {item} ELSE {fallback} END")
+            branch_body = (
+                item[tokens[0].end + 1 :].lstrip()
+                if tokens[0].token_type == TokenType.WHEN
+                else item.strip()
+            )
+            fragment = _sql_expression(f"CASE WHEN {branch_body} ELSE {fallback} END")
             if (
                 fragment != case
                 or any(n.comments for n in fragment.walk())
@@ -565,6 +611,49 @@ def prove_case_complementary_prose(
     return fallback == "0"
 
 
+def _exception_clauses(item):
+    if ";" not in item and "；" not in item:
+        return (item,)
+    # Keep source offsets intact while protecting Doris literals and quoted identifiers.
+    masked = _SQL_QUOTED_SPAN.sub(lambda m: " " * len(m[0]), item)
+    separators = list(re.finditer(r"[;；]", masked))
+    if not separators:
+        return (item,)
+    if len(separators) != 1:
+        return ()
+    split = separators[0].start()
+    left, right = item[:split].strip(), item[split + 1 :].strip()
+    return (left, right) if left and right else ()
+
+
+def _multi_when_fallback_hint(item) -> bool:
+    stripped = item.strip()
+    masked = _SQL_STRING_LITERAL.sub("''", item)
+    masked_stripped = masked.strip()
+    return bool(
+        _looks_like_fallback(item)
+        or _SUM_TRIGGER_HINT.match(masked_stripped)
+        or _ELSE_BRANCH_HINT.match(masked_stripped)
+        or _LIST_MATCH_HINT.match(masked_stripped)
+        or _SUM_FALLBACK.fullmatch(stripped)
+        or _NON_TRUE.fullmatch(stripped)
+        or _EXCLUSION_PROSE_HINT.search(masked)
+        or (_sql_expression(item) is None and _TAKE.fullmatch(stripped))
+    )
+
+
+def _literal_in_membership(node) -> bool:
+    return (
+        isinstance(node, exp.In)
+        and isinstance(node.this, exp.Column)
+        and not node.this.is_star
+        and bool(node.expressions)
+        and not node.args.get("query")
+        and not node.args.get("unnest")
+        and all(isinstance(member, exp.Literal) for member in node.expressions)
+    )
+
+
 def _conditional_view(text, claim, allowed_subjects=frozenset()):
     """Keep branch metadata local to the validator. Never modify the frozen claim."""
     unchanged = _BranchBinding(claim)
@@ -574,14 +663,7 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
     branch = _conditional(text)
     if not branch:
         if re.search(r"\bcase\b[\s\S]*\bwhen\b", text, re.I) and any(
-            _looks_like_fallback(e)
-            or _ELSE_BRANCH_HINT.match(_SQL_STRING_LITERAL.sub("''", e).strip())
-            or _LIST_MATCH_HINT.match(_SQL_STRING_LITERAL.sub("''", e).strip())
-            or _SUM_FALLBACK.fullmatch(e.strip())
-            or _NON_TRUE.fullmatch(e.strip())
-            or _EXCLUSION_PROSE_HINT.search(_SQL_STRING_LITERAL.sub("''", e))
-            or (_sql_expression(e) is None and _TAKE.fullmatch(e.strip()))
-            for e in (*claim.exceptions, *claim.conditions)
+            _multi_when_fallback_hint(e) for e in (*claim.exceptions, *claim.conditions)
         ):
             return _BranchBinding(claim, drift=True)
         return unchanged
@@ -621,8 +703,37 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
         inverse = exp.EQ(this=test.this.copy(), expression=test.expression.copy())
     elif isinstance(test, (exp.In, exp.EQ)):
         inverse = exp.Not(this=test.copy())
+    then = case.args["ifs"][0].args["true"]
+
+    def paired_exclusion(clause):
+        if (
+            agg_kind != "SUM"
+            or fallback != "0"
+            or isinstance(test, exp.In)
+            or not _literal_in_membership(inverse)
+        ):
+            return False
+        if prove_case_complementary_prose(clause, inverse, then, fallback, agg_kind=agg_kind):
+            return True
+        match = re.fullmatch(r"(.+?)\s*的记录不计入\s*(.+?)[。.]?", clause, re.S)
+        return bool(
+            match
+            and (match[2] in (claim.target, claim.object_name) or match[2] in allowed_subjects)
+            and _matches_sql_expression(match[1], inverse)
+        )
+
     fallbacks = complements = 0
     for item in claim.exceptions:
+        clauses = _exception_clauses(item)
+        if len(clauses) != 1:
+            if not clauses or not any(
+                coverage_of(note) == "complete" and paired_exclusion(exclusion)
+                for note, exclusion in (clauses, clauses[::-1])
+            ):
+                return _BranchBinding(claim, drift=True, inverted=True)
+            complements += 1
+            fallbacks += 1
+            continue
         coverage = coverage_of(item)
         if coverage == "partial":
             # A one-sided annotation cannot discharge an excluded-member obligation.
@@ -644,9 +755,7 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
         ):
             continue
         # A complementary predicate describes FALSE only. UNKNOWN still takes ELSE.
-        if prove_case_complementary_prose(
-            item, inverse, case.args["ifs"][0].args["true"], fallback, agg_kind=agg_kind
-        ):
+        if prove_case_complementary_prose(item, inverse, then, fallback, agg_kind=agg_kind):
             complements += 1
             continue
         expression = item.strip()
@@ -669,7 +778,6 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
         _has_then(c) or (_sql_expression(c) is None and _TAKE.fullmatch(c.strip()))
         for c in conditions
     )
-    then = case.args["ifs"][0].args["true"]
     then_operand = then.sql(dialect="doris") if has_then else None
     view = replace(
         claim, conditions=conditions, exceptions=(predicate,) if complements and negated else ()
@@ -677,12 +785,7 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
     excluded_membership = None
     col_name = ""
     identifiers = frozenset()
-    if (
-        isinstance(inverse, exp.In)
-        and isinstance(inverse.this, exp.Column)
-        and inverse.expressions
-        and all(isinstance(member, exp.Literal) for member in inverse.expressions)
-    ):
+    if _literal_in_membership(inverse):
         col_name = inverse.this.name
         identifiers = frozenset(i.name.casefold() for i in case.find_all(exp.Identifier))
         excluded_membership = (
