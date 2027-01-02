@@ -16,6 +16,17 @@ from semantica_agent.semantic_audit.binding import (
     claim_intervals,
     validate_semantic_binding,
 )
+from semantica_agent.semantic_audit.case_proof import (
+    CaseSpec,
+    case_markers,
+    has_case_fallback_hint,
+    parse_case_spec,
+    parse_condition_case_branch,
+    prove_case_exception_coverage,
+    prove_case_fallback_prose,
+    valid_fallback_whitespace,
+    valid_scalar_branch,
+)
 from semantica_agent.semantic_audit.contracts import AuditDefect, SemanticAuditResponse
 from semantica_agent.semantic_audit.grounding import (
     _INTERVAL,
@@ -94,16 +105,6 @@ def _only_peer_intervals(source, claims, views, inv_maps):
     return found == len(pairs)
 
 
-def _valid_scalar_branch(node) -> bool:
-    if node is None:
-        return False
-    return not any(
-        isinstance(item, (exp.Star, exp.Placeholder))
-        or (isinstance(item, exp.Tuple) and not item.expressions)
-        for item in node.walk()
-    )
-
-
 def _clean_sql_tokens(text):
     try:
         tokens = sqlglot.tokenize(text, read="doris")
@@ -141,13 +142,12 @@ def _conditional(text):
         return None
     then_expr = case.args["ifs"][0].args.get("true")
     default = case.args.get("default")
-    if not (_valid_scalar_branch(then_expr) and _valid_scalar_branch(default)):
+    if not (valid_scalar_branch(then_expr) and valid_scalar_branch(default)):
         return None
-    markers = (TokenType.WHEN, TokenType.THEN, TokenType.ELSE, TokenType.END)
-    tokens = [t for t in tokens if t.token_type in markers]
-    if tuple(t.token_type for t in tokens) != markers:
+    markers = case_markers(tokens)
+    if not markers:
         return None
-    when, then, alternative, end = tokens
+    when, then, alternative, end = markers
     predicate = text[when.end + 1 : then.start].strip()
     fallback = text[alternative.end + 1 : end.start].strip()
     default_nums = [n for n in default.find_all(exp.Literal) if n.is_number]
@@ -376,7 +376,7 @@ def prove_case_fallback(
         return None
     outside = item.replace(fallback, " ") if quoted else item
     if (
-        re.search(r"[^\S \t\r\n]", item)
+        not valid_fallback_whitespace(item)
         or re.search(r"/\*|\*/|--|#|;", outside)
         or _clean_sql_tokens(item) is None
     ):
@@ -522,33 +522,34 @@ def _has_then(text):
         return False
 
 
-def _conditions_consistent(conditions, test, fallback, case) -> bool:
-    if not conditions:
-        return True
+def _condition_else_evidence(
+    conditions, test, fallback, case, spec: CaseSpec | None
+) -> bool | None:
+    """Return None for inconsistent conditions, otherwise whether they prove an ELSE."""
+    explicit_else = False
     parsed = []
     for item in conditions:
-        tokens = _clean_sql_tokens(item)
-        if not tokens:
-            return False
+        if not _clean_sql_tokens(item):
+            return None
         if _has_then(item):
-            branch_body = (
-                item[tokens[0].end + 1 :].lstrip()
-                if tokens[0].token_type == TokenType.WHEN
-                else item.strip()
-            )
-            fragment = _sql_expression(f"CASE WHEN {branch_body} ELSE {fallback} END")
-            if (
-                fragment != case
-                or any(n.comments for n in fragment.walk())
-                or fragment.sql(dialect="doris") != case.sql(dialect="doris")
-            ):
-                return False
+            branch = parse_condition_case_branch(item, default_else=fallback)
+            if branch is None:
+                return None
+            if spec is not None:
+                if not branch.matches(spec):
+                    return None
+                explicit_else |= branch.explicit_else
+            elif branch.explicit_else or branch.case_sql != case.sql(dialect="doris"):
+                return None
+            parsed.append(test)
+            continue
+        if spec is not None and spec.matches_predicate(item):
             parsed.append(test)
             continue
         expr = _sql_expression(item)
         if expr is not None:
-            if any(node.comments for node in expr.walk()):
-                return False
+            if spec is not None or any(node.comments for node in expr.walk()):
+                return None
             parsed.append(expr.unnest())
             continue
         take = _TAKE.fullmatch(item.strip())
@@ -556,17 +557,17 @@ def _conditions_consistent(conditions, test, fallback, case) -> bool:
             if not _matches_sql_expression(take[1], test) or not _matches_sql_expression(
                 take[2], case.args["ifs"][0].args["true"]
             ):
-                return False
+                return None
             parsed.append(test)
             continue
-        return False
-    if not parsed:
-        return False
+        return None
     if all(expr == test and expr.sql() == test.sql() for expr in parsed):
-        return True
+        return explicit_else
     expected = _conjuncts(test)
     actual = [part for expr in parsed for part in _conjuncts(expr)]
-    return len(expected) > 1 and sorted(map(repr, actual)) == sorted(map(repr, expected))
+    if len(expected) > 1 and sorted(map(repr, actual)) == sorted(map(repr, expected)):
+        return explicit_else
+    return None
 
 
 def _looks_like_fallback(item):
@@ -632,6 +633,7 @@ def _multi_when_fallback_hint(item) -> bool:
     masked_stripped = masked.strip()
     return bool(
         _looks_like_fallback(item)
+        or has_case_fallback_hint(masked)
         or _SUM_TRIGGER_HINT.match(masked_stripped)
         or _ELSE_BRANCH_HINT.match(masked_stripped)
         or _LIST_MATCH_HINT.match(masked_stripped)
@@ -662,7 +664,7 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
     text = unwrap_markdown_sql(text)
     branch = _conditional(text)
     if not branch:
-        if re.search(r"\bcase\b[\s\S]*\bwhen\b", text, re.I) and any(
+        if re.search(r"\bcase\b", _SQL_STRING_LITERAL.sub("''", text), re.I) and any(
             _multi_when_fallback_hint(e) for e in (*claim.exceptions, *claim.conditions)
         ):
             return _BranchBinding(claim, drift=True)
@@ -676,8 +678,11 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
         return _BranchBinding(claim, drift=True, inverted=True)
 
     agg_kind = outer_aggregate_kind(text)
+    spec = parse_case_spec(text)
 
     def coverage_of(item):
+        if spec is not None and prove_case_fallback_prose(spec, item):
+            return "complete"
         return prove_case_fallback(
             item,
             predicate,
@@ -692,9 +697,8 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
         )
 
     conditions = tuple(c for c in claim.conditions if coverage_of(c) != "complete")
-    if (claim.conditions and not conditions) or not _conditions_consistent(
-        conditions, test, fallback, case
-    ):
+    explicit_else = _condition_else_evidence(conditions, test, fallback, case, spec)
+    if (claim.conditions and not conditions) or explicit_else is None:
         return _BranchBinding(claim, drift=True, inverted=True)
     inverse = None
     if isinstance(test, exp.Not):
@@ -766,19 +770,25 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
             and re.fullmatch(r"(?i:else)\s+-?\d+(?:\.\d+)?", expression)
         ):
             return _BranchBinding(claim, drift=True, inverted=True, legacy_else_mismatch=True)
-        if not _matches_sql_expression(expression, inverse):
+        if spec is not None and prove_case_exception_coverage(
+            spec, item, condition_has_explicit_else=explicit_else
+        ):
+            fallbacks += 1
+        elif not _matches_sql_expression(expression, inverse):
             return _BranchBinding(claim, drift=True, inverted=True)
         complements += 1
     # Only complete annotations were stripped from conditions. A repeat in
     # exceptions describes the same ELSE, even when an exclusion is present.
     complete_fallback = fallbacks > 0 or len(conditions) < len(claim.conditions)
-    if complements > 1 or (complements and negated and not complete_fallback):
+    if complements > 1 or (complements and not complete_fallback):
         return _BranchBinding(claim, drift=True, inverted=True)
     has_then = any(
         _has_then(c) or (_sql_expression(c) is None and _TAKE.fullmatch(c.strip()))
         for c in conditions
     )
     then_operand = then.sql(dialect="doris") if has_then else None
+    if spec is not None and not has_then and conditions:
+        conditions = (predicate,)
     view = replace(
         claim, conditions=conditions, exceptions=(predicate,) if complements and negated else ()
     )
