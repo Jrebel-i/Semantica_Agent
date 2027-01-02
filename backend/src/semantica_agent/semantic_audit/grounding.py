@@ -1175,6 +1175,51 @@ def _predicate_spacing(text):
     )
 
 
+def _table_cells(text, count=2):
+    row = text.strip().removeprefix("|").removesuffix("|")
+    if any(ch in row for ch in "\r\n") or r"\|" in row or row.count("`") % 2:
+        return None
+    cells = tuple(cell.strip() for cell in row.split("|"))
+    if len(cells) != count or not all(cells) or any(c.count("`") % 2 for c in cells):
+        return None
+    return cells
+
+
+def _sql_expression(value):
+    try:
+        (tree,) = sqlglot.parse(value, read="doris")
+        return tree
+    except (sqlglot.errors.SqlglotError, ValueError, RecursionError):
+        return None
+
+
+def _filter_annotation_row(source, literal):
+    cells = _table_cells(source) if "|" in source else None
+    match = cells and _PROSE_REGION.fullmatch(cells[1])
+    expr = _sql_expression(cells[0]) if match else None
+    if isinstance(expr, exp.Paren):
+        expr = expr.unnest()
+    if (
+        match and literal in {cells[1], match[2]}
+        and isinstance(expr, (exp.Predicate, exp.Connector, exp.Not))
+    ):
+        return cells, match[2]
+    return None
+
+
+def _filter_annotation_preserved(row, claims):
+    cells, content = row
+    predicate, note = cells
+    if len(claims) != 1 or getattr(claims[0], "statement_type", None) != "filter":
+        return False
+    claim = claims[0]
+    return (
+        _table_cells(claim.assertion) == cells
+        and claim.conditions in (cells, (predicate, content))
+        and _filter_note_preserved(note, predicate, claim)
+    )
+
+
 def _filter_note_preserved(note, predicate, claim):
     """Prove the complete prose cell independently of the executable formula."""
     fields = _claim_fields(claim)
@@ -1189,7 +1234,12 @@ def _filter_note_preserved(note, predicate, claim):
         return False
     owner, content = match.groups()
     if not re.fullmatch(r"[\w \t→←↔]+", content):
-        return False
+        # Percentage qualifiers are safe only as a verbatim second cell.
+        return bool(
+            not getattr(claim, "formula", None)
+            and re.fullmatch(r"(?:[<>]=?|[≥≤])\d+(?:\.\d+)?%[\u4e00-\u9fff]*", content)
+            and assertion == note and fields[1:] in ((predicate, note), (predicate, content))
+        )
     notes = [field for field in fields[1:] if field != predicate]
     if any(field != content and not _ordered_annotations(note, field) for field in notes):
         return False
@@ -1339,6 +1389,15 @@ def plain_structured_defects(
     heading_lines=None,
 ):
     codes = []
+    # A local qualifier has no SQL facts of its own. When the enclosing row
+    # is available, verify both raw cells before comparing the fragment.
+    if raw_source and (row := _filter_annotation_row(raw_source, text)):
+        if claims:
+            preserved = _filter_annotation_preserved(row, claims)
+        else:
+            preserved = _table_cells(candidate) == row[0]
+        if not preserved:
+            codes.append("FORMULA_OR_UNIT_DRIFT")
     annotations = False
     before, calls = source_facts or _facts_plain(text)
     after, expressions = candidate_facts or _facts_plain(candidate)
