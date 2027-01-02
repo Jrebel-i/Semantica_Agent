@@ -433,6 +433,18 @@ def test_only_filter_can_name_the_predicate_column_in_a_pair():
     "owner",
     [
         "指标甲口径变体的 col_t 筛选上界的时间值",
+        "指标甲上界筛选的时间值",
+        "指标甲上界过滤所使用的时间参数值",
+        "指标甲上界筛选的取值",
+        "指标甲上界筛选的参数值",
+        "指标甲上界筛选的示例值",
+        "指标甲上界筛选的时间说明",
+        "指标甲上界筛选的值",
+        "指标甲上界筛选所展示的值",
+        "指标甲上界过滤给出的说明",
+        "指标甲上界筛选所列出的时间参数值",
+        "指标甲上界过滤引用的取值说明",
+        "指标甲上界筛选所展示的筛选值",
         "指标甲时间筛选的上界参数值",
         "指标甲时间筛选的上界取值",
         "指标甲的时间筛选上界取值",
@@ -452,6 +464,79 @@ def test_qualified_bound_requires_matching_direction(owner, op, direction):
     for word in ("上", "下"):
         obligation = item(claim.assertion, "FACT", "值仅示例", owner.replace("上", word))
         assert bool(bind(obligation, claim)) == (word != direction)
+
+
+@pytest.mark.parametrize("op,bound,opposite", [("<=", "上界", "下界"), (">=", "下界", "上界")])
+def test_presented_bound_requires_matching_column_direction_and_peers(op, bound, opposite):
+    claim = replace(time_filter(op), object_name="col_t")
+    owner = f"指标甲口径变体的 col_t {bound}筛选所展示的时间值"
+    obligation = item(claim.assertion, "FACT", EXAMPLE, owner)
+    assert not bind(obligation, claim)
+    for wrong in (owner.replace(bound, opposite), owner.replace("col_t", "col_b")):
+        assert bind(item(claim.assertion, "FACT", EXAMPLE, wrong), claim)
+    assert bind(obligation, replace(claim, object_name="col_b"))
+    assert bind(obligation, claim, related=(claim, replace(claim, target="指标乙")))
+
+
+@pytest.mark.parametrize(
+    "note,role,valid",
+    [
+        ("日期筛选(时间仅示例)", "筛选的日期值", True),
+        ("日期筛选(时间仅示例)", "筛选的时间值", False),
+        ("日期筛选(时间仅示例)", "筛选所展示的时间值", False),
+        ("日期筛选（时间仅示例）", "过滤所使用的时间参数值", False),
+        ("业务筛选(值仅示例)", "筛选的时间值", False),
+        (EXAMPLE, "筛选的日期值", False),
+    ],
+)
+def test_presented_bound_category_uses_only_the_heading(note, role, valid):
+    row = f"| col_t <= 1 | {note} |"
+    claim = Claim("filter", row, ("col_t <= 1",), target="指标甲")
+    obligation = item(row, "FACT", note, f"指标甲上界{role}")
+    assert bool(bind(obligation, claim)) is not valid
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        "筛选所强制的时间值", "筛选所要求的时间值", "筛选必须的时间值", "过滤禁止的时间值",
+        "筛选应当展示的时间值", "过滤一律使用的时间值", "筛选的非默认时间值",
+        "筛选的规则说明", "筛选的时间规则值", "筛选的取值值", "筛选的筛选值", "过滤的过滤值",
+        "筛选的", "筛选的的时间值", "筛选所展示时间值", "筛选时间值", "的说明",
+    ],
+)
+def test_presented_bound_rejects_non_neutral_or_malformed_roles(role):
+    claim = time_filter("<=")
+    assert bind(item(claim.assertion, "FACT", EXAMPLE, f"指标甲上界{role}"), claim)
+
+
+@pytest.mark.parametrize(
+    "owner",
+    [
+        "指标甲务必按时间上界筛选所展示的时间值",
+        "指标甲请勿使用时间上界筛选所展示的时间值",
+        "指标甲切勿使用时间上界筛选所展示的时间值",
+        "指标甲必须按时间上界筛选所展示的时间值",
+        "指标甲不得使用时间上界筛选所展示的时间值",
+        "指标甲严禁按时间上界筛选所展示的时间值",
+        "指标甲应按时间上界筛选所展示的时间值",
+        "指标甲须使用时间上界筛选所展示的时间值",
+        "指标甲 col_t 请勿使用时间上界筛选所展示的时间值",
+    ],
+)
+def test_presented_bound_rejects_directive_field_prefixes(owner):
+    claim = time_filter("<=")
+    for kind, polarity in (("FACT", "REQUIRED"), ("CONDITION", "NEUTRAL")):
+        assert bind(item(claim.assertion, kind, EXAMPLE, owner, polarity), claim)
+
+
+@pytest.mark.parametrize("role", ["筛选的时间值", "筛选所展示的时间值", "过滤所使用的时间参数值"])
+def test_presented_bound_condition_cannot_impose_a_constraint(role):
+    claim = time_filter("<=")
+    owner = f"指标甲上界{role}"
+    assert not bind(item(claim.assertion, "CONDITION", EXAMPLE, owner, "NEUTRAL"), claim)
+    for polarity in ("REQUIRED", "EXCLUDED"):
+        assert bind(item(claim.assertion, "CONDITION", EXAMPLE, owner, polarity), claim)
 
 
 @pytest.mark.parametrize(
@@ -916,3 +1001,18 @@ def test_wave28r2_r1_regressions_heading_filters_pipes_categories_and_compat():
     )
     for widened in ("指标甲的时间筛选约束", "指标甲的时间筛选值"):
         assert bind(item(compat_row, "CONDITION", "值仅示例", widened, "REQUIRED"), compat_claim)
+    time_compat_row = f"| {pred} | 时间筛选(值仅示例) |"
+    time_compat_claim = Claim(
+        "filter", time_compat_row, (pred, "值仅示例"), formula="fn_x(1)", target="指标甲"
+    )
+    for role in ("筛选的时间值", "筛选所展示的时间值", "过滤所使用的时间参数值"):
+        owner = f"指标甲上界{role}"
+        assert not bind(
+            item(time_compat_row, "CONDITION", "值仅示例", owner, "NEUTRAL"),
+            time_compat_claim,
+        )
+        for polarity in ("REQUIRED", "EXCLUDED"):
+            assert bind(
+                item(time_compat_row, "CONDITION", "值仅示例", owner, polarity),
+                time_compat_claim,
+            )

@@ -2501,13 +2501,20 @@ _BOUND_DIRECTIONS = {
 _BOUND = re.compile("|".join(map(re.escape, _BOUND_DIRECTIONS)))
 
 
+_BOUND_FIELD_FORBIDDEN = re.compile(
+    r"指标|主题|对象|的|"
+    r"强制|必选|必填|必须|务必|应当|一律|禁止|严禁|不得|不可|不能|不要|不许|请勿|切勿|勿|要求|排除|非默认|"
+    r"(?:应|须|需)(?:按|使用|采用|以|用|满足|遵守|过滤|筛选)"
+)
+
+
 def _bound_prose_field_matches(field, note):
     note_head = re.split(r"[（(]", note, maxsplit=1)[0]
     if not (
         re.fullmatch(r"[\u4e00-\u9fff]{0,8}(?:时间|日期)", field)
         and field[-2:] in note_head
         and _safe_heading_label(field)
-        and not re.search(r"指标|主题|对象|的", field)
+        and not _BOUND_FIELD_FORBIDDEN.search(field)
     ):
         return False
     specific = re.search(r"[\u4e00-\u9fff]+(?:时间|日期)", note_head)
@@ -2540,10 +2547,21 @@ def _is_non_mandatory_annotation(obligation) -> bool:
 
 
 def _bound_role_matches(role, note):
+    if not _annotation_role_matches(note, role):
+        return False
     if role in {"", "说明", "取值", "的取值", "值", "的值"}:
         return True
+    prefix = re.match(r"(?:筛选|过滤)(所?(?:展示|使用|给出|列出|引用))?的", role)
+    if prefix:
+        role = role[prefix.end():]
+        if role in {"取值", "值", "说明"}:
+            return True
+        if not prefix[1] and role.startswith(("筛选", "过滤")):
+            return False
+    else:
+        role = role.removeprefix("的")
     match = re.fullmatch(
-        r"的?(?:(时间|日期)(?:(参数|筛选|过滤|示例))?|(取值|筛选|过滤|参数|示例))(说明|值)",
+        r"(?:(时间|日期)(?:(参数|筛选|过滤|示例))?|(取值|筛选|过滤|参数|示例))(说明|值)",
         role,
     )
     if not match:
