@@ -15,6 +15,7 @@ from semantica_agent.semantic_audit.coverage import index_sources
 from semantica_agent.semantic_audit.grounding import (
     _extract_calls,
     _parse_expression_tree,
+    _sql_expression,
     claim_local_prose_fragment_preserved,
     extract_plain_calendar_date_list,
     extract_plain_numeric_facts,
@@ -563,7 +564,9 @@ _UNSAFE_DEFINITION = re.compile(
 )
 _DEFINITION_CALL = re.compile(r"(?<![a-z0-9_])[a-z_][a-z0-9_]*\s*\(")
 _UNARY_AGGREGATE = re.compile(r"(?:sum|avg|min|max|count)\s*\(\s*([^()\s]+)\s*\)")
-_UNIT_KEY = re.compile(r"单位|币种|货币|计价|(?:unit|currency)\b")
+_UNIT_KEY = re.compile(
+    r"(?:(?:计价|货币|统计|业务)?(?:单位|币种)|货币|计价)(?:与[\u4e00-\u9fff]+)?|unit|currency"
+)
 
 
 def _unsafe_definition_cell(cell, *, tail=False):
@@ -617,7 +620,7 @@ def _safe_definition_tail(line, table, column):
 
 
 def _valid_definition_rows(candidate, evidence, span):
-    """A metadata binding must cite the whole declaration, in either field order."""
+    """Both physical identifiers require citations within one declaration table."""
     if not (candidate.proposed_table_ref or candidate.proposed_column):
         return True
     records = getattr(span, "lines", None)
@@ -634,11 +637,19 @@ def _valid_definition_rows(candidate, evidence, span):
         return False
     if not any("|" in line for line in lines[start : end + 1]):
         return True
+
+    def table_line(line):
+        return (
+            line.lstrip().startswith("|")
+            or line.rstrip().endswith("|")
+            or len(table_cells(line, strict=True)) >= 2
+        )
+
     first = start
-    last = start if len(table_cells(lines[start], strict=True)) == 2 else end
-    while first and len(table_cells(lines[first - 1], strict=True)) == 2:
+    last = start if table_line(lines[start]) else end
+    while first and table_line(lines[first - 1]):
         first -= 1
-    while last + 1 < len(lines) and len(table_cells(lines[last + 1], strict=True)) == 2:
+    while last + 1 < len(lines) and table_line(lines[last + 1]):
         last += 1
     # The citation may omit metadata, but competing bindings anywhere in this
     # table invalidate it. Only the leading header pair is structural.
@@ -668,7 +679,7 @@ def _valid_definition_rows(candidate, evidence, span):
             unsafe = True
         if has_header and index == first:
             continue
-        if _UNIT_KEY.match(key):
+        if _UNIT_KEY.fullmatch(key):
             units.update(re.findall(r"(?<![A-Za-z0-9_])[A-Z]{2,6}(?![A-Za-z0-9_])", value))
         for role, pattern in _DEFINITION_KEYS.items():
             if pattern.fullmatch(key):
@@ -710,9 +721,38 @@ def _valid_definition_rows(candidate, evidence, span):
         )
     if unsafe or any(len(roles.get(role, ())) != 1 for role in _DEFINITION_KEYS):
         return False
+    name_index = roles["term"][0][0]
+    if not start <= name_index <= end:
+        # A table-to-column citation may inherit its unique name, but may
+        # not extend into prose or rely on any undeclared identifier.
+        if not (
+            table
+            and column
+            and end <= last
+            and roles["proposed_table_ref"][0][0] < roles["proposed_column"][0][0]
+        ):
+            return False
+        for index in range(first, last + 1):
+            if has_header and index == first + 1:
+                continue
+            key, value = table_cells(lines[index], strict=True)
+            if not key or not value or not _only_declared_identifiers(value, table, column):
+                return False
+            declaration = any(
+                pattern.fullmatch(_fold(_cell_content(key)).strip(" *_`:"))
+                for pattern in _DEFINITION_KEYS.values()
+            )
+            if has_header and index == first and declaration:
+                return False
+            if not (
+                declaration
+                or _UNIT_KEY.fullmatch(_fold(key))
+                or _only_declared_identifiers(key, table, column)
+            ):
+                return False
     for role, ((index, value),) in roles.items():
         proposed = getattr(candidate, role)
-        if not start <= index <= end or not proposed:
+        if not proposed or (role != "term" and not start <= index <= end):
             return False
         if role == "term":
             base, _, unit = value.rpartition(" ")
@@ -2176,6 +2216,40 @@ _COMPARISON = re.compile(
 )
 
 
+def _complete_comparison_node(expr):
+    expr = expr.unnest()
+    if isinstance(expr, exp.Not):
+        return expr.this is not None and _complete_comparison_node(expr.this)
+    if isinstance(expr, exp.Connector):
+        return (
+            expr.this is not None
+            and expr.expression is not None
+            and _complete_comparison_node(expr.this)
+            and _complete_comparison_node(expr.expression)
+        )
+    if not isinstance(expr, exp.Predicate) or expr.this is None:
+        return False
+    if isinstance(expr, exp.In):
+        operands = [expr.this, *expr.expressions]
+        if not expr.expressions:
+            return False
+    elif isinstance(expr, exp.Between):
+        operands = [expr.this, expr.args.get("low"), expr.args.get("high")]
+    else:
+        operands = [expr.this, expr.expression]
+    return all(
+        operand is not None
+        and not operand.is_star
+        and not (isinstance(operand.unnest(), exp.Tuple) and not operand.unnest().expressions)
+        for operand in operands
+    )
+
+
+def _complete_comparison(predicate_cell):
+    tree = _sql_expression(_cell_content(predicate_cell))
+    return tree is not None and _complete_comparison_node(tree)
+
+
 def _predicate_references(text):
     outside = _QUOTED_LITERAL.sub(" ", _fold(text)).replace("`", "")
     names = {name for name in _COMPARISON.findall(outside) if name}
@@ -2282,7 +2356,7 @@ _NUMERIC_NOTE = re.compile(
 )
 
 
-def _numeric_annotation(cell):
+def _numeric_annotation(cell, *, exact_operator=False):
     match = _NUMERIC_NOTE.fullmatch(cell)
     if not match:
         return None
@@ -2300,12 +2374,30 @@ def _numeric_annotation(cell):
         return None
     # Only punctuation and the spelling of the comparison may vary. Never fold
     # digits, units, label or qualifier through Unicode compatibility mappings.
-    if operator in {">=", "≥"}:
+    if not exact_operator and operator in {">=", "≥"}:
         operator = "(?:>=|≥)"
-    elif operator in {"<=", "≤"}:
+    elif not exact_operator and operator in {"<=", "≤"}:
         operator = "(?:<=|≤)"
     body = rf"\s*{operator}\s*{re.escape(qualification)}"
     return re.compile(rf"{re.escape(label)}\s*(?:\({body}\s*\)|（{body}\s*）|[,，:：;；]{body})")
+
+
+def _annotation_parts(note):
+    """Split only paired prose annotations, preserving the original qualifier."""
+    normalized = note
+    if note.endswith("）") and note.count("（") == 1:
+        normalized = note.replace("（", "(")[:-1] + ")"
+    match = _ANNOTATION.fullmatch(normalized)
+    if match and (_prose_note(match[1], match[2]) or _numeric_annotation(note)):
+        return match[1], match[2].strip()
+    return None
+
+
+def _matches_note_value(note, value):
+    if value == note:
+        return True
+    parts = _annotation_parts(note)
+    return parts is not None and value == parts[1]
 
 
 def _annotation_forms(cell):
@@ -2759,6 +2851,47 @@ def _binding_heading(heading):
     )
 
 
+def _presentations(owner, content):
+    return {
+        f"{owner}({content})",
+        f"{owner}（{content}）",
+        f"{owner}，{content}",
+        f"{owner}：{content}",
+    }
+
+
+def _complete_predicate_note(summary, predicate, note):
+    if "\n" in summary or "\r" in summary:
+        return False
+    if summary.startswith("|") and summary.endswith("|"):
+        return tuple(map(_cell_content, table_cells(summary, strict=True))) == (predicate, note)
+    if not (parts := _annotation_parts(note)):
+        return False
+    owner, inner = parts
+    note_pat = re.compile(
+        rf"{re.escape(owner)}\s*(?:\(\s*{re.escape(inner)}\s*\)|（\s*{re.escape(inner)}\s*）|"
+        rf"[,，:：;；—]\s*{re.escape(inner)}|\s+{re.escape(inner)})"
+    )
+    sep_pat = re.compile(r"^\s*[,，;；:：、—]\s*|\s+")
+    end_sep_pat = re.compile(r"(?:\s*[,，;；:：、—]\s*|\s+)$")
+    expected = _PREDICATE_TOKEN.findall(predicate)
+    sentence = summary.removesuffix("。").removesuffix(".").strip()
+    if match := note_pat.match(sentence):
+        rest = sentence[match.end() :]
+        if sep := sep_pat.match(rest):
+            candidate = _cell_content(rest[sep.end() :].strip())
+            if _PREDICATE_TOKEN.findall(candidate) == expected:
+                return True
+    for match in note_pat.finditer(sentence):
+        if match.end() == len(sentence):
+            prefix = sentence[: match.start()]
+            if sep := end_sep_pat.search(prefix):
+                candidate = _cell_content(prefix[: sep.start()].strip())
+                if _PREDICATE_TOKEN.findall(candidate) == expected:
+                    return True
+    return False
+
+
 def _prove_row_rendering(row, claim, span, *, excluded=False):
     if not (
         claim.start_line in row.starts
@@ -2819,6 +2952,30 @@ def _prove_row_rendering(row, claim, span, *, excluded=False):
                 return False
             return _PREDICATE_TOKEN.findall(_cell_content(value.strip())) == expected
 
+        # A complete summary can own the label for a repeated qualifier. Check
+        # each field independently so an extra condition cannot change the row.
+        parts = _annotation_parts(note)
+        if (
+            not excluded
+            and parts
+            and _complete_comparison(row.cells[0])
+            and _complete_predicate_note(summary, predicate, note)
+        ):
+            # Legacy numeric prose may translate operators. Repetitions may not.
+            repeated_forms = _numeric_annotation(note, exact_operator=True) or forms
+
+            def valid_repetition(field):
+                if "\n" in field or "\r" in field:
+                    return False
+                value = _cell_content(field.strip())
+                return (
+                    same_predicate(field)
+                    or value == parts[1]
+                    or _annotation_matches(value, repeated_forms)
+                )
+
+            return all(valid_repetition(field) for field in conditions)
+
         # The full row and its structured repetition must each stand on their own.
         if (
             len(conditions) == 2
@@ -2839,18 +2996,7 @@ def _prove_row_rendering(row, claim, span, *, excluded=False):
                 or (forms and _predicate_field(summary, expected, forms, [])[1])
             ):
                 return True
-            # Only the verbatim row can supply the omitted label. Normalize just
-            # the paired parentheses, keeping every qualifier character intact.
-            annotation = note
-            if note.endswith("）") and note.count("（") == 1:
-                annotation = note.replace("（", "(")[:-1] + ")"
-            match = _ANNOTATION.fullmatch(annotation)
-            if (
-                exact_row
-                and match
-                and repeated == match[2].strip()
-                and (_prose_note(match[1], repeated) or _numeric_annotation(note))
-            ):
+            if exact_row and parts and repeated == parts[1]:
                 return True
         note_fields = bool(conditions) and _annotation_matches("，".join(conditions), forms)
         pred_field = len(conditions) == 1 and same_predicate(conditions[0])
@@ -2907,7 +3053,7 @@ def _prove_row_rendering(row, claim, span, *, excluded=False):
     return len(cells) > 2 and bool(_complete_row(cells, None).fullmatch(summary))
 
 
-def _prove_table_coverage(rows, linked, span, *, excluded=False):
+def _prove_table_coverage(rows, linked, span, *, excluded=False, note_value=None):
     covered = set()
     for claim in linked:
         row = rows.get(claim.end_line)
@@ -2926,6 +3072,10 @@ def _prove_table_coverage(rows, linked, span, *, excluded=False):
         values = list(map(_cell_content, row.cells))
         if len(values) == 2 and _COMPARISON.search(_predicate_syntax(values[0])):
             note = values[1]
+            # A citation spanning multiple data rows cannot assign a note to
+            # one of them. Reject ambiguous ownership even for plain text.
+            if len(rows) > 1 and note_value and _matches_note_value(note, note_value):
+                return None
             if numeric := _NUMERIC_NOTE.fullmatch(note):
                 if _numeric_annotation(note):
                     values[1] = f"{numeric[1]}，{numeric[3]}{numeric[4]}"
@@ -3183,10 +3333,50 @@ _HEADING_PREFIX = re.compile(r"^ {0,3}#{1,6}[ \t]+")
 _CIRCLED_ORDINAL = re.compile(r"[①-⑳]")
 
 
+def _heading_parts(body):
+    """Find a single outer prose pair without splitting quoted or nested calls."""
+    match = re.fullmatch(r"([^()（）\n]+)([（(])(.+)([）)])", body)
+    if not match or (
+        match[2] == "("
+        and re.search(r"(?:^|[\s.])[A-Za-z_][A-Za-z_0-9]*\s*$", match[1])
+    ):
+        return None
+    pairs = {"(": ")", "（": "）"}
+    if pairs[match[2]] != match[4]:
+        return None
+    stack = []
+    for char in _INLINE_TOKEN.sub("", match[3]):
+        if char in pairs:
+            stack.append(pairs[char])
+        elif char in ")）" and (not stack or stack.pop() != char):
+            return None
+    return None if stack else (match[1], match[3])
+
+
 def _heading_ordinal_preserved(source, summary):
     body = _HEADING_PREFIX.sub("", source).strip()
     rendered = _HEADING_PREFIX.sub("", summary).strip()
-    if rendered.endswith(("。", ".")) and not body.endswith(("。", ".")):
+    if parts := _heading_parts(body):
+        owner, content = parts
+        forms = _presentations(owner, content)
+        if rendered in forms:
+            return True
+        if rendered.endswith(("。", ".")):
+            if content.endswith(("。", ".")):
+                return False
+            rendered = rendered[:-1]
+            if rendered in forms:
+                return True
+        # Earlier ordinal spellings apply only to paired headings, never to
+        # flattened prose or to a change in nested punctuation.
+        if not _CIRCLED_ORDINAL.search(body):
+            return False
+        other = _heading_parts(rendered)
+        if not other or other[0] != owner:
+            return False
+        if re.findall(r"[()（）]", content) != re.findall(r"[()（）]", other[1]):
+            return False
+    elif rendered.endswith(("。", ".")) and not body.endswith(("。", ".")):
         rendered = rendered[:-1]
     if body == rendered:
         return True
@@ -3272,12 +3462,17 @@ def trace_defects(
     neighbor_cache = {}
     authenticated_headings = set()
     covered_headings = set()
+    local_fences = None
     if not legacy and span is not None and evidence_by_id is not None:
         for disposition in vote.dispositions:
             ev = evidence_by_id.get(disposition.obligation_id)
             if disposition.disposition != "COVERED" or not hasattr(ev, "start_line"):
                 continue
             if ev.start_line != ev.end_line or not ev.text.lstrip().startswith("#"):
+                continue
+            if local_fences is None:
+                local_fences = set(_fenced_lines(enumerate(span.text.split("\n"), span.start_line)))
+            if ev.start_line in local_fences or ev.start_line in (fenced_lines or ()):
                 continue
             for mid in disposition.claim_ids:
                 claim = claims[mid]
@@ -3293,7 +3488,6 @@ def trace_defects(
                     covered_headings.add((ev.start_line, claim.summary_claim.strip()))
                     if (
                         _HEADING_PREFIX.match(ev.text)
-                        and ev.start_line not in (fenced_lines or ())
                         and span.start_offset is None
                         and span.end_offset is None
                         and _anchored(claim, span) == ev.text
@@ -3367,6 +3561,9 @@ def trace_defects(
             )
         )
         proved_neighbors = set()
+        note_value = None
+        if o.kind in {"FACT", "SCOPE", "FILTER", "CLASSIFICATION", "BOUNDARY"}:
+            note_value = getattr(o, "value_or_operator", None)
         if (
             table_predicate
             and span is not None
@@ -3406,7 +3603,11 @@ def trace_defects(
                             continue
                     predicate_claims.append(m)
             rendering = _prove_table_coverage(
-                rows, predicate_claims, span, excluded=o.polarity == "EXCLUDED"
+                rows,
+                predicate_claims,
+                span,
+                excluded=o.polarity == "EXCLUDED",
+                note_value=note_value,
             )
             if rendering is not None:
                 structured_source = rendering
@@ -3629,17 +3830,25 @@ def trace_defects(
                 )
             return
         norm_intervals = frozenset(intervals) if intervals else None
-        # Coverage has proved both cells of each physical row, including all
-        # structured repetitions. A FACT about the note owns no sibling SQL calls.
-        proved_note = (
-            rendering is not None and o.kind == "FACT" and lit_norm
-            and any(
-                len(row.cells) == 2
-                and _COMPARISON.search(_predicate_syntax(_cell_content(row.cells[0])))
-                and _cell_content(row.cells[1]) == o.value_or_operator
-                for row in rows.values()
+        # A header may precede the data row, but multiple data rows cannot
+        # authenticate a single annotation by their combined text.
+        proved_note = False
+        if rendering is not None and note_value:
+            ev = anchor(o.id)
+            row = rows.get(ev.end_line)
+            proved_note = (
+                row is not None
+                and ev.start_line in row.starts
+                and len(row.cells) == 2
+                and _complete_comparison(row.cells[0])
+                and _matches_note_value(_cell_content(row.cells[1]), note_value)
+                and all(
+                    _complete_predicate_note(
+                        claim.summary_claim.strip(), *map(_cell_content, row.cells)
+                    )
+                    for claim in predicate_claims
+                )
             )
-        )
         if proved_note:
             calls = ((original, related_text, norm_intervals, related_claims),)
         elif lit_norm and _extract_calls(lit_norm):
@@ -3668,6 +3877,19 @@ def trace_defects(
                 and (o.id, id(claim_scope[0]), o.source_span) in authenticated_headings
             ):
                 heading_lines = (o.source_span, claim_scope[0].summary_claim)
+            qualified_heading = (
+                raw_src is not None
+                and _HEADING_PREFIX.match(o.source_span)
+                and _heading_parts(_HEADING_PREFIX.sub("", o.source_span).strip())
+            )
+            # A single-line rendering must have its own unfenced evidence.
+            if (
+                qualified_heading
+                and not heading_lines
+                and len(claim_scope) == 1
+                and claim_scope[0].start_line == claim_scope[0].end_line
+            ):
+                drift = True
             scope_key = tuple(getattr(c, "mention_id", None) or id(c) for c in claim_scope)
             key = (
                 role,
@@ -3677,6 +3899,7 @@ def trace_defects(
                 expected,
                 raw_src,
                 heading_lines,
+                o.value_or_operator if heading_lines else None,
                 actual,
                 call_intervals,
                 scope_key,
@@ -3685,10 +3908,25 @@ def trace_defects(
             if results is None:
                 ordinal = (
                     raw_src is not None
-                    and _HEADING_PREFIX.match(o.source_span)
-                    and _CIRCLED_ORDINAL.search(o.source_span)
+                    and bool(_HEADING_PREFIX.match(o.source_span))
+                    and bool(_CIRCLED_ORDINAL.search(o.source_span))
                 )
-                preserved = ordinal and heading_lines and _heading_ordinal_preserved(*heading_lines)
+                # A single-letter section marker can introduce a literal subclaim
+                # whose entire evidence is the unmodified parenthetical text.
+                if (
+                    qualified_heading
+                    and heading_lines
+                    and re.fullmatch(r"[A-Za-z]", qualified_heading[0])
+                    and heading_lines[1] == qualified_heading[1]
+                    and o.value_or_operator
+                    and o.value_or_operator in qualified_heading[1]
+                ):
+                    qualified_heading = None
+                preserved = (
+                    (ordinal or qualified_heading)
+                    and heading_lines
+                    and _heading_ordinal_preserved(*heading_lines)
+                )
                 comparison_claims = claim_scope
                 alias_drift = False
                 if raw_src is not None and len(claim_scope) == 1:
@@ -3696,10 +3934,15 @@ def trace_defects(
                     alias_drift = _alias_drift(raw_src, summary)
                     # The shared checker also reads claim fields. Restore both
                     # views only for a complete, presentation-only restatement.
-                    if not alias_drift and actual == _normalize_bounds(summary) and (
-                        preserved or (
-                            _PROSE_ALIAS.search(raw_src + summary)
-                            and _prose_restatement(raw_src, summary)
+                    if (
+                        not alias_drift
+                        and actual == _normalize_bounds(summary)
+                        and (
+                            preserved
+                            or (
+                                _PROSE_ALIAS.search(raw_src + summary)
+                                and _prose_restatement(raw_src, summary)
+                            )
                         )
                     ):
                         actual = expected
@@ -3714,7 +3957,11 @@ def trace_defects(
                         heading_lines=heading_lines,
                     )
                 )
-                if alias_drift or (ordinal and not preserved):
+                if (
+                    alias_drift
+                    or (ordinal and not preserved)
+                    or (qualified_heading and heading_lines and not preserved)
+                ):
                     results += (defect("FORMULA_OR_UNIT_DRIFT", quote=o.source_span),)
                 structured_cache[key] = results
             for item in results:
