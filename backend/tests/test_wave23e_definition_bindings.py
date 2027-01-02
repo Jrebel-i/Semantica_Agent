@@ -468,3 +468,75 @@ def test_unverified_receipt_cannot_bind_english_or_aliased_declaration_keys(ment
     unverified = dict(proposed_table_ref="db_a.tbl_a", proposed_column="col_b")
     _, decision, _ = evaluate(rows, (1, 3), mention_span=mention, receipt=unverified)
     assert decision.outcome == BindingOutcome.REVIEW_REQUIRED
+
+
+@pytest.mark.parametrize(
+    "rows,cite_span",
+    [
+        (
+            [
+                "| 项目 | 口径 |",
+                "| :--- | :--- |",
+                "| 指标名称 | 指标甲 XYZ |",
+                "| 指标字段 | col_val |",
+                "| 数据表 | db_a.tbl_a |",
+                "| 业务时间 | col_time |",
+                "| 分区字段 | col_part，表示全量快照版本 |",
+                "| 业务粒度 | 以 `col_k` 为明细粒度；不声明物理唯一性 |",
+                "| 单位 | XYZ；使用 col_val |",
+                "| 不包含 | 项甲、项乙 |",
+            ],
+            (3, 5),
+        ),
+        (
+            [
+                "| 项目 | 口径 |",
+                "| :--- | :--- |",
+                "| 指标名称 | 指标甲 XYZ |",
+                "| 数据表 | `db_a.tbl_a` |",
+                "| 物理字段 | `col_val` |",
+                "| 汇总方式 | `SUM(col_val)` |",
+                "| 业务粒度 | 明细项 `col_k`；不据此声明物理唯一性 |",
+                "| 业务时间 | `col_time`，记录完成时间 |",
+                "| 适用范围 | 场景甲；正常情况以负数计入 |",
+                "| 单位与方向 | XYZ；保留字段实际正负值 |",
+            ],
+            (3, 5),
+        ),
+        (
+            [
+                "| 项目 | 口径 |",
+                "| :--- | :--- |",
+                "| 指标名称 | 指标甲 XYZ |",
+                "| 数据表 | `db_a.tbl_a` |",
+                "| 物理字段 | `col_val` |",
+                "| 汇总方式 | `SUM(col_val)` |",
+                "| 单位与方向 | XYZ；保留字段实际正负值 |",
+            ],
+            (3, 6),
+        ),
+    ],
+)
+def test_stage1_sanitization_through_four_layer_definition_binding(rows, cite_span):
+    from test_wave22a_s1_fidelity import receipt as stage1_receipt
+
+    out, blocked = stage1_receipt(
+        rows,
+        cite_span,
+        framed=False,
+        proposed_table_ref="db_a.tbl_a",
+        proposed_column="col_val",
+    )
+    assert not blocked, blocked
+    assert out["proposed_table_ref"] == "db_a.tbl_a"
+    assert out["proposed_column"] == "col_val"
+    projected, decision, docs = evaluate(
+        rows,
+        (out["start_line"], out["end_line"]),
+        mention_span=(3, 3),
+        unit="XYZ",
+    )
+    assert projected is not None and projected.get("b_column_verified") is True
+    assert decision.outcome == BindingOutcome.BOUND, decision.message
+    assert any(path.startswith("semantic_models/") for path in docs)
+    assert any(path.startswith("mappings/") for path in docs)

@@ -1049,11 +1049,14 @@ def _complete_fallback(item, rule, branch, allowed_subjects, agg_kind=None):
     ):
         return False
     labels = {s for s in allowed_subjects or () if s.casefold() not in columns}
+    pinned_column = bool(
+        columns and allowed_subjects and columns <= {s.casefold() for s in allowed_subjects}
+    )
 
     def proof(annotation):
         return prove_case_fallback(
             annotation, predicate, fallback, test, target=rule.target, object_name=rule.object,
-            agg_kind=agg_kind, allowed_subjects=labels,
+            agg_kind=agg_kind, allowed_subjects=labels, allow_named_column=pinned_column,
         )
 
     coverage = proof(item)

@@ -55,6 +55,19 @@ def test_unpinned_named_in_remains_blocked_in_native_projection(grain):
     assert codes == {"PUBLIC_TEXT_UNSAFE"}
 
 
+@pytest.mark.parametrize("grain", [False, True])
+def test_pinned_named_in_settles_in_native_projection(grain):
+    source = "SUM(CASE WHEN col_a IN ('V1', 'V2') THEN col_b ELSE 0 END)"
+    plan = build_native_plan(
+        sql=source,
+        conditions=("col_a IN ('V1', 'V2')",),
+        exceptions=("col_a 的 IN 判定未为真时，该行以 0 计入求和。",),
+        grain=grain,
+    )
+    assert not plan.review_blockers
+    assert plan.claims[0].destination == ("metric" if grain else "pending_metrics")
+
+
 @pytest.mark.parametrize("trigger", ["未为真", "未判为真", "不为真"])
 @pytest.mark.parametrize("suffix", ["", "（ELSE 0）", "(ELSE 0)"])
 def test_single_when_names_the_whole_test(trigger, suffix):
