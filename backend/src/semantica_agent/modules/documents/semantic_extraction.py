@@ -551,8 +551,10 @@ _DEFINITION_KEYS = {
 
 
 _UNSAFE_DEFINITION = re.compile(
-    r"[+*/×÷=<>!≠≤≥-]|%(?=\s*\S)|减去|加上|乘以|除以|除外|二选一|任选其一|"
-    r"公式|表达式|计算|算法|条件|筛选|过滤|排除|或|"
+    r"[+*/×÷=<>!≠≤≥^−-]|%(?=\s*\S)|加上|乘以|除以|除外|二选一|任选其一|"
+    r"公式|表达式|条件|筛选|过滤|排除|或|大于|小于|不等于|等于|"
+    r"(?<=[a-z0-9_`)值额数率量价费])\s*[加减乘除](?![工入载快强深少轻弱机客坐法了去])|"
+    r"[加减乘除](?![工入载快强深少轻弱机客坐法了去])\s*(?=[a-z0-9_`(])|"
     r"(?<![a-z0-9_])(?:where|in|or|filter|condition|exclude|formula|expression|calculation|"
     r"algorithm)(?![a-z0-9_])",
     re.I,
@@ -562,8 +564,8 @@ _UNARY_AGGREGATE = re.compile(r"(?:sum|avg|min|max|count)\s*\(\s*([^()\s]+)\s*\)
 _UNIT_KEY = re.compile(r"单位|币种|货币|计价|(?:unit|currency)\b")
 
 
-def _unsafe_definition_cell(cell):
-    if _ISO_DATE.fullmatch(cell):
+def _unsafe_definition_cell(cell, *, tail=False):
+    if not tail and _ISO_DATE.fullmatch(cell):
         try:
             date.fromisoformat(cell)
         except ValueError:
@@ -571,8 +573,41 @@ def _unsafe_definition_cell(cell):
         return False
     return bool(
         _UNSAFE_DEFINITION.search(cell)
+        or (not tail and re.search(r"计算|算法|减去", cell))
+        or (tail and re.search(r"(?<!不)(?<!不再)(?<!不再次)减去", cell))
         or _COMPARISON.search(_predicate_syntax(cell))
         or ("(" in cell and _DEFINITION_CALL.search(cell))
+    )
+
+
+_RAW_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+_SHORT_ACRONYM = re.compile(r"(?<![0-9_.`])[A-Z]{2,6}(?![A-Za-z0-9_.`])")
+
+
+def _only_declared_identifiers(raw_text, table, column):
+    allowed = {table, column, f"{table}.{column}"}
+
+    def unquote_declared(match):
+        return match[1] if _fold(match[1]) in allowed else match[0]
+
+    text = _QUOTED_PATH.sub(unquote_declared, raw_text)
+    text = _QUOTED_IDENTIFIER.sub(unquote_declared, text)
+    return "`" not in text and all(
+        _fold(token[0]) in allowed or _SHORT_ACRONYM.match(text, token.start())
+        for token in _RAW_IDENTIFIER.finditer(text)
+    )
+
+
+def _safe_definition_tail(line, table, column):
+    # Strip one Markdown list marker, never an operator within the explanation.
+    text = re.sub(r"^[-*+]\s+", "", line.strip())
+    folded = _fold(text)
+    return (
+        "|" not in folded
+        and "```" not in folded
+        and "~~~" not in folded
+        and not _unsafe_definition_cell(folded, tail=True)
+        and _only_declared_identifiers(text, table, column)
     )
 
 
@@ -587,7 +622,8 @@ def _valid_definition_rows(candidate, evidence, span):
         return False
     if not any("|" in line for line in lines[start : end + 1]):
         return True
-    first, last = start, end
+    first = start
+    last = start if len(table_cells(lines[start], strict=True)) == 2 else end
     while first and len(table_cells(lines[first - 1], strict=True)) == 2:
         first -= 1
     while last + 1 < len(lines) and len(table_cells(lines[last + 1], strict=True)) == 2:
@@ -596,7 +632,9 @@ def _valid_definition_rows(candidate, evidence, span):
     # table invalidate it. Only the leading header pair is structural.
     roles = {}
     units = set()
+    table = _unquote_identifier(_fold(candidate.proposed_table_ref or ""))
     column = _unquote_identifier(_fold(candidate.proposed_column or ""))
+    allowed_paths = {table, f"{table}.{column}"}
     has_header = first < last and _is_delimiter_cells(table_cells(lines[first + 1], strict=True))
     has_pair = False
     unsafe = False
@@ -623,15 +661,43 @@ def _valid_definition_rows(candidate, evidence, span):
         for role, pattern in _DEFINITION_KEYS.items():
             if pattern.fullmatch(key):
                 roles.setdefault(role, []).append((index, value))
+                break
+        else:
+            if any(
+                "." in token and token not in allowed_paths
+                for cell in cells
+                for token in _RAW_IDENTIFIER.findall(
+                    re.sub(r"`([a-z_][a-z0-9_]*)`", r"\1", _fold(cell))
+                )
+            ):
+                unsafe = True
     if not has_pair:
+        # Unmatched backticks can hide a two-cell row from the strict parser.
+        if start == end and "`" in evidence and not table_cells(evidence, strict=True):
+            return len(table_cells(evidence.replace("`", ""), strict=True)) != 2
         return True
     if (
-        unsafe
-        or evidence != "\n".join(lines[start : end + 1])
+        evidence != "\n".join(lines[start : end + 1])
         or candidate.proposed_predicate
         or _line_in_fence(lines, start)
-        or any(len(roles.get(role, ())) != 1 for role in _DEFINITION_KEYS)
     ):
+        return False
+    if not roles:
+        cells = table_cells(lines[start], strict=True)
+        if start != end or len(cells) != 2 or not table or not column:
+            return False
+        value = _fold(cells[1])
+        return (
+            _fold(_cell_content(cells[0])) == _fold(candidate.term or "")
+            and all(
+                not _unsafe_definition_cell(_fold(cell))
+                and _only_declared_identifiers(cell, table, column)
+                for cell in cells
+            )
+            and _matches_mapping(table, value, identifier=True)
+            and _matches_mapping(column, value, identifier=True)
+        )
+    if unsafe or any(len(roles.get(role, ())) != 1 for role in _DEFINITION_KEYS):
         return False
     for role, ((index, value),) in roles.items():
         proposed = getattr(candidate, role)
@@ -651,7 +717,7 @@ def _valid_definition_rows(candidate, evidence, span):
                 or identifier != _unquote_identifier(_fold(proposed))
             ):
                 return False
-    return True
+    return all(_safe_definition_tail(line, table, column) for line in lines[last + 1 : end + 1])
 
 
 def _matches_mapping(value, text, *, identifier, legacy=False):
@@ -1574,6 +1640,57 @@ def _assertion_view(text):
     return _outside_inline(text, visible)
 
 
+def _is_negative_desc_value(value):
+    parts = list(_assertion_parts(value))
+    if (
+        len(parts) == 3
+        and value == ",".join(parts)
+        and _IDENTIFIER.fullmatch(_fold(parts[0]))
+        and parts[1].startswith("表示")
+        and parts[2].startswith(("不是", "并非"))
+    ):
+        return True
+    return (
+        len(parts) == 2
+        and value == ";".join(parts)
+        and parts[1].startswith("不在本场景声明")
+        and bool(re.fullmatch(r"以\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*为([\u4e00-\u9fff]+)", parts[0]))
+    )
+
+
+def _negative_row_forms(cells):
+    """Exact single-sentence alternatives for a complete two-cell assertion."""
+    if len(cells) != 2 or not all(cells):
+        return set()
+    key, value = cells
+    if key in {"不包含", "不包括", "不含", "排除", "剔除"}:
+        return {key + sep + value for sep in ("", ":", ": ")}
+    if (
+        not re.fullmatch(r"[\u4e00-\u9fff]+", key)
+        or _NEGATION.search(key)
+        or _RESTRICTION_LOGIC.search(key)
+        or re.search(r"在|期间|场景|范围|条件|除|成立|[时下中内前后]$", key)
+    ):
+        return set()
+    # Only a nominal label may be detached. Keep the identifier, both
+    # arguments and their order when joining the descriptive clauses.
+    parts = list(_assertion_parts(value))
+    if (
+        len(parts) == 3
+        and value == ",".join(parts)
+        and _IDENTIFIER.fullmatch(_fold(parts[0]))
+        and parts[1].startswith("表示")
+        and parts[2].startswith(("不是", "并非"))
+    ):
+        return {f"{parts[0]} {parts[1]},{verb}{parts[2][2:]}" for verb in ("不是", "并非")}
+    if len(parts) == 2 and value == ";".join(parts) and parts[1].startswith("不在本场景声明"):
+        match = re.fullmatch(r"以\s*([a-zA-Z_][a-zA-Z_0-9]*)\s*为([\u4e00-\u9fff]+)", parts[0])
+        if match and key.startswith(match[2]):
+            conclusion = parts[1].removeprefix("不在本场景")
+            return {f"{match[2]}为 {match[1]},不据此{conclusion}"}
+    return set()
+
+
 def _assertion_polarity(assertion, src, linked, anchor, span, proved_rows, fenced_lines, sections):
     raw = getattr(anchor, "text", assertion)
     originals = _inline_originals(raw)
@@ -1649,6 +1766,10 @@ def _assertion_polarity(assertion, src, linked, anchor, span, proved_rows, fence
             and _COMPARISON.search(_predicate_syntax(cells[0]))
         ):
             continue
+        row_forms = _negative_row_forms(cells)
+        require_full_row = bool(row_forms) or (
+            len(cells) == 2 and all(cells) and _is_negative_desc_value(cells[1])
+        )
         proved = False
         for claim in linked:
             owns = (
@@ -1684,6 +1805,12 @@ def _assertion_polarity(assertion, src, linked, anchor, span, proved_rows, fence
                 for v in (scope, claim.effective_from, claim.effective_to)
                 if v
             ]
+            if owns and require_full_row:
+                if row_forms and len(fields) == 1 and substantive[0] in row_forms:
+                    proved = True
+                    continue
+                if substantive[0] != line or any(value not in context[1:] for value in fields[1:]):
+                    return False
             target = raw_target
             if require_complete:
                 owns = owns and line in _assertion_parts(substantive[0], sentences=True)
@@ -2560,20 +2687,43 @@ def _prove_row_rendering(row, claim, span, *, excluded=False):
         forms, _ = _annotation_forms(note)
 
         def same_predicate(value):
+            if "\n" in value or "\r" in value:
+                return False
             return _PREDICATE_TOKEN.findall(_cell_content(value.strip())) == expected
 
         # The full row and its structured repetition must each stand on their own.
         if (
             len(conditions) == 2
+            and "\n" not in summary
+            and "\r" not in summary
             and same_predicate(conditions[0])
-            and _cell_content(conditions[1].strip()) == note
-            and (
+        ):
+            repeated = _cell_content(conditions[1].strip())
+            suffix = summary[len(note) :].lstrip()
+            if repeated == note and (
                 exact_row
                 or summary in (f"{predicate}，{note}", f"{predicate}；{note}")
+                or (
+                    summary.startswith(note)
+                    and suffix.startswith((":", "："))
+                    and same_predicate(suffix[1:])
+                )
                 or (forms and _predicate_field(summary, expected, forms, [])[1])
-            )
-        ):
-            return True
+            ):
+                return True
+            # Only the verbatim row can supply the omitted label. Normalize just
+            # the paired parentheses, keeping every qualifier character intact.
+            annotation = note
+            if note.endswith("）") and note.count("（") == 1:
+                annotation = note.replace("（", "(")[:-1] + ")"
+            match = _ANNOTATION.fullmatch(annotation)
+            if (
+                exact_row
+                and match
+                and repeated == match[2].strip()
+                and (_prose_note(match[1], repeated) or _numeric_annotation(note))
+            ):
+                return True
         note_fields = bool(conditions) and _annotation_matches("，".join(conditions), forms)
         pred_field = len(conditions) == 1 and same_predicate(conditions[0])
         if same_predicate(summary) or (
