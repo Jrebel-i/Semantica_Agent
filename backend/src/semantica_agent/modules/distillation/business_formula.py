@@ -4,10 +4,12 @@ import ast
 import math
 import re
 import unicodedata
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import StrEnum
 from fractions import Fraction
+from itertools import chain
 
 import sqlglot
 from sqlglot import exp
@@ -568,7 +570,16 @@ def _unsafe_qualifications(text: str) -> bool:
     return False
 
 
-def _sibling_clauses(rule: Rule, sibling: Rule, trailing: list[str]) -> set[str]:
+def same_assertion(left: str, right: str) -> bool:
+    def normalized(text: str) -> str:
+        return re.sub(r"\s*([，。；：])\s*", r"\1", text.strip())
+
+    return left == right or normalized(left) == normalized(right)
+
+
+def _sibling_clauses(
+    rule: Rule, sibling: Rule, trailing: list[str], *, facet: bool = False
+) -> set[str]:
     # Match whole clauses in order. A negated or extended assertion must never
     # qualify by containing the original text as a substring.
     if (
@@ -577,9 +588,11 @@ def _sibling_clauses(rule: Rule, sibling: Rule, trailing: list[str]) -> set[str]
         or sibling.statement_type in {"reference", "skip", "scenario", "process"}
     ):
         return set()
+    if facet and not same_assertion(sibling.assertion, rule.assertion):
+        return set()
     clauses = (
         trailing
-        if sibling.assertion == rule.assertion
+        if facet or sibling.assertion == rule.assertion
         else _qualification_clauses(sibling.assertion)
     )
     if not clauses or not any(
@@ -605,14 +618,153 @@ def _sibling_clauses(rule: Rule, sibling: Rule, trailing: list[str]) -> set[str]
             and match[1] == item
             and clause.count(item) == 1
         ]
-        if len(matches) != 1:
+        if len(matches) != 1 or (facet and not _FACET_ATOM.fullmatch(matches[0])):
             return set()
         grounded.add(matches[0])
     return grounded
 
 
+_FacetLookup = Callable[[], Iterable[Rule]]
+_FACET_VALUE = r"(?:正负值|正负数|正负号|正值|正数|正号|负值|负数|负号|零值|空值|异常值|原值|符号)"
+_FACET_ACTION = r"(?:保留|计入|取|采用|使用|保持|沿用|维持|包含|允许|纳入)"
+_FACET_ROLE = (
+    r"(?:(?!(?:指标|对象|字段|列名|数据表|来源表))"
+    r"[^\W\d_A-Za-z不非无未禁免忌且并或及与由对仅限针适]{2,6})"
+)
+_FACET_ATOM = re.compile(
+    rf"(?:{_FACET_ACTION}{_FACET_VALUE}(?:(?:作为|计作|视为)(?:{_FACET_VALUE}|{_FACET_ROLE}))?"
+    rf"|{_FACET_VALUE}(?:均|都)?{_FACET_ACTION}"
+    rf"|{_FACET_VALUE}(?:按|以){_FACET_VALUE}(?:处理|计算)"
+    rf"|(?:将)?{_FACET_VALUE}(?:设为|计作|视为)(?:{_FACET_VALUE}|{_FACET_ROLE}))"
+)
+_OWNED_CONTINUATION = re.compile(
+    rf"^(?:{_FACET_ACTION}|{_FACET_VALUE}|不|非|无|未|禁|免|切忌|按|以|仅|当|若|如果|将)"
+)
+
+
+def _facet_values(text: str) -> set[str]:
+    values = set(re.findall(_FACET_VALUE, text))
+    if values & {"正负值", "正负数"}:
+        values.update(("正负值", "正负数", "正值", "负值", "正数", "负数"))
+    if values & {"正值", "正数"}:
+        values.update(("正值", "正数"))
+    if values & {"负值", "负数"}:
+        values.update(("负值", "负数"))
+    if values & {"正负号", "符号"}:
+        values.update(("正负号", "符号", "正号", "负号"))
+    return values
+
+
+def _negative_values(trailing: list[str]) -> set[str]:
+    # Include prohibitions already covered by local fields or exact siblings.
+    values = set()
+    for clause in trailing:
+        text = re.sub(r"(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])", "", clause)
+        if (
+            _CLAUSE_NEGATION.search(text.casefold())
+            or _PROSE_NEGATION_ANY.search(text)
+            or re.search(r"切忌|禁用|忌用", text)
+        ):
+            values.update(_facet_values(text))
+    return values
+
+
+def _same_subject_context(rule: Rule, clause: str, after: str) -> bool:
+    if clause.startswith((rule.target, rule.object)):
+        return True
+    pos = after.find(clause)
+    if pos < 0:
+        return False
+    segments = re.split(r"[。；;]", after[:pos])
+    prefix = segments[-1].strip(" ,，\t\n")
+    if len(segments) > 1:
+        # A clause in a later sentence must either stand directly under the
+        # target or continue a sentence explicitly headed by the target.
+        if prefix and not prefix.startswith((rule.target, rule.object)):
+            return False
+    for prev in re.split(r"[,，]", prefix):
+        prev = prev.strip()
+        if not prev or prev.startswith((rule.target, rule.object)):
+            continue
+        if not _OWNED_CONTINUATION.match(prev):
+            return False
+    return True
+
+
+def _affirmative_facet(rule: Rule, clause: str, negative: set[str], after: str) -> bool:
+    if not _same_subject_context(rule, clause, after):
+        return False
+    # Only whole structured conditions can own a conjunction. Each part must
+    # independently have an implicit owner or name the exact target.
+    for part in re.split(r"并且|且|并", clause):
+        predicate = part.strip().removeprefix(rule.target).lstrip(" :：")
+        if not _FACET_ATOM.fullmatch(predicate) or negative & _facet_values(predicate):
+            return False
+    return True
+
+
+def qualification_measurements(rule: Rule, sibling: Rule) -> tuple[str | None, str | None] | None:
+    units = {rule.unit, sibling.unit} - {None, "不适用"}
+    precisions = {rule.precision, sibling.precision} - {None, "不适用"}
+    if len(units) > 1 or len(precisions) > 1:
+        return None
+    return next(iter(units), None), next(iter(precisions), None)
+
+
+def _qualifications_proved(
+    rule: Rule,
+    before: str,
+    after: str,
+    trailing: list[str],
+    missing: set[str],
+    verified_siblings: tuple[Rule, ...],
+    facet_lookup: _FacetLookup | None,
+) -> bool:
+    # Pool only evidence that can coexist under a single unit/precision pair.
+    # Keep alternatives so an unused sibling cannot poison a valid proof.
+    coverage: dict[tuple[str | None, str | None], set[str]] = {}
+
+    def add(sibling: Rule, clauses: set[str]) -> None:
+        if not clauses:
+            return
+        key = qualification_measurements(rule, sibling)
+        if key is not None:
+            coverage.setdefault(key, set()).update(clauses)
+
+    def complete() -> bool:
+        # Only complementary partial measurements can form a new pair.
+        units = {u for u, p in coverage if p is None}
+        precisions = {p for u, p in coverage if u is None}
+        pairs = ((u, p) for u in units for p in precisions)
+        for unit, precision in chain(coverage, pairs):
+            covered = set()
+            for key in ((unit, precision), (unit, None), (None, precision), (None, None)):
+                covered.update(coverage.get(key, ()))
+            if missing <= covered:
+                return True
+        return False
+
+    for sibling in verified_siblings:
+        add(sibling, missing & _sibling_clauses(rule, sibling, trailing))
+    if complete():
+        return True
+    prefix = before.strip().rstrip(":：").strip()
+    if not facet_lookup or (prefix and prefix not in (rule.target, rule.object)):
+        return False
+    negative = _negative_values(trailing)
+    allowed = {c for c in missing if _affirmative_facet(rule, c, negative, after)}
+    if not allowed or not missing <= allowed.union(*coverage.values()):
+        return False
+    for sibling in facet_lookup():
+        add(sibling, allowed & _sibling_clauses(rule, sibling, trailing, facet=True))
+    return complete()
+
+
 def _grounded_identifier_prose(
-    rule: Rule, text: str, verified_siblings: tuple[Rule, ...] = ()
+    rule: Rule,
+    text: str,
+    verified_siblings: tuple[Rule, ...] = (),
+    facet_lookup: _FacetLookup | None = None,
 ) -> bool:
     # Summary verbs may follow one operand, with a bounded affirmative prefix.
     phrase = text.strip()
@@ -643,6 +795,7 @@ def _grounded_identifier_prose(
     )
     if any(item not in rule.assertion for item in structured):
         return False
+    local_clauses = {clause for item in structured for clause in _qualification_clauses(item)}
     for found in re.finditer(left + re.escape(phrase), rule.assertion):
         before = rule.assertion[: found.start()]
         after = rule.assertion[found.end() :]
@@ -669,9 +822,10 @@ def _grounded_identifier_prose(
         if _PROSE_TRAILING_CONTINUATION.match(after):
             continue
         trailing = _qualification_clauses(after)
-        missing = {clause for clause in trailing if not any(clause in item for item in structured)}
+        # A prohibition containing the affirmative text cannot own both clauses.
+        missing = set(trailing) - local_clauses
         if missing:
-            if not verified_siblings or _unsafe_qualifications(after):
+            if (not verified_siblings and not facet_lookup) or _unsafe_qualifications(after):
                 continue
             local_conds = tuple(item.strip() for item in rule.conditions if item.strip())
             local_excs = tuple(item.strip() for item in rule.exceptions if item.strip())
@@ -687,23 +841,29 @@ def _grounded_identifier_prose(
                 for clause in trailing
             ):
                 continue
-            for sibling in verified_siblings:
-                missing.difference_update(_sibling_clauses(rule, sibling, trailing))
-            if missing:
+            if not _qualifications_proved(
+                rule, before, after, trailing, missing, verified_siblings, facet_lookup
+            ):
                 continue
         return True
     return False
 
 
 def _grounded_prose(
-    rule: Rule, text: str, normalized: str, verified_siblings: tuple[Rule, ...] = ()
+    rule: Rule,
+    text: str,
+    normalized: str,
+    verified_siblings: tuple[Rule, ...] = (),
+    facet_lookup: _FacetLookup | None = None,
 ) -> bool:
     if rule.statement_type != "formula":
         return False
     # A second identifier after a summary cannot become the final operand
     # of the more general prose grammar, even if the first has no underscore.
     if not _PROSE.fullmatch(normalized.strip()) or _SUMMARY_START.search(normalized.strip()):
-        return text == normalized and _grounded_identifier_prose(rule, text, verified_siblings)
+        return text == normalized and _grounded_identifier_prose(
+            rule, text, verified_siblings, facet_lookup
+        )
     if _SQL_CLAUSE.search(normalized) or unsafe_business_formula(text):
         return False
     if normalized.isascii():
@@ -808,7 +968,10 @@ def _is_qualification(line: str) -> bool:
 
 
 def analyze_business_formula(
-    rule: Rule, *, verified_siblings: tuple[Rule, ...] = ()
+    rule: Rule,
+    *,
+    verified_siblings: tuple[Rule, ...] = (),
+    facet_lookup: _FacetLookup | None = None,
 ) -> FormulaAnalysis:
     """Return dependencies for the reducer, leaving coverage checks to the caller."""
     text = rule.formula or ""
@@ -923,12 +1086,12 @@ def analyze_business_formula(
         if (
             rule.statement_type == "formula"
             and text == normalized
-            and _grounded_identifier_prose(rule, text, verified_siblings)
+            and _grounded_identifier_prose(rule, text, verified_siblings, facet_lookup)
         ):
             return FormulaAnalysis(FormulaClass.BUSINESS_COMPOSITION, ())
         return _INVALID
     if _arithmetic(rhs):
         return FormulaAnalysis(FormulaClass.ARITHMETIC, names, dotted)
-    if _grounded_prose(rule, text, normalized, verified_siblings):
+    if _grounded_prose(rule, text, normalized, verified_siblings, facet_lookup):
         return FormulaAnalysis(FormulaClass.BUSINESS_COMPOSITION, ())
     return _INVALID

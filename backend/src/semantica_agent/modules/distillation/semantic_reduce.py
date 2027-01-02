@@ -14,7 +14,12 @@ from typing import NamedTuple
 
 from semantica_agent.request_budget import BudgetError, ModelBudget
 
-from .business_formula import FormulaClass, analyze_business_formula
+from .business_formula import (
+    FormulaClass,
+    analyze_business_formula,
+    qualification_measurements,
+    same_assertion,
+)
 from .evidence_identity import (
     Rule,
     conflicts,
@@ -251,9 +256,17 @@ def _unresolved(rule, definitions, **options):
 
 
 def _resolution_failure(
-    rule, definitions, *, defer_cross_target_refs=False, verified_siblings=(), sibling_check=False
+    rule,
+    definitions,
+    *,
+    defer_cross_target_refs=False,
+    verified_siblings=(),
+    sibling_check=False,
+    facet_lookup=None,
 ) -> str | None:
-    analysis = analyze_business_formula(rule, verified_siblings=verified_siblings)
+    analysis = analyze_business_formula(
+        rule, verified_siblings=verified_siblings, facet_lookup=facet_lookup
+    )
     if analysis.kind == FormulaClass.INVALID:
         return "invalid_formula"
     for name, kind in analysis.occurrences():
@@ -1328,11 +1341,31 @@ def _pre_clusters(group, rules, parse, *, ast_v2):
     return clusters
 
 
-def _qualification_groups(rules, origins, representatives, review, verified_mentions, pending):
+# Require a complete property label. A shared target prefix alone can also
+# introduce a second metric or a coordinated subject.
+_FACET_TOPIC = (
+    r"(?:汇总|计算|统计|取值|聚合|正负值|正负数|正负号|正值|正数|负值|负数|零值|空值|异常值|符号|精度|舍入)"
+)
+_FACET = re.compile(
+    rf"的?(?:{_FACET_TOPIC}(?:的[^\W\d_A-Za-z]{{1,4}})?)?"
+    r"(?:口径|方式|处理|规则|条件|边界|例外|限定|说明)"
+)
+
+
+def _target_object(rule):
+    return rule.object == rule.target or (
+        rule.object.startswith(rule.target)
+        and _FACET.fullmatch(rule.object[len(rule.target) :]) is not None
+    )
+
+
+def _qualification_groups(
+    rules, origins, representatives, review, verified_mentions, pending, survivors
+):
     # A proof belongs to one original fingerprint. Even a winning representative
     # can acquire additional sources or mentions through the final mapping.
     consolidated = {id(rep) for key, rep in representatives.items() if rep is not rules[key]}
-    groups = defaultdict(list)
+    groups = defaultdict(lambda: defaultdict(list))
     for key, rule in rules.items():
         if (
             key in review
@@ -1348,25 +1381,52 @@ def _qualification_groups(rules, origins, representatives, review, verified_ment
         if not isinstance(mention, str) or not mention.strip():
             continue
         binding = (
-            source, mention, _context(rule), rule.effective_from, rule.effective_to, rule.grain
+            source,
+            mention,
+            rule.target,
+            rule.business_domain,
+            rule.applicable_scope,
+            rule.effective_from,
+            rule.effective_to,
+            rule.grain,
         )
-        groups[binding].append(key)
-    for group in groups.values():
-        for key in group:
-            rule = rules[key]
-            if key not in pending or rule.statement_type != "formula":
+        groups[binding][rule.object].append(key)
+
+    eligible = {}
+
+    def compatible(rule, keys, *, facet=False):
+        for k in keys:
+            sibling = rules[k]
+            if k in pending or not (sibling.conditions or sibling.exceptions):
                 continue
-            compatible = [
-                k
-                for k in group
-                if k not in pending
-                and (rules[k].conditions or rules[k].exceptions)
-                and all(
-                    a == b or a in (None, "不适用") or b in (None, "不适用")
-                    for a, b in ((rule.unit, rules[k].unit), (rule.precision, rules[k].precision))
-                )
-            ]
-            yield key, compatible
+            if facet and (
+                sibling.statement_type not in {"definition", "boundary", "filter", "exception"}
+                or sibling.formula is not None
+                or not sibling.conditions
+                or not same_assertion(sibling.assertion, rule.assertion)
+                or not _target_object(sibling)
+            ):
+                continue
+            if qualification_measurements(rule, sibling) is None:
+                continue
+            if k not in eligible:
+                eligible[k] = not _unresolved(sibling, survivors, sibling_check=True)
+            if eligible[k]:
+                yield sibling
+
+    def facets(rule, objects):
+        if _target_object(rule):
+            for name, keys in objects.items():
+                if name != rule.object:
+                    yield from compatible(rule, keys, facet=True)
+
+    for objects in groups.values():
+        for group in objects.values():
+            for key in group:
+                rule = rules[key]
+                if key in pending and rule.statement_type == "formula":
+                    lookup = partial(facets, rule, objects) if len(objects) > 1 else None
+                    yield key, tuple(compatible(rule, group)), lookup
 
 
 def _has_structural_input(rule, ids, texts):
@@ -1571,16 +1631,13 @@ def reduce_rules_v2(
         # Only independently resolved survivors may supply evidence. Never chain
         # proofs or let a deferred dependency count as resolved.
         groups = _qualification_groups(
-            rules, origins, representatives, review, verified_mentions, set(pending)
+            rules, origins, representatives, review, verified_mentions, set(pending), survivors
         )
-        eligible = {}
-        for key, compatible in groups:
-            for k in compatible:
-                if k not in eligible:
-                    eligible[k] = not _unresolved(rules[k], survivors, sibling_check=True)
-            siblings = tuple(rules[k] for k in compatible if eligible[k])
-            if siblings:
-                cause = failure(rules[key], definitions, verified_siblings=siblings)
+        for key, siblings, lookup in groups:
+            if siblings or lookup:
+                cause = failure(
+                    rules[key], definitions, verified_siblings=siblings, facet_lookup=lookup
+                )
                 if cause:
                     pending[key] = cause
                 else:
