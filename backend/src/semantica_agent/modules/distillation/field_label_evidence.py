@@ -7,7 +7,7 @@ import unicodedata
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import combinations
-from typing import Any
+from typing import Any, Literal
 
 from sqlglot import exp
 
@@ -22,6 +22,7 @@ from .evidence_identity import evidence_fingerprint, semantic_fingerprint
 from .filter_facts import FilterFact
 from .public_projection import (
     _GROUPING,
+    ARITHMETIC_WORDS,
     _fold,
     _rendered,
     grouping_table_row,
@@ -431,20 +432,56 @@ def _competing_row(line, expected, *, table_row, grouping):
     )
 
 
+_GROUPING_PROSE = re.compile(
+    rf"维度(?:可拆解性[:：])?\s*(`?)({_NAME})\1\s*可拆(?:（✅）)?，来源为\s*"
+    r"(GROUP BY|字段推断)[；，]限制(?:列|栏)?为\s*—(?:，未列出(?:拆解|具体)限制)?。"
+    r"(?:原文：\s*(\|[^\r\n]+\|))?"
+)
+
+
+@dataclass(frozen=True)
+class GroupingDeclaration:
+    field: str
+    row: str
+    mode: Literal["table", "prose", "explained"]
+    explanation: str = ""
+
+
+def _grouping_prose_row(text):
+    match = _GROUPING_PROSE.fullmatch(text)
+    if not match:
+        return None
+    _, name, source, quoted = match.groups()
+    canonical = f"| {name} | ✅ | {source} | — |"
+    if quoted and _canonical_capability_row(quoted) != canonical:
+        return None
+    return GroupingDeclaration(name.casefold(), quoted or canonical, "prose")
+
+
+def _canonical_capability_row(line):
+    match = re.fullmatch(
+        rf"\|\s*(`?)({_NAME})\1\s*\|\s*✅\s*\|\s*(GROUP BY|字段推断)\s*\|\s*—\s*\|", line,
+    )
+    if match:
+        return f"| {match[2]} | ✅ | {match[3]} | — |"
+
+
 def grouping_declaration(rule):
     """Keep the original statement for provenance, isolate the typed row for proof."""
     if rule.statement_type != "definition" or rule.formula:
         return None
     if len(rule.assertion.strip().splitlines()) > 1:
         if match := grouping_table_row(rule.assertion):
-            return match[2].casefold(), match[0], None
+            return GroupingDeclaration(match[2].casefold(), match[0], "table")
         return None
+    if prose := _grouping_prose_row(rule.assertion.strip()):
+        return prose
     row, sep, explanation = rule.assertion.strip().rpartition("|")
     if not sep or not explanation.strip():
         return None
     row += "|"
     if match := _GROUPING.fullmatch(row):
-        return match[2].casefold(), row, explanation.strip()
+        return GroupingDeclaration(match[2].casefold(), row, "explained", explanation.strip())
 
 
 _OBSERVATION = re.compile(
@@ -532,50 +569,93 @@ def dictionary_group(rule):
 
 
 def _safe_catalog_abbreviations(detail: str, restricted_folded: frozenset[str]) -> bool:
-    for clause in detail.split("、"):
+    normalized = unicodedata.normalize("NFKC", detail)
+    if re.findall(r"[A-Za-z]+", normalized) != re.findall(r"[A-Za-z]+", detail):
+        return False
+    for clause in normalized.split("、"):
         flag_pair = _FLAG_PAIR.fullmatch(clause)
-        for token in re.findall(r"[A-Z]+", clause):
-            if token.casefold() in restricted_folded:
+        for token in re.findall(r"[A-Za-z]+", clause):
+            if token.casefold() in restricted_folded or token.upper() in _SQL_LABELS:
                 return False
-            if not flag_pair and (not 2 <= len(token) <= 6 or token in _SQL_LABELS):
+            if not flag_pair and (not token.isupper() or not 2 <= len(token) <= 6):
                 return False
     return True
 
 
+_CATALOG_ARITHMETIC = re.compile(
+    r"计算|公式|合计|分子|分母|"
+    r"\s/|/\s|[+*=<>^`0-9a-z_−×÷-]"
+)
+_TAXONOMY = r"(?:维度|度量|分类|类别|类型|字段|属性|分组)-"
+_MEASURE_END = re.compile(r"[值额数率量][A-Z]*$")
+
+
+def _catalog_category(category):
+    match = re.fullmatch(
+        rf"{_TAXONOMY}([\u3400-\u9fff]{{1,2}})/([\u3400-\u9fff]{{1,4}}|[A-Z]{{2,6}})",
+        category,
+    )
+    if not match or any(
+        re.search(r"[率比]$", item) or re.fullmatch(r"[零〇一二三四五六七八九十百千万亿]+", item)
+        for item in match.groups()
+    ):
+        return None
+    left, right = match.groups()
+    if _MEASURE_END.search(left) and _MEASURE_END.search(right):
+        return None
+    if len(right) > 2 and not (right.isascii() or _MEASURE_END.search(right)):
+        return None
+    return category.replace("/", "、")
+
+
 def _catalog_enumeration(category, detail, member_count):
     from .migration_topics import has_obligation
-    if (member_count < 2 or re.search(r"[率比]$", category) or not re.fullmatch(
-        r"(?:维度|度量|分类|类别|类型|字段|属性|分组)-[\u3400-\u9fff]+|标志位|其他", category
-    )):
+    if member_count < 2 or re.search(r"[率比]$", category) or has_obligation(detail):
         return None
-    # The taxonomy separator is structural. Operators anywhere else veto the entire list.
-    if (has_obligation(detail) or re.search(
-        r"计算|公式|除以|比值|比率|相除|之比|占比|乘以|加上|减去|合计|分子|分母|"
-        r"\s/|/\s|[+*=<>^`0-9a-z_−×÷-]", category.replace("-", "") + detail,
-    )):
+    original_category = category
+    if "/" in category:
+        category = _catalog_category(category)
+        if not category:
+            return None
+    elif not re.fullmatch(rf"{_TAXONOMY}[\u3400-\u9fff]+|标志位|其他", category):
+        return None
+    if _CATALOG_ARITHMETIC.search(category.replace("-", "") + detail):
         return None
     clauses = detail.split("、")
     for index, clause in enumerate(clauses):
         if "/" not in clause or not rule_has_expression(f"{category}：{clause}"):
             continue
         label = r"[\u3400-\u9fff]{1,8}(?:[A-Z]{2,6})?"
-        if not re.fullmatch(rf"{label}(?:/{label}){{1,5}}等?", clause):
+        if not re.fullmatch(rf"{label}(?:/{label})+等?", clause):
             return None
         items = clause.removesuffix("等").split("/")
         if any(not item or re.fullmatch(r"[零〇一二三四五六七八九十百千万亿]+", item)
                for item in items):
             return None
-        measures = [bool(re.search(r"[值额数率量][A-Z]*$", item)) for item in items]
+        measures = [bool(_MEASURE_END.search(item)) for item in items]
+        shared_count = (
+            len(items) >= 3 and not any(measures[:-1]) and items[-1].endswith("数")
+            and all(len(item) == len(items[-1]) - 1 for item in items[:-1])
+        )
         if (
             (len(items) == 2 and not category.startswith("维度-")
              and category not in ("标志位", "其他"))
-            or all(measures)
-            or (any(measures) and (len(items) == 2 or not clause.endswith("等")))
+            or (len(items) == 2 and (len(items[0]) > 2
+                                    or len(re.sub(r"[A-Z]+$", "", items[1])) > 4
+                                    or any(re.search(r"[率比]$", s) for s in items)))
+            or (len(items) > 6 and not shared_count) or all(measures)
+            or (any(measures) and not shared_count
+                and (len(items) == 2 or not clause.endswith("等")))
         ):
             return None
         clauses[index] = clause.replace("/", "、")
-    rewritten = "、".join(clauses)
-    return None if rule_has_expression(f"{category}：{rewritten}") else rewritten
+    body = "、".join(clauses)
+    rewritten = f"{category}：{body}"
+    # A measure before a comma can make the taxonomy dash look like subtraction.
+    # Preserve the verified slash header when the public grammar requires it.
+    if original_category != category and rule_has_expression(rewritten):
+        rewritten = f"{original_category}：{body}"
+    return None if rule_has_expression(rewritten) else rewritten
 
 
 def _fence_states(lines):
@@ -631,14 +711,16 @@ def project_dictionary_group(
     ):
         return None
     assertion = f"{category}：{detail}"
-    if not rule_has_expression(assertion):
+    if ARITHMETIC_WORDS.search(assertion):
+        return None
+    if "/" not in category and not rule_has_expression(assertion):
         return rule.model_copy(update={"assertion": assertion})
-    if not catalog_verified or "/" not in detail:
+    if not catalog_verified or "/" not in assertion:
         return None
     rewritten = _catalog_enumeration(category, detail, len(members))
     if not rewritten:
         return None
-    return rule.model_copy(update={"assertion": f"{category}：{rewritten}"})
+    return rule.model_copy(update={"assertion": rewritten})
 
 
 def dictionary_context(claim, pair):
@@ -650,12 +732,17 @@ def dictionary_context(claim, pair):
     )
 
 
+def label_identity(label: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", label).casefold().split())
+
+
 def unique_dictionary_label(labels, column, restricted):
     names = labels.get(column, ())
     if len(names) != 1:
         return None
     name = next(iter(names))
-    if any(name in values for key, values in labels.items() if key != column):
+    if any(label_identity(name) == label_identity(other)
+           for key, values in labels.items() if key != column for other in values):
         return None
     return _safe_label(name, column, name, restricted)
 
@@ -701,11 +788,49 @@ def project_dictionary(rule, fields, labels, restricted):
     return rule.model_copy(update=updates)
 
 
+def _consistent_grouping_table(lines, number, field, expected):
+    def cells(line):
+        return [label_identity(c.strip().strip("`")) for c in line.strip().strip("|").split("|")]
+
+    reference = cells(expected)
+    for step in (-1, 1):
+        index = number - 1 + step
+        while 0 <= index < len(lines) and lines[index].count("|") >= 2:
+            row = cells(lines[index])
+            if (
+                len(row) >= 4
+                and not all(re.fullmatch(r":?-{3,}:?", c) for c in row if c)
+                and row[0] == field
+                and row != reference
+            ):
+                return False
+            index += step
+    return True
+
+
+def _caption_roles(line):
+    # Qualifiers belong to the section, not the identity of a dependency caption.
+    unqualified = re.sub(
+        r"^(?:时间|日期|(?:time|date|temporal)[ _-]+)(?=依赖|depend)", "",
+        _BULLET.sub("", line.strip()), flags=re.I,
+    )
+    for key, _ in _caption_fields(unqualified):
+        if re.search(r"依赖|dependenc(?:y|ies)|dependent", key):
+            yield "dependency"
+        else:
+            yield key
+
+
 def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=False, grouping=None):
     """Match the complete assertion within one frozen source, never across excerpts."""
     expected = [s.strip() for s in claim.statement.assertion.splitlines() if s.strip()]
+    prose_row = None
     if grouping and (declaration := grouping_declaration(claim.statement)):
-        if declaration[2] is None:
+        if declaration.mode == "prose":
+            if len(claim.sources) != 1:
+                return
+            prose_row = declaration.row
+        if declaration.mode == "table":
             # A header-inclusive declaration must cover exactly one complete frozen table span.
             if len(claim.sources) != 1:
                 return
@@ -726,7 +851,7 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
                     return
                 yield tuple(span.start_line for _, span in rows)
             return
-        expected = [declaration[1]]
+        expected = [declaration.row]
     if not expected or not raw_lines:
         return
 
@@ -760,6 +885,8 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
         if flattened and asserted == expected[0]:
             # The claim may omit the Markdown level, but the source must be a heading.
             if not asserted.startswith("#"):
+                if line == asserted == "时间语义":
+                    return True
                 return bool(presentation_heading(line, structural=True)) and (
                     line.split(maxsplit=1)[1] == asserted
                 )
@@ -779,7 +906,7 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
     locations = set()
     captions = set()
     if not (table_row or grouping):
-        captions = {key for key, _ in _caption_fields(expected[-1])}
+        captions = set(_caption_roles(expected[-1]))
     for source in claim.sources:
         verified = _verified_lines(
             claim, raw_lines, document_lines, public_only=True, source_only=source
@@ -789,10 +916,15 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
             if not line:
                 continue
             number = span.start_line
-            if grouping and line == claim.statement.assertion.strip():
+            if prose_row:
+                if "原文：" not in claim.statement.assertion:
+                    line = _canonical_capability_row(line) or line
+                if line == prose_row and _inside_fence(raw_lines, number):
+                    return
+            elif grouping and line == claim.statement.assertion.strip():
                 line = expected[0]
             if captions and not matches(line, expected[-1], number) and any(
-                key in captions for key, _ in _caption_fields(line)
+                key in captions for key in _caption_roles(line)
             ):
                 return
             if (table_row or grouping) and _competing_row(
@@ -812,8 +944,29 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
                     continue
             matched.append(number)
             if len(matched) == len(expected):
+                if grouping and not _consistent_grouping_table(
+                    raw_lines, number, grouping, expected[0]
+                ):
+                    return
                 locations.add(tuple(matched))
                 matched.clear()
+    if flattened and flattened[0] == "时间语义":
+        for start, end in locations:
+            if (_inside_fence(raw_lines, start)
+                    or raw_lines[end - 1].strip() != "- " + flattened[1]):
+                return
+    if "dependency" in captions:
+        for start, end in locations:
+            for raw in raw_lines[end:]:
+                if re.match(r"#{1,6}\s", raw.strip()):
+                    break
+                if "dependency" in _caption_roles(raw):
+                    return
+            for raw in reversed(raw_lines[: start - 1]):
+                if re.match(r"#{1,6}\s", raw.strip()):
+                    break
+                if "dependency" in _caption_roles(raw):
+                    return
     yield from locations
 
 
@@ -863,6 +1016,8 @@ def _plain_caption(text):
 
 
 def _flattened_declaration(line):
+    if temporal := re.fullmatch(rf"时间语义(?:的|：)\s*(依赖字段[:：]\s*`{_NAME}`)", line):
+        return "时间语义", temporal[1]
     pair = re.fullmatch(
         rf"(.+?)[:：][ \t]*(?:`{_NAME}`|{_NAME})(?:[ \t]*[,，、/][ \t]*(?:`{_NAME}`|{_NAME}))*",
         line,
@@ -1091,13 +1246,17 @@ class PublicFieldResolver:
     restricted: Collection[str]
     catalog: Any
     used: dict[str, str] = field(default_factory=dict)
+    standalone: tuple[Any, str] | None = None
+
+    @property
+    def _sources(self):
+        return (self.standalone[1],) if self.standalone else self.candidate.evidence.source_tables
 
     def resolve(
         self, reference: str, *, legacy_fallback=False, allow_partition_fallback=True
     ) -> str | None:
         qualifier, _, name = reference.replace('"', "").replace("`", "").casefold().rpartition(".")
-        sources = self.candidate.evidence.source_tables
-        if not name or (qualifier and not compatible_tables([*sources, qualifier])):
+        if not name or (qualifier and not compatible_tables([*self._sources, qualifier])):
             return None
         if any(item.field.casefold() == name for item in self.labels):
             item = resolve_public_field(
@@ -1129,7 +1288,7 @@ class PublicFieldResolver:
                     )
         if not label:
             return None
-        key = " ".join(_fold(label).split())
+        key = label_identity(label)
         return label if self.used.setdefault(key, name) == name else None
 
     def _has_pinned_labels(self) -> bool:
@@ -1137,7 +1296,7 @@ class PublicFieldResolver:
 
         if not self.catalog:
             return False
-        for source in self.candidate.evidence.source_tables:
+        for source in self._sources:
             for table in self.catalog.table_candidates(source):
                 if isinstance(table, PinnedTableProof) and table.has_column_labels():
                     return True
@@ -1177,7 +1336,8 @@ class PublicFieldResolver:
     def pinned_table(self, qualifier=""):
         from .sql_variant_admission import PinnedTableProof
 
-        sources = self.candidate.evidence.source_tables
+        sources = self._sources
+        claim = self.standalone[0] if self.standalone else self.candidate.claim
         if not self.catalog or not sources or not compatible_tables(sources):
             return None
         tables = [self.catalog.resolve_table(source) for source in sources]
@@ -1191,7 +1351,7 @@ class PublicFieldResolver:
             or table.project_id != self.catalog.project_id
             or (qualifier and not _same_table(qualifier, table.table_fqn))
             or any(
-                s.anchor.get("project_id") != table.project_id for s in self.candidate.claim.sources
+                s.anchor.get("project_id") != table.project_id for s in claim.sources
             )
         ):
             return None
@@ -1215,9 +1375,7 @@ def resolve_public_field(
     if not compatible_tables([*tables, *(item.table for item in specific)]):
         return None
     matches = specific or [item for item in matches if item.table is None]
-    normalized = {
-        " ".join(unicodedata.normalize("NFKC", item.label).casefold().split()) for item in matches
-    }
+    normalized = {label_identity(item.label) for item in matches}
     restricted = candidate_identifiers(
         candidate.evidence, getattr(candidate, "contributions", ())
     ).union(restricted_identifiers)
