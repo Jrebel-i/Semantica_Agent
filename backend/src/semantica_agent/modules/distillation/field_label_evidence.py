@@ -21,7 +21,6 @@ from semantica_agent.semantic_audit.grounding import expression_identifiers
 from .evidence_identity import evidence_fingerprint, semantic_fingerprint
 from .filter_facts import FilterFact
 from .public_projection import (
-    _GROUPING,
     ARITHMETIC_WORDS,
     _fold,
     _rendered,
@@ -266,6 +265,97 @@ def _verified_lines(claim, raw_lines, document_lines, *, public_only=False, sour
             yield line.strip(), span
 
 
+def verified_claim_line(claim, source, lines):
+    """Resolve a merged claim's complete line, never a substring of its parent."""
+    key = semantic_fingerprint(claim.statement)
+    links = [link for link in getattr(source, "rules", ()) if link.get("fingerprint") == key]
+    if (not lines or len(links) != 1 or links[0].get("status") != "MERGED"
+            or getattr(source, "status", None) != "MERGED" or not _original(source, lines)):
+        return None
+    link = links[0]
+    anchor = source.anchor
+    if any(anchor.get(k) is not None for k in ("start_offset", "end_offset")):
+        return None
+    first, last = anchor["start_line"], anchor["end_line"]
+    if link.get("source_fingerprint", source.fingerprint) != source.fingerprint:
+        return None
+    if any(not anchor.get(k) or link.get(k, anchor[k]) != anchor[k]
+           for k in ("project_id", "doc_id", "version_id")):
+        return None
+    quote = link.get("quote")
+    if "source_evidence_spans" in link:
+        spans = link["source_evidence_spans"]
+        if not isinstance(spans, list) or len(spans) != 1 or ("quote" in link and spans != [quote]):
+            return None
+        quote = spans[0]
+    if "quote" not in link and "source_evidence_spans" not in link:
+        if first == last:
+            quote = lines[first - 1]
+        elif "source_evidence_refs" in link:
+            quote = claim.statement.assertion
+    if not isinstance(quote, str) or not quote.strip():
+        return None
+    if claim.statement.assertion.strip() not in (quote.strip(), _BULLET.sub("", quote.strip())):
+        return None
+    matches = [n for n in range(first, last + 1) if lines[n - 1] == quote]
+    if len(matches) != 1:
+        return None
+    number = matches[0]
+    if "source_evidence_refs" in link:
+        refs = link["source_evidence_refs"]
+        if (not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], dict)
+                or set(refs[0]) != {"lines"}):
+            return None
+        bounds = refs[0]["lines"]
+        if type(bounds) is int:
+            bounds = [bounds, bounds]
+        if bounds != [number, number] or any(type(n) is not int for n in bounds):
+            return None
+    if _indented_code(quote) or _inside_fence(lines, number):
+        return None
+    if first != last and not (quote.startswith("|") and quote.endswith("|")):
+        # Only structurally separate list items can be isolated from prose.
+        # Siblings and lead-ins can govern the whole list, even across blank lines.
+        if not _BULLET.match(quote):
+            return None
+        governing = re.compile(
+            r"不|未|无效|废止|撤销|作废|失效|取消|仅|只限|条件|限制|除外|除非|禁止|"
+            r"上述|以上|以下|下列|前述|其余|[：:]\s*$"
+        )
+        preceding = next((s for s in reversed(lines[: first - 1]) if s.strip()), "")
+        if preceding and not (
+            preceding.lstrip().startswith("#")
+            or (_BULLET.match(preceding) and not governing.search(preceding))
+        ):
+            return None
+        for n, line in enumerate(lines[first - 1 : last], first):
+            if n == number or not line.strip():
+                continue
+            if not _BULLET.match(line) or governing.search(line):
+                return None
+        following = next((s for s in lines[last:] if s.strip()), "")
+        if following and not (_BULLET.match(following) or following.startswith("#")):
+            return None
+    return number
+
+
+TERM_HEADERS = {("说法", "本场景中的含义"), ("术语", "含义"), ("名称", "说明")}
+
+
+def term_reference(claim):
+    """A meaning cell may name one whole qualified column, never embedded prose."""
+    rule = claim.statement
+    if (rule.statement_type != "definition" or not rule.assertion.startswith("|")
+            or rule.formula or rule.conditions or rule.exceptions or len(claim.sources) != 1
+            or rule.effective_from or rule.effective_to or has_explicit_mapping(claim)):
+        return None
+    match = re.fullmatch(
+        rf"\|[ \t]*{re.escape(rule.target)}[ \t]*\|[ \t]*(`?)"
+        rf"({_NAME}(?:\.{_NAME}){{2,3}})\1[ \t]*\|", rule.assertion,
+    )
+    return match[2] if match else None
+
+
 def _raw_field_declaration(line, confirmed=()):
     """Syntactically parse one complete declaration without affirmative proof."""
     text = _BULLET.sub("", line.strip())
@@ -482,18 +572,19 @@ def grouping_declaration(rule):
     """Keep the original statement for provenance, isolate the typed row for proof."""
     if rule.statement_type != "definition" or rule.formula:
         return None
-    if len(rule.assertion.strip().splitlines()) > 1:
-        if match := grouping_table_row(rule.assertion):
-            return GroupingDeclaration(match[2].casefold(), match[0], "table")
-        return None
+    if match := grouping_table_row(rule.assertion):
+        return GroupingDeclaration(match[2].casefold(), match[0], "table")
     if prose := _grouping_prose_row(rule.assertion.strip()):
         return prose
     row, sep, explanation = rule.assertion.strip().rpartition("|")
-    if not sep or not explanation.strip():
+    if not sep or not explanation.strip() or "\n" in row:
         return None
     row += "|"
-    if match := _GROUPING.fullmatch(row):
-        return GroupingDeclaration(match[2].casefold(), row, "explained", explanation.strip())
+    if match := re.fullmatch(
+        rf"\|\s*(`?)({_NAME})\1\s*\|\s*[✅❌]\s*\|\s*(?:GROUP BY|字段推断)\s*\|"
+        r"\s*[^|\r\n]+\s*\|", row,
+    ):
+        return GroupingDeclaration(match[2].casefold(), row, "explained", explanation)
 
 
 _OBSERVATION = re.compile(
@@ -804,7 +895,7 @@ def _indented_code(line):
     return line.startswith(("    ", "\t", " \t", "  \t", "   \t"))
 
 
-def capability_header(lines, number, allowed):
+def capability_header(lines, number, allowed, *, explained=False):
     """Verify the enclosing table even when the authenticated excerpt is row-only."""
     start = number - 1
     while start and lines[start - 1].count("|") >= 2:
@@ -812,15 +903,20 @@ def capability_header(lines, number, allowed):
     heading = start - 1
     while heading >= 0 and not lines[heading].strip():
         heading -= 1
-    return (
-        heading >= 0 and start < number - 1
-        and all(not _indented_code(lines[n - 1]) and allowed(n)
-                for n in range(heading + 1, number + 1))
-        and lines[heading].strip() == "## 维度可拆解性"
-        and re.fullmatch(
+    titled = heading >= 0 and lines[heading].strip() == "## 维度可拆解性"
+    if not explained and not titled:
+        return False
+    first = heading if titled else start
+    if not all(not _indented_code(lines[i]) and allowed(i + 1) for i in range(first, number)):
+        return False
+    if start == number - 1:
+        # A standalone frozen row needs no synthetic header.
+        return explained and (number == len(lines) or lines[number].count("|") < 2)
+    return bool(
+        re.fullmatch(
             r"\|\s*维度\s*\|\s*可拆\s*\|\s*来源\s*\|\s*限制\s*\|", lines[start].strip(),
         )
-        and (start + 1 == number - 1
+        and ((not explained and start + 1 == number - 1)
              or re.fullmatch(r"\|(?:\s*:?-{3,}:?\s*\|){4}", lines[start + 1].strip()))
     )
 
@@ -868,9 +964,9 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
     expected = [s.strip() for s in claim.statement.assertion.splitlines() if s.strip()]
     prose_row = None
     if grouping and (declaration := grouping_declaration(claim.statement)):
+        if declaration.mode in ("prose", "explained") and len(claim.sources) != 1:
+            return
         if declaration.mode == "prose":
-            if len(claim.sources) != 1:
-                return
             prose_row = declaration.row
         if declaration.mode == "table":
             # A header-inclusive declaration must cover exactly one complete frozen table span.
@@ -962,8 +1058,6 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
             if prose_row:
                 if "原文：" not in claim.statement.assertion:
                     line = _canonical_capability_row(line) or line
-                if line == prose_row and _inside_fence(raw_lines, number):
-                    return
             elif grouping and line == claim.statement.assertion.strip():
                 line = expected[0]
             if captions and not matches(line, expected[-1], number) and any(
@@ -987,8 +1081,9 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
                     continue
             matched.append(number)
             if len(matched) == len(expected):
-                if grouping and not _consistent_grouping_table(
-                    raw_lines, number, grouping, expected[0]
+                if grouping and (
+                    _inside_fence(raw_lines, number)
+                    or not _consistent_grouping_table(raw_lines, number, grouping, expected[0])
                 ):
                     return
                 locations.add(tuple(matched))
@@ -1107,6 +1202,11 @@ def _caption_fields(line, *, allow_flattened=True):
 
 def declared_identifiers(rule):
     """Discovery is deliberately independent of heading, ownership and proof."""
+    if rule.statement_type == "boundary":
+        for line in rule.assertion.splitlines():
+            if row := re.match(rf"\s*\|\s*`?({_NAME})`?\s*\|\s*[✅❌]", line):
+                yield row[1].casefold()
+        return
     if rule.statement_type != "definition":
         return
     for line in rule.assertion.splitlines():
