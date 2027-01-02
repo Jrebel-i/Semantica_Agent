@@ -7,7 +7,11 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from urllib.parse import unquote
 
-from semantica_agent.modules.semantics.extensions import mask_title_separators, rule_has_expression
+from semantica_agent.modules.semantics.extensions import (
+    _SQL_LABELS,
+    mask_title_separators,
+    rule_has_expression,
+)
 from semantica_agent.modules.semantics.validator import StrictYamlError, load_strict_yaml
 from semantica_agent.semantic_audit.grounding import validate_public_content
 from semantica_agent.semantic_audit.public_text import (
@@ -38,6 +42,9 @@ def frontmatter_mapping(lines):
     return end + 1, data
 
 
+_LIST_MARKER = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+")
+
+
 def _grounded_rule(rule, excerpts):
     # Only punctuation separates obligations. A line break can continue a negation.
     def clauses(text):
@@ -46,11 +53,33 @@ def _grounded_rule(rule, excerpts):
     fields = (rule.assertion, *rule.conditions, *rule.exceptions)
     parts = [clauses(text) for text in fields]
     expected = tuple(part for group in parts for part in group)
-    return bool(excerpts) and all(parts) and all(clauses(raw) == expected for raw in excerpts)
+    if not excerpts or not all(parts):
+        return False
+    if all(clauses(raw) == expected for raw in excerpts):
+        return True
+    if rule.statement_type not in ("definition", "boundary", "exception", "filter"):
+        return False
+    assertion = rule.assertion.strip()
+    body = _LIST_MARKER.sub("", assertion)
+    if not all(raw.strip() == assertion or _LIST_MARKER.sub("", raw.strip()) == assertion
+               for raw in excerpts):
+        return False
+
+    def unmarked(text):
+        return _LIST_MARKER.sub("", text) if assertion.startswith(text) else text
+
+    def assigned(fields):
+        return tuple(part for text in fields for part in clauses(unmarked(text)))
+
+    body_clauses = clauses(body)
+    return bool(body_clauses) and (
+        assigned(rule.conditions) == tuple(c for c in body_clauses if not _RESTRICTION.search(c))
+        and assigned(rule.exceptions) == tuple(c for c in body_clauses if _RESTRICTION.search(c))
+    )
 
 
 _RESTRICTION = re.compile(
-    r"不得将?|禁止|不可|不能|不应|不允许|不计入|不纳入|不参与|不含|不包括|排除|除外|不视为|无权|严禁|切勿|非"
+    r"不得将?|禁止|不可|不能|不应|不允许|不计入|不纳入|不参与|不含|不包括|排除|除外|不视为|不代表|无权|严禁|切勿|非"
 )
 _UNFINISHED = re.compile(
     rf"(?:{_RESTRICTION.pattern}|不|未|并非|没有|若|如果|只要|除非|只有|则|否则|当|[，,：:])$"
@@ -94,8 +123,7 @@ def _joint_frontmatter_grounding(rule, excerpts, companion, restricted):
             or any(_KEY_PATH.search(text) for text in (assertion, *fields))
             or not attributed_fields_safe(companion, restricted)):
         return False
-    prefix = r"^(?:[-*+]|\d+[.)])[ \t]+"
-    first = re.sub(prefix, "", rule.assertion.strip())
+    first = _LIST_MARKER.sub("", rule.assertion.strip())
     tail = first.rstrip("。；; \t")
     if (not first.endswith(("。", "；", ";")) or _UNFINISHED.search(tail)
             or re.search(
@@ -105,7 +133,7 @@ def _joint_frontmatter_grounding(rule, excerpts, companion, restricted):
             or re.match(r"[，,。；;：:]|则|才|否则|并且|或者|从而|且|但|而|时[，,]", assertion)):
         return False
     return bool(re.fullmatch(
-        rf"{re.escape(first)}[ \t]*{re.escape(assertion)}", re.sub(prefix, "", excerpts[0])
+        rf"{re.escape(first)}[ \t]*{re.escape(assertion)}", _LIST_MARKER.sub("", excerpts[0])
     ))
 
 
@@ -113,13 +141,17 @@ def project_frontmatter(rule, excerpts, metadata, restricted, *, companion=None)
     """Replace only evidenced inline references in prose, preserving the private rule."""
     if rule.formula or rule.statement_type == "formula" or not excerpts:
         return None
-    paths = {key for text in (rule.assertion, *rule.conditions) for key in _KEY_PATH.findall(text)}
-    if (len(paths) != 1 or any(_KEY_PATH.search(text) for text in rule.exceptions)
+    paths = {key for text in (rule.assertion, *rule.conditions, *rule.exceptions)
+             for key in _KEY_PATH.findall(text)}
+    if (len(paths) != 1 or (any(_KEY_PATH.search(text) for text in rule.exceptions)
+                            and not all(raw.strip() == rule.assertion.strip() for raw in excerpts))
             or not (_grounded_rule(rule, excerpts)
                     or _joint_frontmatter_grounding(rule, excerpts, companion, restricted))):
         return None
     projected = []
-    for text in (rule.assertion, *rule.conditions):
+    for text in (rule.assertion, *rule.conditions, *rule.exceptions):
+        if _LIST_MARKER.match(text) and all(raw.startswith(text) for raw in excerpts):
+            text = _LIST_MARKER.sub("", text)
         keys = _KEY_PATH.findall(text)
         if keys:
             # Keep the operand in place while checking SQL context.
@@ -149,7 +181,13 @@ def project_frontmatter(rule, excerpts, metadata, restricted, *, companion=None)
                     return None
             text = _KEY_PATH.sub("前文元数据项", text)
         projected.append(text)
-    public = rule.model_copy(update={"assertion": projected[0], "conditions": projected[1:]})
+    return _projected_rule(rule, projected, restricted)
+
+
+def _projected_rule(rule, projected, restricted):
+    split = 1 + len(rule.conditions)
+    public = rule.model_copy(update={"assertion": projected[0], "conditions": projected[1:split],
+                                     "exceptions": projected[split:]})
     return public if attributed_fields_safe(public, restricted) else None
 
 
@@ -361,23 +399,24 @@ def attributed_fields_safe(rule, restricted):
 _PROSE_COLUMN = re.compile(rf"(?<![\w`])(`?)({_NAME})\1(?![\w`])", re.ASCII)
 
 
+_COLUMN_WORD = re.compile(r"字段|列名|物理列|数据列|\b(?:field|column)\b", re.I | re.ASCII)
+
+
+def _public_qualifier(token, restricted):
+    return (token[2].casefold() not in restricted and not token[1]
+            and token[2] not in _SQL_LABELS and re.fullmatch(r"[A-Z]{2,6}", token[2]))
+
+
 def physical_prose_names(text, restricted):
     # A qualified metadata key has a separate proof path. It cannot supply a column.
     rendered = _KEY_PATH.sub(" ", unicodedata.normalize("NFKC", _rendered(text)))
-    explicit_column = re.search(r"字段|列名|\b(?:field|column)\b", rendered, re.I | re.ASCII)
+    explicit_column = _COLUMN_WORD.search(rendered)
     names = set()
     for match in _PROSE_COLUMN.finditer(rendered):
-        raw = match[2]
-        folded = raw.casefold()
-        direct_column = bool(
-            re.search(r"(?:字段|列名|\b(?:field|column))\s*$", rendered[: match.start()], re.I)
-        )
-        if (
-            "_" in folded
-            or (match[1] and (folded in restricted or explicit_column))
-            or (explicit_column and (folded in restricted or any(c.islower() for c in raw)))
-            or direct_column
-        ):
+        if _public_qualifier(match, restricted):
+            continue
+        folded = match[2].casefold()
+        if folded in restricted or "_" in folded or explicit_column:
             names.add(folded)
     return names
 
@@ -401,33 +440,35 @@ def _column_expression(text):
 
 def project_column_prose(rule, excerpts, restricted, resolve):
     """Preserve the complete obligation and substitute only individually pinned names."""
-    if (rule.formula or rule.statement_type not in {"definition", "boundary", "exception"}
+    if (rule.formula or rule.statement_type not in {"definition", "boundary", "exception", "filter"}
             or not _grounded_rule(rule, excerpts)
-            or any(physical_prose_names(text, restricted) for text in rule.exceptions)):
+            or (any(physical_prose_names(text, restricted) for text in rule.exceptions)
+                and not all(raw.strip() == rule.assertion.strip() for raw in excerpts))):
         return None
     projected = []
     labels = {}
-    for text in (rule.assertion, *rule.conditions):
+    for text in (rule.assertion, *rule.conditions, *rule.exceptions):
         normalized = unicodedata.normalize("NFKC", _rendered(text))
         if (not re.search(r"[\u3400-\u9fff]{2}", text) or _column_expression(normalized)
                 or any(_PROSE_COLUMN.search(m[0]) for m in _LITERAL.finditer(normalized))):
             return None
         for token in _PROSE_COLUMN.finditer(text):
             name = token[2].casefold()
+            if _public_qualifier(token, restricted):
+                continue
             if name not in restricted:
                 return None
             label = resolve(name)
             if not label or not re.search(r"[\u3400-\u9fff]", label):
                 return None
             labels[name] = label
-        value = _PROSE_COLUMN.sub(lambda m: labels[m[2].casefold()], text)
+        value = _PROSE_COLUMN.sub(lambda m: labels.get(m[2].casefold(), m[0]), text)
         normalized = unicodedata.normalize("NFKC", _rendered(value))
         if (_column_expression(normalized) or unsafe_public_text(normalized)
                 or validate_public_content(normalized, restricted_identifiers=restricted)):
             return None
         projected.append(value)
-    public = rule.model_copy(update={"assertion": projected[0], "conditions": projected[1:]})
-    return public if labels and attributed_fields_safe(public, restricted) else None
+    return _projected_rule(rule, projected, restricted) if labels else None
 
 
 def attributed_definition(rule) -> AttributedDefinition | None:

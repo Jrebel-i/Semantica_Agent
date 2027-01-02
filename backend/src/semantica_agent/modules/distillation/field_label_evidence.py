@@ -445,9 +445,21 @@ class GroupingDeclaration:
     row: str
     mode: Literal["table", "prose", "explained"]
     explanation: str = ""
+    needs_header: bool = False
 
 
 def _grouping_prose_row(text):
+    structured = re.fullmatch(
+        rf"维度可拆解性[:：]\s*维度\s+(`?)({_NAME})\1，可拆\s*✅，来源\s+"
+        r"(GROUP BY|字段推断)，限制\s*—。?", text,
+    ) or re.fullmatch(
+        rf"维度可拆解性[:：]\s*(`?)({_NAME})\1\s*可拆，来源为\s*(GROUP BY|字段推断)；"
+        r"限制栏(?:为\s*—，未列明限制|未列出限制|为\s*—，限制栏未列出限制)。?", text,
+    )
+    if structured:
+        _, name, source = structured.groups()
+        return GroupingDeclaration(name.casefold(), f"| {name} | ✅ | {source} | — |",
+                                   "prose", needs_header=True)
     match = _GROUPING_PROSE.fullmatch(text)
     if not match:
         return None
@@ -788,7 +800,35 @@ def project_dictionary(rule, fields, labels, restricted):
     return rule.model_copy(update=updates)
 
 
+def _indented_code(line):
+    return line.startswith(("    ", "\t", " \t", "  \t", "   \t"))
+
+
+def capability_header(lines, number, allowed):
+    """Verify the enclosing table even when the authenticated excerpt is row-only."""
+    start = number - 1
+    while start and lines[start - 1].count("|") >= 2:
+        start -= 1
+    heading = start - 1
+    while heading >= 0 and not lines[heading].strip():
+        heading -= 1
+    return (
+        heading >= 0 and start < number - 1
+        and all(not _indented_code(lines[n - 1]) and allowed(n)
+                for n in range(heading + 1, number + 1))
+        and lines[heading].strip() == "## 维度可拆解性"
+        and re.fullmatch(
+            r"\|\s*维度\s*\|\s*可拆\s*\|\s*来源\s*\|\s*限制\s*\|", lines[start].strip(),
+        )
+        and (start + 1 == number - 1
+             or re.fullmatch(r"\|(?:\s*:?-{3,}:?\s*\|){4}", lines[start + 1].strip()))
+    )
+
+
 def _consistent_grouping_table(lines, number, field, expected):
+    if _indented_code(lines[number - 1]):
+        return False
+
     def cells(line):
         return [label_identity(c.strip().strip("`")) for c in line.strip().strip("|").split("|")]
 
@@ -796,6 +836,8 @@ def _consistent_grouping_table(lines, number, field, expected):
     for step in (-1, 1):
         index = number - 1 + step
         while 0 <= index < len(lines) and lines[index].count("|") >= 2:
+            if _indented_code(lines[index]):
+                return False
             row = cells(lines[index])
             if (
                 len(row) >= 4
@@ -839,6 +881,7 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
                 claim, raw_lines, document_lines, public_only=True, source_only=source,
             ))
             if (raw_lines and len(rows) == len(expected)
+                    and all(not _indented_code(raw_lines[span.start_line - 1]) for _, span in rows)
                     and _original(source, raw_lines) == claim.statement.assertion
                     and [line for line, _ in rows] == expected
                     and not _inside_fence(raw_lines, rows[0][1].start_line)):
