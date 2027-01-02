@@ -282,6 +282,11 @@ def _grounded_subject(match, test, allowed_subjects):
 
 
 _TAKE = re.compile(r"(?:当\s*)?(.+?)\s*时取\s*(.+)")
+_SUM_FALLBACK = re.compile(
+    r"(?:(?i:WHEN)\s+条件|(?P<column>.+?)\s*的\s*(?i:IN)\s*判定)"
+    r"(?:未为真|未判定?为真|不为真)时\s*[,，]\s*"
+    r"(?P<action>.+)"
+)
 _NON_TRUE = re.compile(
     r"(?:当\s*|(?i:WHEN)\s+)(.+?)\s*(?:未判定?为真|不为真|未成立或为未知)时\s*[,，]\s*(.+)"
 )
@@ -309,6 +314,7 @@ def prove_case_fallback(
     object_name="",
     agg_kind=None,
     allowed_subjects=frozenset(),
+    allow_named_column=False,
 ) -> str | None:
     """Prove an entire annotation against one parsed CASE, including SQL UNKNOWN."""
     value = re.escape(fallback)
@@ -325,6 +331,25 @@ def prove_case_fallback(
     item = item.strip()
     if re.fullmatch(rf"(?i:ELSE)\s+{value}", item):
         return "complete"
+    # The caller has isolated one searched WHEN. A named IN must describe
+    # the entire test, never an operand of NOT or a compound predicate.
+    annotation = _SUM_FALLBACK.fullmatch(item)
+    if annotation and agg_kind == "SUM" and not quoted and fallback.upper() != "NULL":
+        if annotation["column"] is not None and not (
+            allow_named_column
+            and isinstance(test, exp.In)
+            and isinstance(test.this, exp.Column)
+            and not test.this.is_star
+            and annotation["column"] == test.this.sql(dialect="doris")
+        ):
+            return None
+        clause = rf"(?i:ELSE)\s+{value}"
+        if re.fullmatch(
+            rf"(?:(?:该行)?(?:以|按)\s*{value}\s*计入求和|单行贡献为\s*{value})"
+            rf"\s*(?:（{clause}）|\({clause}\))?。?",
+            annotation["action"],
+        ):
+            return "complete"
     explicit = _NON_TRUE.fullmatch(item)
     if explicit and _matches_sql_expression(explicit[1], test):
         if re.fullmatch(rf"(?i:ELSE)\s+{value}。?", explicit[2]):
@@ -494,6 +519,7 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
     if not branch:
         if re.search(r"\bcase\b[\s\S]*\bwhen\b", text, re.I) and any(
             _looks_like_fallback(e)
+            or _SUM_FALLBACK.fullmatch(e.strip())
             or _NON_TRUE.fullmatch(e.strip())
             or (_sql_expression(e) is None and _TAKE.fullmatch(e.strip()))
             for e in (*claim.exceptions, *claim.conditions)
@@ -520,6 +546,7 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
             object_name=claim.object_name,
             agg_kind=agg_kind,
             allowed_subjects=allowed_subjects,
+            allow_named_column=True,
         )
 
     conditions = tuple(c for c in claim.conditions if coverage_of(c) != "complete")
