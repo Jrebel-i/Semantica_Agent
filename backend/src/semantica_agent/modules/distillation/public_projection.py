@@ -49,13 +49,74 @@ def _grounded_rule(rule, excerpts):
     return bool(excerpts) and all(parts) and all(clauses(raw) == expected for raw in excerpts)
 
 
-def project_frontmatter(rule, excerpts, metadata, restricted):
+_RESTRICTION = re.compile(
+    r"不得将?|禁止|不可|不能|不应|不允许|不计入|不纳入|不参与|不含|不包括|排除|除外|不视为|无权|严禁|切勿|非"
+)
+_UNFINISHED = re.compile(
+    rf"(?:{_RESTRICTION.pattern}|不|未|并非|没有|若|如果|只要|除非|只有|则|否则|当|[，,：:])$"
+)
+
+
+def _retained_clauses(assertion, fields, *, exclusions=None):
+    # Definitions can stand alone. Companions must account for every clause and its role.
+    def normalize(text):
+        return text.strip().rstrip("。；;").rstrip()
+
+    whole = normalize(assertion)
+    clauses = {part.strip() for part in re.split(r"[；;。]", whole) if part.strip()}
+    retained = {normalize(text) for text in fields}
+    if not clauses or not retained <= clauses | {whole}:
+        return False
+    if exclusions is None:
+        return True
+    if whole not in retained and not clauses <= retained:
+        return False
+    exceptions = {normalize(text) for text in exclusions}
+    required = {part for part in clauses if _RESTRICTION.search(part)}
+    return whole in exceptions or exceptions == required
+
+
+def _joint_frontmatter_grounding(rule, excerpts, companion, restricted):
+    if (companion is None or len(excerpts) != 1 or len(excerpts[0].splitlines()) != 1
+            or rule.statement_type != "definition" or rule.exceptions
+            or not _KEY_PATH.search(rule.assertion)
+            or companion.statement_type not in ("exception", "boundary") or companion.formula
+            or any(getattr(rule, key) != getattr(companion, key) for key in (
+                "target", "business_domain", "applicable_scope", "effective_from", "effective_to"
+            ))):
+        return False
+    fields = (*companion.conditions, *companion.exceptions)
+    if not fields or (companion.statement_type == "exception" and not companion.exceptions):
+        return False
+    assertion = companion.assertion.strip()
+    if (not _retained_clauses(rule.assertion, rule.conditions)
+            or not _retained_clauses(assertion, fields, exclusions=companion.exceptions)
+            or any(_KEY_PATH.search(text) for text in (assertion, *fields))
+            or not attributed_fields_safe(companion, restricted)):
+        return False
+    prefix = r"^(?:[-*+]|\d+[.)])[ \t]+"
+    first = re.sub(prefix, "", rule.assertion.strip())
+    tail = first.rstrip("。；; \t")
+    if (not first.endswith(("。", "；", ";")) or _UNFINISHED.search(tail)
+            or re.search(
+                r"(?:^|[。；;])\s*(?:若|如果|除非|只有|只要|仅当|仅在|只在|当)[^，,。；;]*$",
+                tail,
+            )
+            or re.match(r"[，,。；;：:]|则|才|否则|并且|或者|从而|且|但|而|时[，,]", assertion)):
+        return False
+    return bool(re.fullmatch(
+        rf"{re.escape(first)}[ \t]*{re.escape(assertion)}", re.sub(prefix, "", excerpts[0])
+    ))
+
+
+def project_frontmatter(rule, excerpts, metadata, restricted, *, companion=None):
     """Replace only evidenced inline references in prose, preserving the private rule."""
     if rule.formula or rule.statement_type == "formula" or not excerpts:
         return None
     paths = {key for text in (rule.assertion, *rule.conditions) for key in _KEY_PATH.findall(text)}
-    if (len(paths) != 1 or not _grounded_rule(rule, excerpts)
-            or any(_KEY_PATH.search(text) for text in rule.exceptions)):
+    if (len(paths) != 1 or any(_KEY_PATH.search(text) for text in rule.exceptions)
+            or not (_grounded_rule(rule, excerpts)
+                    or _joint_frontmatter_grounding(rule, excerpts, companion, restricted))):
         return None
     projected = []
     for text in (rule.assertion, *rule.conditions):

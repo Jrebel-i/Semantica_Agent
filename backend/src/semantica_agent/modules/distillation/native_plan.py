@@ -102,8 +102,10 @@ from .public_projection import (
     project_public_prose,
 )
 from .semantic_decision import (
+    _SQL_STRING_LITERAL,
     _clean_sql_tokens,
     _conditional,
+    _single_column_name,
     outer_aggregate_kind,
     prove_case_fallback,
 )
@@ -834,7 +836,26 @@ def _inherited_provenance_scope(rule):
     )
 
 
+_SOURCE_HEADINGS = r"来源|推导来源"
+_PROVENANCE_HEADING = rf"(?:{_PROVENANCE_KEY.pattern}|{_SOURCE_HEADINGS})"
+
+
+def _flattened_provenance(rule):
+    if (rule.statement_type != "definition" or not rule.target
+            or not rule.assertion.startswith(rule.target)):
+        return None
+    return re.fullmatch(
+        rf"(?:口径变体|指标变体)?的?({_PROVENANCE_HEADING})[:：][ \t]*([^\r\n]+)",
+        rule.assertion[len(rule.target):], re.I,
+    )
+
+
 def _contains_provenance(rule):
+    flat = _flattened_provenance(rule)
+    if flat and (
+        _PROVENANCE_KEY.fullmatch(flat[1]) or _technical_assignment(f"{flat[1]}：{flat[2]}")
+    ):
+        return True
     inherited = _inherited_provenance_scope(rule)
     for key, value in rule.model_dump().items():
         if key == "applicable_scope" and inherited:
@@ -894,8 +915,9 @@ def _technical_assignment(text, inherited_key=None):
         if not _PROVENANCE_ASSIGNMENT.match(bare.lstrip("`")):
             implicit = True
             text = inherited_key + "：" + bare
+    status_key = rf"{_PROVENANCE_LABEL.pattern}|{_SOURCE_HEADINGS}"
     status = re.fullmatch(
-        rf"({_PROVENANCE_LABEL.pattern})[ \t]*[:：=][ \t]*(`?)({_STATUS})\2"
+        rf"({status_key})[ \t]*[:：=][ \t]*(`?)({_STATUS})\2"
         rf"(?:[ \t]*[—–-][ \t]*(自动解析自[ \t]*{_GENERATOR}(?: SQL query)?|{_GENERATED}))?",
         _BULLET.sub("", text).removesuffix("。"), re.I,
     )
@@ -947,7 +969,15 @@ def is_pure_provenance_metadata(rule, source_excerpts):
         return False
     inherited_key = next((v for v in (rule.object, rule.applicable_scope)
                           if v and _PROVENANCE_KEY.fullmatch(v)), None)
-    assignment = _technical_assignment(rule.assertion, inherited_key)
+    if flat := _flattened_provenance(rule):
+        if len(source_excerpts) != 1 or not re.fullmatch(
+            rf"#{{1,6}}[ \t]+{re.escape(flat[1])}\n[-*+][ \t]+{re.escape(flat[2])}",
+            source_excerpts[0],
+        ):
+            return False
+        assignment = _technical_assignment(source_excerpts[0])
+    else:
+        assignment = _technical_assignment(rule.assertion, inherited_key)
     if not assignment or any(
         has_obligation(v) or rule_has_expression(v) or unsafe_public_text(v)
         for v in (rule.object, rule.applicable_scope, rule.display_label) if v
@@ -1043,6 +1073,51 @@ _FALLBACK_TRIGGER = re.compile(
 )
 
 
+_ELSE_BRANCH = r"进入\s*(?i:CASE)\s*的\s*(?i:ELSE)\s*分支"
+_LIST_FAILURE = r"列表匹配条件(?:未为真|未判定?为真|不为真|为假或未知)"
+_SUM_ROW = r"时\s*[,，]\s*(?:该记录|该行)"
+_SUM_NOTE = re.compile(
+    rf"{_ELSE_BRANCH}时|"
+    rf"(?:^|[\s，,；;。])(?:当\s*)?`?[A-Za-z_]\w*`?\s*{_LIST_FAILURE}{_SUM_ROW}"
+    r"(?:对[^，,。\r\n]*求和|的?(?:求和项|贡献值?))",
+    re.ASCII,
+)
+_SUM_TRIGGER = re.compile(
+    rf"(?:{_ELSE_BRANCH}{_SUM_ROW}|"
+    r"(?:当\s*)?(?P<quote>`?)(?P<column>[A-Za-z_]\w*)(?P=quote)\s*"
+    rf"{_LIST_FAILURE}{_SUM_ROW}"
+    r"(?:对\s*(?:(?P<owner>[^，,。\r\n]+?)\s*)?求和)?)的?(?:求和项|贡献值?)为\s*",
+    re.ASCII,
+)
+
+
+def _fallback_prose(item):
+    text = _SQL_STRING_LITERAL.sub("", item).strip()
+    return bool(_CASE_NOTE.match(text) or _SUM_NOTE.search(text))
+
+
+def _sum_predicate(test, column):
+    # Form A describes any valid single-WHEN predicate (matching W26-C);
+    # Form B requires a positive, nonempty direct-column IN list.
+    if not column:
+        return not any(
+            isinstance(node, exp.In)
+            and (
+                not node.expressions
+                or node.args.get("query") is not None
+                or node.args.get("unnest") is not None
+            )
+            for node in test.walk()
+        )
+    if not isinstance(test.this, exp.Column) or test.this.is_star:
+        return False
+    return bool(
+        isinstance(test, exp.In) and test.expressions
+        and test.args.get("query") is None and test.args.get("unnest") is None
+        and column.casefold() == _single_column_name(test)
+    )
+
+
 def _complete_fallback(item, rule, branch, allowed_subjects, agg_kind=None, *, pinned_pair=False):
     predicate, test, fallback, _, _, case = branch
     if agg_kind is None and case.parent is not None:
@@ -1073,6 +1148,17 @@ def _complete_fallback(item, rule, branch, allowed_subjects, agg_kind=None, *, p
 
     # Only the new native forms require both columns to be pinned.
     pinned_sum = pinned_pair and agg_kind == "SUM"
+    if _SUM_NOTE.search(_SQL_STRING_LITERAL.sub("", text)):
+        match = _SUM_TRIGGER.match(text)
+        if (not pinned_sum or not match or not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", fallback)
+                or not _sum_predicate(test, match["column"])
+                or proof(f"ELSE {fallback}") != "complete"
+                or not re.fullmatch(rf"{re.escape(fallback)}[。.]?", text[match.end():])):
+            return False
+        if match["owner"] is None:
+            return not re.search(r"对\s+求和", match[0])
+        owner = match["owner"].strip()
+        return bool(owner and owner in {rule.target, rule.object, *labels})
     if prefix := _CASE_NOTE.match(text):
         if not pinned_sum or not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", fallback):
             return False
@@ -1116,14 +1202,17 @@ def _complete_fallback(item, rule, branch, allowed_subjects, agg_kind=None, *, p
 
 def _public_formula_annotations(rule, *, admitted=False, allowed_subjects=None, pinned_pair=False):
     """Only the executable formula carries proved branch metadata."""
-    if not rule.formula or not (rule.conditions or rule.exceptions):
+    annotations = (*rule.conditions, *rule.exceptions)
+    if not annotations:
         return rule
+    if not rule.formula:
+        return None if any(map(_fallback_prose, annotations)) else rule
     sql = unwrap_markdown_sql(rule.formula)
     executable_sql = admitted or is_sql_metric_expression(sql)
     branch = _formula_branch(sql)
     if not branch or not executable_sql:
-        annotations = (*rule.conditions, *rule.exceptions)
-        if any(_CASE_NOTE.match(item.strip()) or "的记录不按" in item or "的记录不计入" in item
+        if any(_fallback_prose(item)
+               or "的记录不按" in item or "的记录不计入" in item
                for item in annotations):
             return None
         if _branch_fragment(sql) and (
@@ -1187,7 +1276,7 @@ def _public_formula_annotations(rule, *, admitted=False, allowed_subjects=None, 
             ):
                 matched += 1
                 continue
-            if _CASE_NOTE.match(item.strip()):
+            if _fallback_prose(item):
                 return None
             if expected is test and re.search(r"\bTHEN\b", item, re.I):
                 if _exact_expression(f"CASE WHEN {item} ELSE {fallback} END", case):
@@ -3016,7 +3105,24 @@ class NativePlan:
         if attributed_fields_safe(public, self.restricted_identifiers):
             self._public_rules[id(claim)] = public
 
-    def _project_metadata_paths(self, claim, restricted_folded):
+    def _metadata_companion(self, claim, excerpts, by_source, restricted):
+        if len(claim.sources) != 1 or claim.statement.statement_type != "definition":
+            return None
+        source = claim.sources[0]
+        peers = by_source.get(source.fingerprint, ())
+        if len(peers) != 2:
+            return None
+        other = peers[0] if peers[1] is claim else peers[1]
+        rule = other.statement
+        if (other is claim or len(other.sources) != 1 or other.sources[0].anchor != source.anchor
+                or not isinstance(rule, Rule)
+                or rule.statement_type not in ("exception", "boundary")
+                or other.blocker_code or self._equivalent_excerpts(other) != excerpts
+                or not _business_compatible(rule, restricted=restricted, source_text=excerpts)):
+            return None
+        return rule
+
+    def _project_metadata_paths(self, claim, restricted_folded, by_source):
         rule = claim.statement
         if not claim.sources or not any(
             "`" in s and "." in s for s in (rule.assertion, *rule.conditions)
@@ -3043,7 +3149,9 @@ class NativePlan:
             return
         if not all(self._structural_line_allowed(rule, pair, n) for n in range(1, end + 1)):
             return
-        if public := project_frontmatter(rule, excerpts, metadata, restricted_folded()):
+        restricted = restricted_folded()
+        companion = self._metadata_companion(claim, excerpts, by_source, restricted)
+        if public := project_frontmatter(rule, excerpts, metadata, restricted, companion=companion):
             self._public_rules[id(claim)] = public
 
     def _prepare_public_fields(self, candidates, variants):
@@ -3542,10 +3650,15 @@ class NativePlan:
 
         # Field resolution may have added restrictions since dictionary projection.
         restricted_folded.cache_clear()
+        by_source = defaultdict(list)
+        for claim in self.claims:
+            for source in claim.sources:
+                if fingerprint := getattr(source, "fingerprint", None):
+                    by_source[fingerprint].append(claim)
         for claim in self.claims:
             if (id(claim) not in declarations and id(claim) not in attributions
                     and id(claim) not in self._public_rules and isinstance(claim.statement, Rule)):
-                self._project_metadata_paths(claim, restricted_folded)
+                self._project_metadata_paths(claim, restricted_folded, by_source)
         # A routed restriction still needs its own public projection.
         variants.difference_update(required_projections - self._public_rules.keys())
         return (declarations | attributions.keys()) - variants - self._public_rules.keys()
@@ -5215,6 +5328,15 @@ class NativePlan:
                 c.route("", "", "")
             raise
 
+    def _complete_provenance_item(self, source):
+        anchor = source.anchor
+        lines = self._mapping_lines((anchor["doc_id"], anchor["version_id"]))
+        if _inside_fence(lines, anchor["start_line"]):
+            return False
+        following = next((lines[i] for i in range(anchor["end_line"], len(lines))
+                          if lines[i].strip()), "")
+        return not following.startswith((" ", "\t"))
+
     def _provenance_routes(self, variants):
         technical = [c for c in self.claims if _contains_provenance(c.statement)]
         if not technical:
@@ -5252,7 +5374,7 @@ class NativePlan:
                         claim.statement, self._equivalent_excerpts(
                             claim, check_excluded=False, single_line=False
                         )
-                    )):
+                    ) and all(self._complete_provenance_item(s) for s in claim.sources)):
                 claim.route("skip", "", "技术溯源元数据，保留溯源证据，无需生成业务规则")
                 variants.add(id(claim))
 
@@ -5317,7 +5439,10 @@ class NativePlan:
                 and _restricted(rule.grain, self._derived_identifiers)
             ):
                 rule = rule.model_copy(update={"grain": "不适用"})
-            if (not _contains_provenance(claim.statement)
+            if (isinstance(rule, Rule) and not rule.formula
+                    and _public_formula_annotations(rule) is None):
+                code, message = _RESTRICTIONS.code, _RESTRICTIONS.message
+            elif (not _contains_provenance(claim.statement)
                     and contains_abbreviated_aggregate(rule.assertion)):
                 code, message = "AGGREGATE_OWNER_UNPROVEN", "请核对同篇文档中唯一的完整聚合公式依据"
             elif (

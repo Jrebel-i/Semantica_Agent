@@ -951,12 +951,14 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
                 locations.add(tuple(matched))
                 matched.clear()
     if flattened and flattened[0] == "时间语义":
-        for start, end in locations:
-            if (_inside_fence(raw_lines, start)
+        for location in locations:
+            start, end = location[0], location[-1]
+            if (len(location) != 2 or _inside_fence(raw_lines, start)
                     or raw_lines[end - 1].strip() != "- " + flattened[1]):
                 return
     if "dependency" in captions:
-        for start, end in locations:
+        for location in locations:
+            start, end = location[0], location[-1]
             for raw in raw_lines[end:]:
                 if re.match(r"#{1,6}\s", raw.strip()):
                     break
