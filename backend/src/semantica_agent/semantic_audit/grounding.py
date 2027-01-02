@@ -1193,6 +1193,28 @@ def _sql_expression(value):
         return None
 
 
+_FREQUENCY_QUALIFIER = re.compile(r"((?:[<>]=?|[≥≤])\d+(?:\.\d+)?%)[\u4e00-\u9fff]*")
+
+
+def _annotation_literal(note, content, literal):
+    frequency = _FREQUENCY_QUALIFIER.fullmatch(content)
+    return literal in (note, content) or bool(frequency and literal == frequency[1])
+
+
+def _malformed_filter_annotation(source, literal):
+    """Recognize filter notes even when the enclosing row cannot authenticate them."""
+    if "|" not in source or "\n" in source.strip():
+        return False
+    for cell in source.strip().removeprefix("|").split("|")[1:]:
+        note = cell.strip()
+        match = _PROSE_REGION.fullmatch(note)
+        if match and re.search(r"筛选|过滤", match[1]) and (
+            literal == source or _annotation_literal(note, match[2], literal)
+        ):
+            return _filter_annotation_row(source, note) is None
+    return False
+
+
 def _filter_annotation_row(source, literal):
     cells = _table_cells(source) if "|" in source else None
     match = cells and _PROSE_REGION.fullmatch(cells[1])
@@ -1200,7 +1222,7 @@ def _filter_annotation_row(source, literal):
     if isinstance(expr, exp.Paren):
         expr = expr.unnest()
     if (
-        match and literal in {cells[1], match[2]}
+        match and _annotation_literal(cells[1], match[2], literal)
         and isinstance(expr, (exp.Predicate, exp.Connector, exp.Not))
     ):
         return cells, match[2]
@@ -1270,6 +1292,22 @@ def _annotation_heading(scope, target):
     return bool(heading and heading[1] == target and _safe_heading_label(target))
 
 
+def _annotation_owner_matches(claim, target, predicate):
+    if claim.target and claim.target != target:
+        return False
+    name = claim.object_name.strip()
+    return not name or name == target or (
+        claim.statement_type == "definition" and name == predicate
+    )
+
+
+def _annotation_role_matches(note, label):
+    return not (
+        re.search(r"默认|可选|示例", note)
+        and re.search(r"强制|必选|必填|必须|排除|非默认", label)
+    )
+
+
 def _filter_annotation_preserved(row, claims, *, source=None):
     cells, content = row
     predicate, note = cells
@@ -1278,6 +1316,8 @@ def _filter_annotation_preserved(row, claims, *, source=None):
     claim = claims[0]
     return (
         not (claim.formula or claim.exceptions or claim.filters or any(claim.interval))
+        and _annotation_owner_matches(claim, claim.target, predicate)
+        and _annotation_role_matches(note, claim.scope)
         and _table_cells(claim.assertion) == cells
         and (
             claim.conditions in (cells, (predicate, content))
@@ -1289,6 +1329,41 @@ def _filter_annotation_preserved(row, claims, *, source=None):
             )
         )
         and _filter_note_preserved(note, predicate, claim)
+    )
+
+
+def _annotation_metadata_preserved(claim):
+    return claim.unit in {"", "不适用"} and (
+        claim.scope in {"", "全局", "不适用", "全部"}
+        or _annotation_heading(claim.scope, claim.target)
+    )
+
+
+def _definition_annotation_preserved(row, definition, related, *, source):
+    """The caller groups related claims by frozen evidence anchor."""
+    cells, content = row
+    predicate, note = cells
+    filters = [c for c in related if c.statement_type == "filter"]
+    if (
+        not definition.target
+        or not _annotation_owner_matches(definition, definition.target, predicate)
+        or any(not _annotation_owner_matches(c, definition.target, predicate) for c in related)
+        or not _filter_annotation_preserved(row, filters, source=source)
+    ):
+        return False
+    witness = filters[0]
+    return (
+        witness.target == definition.target
+        and witness.scope == definition.scope
+        and witness.interval == definition.interval
+        and _annotation_metadata_preserved(definition)
+        and _annotation_metadata_preserved(witness)
+        and not (definition.formula or definition.exceptions or definition.filters)
+        # A bare percentage loses the role supplied by the annotation head.
+        and (definition.assertion.strip() == note or _table_cells(definition.assertion) == cells)
+        and definition.conditions in (
+            (), (predicate,), (note,), (content,), cells, (predicate, content)
+        )
     )
 
 
@@ -1309,7 +1384,7 @@ def _filter_note_preserved(note, predicate, claim):
         # Percentage qualifiers are safe only as a verbatim second cell.
         return bool(
             not getattr(claim, "formula", None)
-            and re.fullmatch(r"(?:[<>]=?|[≥≤])\d+(?:\.\d+)?%[\u4e00-\u9fff]*", content)
+            and _FREQUENCY_QUALIFIER.fullmatch(content)
             and assertion == note
             and fields[1:] in ((predicate,), (predicate, note), (predicate, content))
         )
@@ -1327,16 +1402,22 @@ def _split_predicate_row(source, candidate, claims):
     """Check the two assertion blocks before projection loses field ownership."""
     if "|" not in source:
         return None
-    typed = (
-        claims
-        and len(claims) == 2
-        and {getattr(c, "statement_type", "") for c in claims} == {"filter", "formula"}
+    roles = (
+        {getattr(c, "statement_type", ""): c for c in claims}
+        if claims and len(claims) == 2 else {}
     )
-    if not typed and candidate.count("|") <= source.count("|"):
+    typed = roles.keys() == {"filter", "formula"}
+    definition_pair = roles.keys() == {"filter", "definition"}
+    if not typed and not definition_pair and candidate.count("|") <= source.count("|"):
         return None
     cells = _table_cells(source)
     if not cells or not (row := _filter_annotation_row(source, cells[1])):
-        return None
+        return False if definition_pair and _malformed_filter_annotation(source, source) else None
+    if definition_pair:
+        return (
+            candidate == "\n".join(_complete_claim(c) for c in claims)
+            and _definition_annotation_preserved(row, roles["definition"], claims, source=source)
+        )
     predicate, note = cells
     rhs = re.fullmatch(r".+?(?:<=|>=|<>|!=|[=<>])\s*([A-Za-z_]\w*\(.*\))", predicate)
     if not rhs or not isinstance(_sql_expression(rhs[1]), exp.Func):
@@ -1345,7 +1426,6 @@ def _split_predicate_row(source, candidate, claims):
     if claims:
         if not typed:
             return None
-        roles = {c.statement_type: c for c in claims}
         filt, formula = roles["filter"], roles["formula"]
         return (
             candidate == "\n".join(_complete_claim(c) for c in claims)
@@ -1586,6 +1666,8 @@ def plain_structured_defects(
                 if any(any(_facts_plain(field)) for field in (claim.unit, claim.scope)):
                     codes.append("FORMULA_OR_UNIT_DRIFT")
             candidate_facts = _facts_plain("\n".join(remainder))
+    elif split is None and raw_source and _malformed_filter_annotation(raw_source, text):
+        codes.append("FORMULA_OR_UNIT_DRIFT")
     annotations = False
     before, calls = source_facts or _facts_plain(text)
     after, expressions = candidate_facts or _facts_plain(candidate)
