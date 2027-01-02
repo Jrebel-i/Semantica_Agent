@@ -1178,15 +1178,30 @@ _ACTION_START = re.compile(
 )
 
 
+_ACTION_MODALITY = r"必须|不得|禁止|不可"
+_COORDINATED_RESULT = re.compile(rf"(?:{_ACTION_MODALITY}).+(?:并且?|且).+")
+_ACTION_PAIR = re.compile(
+    rf"({_ACTION_MODALITY})([^并，,；;]{{2,}})(?<![合吞兼归一])并"
+    r"(?![发行入非不未且存购])([^并，,；;]{2,})"
+)
+
+
 def _coordinated_actions(result):
-    # A single 并 is ambiguous inside compounds. Only split two action clauses.
-    match = re.fullmatch(
-        r"必须([^并，,；;]{2,})(?<![合吞兼归一])并(?![发行入列非不未且存购])([^并，,；;]{2,})",
-        result,
-    )
-    if match and all(_ACTION_START.match(part) for part in match.groups()):
-        return match.groups()
-    return ()
+    match = _ACTION_PAIR.fullmatch(result)
+    if not match:
+        return ()
+    modality, first, second = match.groups()
+    verb = _ACTION_START.match(first)
+    if not verb or not _ACTION_START.match(second):
+        return ()
+    # A bare verb before 并列 is ambiguous even when 列出 could start an action.
+    if second.startswith("列") and verb.end() == len(first):
+        return ()
+    return modality + first, modality + second
+
+
+_NUMBERED_MARKER = r"\d+[.)、]"
+_LIST_PREFIX = re.compile(rf"^[ \t]*(?:{_NUMBERED_MARKER}|[-*+])[ \t]+")
 
 
 def _preserves_trigger(claim, original, trigger):
@@ -1207,8 +1222,9 @@ def _preserves_trigger(claim, original, trigger):
     if negative and (claim.statement_type == "exception" or (boundary and claim.exceptions)):
         if not branch or branch[0] != trigger or claim.filters or claim.formula:
             return False
+        source_assertion = claim.assertion.strip()
         if boundary and (
-            _normalize(claim.assertion).strip() != original.strip()
+            _normalize(source_assertion) != original
             or tuple(c.strip() for c in claim.conditions) != (trigger,)
         ):
             return False
@@ -1237,11 +1253,12 @@ def _preserves_trigger(claim, original, trigger):
                 if all(len(part) >= 2 for part in split)
             ),
         ]
-        if scoped and claim.conditions == (trigger,) and claim.assertion.strip() == original:
+        if scoped and claim.conditions == (trigger,) and source_assertion == original:
             if coordinated := _coordinated_actions(result):
-                valid_splits.append(tuple(f"{trigger}，必须{part}" for part in coordinated))
+                valid_splits.append(tuple(f"{trigger}，{part}" for part in coordinated))
+                valid_splits.append(coordinated)
         exceptions = tuple(_normalize(e).strip(" 。.") for e in claim.exceptions)
-        assertion = _normalize(claim.assertion).strip(" 。.")
+        assertion = _normalize(source_assertion).strip(" 。.")
         return (
             len(claim.conditions) == 1
             and _normalize(claim.conditions[0]).strip() in allowed_scope
@@ -2092,7 +2109,9 @@ def _positive_clause_inverted(
         and literal and literal in original
     ):
         actions = _split_top_level_clauses(branch[1], sentences=True)
-        if all(not _NEGATIVE.search(a) or _DISCLOSURE.fullmatch(a) for a in actions):
+        if _COORDINATED_RESULT.match(branch[1]) or all(
+            not _NEGATIVE.search(a) or _DISCLOSURE.fullmatch(a) for a in actions
+        ):
             return not all(_preserves_trigger(c, original, branch[0]) for c in linked_claims)
     if _disclosure_clause(original, literal):
         return not all(
@@ -2302,18 +2321,23 @@ def _filter_call_preserved(original, linked):
     return preserved
 
 
-def _filter_annotation_fact(source, literal, claims) -> bool | None:
-    """Return None only when the literal is outside a predicate annotation."""
-    row = _filter_annotation_row(source, literal)
-    if row is None:
-        return None
+def _safe_annotation_scope(scope, target, owner):
+    if scope in {"", "全局", "不适用", "全部"} or _safe_heading_label(scope):
+        return True
+    heading = re.fullmatch(r"(?:口径变体|指标变体|指标|主题)[：:]\s*(.+)", scope)
+    return bool(
+        heading and target and heading[1] == target and (not owner or owner == target)
+        and _safe_heading_label(target)
+    )
+
+
+def _filter_annotation_fact(row, claims, owner) -> bool:
     if not _filter_annotation_preserved(row, claims):
         return False
     claim = claims[0]
     return (
-        not (claim.formula or claim.filters or claim.exceptions or any(claim.interval))
-        and claim.unit in {"", "不适用"}
-        and (claim.scope in {"", "全局", "不适用", "全部"} or _safe_heading_label(claim.scope))
+        claim.unit in {"", "不适用"}
+        and _safe_annotation_scope(claim.scope, claim.target, owner)
     )
 
 
@@ -3302,6 +3326,100 @@ def _measurement_remainder(source, literal, owners, subject):
     return remainder, covered and not _contains_term(literal, remainder)
 
 
+_OPTIONAL_SCOPES = {"可选筛选条件", "可选过滤条件", "可选筛选", "可选条件"}
+_OPTIONAL_BULLET = re.compile(rf"^[ \t]*(?:{_NUMBERED_MARKER}|[-*])[ \t]+(.+)$")
+_OPTIONAL_SUFFIX = re.compile(r"(?:（可选）|\(可选\))$")
+
+
+def _bullet_matches_literal(literal, text):
+    left = (
+        r"(?<![a-z0-9_])"
+        if literal[:1].isascii() and (literal[0].isalnum() or literal[0] == "_")
+        else ""
+    )
+    right = (
+        r"(?![a-z0-9_])"
+        if literal[-1:].isascii() and (literal[-1].isalnum() or literal[-1] == "_")
+        else ""
+    )
+    return bool(re.search(rf"{left}{re.escape(literal)}{right}", text, re.I))
+
+
+def _optional_inventory(claim, polarity):
+    lines = claim.assertion.splitlines()
+    if len(lines) < 2:
+        return False
+    if polarity == "OPTIONAL" and sum(bool(_LIST_PREFIX.match(line)) for line in lines) >= 2:
+        return True
+    # Explicitly optional inventories cannot discharge other polarities.
+    return bool(
+        _OPTIONAL_BULLET.fullmatch(lines[0])
+        and (
+            claim.scope.strip() in _OPTIONAL_SCOPES
+            or any(_OPTIONAL_SUFFIX.search(v.rstrip("。.")) for v in claim.conditions)
+        )
+    )
+
+
+def _bullet_content(value):
+    return _OPTIONAL_SUFFIX.sub("", value.rstrip(" 。.")).rstrip(" 。.")
+
+
+def _bullet_operands(key):
+    # Functions and operators may repeat across independent predicates.
+    if re.search(r"[<>=]|\b(?:in|is|like|between)\b", key, re.I):
+        expression = _sql_expression(key)
+        if isinstance(expression, (exp.Predicate, exp.Connector, exp.Paren)):
+            return {column.name.casefold() for column in expression.find_all(exp.Column)}
+    names = set(re.findall(_IDENTIFIER, _QUOTED_LIT.sub(" ", key)))
+    for subjects in _comparison_subjects(key).values():
+        names.update(subjects)
+    return {name.rsplit(".", 1)[-1] for name in names}
+
+
+def _optional_bullet_view(claim, source, literal):
+    """Verify raw list order before Markdown projection hides list markers."""
+    if (
+        claim.scope.strip() not in _OPTIONAL_SCOPES
+        or claim.statement_type not in {"filter", "definition", "boundary"}
+        or claim.formula or claim.filters or claim.exceptions or any(claim.interval)
+        or claim.unit not in {"", "不适用"}
+    ):
+        return None
+    lines = claim.assertion.splitlines()
+    if not literal.strip() or len(lines) < 2 or len(lines) != len(claim.conditions):
+        return None
+    heading, _, body = source.partition("\n")
+    single_line = source in lines
+    if not single_line and source != claim.assertion and not (
+        heading.lstrip("# ").strip() == claim.scope.strip() and body == claim.assertion
+    ):
+        return None
+    seen = set()
+    operands = set()
+    local = None
+    for line, condition in zip(lines, claim.conditions, strict=True):
+        bullet = _OPTIONAL_BULLET.fullmatch(line)
+        marked = _OPTIONAL_BULLET.fullmatch(condition)
+        value = _bullet_content(marked[1] if marked else condition)
+        if not bullet or not value or _bullet_content(bullet[1]) != value:
+            return None
+        key = _normalize(value).casefold()
+        if key in seen or _NEGATIVE.search(value) or "必须" in value:
+            return None
+        seen.add(key)
+        # Check every sibling before dropping any predicates from comparison.
+        names = _bullet_operands(key)
+        if operands & names:
+            return None
+        operands.update(names)
+        if literal == line or _bullet_matches_literal(literal, bullet[1]):
+            if local is not None or (single_line and source != line):
+                return None
+            local = replace(claim, assertion=bullet[1], conditions=(value,))
+    return local
+
+
 def _masked_condition_view(claim, anchor, literal, evidence_lines):
     """Keep only evidence owned by this line in the local comparison view."""
     assertion = _normalize(claim.assertion).strip()
@@ -3875,17 +3993,19 @@ def validate_semantic_binding(
     line_start = evidence.start_offset in (None, 0)
     raw_literal = obligation.value_or_operator or ""
     annotation = (
-        _filter_annotation_fact(evidence.text, raw_literal, linked_claims)
-        if kind == "FACT" else None
+        _filter_annotation_row(evidence.text, raw_literal)
+        if kind in {"FACT", "CLASSIFICATION"} else None
     )
     if annotation is not None:
+        cells, content = annotation
         if any(
-            o.source_span == obligation.source_span and o.value_or_operator == raw_literal
+            o.source_span == obligation.source_span and o.applies_to == obligation.applies_to
+            and o.value_or_operator in {cells[1], content}
             and {o.polarity, obligation.polarity} == {"REQUIRED", "EXCLUDED"}
             for o in (*same_claim, *companion)
         ):
             return defect("EXCEPTION_OMISSION")
-        if not annotation:
+        if not _filter_annotation_fact(annotation, linked_claims, obligation.applies_to):
             return defect("FORMULA_OR_UNIT_DRIFT")
     if required and kind == "REFERENCE":
         for claim in linked_claims:
@@ -3967,7 +4087,34 @@ def validate_semantic_binding(
     )
     # Project once. Reinterpreting a stripped heading or a fragment as a new line
     # would discard a leading number or arithmetic operator.
-    comparison_source = _comparison_view(evidence.text, line_start=line_start)
+    if kind in {"CONDITION", "FILTER"} and any(
+        _optional_inventory(c, obligation.polarity) for c in linked_claims
+    ):
+        # Some numbered markers survive Markdown projection. Validate the
+        # entire inventory even when the ordinary masked comparison won't run.
+        if not line_start or obligation.polarity != "OPTIONAL" or len(linked_claims) != 1:
+            return defect("CONDITION_OMISSION")
+        local = _optional_bullet_view(linked_claims[0], evidence.text, raw_literal)
+        if local is None:
+            return defect("CONDITION_OMISSION")
+        linked_claims = [local]
+        comparison_source = _comparison_view(local.assertion, line_start=False)
+        if marked := _OPTIONAL_BULLET.fullmatch(raw_literal):
+            raw_literal = marked[1]
+    else:
+        comparison_source = _comparison_view(evidence.text, line_start=line_start)
+    # Inspect the raw prefix once, before Markdown can erase the line context.
+    if (excluded or kind == "CONDITION") and (prefix := _LIST_PREFIX.match(comparison_source)):
+        body = comparison_source[prefix.end():]
+        if _COORDINATED_RESULT.search(body):
+            if not line_start or _LIST_PREFIX.match(body):
+                return defect("EXCEPTION_OMISSION" if excluded else "CONDITION_OMISSION")
+            if (
+                (pair := _trigger_result(body))
+                and (_NEGATIVE.search(pair[0]) or "缺失" in pair[0])
+                and _COORDINATED_RESULT.match(pair[1])
+            ):
+                comparison_source = body
     visible_source = (
         _visible_condition(comparison_source, line_start=line_start)
         if kind in {"CONDITION", "FILTER"}
@@ -4316,11 +4463,26 @@ def validate_semantic_binding(
     }
     cells = _table_cells(original) if "|" in original else None
     branch = _trigger_result(cells[1] if cells else original)
-    if (
+    coordinated = (
+        branch
+        and not cells
+        and (_NEGATIVE.search(branch[0]) or "缺失" in branch[0])
+        and _COORDINATED_RESULT.match(branch[1])
+    )
+    if coordinated and (excluded or kind == "CONDITION"):
+        owners = {c.target for c in linked_claims if c.target}
+        if obligation.applies_to:
+            owners.add(obligation.applies_to)
+        if len(owners) > 1 or any(
+            c.statement_type in {"exception", "boundary"}
+            and (not c.exceptions or not _preserves_trigger(c, original, branch[0]))
+            for c in linked_claims
+        ):
+            return defect("EXCEPTION_OMISSION" if excluded else "CONDITION_OMISSION")
+    elif (
         excluded and branch and not cells and (_NEGATIVE.search(branch[0]) or "缺失" in branch[0])
         and (
             not _NEGATIVE.search(branch[1])
-            or re.search(r"必须.+(?:并且?|且).+", branch[1])
             or len(_split_top_level_clauses(branch[1], sentences=True)) > 1
         )
         and any(
