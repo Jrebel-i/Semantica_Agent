@@ -13,14 +13,26 @@ from sqlglot import exp
 
 from .contracts import AuditDefect, ObligationItem
 from .grounding import (
+    _AT_LEAST,
+    _AT_MOST,
     _CALENDAR_PARTS,
+    _CJK_NUM_COUNT,
     _COMPARISON,
+    _COUNT_UNIT,
+    _EXCLUSION_WORDS,
+    _GREATER,
+    _LESS,
+    _NEGATIVE,
     _QUOTED_LIT,
+    _annotation_heading,
+    _bounded_label,
     _extract_calls,
     _filter_annotation_preserved,
     _filter_annotation_row,
     _filter_note_preserved,
     _outside_quotes,
+    _safe_heading_label,
+    _split_predicate_row,
     _sql_annotations,
     _sql_expression,
     _strip_assignment,
@@ -106,13 +118,6 @@ class SemanticClaimView:
 
 _DATE = re.compile(r"\d{4}-\d\d-\d\d")
 _NUMBER = re.compile(r"(?<![a-zA-Z_\d])([+-]?\d+(?:\.\d+)?)\s*(%?)")
-_EXCLUSION_WORDS = (
-    r"exclude[ds]?|excluding|except|excepted|excepting|omit\w*|without|forbidden|prohibited"
-)
-_NEGATIVE = re.compile(
-    rf"不|未|无|非|禁止|除外|排除|剔除|以外|!=|<>|≠|\b(?:no|not|never|cannot|[a-z]+n['’]t|unless|{_EXCLUSION_WORDS})\b",
-    re.I,
-)
 _EXCLUSION_MARKER = re.compile(
     rf"除外|排除|剔除|以外|禁止|不含|不计入|不统计|不纳入|\b(?:{_EXCLUSION_WORDS})\b",
     re.I,
@@ -124,10 +129,6 @@ _NUMERIC_COMPARAND = r"(?=\s*[+-]?\d)"
 _LOWER_BOUND = r"不得?(?:低于|小于|少于|早于)"
 _UPPER_BOUND = r"不得?(?:高于|大于|超过|晚于)"
 # The trailing English alternative has a word boundary only for symbolic comparisons.
-_GREATER = r"大于|高于|晚于|超过|\b(?:more|greater) than"
-_LESS = r"小于|低于|早于|\bless than"
-_AT_LEAST = r"大于或?等于|至少|\b(?:at least|no less than)"
-_AT_MOST = r"小于或?等于|至多|\b(?:at most|no more than)"
 _COMPARATORS = (
     (re.compile(_LOWER_BOUND), ">="),
     (re.compile(_UPPER_BOUND), "<="),
@@ -853,6 +854,45 @@ def _reference_preserved(
     # Explicit targets take precedence over paths, filenames and prose labels.
     linked = links
     visible_text = project_markdown(text)
+    if claim and len(all_links) == 1 and linked == all_links:
+        mark, end, (label, _) = visible_links[0]
+        rendered = original[: mark.start()] + label + original[end + 1 :]
+        assertion = text.strip().removesuffix("。")
+        exact = assertion in {s.strip().removesuffix("。") for s in (original, rendered)}
+        tail = re.search(r"[，,；;。]\s*([^，,；;。\n]+)。?$", original[end + 1 :])
+        target = obligation_owner or claim.target
+        compatible = (not claim.target or claim.target == target) and _unqualified_reference(
+            claim, allowed_owners=(obligation_owner,)
+        )
+        if label and exact and tail and _NEGATIVE.search(tail[1]):
+            clause = tail[1].strip()
+            return compatible and any(
+                peer.statement_type in {"exception", "boundary"}
+                and (not target or not peer.target or peer.target == target)
+                and peer.interval == claim.interval
+                and _unqualified_reference(
+                    replace(peer, exceptions=()), allowed_owners=(obligation_owner,)
+                )
+                and peer.assertion.strip().removesuffix("。")
+                in {
+                    clause,
+                    original.strip().removesuffix("。"),
+                    rendered.strip().removesuffix("。"),
+                }
+                and tuple(e.rstrip("。") for e in peer.exceptions) in ((), (clause,))
+                for peer in related
+            )
+        row = _table_cells(rendered)
+        if label and row and row[1].removesuffix("。") == label and not _NEGATIVE.search(row[0]):
+            frames = (f"使用文档：{label}", f"{label}（使用文档）")
+            if row[0] == "使用文档" and assertion in frames:
+                return compatible
+            if any(
+                assertion in {row[0] + frame, f"{row[0]}，{frame}", f"{row[0]}：{frame}"}
+                or _table_cells(assertion) == (row[0], frame)
+                for frame in frames
+            ):
+                return compatible
     if (_NEGATIVE.search(visible_text) and not _NEGATIVE.search(visible_src)) or not (
         extract_numeric_facts(visible_text) <= extract_numeric_facts(visible_original)
     ):
@@ -1121,20 +1161,6 @@ def _scope_safe(scope, *, allowed=()):
     return not _NEGATIVE.search(scope)
 
 
-def _safe_heading_label(scope):
-    scope = scope.strip()
-    return (
-        _bounded_label(scope) and _scope_safe(scope)
-        and not scope.isascii() and "_" not in scope
-        and not scope.startswith(("仅", "只", "限"))
-        and not re.search(
-            r"全局|全部|所有|各|每|通用|不限|任意|为|等于|包含|启用|应用|有效|无效|可用|不可用|"
-            r"存在|缺失|满足|符合|大于|小于|排除|除外|不计入|采用|路由|已|是|不是|登录|属于|仅限|只限|位于",
-            scope,
-        )
-    )
-
-
 def _selection_preserved(claim, cells, options):
     conditions = tuple(_normalize(c).strip() for c in claim.conditions)
     assertion = _normalize(claim.assertion).strip()
@@ -1180,9 +1206,9 @@ _ACTION_START = re.compile(
 
 _ACTION_MODALITY = r"必须|不得|禁止|不可"
 _COORDINATED_RESULT = re.compile(rf"(?:{_ACTION_MODALITY}).+(?:并且?|且).+")
+_COORDINATING_AND = r"(?<![合吞兼归一])并(?![发行入非不未且存购])"
 _ACTION_PAIR = re.compile(
-    rf"({_ACTION_MODALITY})([^并，,；;]{{2,}})(?<![合吞兼归一])并"
-    r"(?![发行入非不未且存购])([^并，,；;]{2,})"
+    rf"({_ACTION_MODALITY})([^并，,；;]{{2,}}){_COORDINATING_AND}([^并，,；;]{{2,}})"
 )
 
 
@@ -1355,6 +1381,23 @@ def _definition_condition_consequence_preserved(claim, *, original, literal) -> 
     cells = _table_cells(original) if "|" in original else None
     if claim.statement_type not in {"definition", "boundary", "filter", "rule"}:
         return False
+    if (
+        cells
+        and literal
+        and len(literal.strip()) >= 2
+        and re.fullmatch(
+            rf"{re.escape(literal)}，?(?:{_COORDINATING_AND}|且)[^\s，,；;。并且]{{2,}}", cells[1]
+        )
+    ):
+        return bool(
+            claim.assertion.strip() == original.strip()
+            and claim.conditions == cells[:1]
+            and not (claim.formula or claim.exceptions or claim.filters)
+            and _scope_safe(claim.scope)
+            and not _NEGATIVE.search(original)
+            and not _TRIGGER_MARKER.search(cells[1])
+            and original.count(literal) == 1
+        )
     # A preceding phrase in the second cell may itself be the antecedent.
     # Only cross the delimiter for a complete consequence cell.
     if cells and cells[1] == literal:
@@ -1977,6 +2020,11 @@ def _paired_alternative(original, claim):
     branches = _split_top_level_clauses(original, sentences=True, split_commas=False)
     if len(branches) != 2 or _NEGATIVE.search(original):
         return _PairProof.UNRELATED
+    if "默认" in original and (parts := _default_override(original)):
+        if _preserved_override(parts, claim):
+            return _PairProof.PRESERVED
+        if claim.exceptions or claim.statement_type == "boundary":
+            return _PairProof.INVALID
     first, second = map(_time_branch, branches)
     if not first or not second:
         return _PairProof.UNRELATED
@@ -2050,12 +2098,23 @@ def _preserved_override(parts, claim, *, require_exception=True):
     # Only the typographic quotation marks around a single subject are optional.
     bare = re.sub(r"^“([\w]+)”(?=默认)", r"\1", default)
     asserted = _split_top_level_clauses(claim.assertion, sentences=True, split_commas=False)
+    first = _time_branch(default)
+    allowed = {trigger, default, bare}
+    if first:
+        allowed.add(first[0])
+    conditions = tuple(c.strip() for c in claim.conditions)
     return (
-        bool(asserted) and asserted[0] in {default, bare} and asserted[1:] in ([], [override])
+        bool(asserted)
+        and asserted[0] in {default, bare}
+        and asserted[1:] in ([], [override])
         and (not require_exception or bool(claim.exceptions))
         and [e.strip(" 。.") for e in claim.exceptions] in ([], [override])
-        and all(c.strip() in {trigger, default, bare} for c in claim.conditions)
-        and claim.scope.strip() in {"", default, bare}
+        and all(c in allowed for c in conditions)
+        and (
+            len(conditions) <= 1
+            or (len(conditions) == 2 and conditions[0] != trigger and conditions[1] == trigger)
+        )
+        and (claim.scope.strip() in {"", default, bare} or _safe_heading_label(claim.scope))
         and not (claim.filters or claim.formula)
     )
 
@@ -2321,24 +2380,57 @@ def _filter_call_preserved(original, linked):
     return preserved
 
 
-def _safe_annotation_scope(scope, target, owner):
-    if scope in {"", "全局", "不适用", "全部"} or _safe_heading_label(scope):
+def _describes_target(owner, target, *, implicit=False):
+    if not owner or owner == target:
         return True
-    heading = re.fullmatch(r"(?:口径变体|指标变体|指标|主题)[：:]\s*(.+)", scope)
+    if not target:
+        return False
+    # A qualified facet can name its target once. Coordinated actions can
+    # also describe a property without repeating the single linked target.
+    possessive = re.fullmatch(r"(.+?)的(.+)", owner)
+    if possessive and possessive[1].removeprefix("针对") != target:
+        return False
+    if owner.startswith(target):
+        facet = owner[len(target) :].removeprefix("的")
+    elif owner.endswith(target):
+        facet = owner[: -len(target)].removesuffix("的")
+    elif owner.count(target) == 1:
+        facet = owner.replace(target, "")
+    elif implicit:
+        facet = owner
+    else:
+        return False
     return bool(
-        heading and target and heading[1] == target and (not owner or owner == target)
-        and _safe_heading_label(target)
+        re.fullmatch(r"[\u4e00-\u9fff]{1,32}", facet)
+        and not re.search(r"[和与或及]|指标|主题|对象|排除|仅限", facet)
+        and (
+            owner.startswith(target + "的")
+            or re.search(r"条件|上界|下界|范围|限制|筛选|过滤|名称|披露|说明|要求|规则|结果", facet)
+        )
     )
 
 
-def _filter_annotation_fact(row, claims, owner) -> bool:
-    if not _filter_annotation_preserved(row, claims):
+def _safe_annotation_scope(scope, target, owner):
+    return _describes_target(owner, target) and (
+        scope in {"", "全局", "不适用", "全部"} or _annotation_heading(scope, target)
+    )
+
+
+def _filter_annotation_fact(row, claims, owner, source) -> bool:
+    if not _filter_annotation_preserved(row, claims, source=source):
         return False
     claim = claims[0]
-    return (
-        claim.unit in {"", "不适用"}
-        and _safe_annotation_scope(claim.scope, claim.target, owner)
-    )
+    # A complete two-field annotation can inherit its unqualified obligation owner.
+    target = claim.target
+    if (
+        not target
+        and not claim.scope
+        and len(claim.conditions) == 2
+        and owner
+        and "的" not in owner
+    ):
+        target = owner
+    return claim.unit in {"", "不适用"} and _safe_annotation_scope(claim.scope, target, owner)
 
 
 def _filter_formula_preserved(original, claim, literal):
@@ -2379,7 +2471,20 @@ def _filter_formula_preserved(original, claim, literal):
     )
 
 
-def _formula_preserved(original, literal, linked, related, tree, facts):
+def _formula_preserved(
+    original, literal, linked, related, tree, facts, *, visible_source, applies_to=""
+):
+    if "|" in original:
+        pair = list(linked)
+        pair.extend(c for c in related if c not in linked)
+        if len(pair) == 2 and literal and any(c.formula == literal for c in linked):
+            split = _split_predicate_row(visible_source, "\n".join(c.text for c in pair), pair)
+            if split is not None:
+                if split and applies_to:
+                    targets = {c.target for c in pair if c.target}
+                    if any(not _describes_target(applies_to, t) for t in targets):
+                        return False
+                return split
     if not any(c.formula for c in linked) and _filter_call_preserved(original, linked):
         return True
     if tree and tree[0] != "value":
@@ -3493,12 +3598,10 @@ def _visible_claim(claim: SemanticClaimView, source: str, visible: str) -> Seman
     )
 
 
-_COUNT_UNIT = r"[项个条种组类次份件位笔]"
 _TABLE_COUNT = re.compile(
     rf"(?<![A-Za-z0-9_.<>=+\-/])(?P<number>\d+)[ \t]*(?P<unit>{_COUNT_UNIT})"
     r"(?![A-Za-z0-9_/%\u4e00-\u9fff])"
 )
-_CJK_NUM_COUNT = re.compile(rf"[一二两三四五六七八九十百千万零〇]+[ \t]*{_COUNT_UNIT}")
 
 
 def _count_unit_matches(count, value):
@@ -3876,21 +3979,6 @@ def _scope_with_aggregate(original, literal, claim):
     )
 
 
-def _bounded_label(value):
-    value = value.strip()
-    return bool(
-        re.fullmatch(r"[^\W\d]{1,32}", value)
-        and not _CJK_NUM_COUNT.search(value)
-        and not _NEGATIVE.search(value)
-        and not re.search(
-            rf"{_GREATER}|{_LESS}|{_AT_LEAST}|{_AT_MOST}|等于|属于|允许|要求|"
-            r"全|所有|任[一意何]|均可|一律|始终|适用|通用|"
-            r"若|如果|仅|当|必须|应当|可用|成立|满足|缺失|时$|[和与或及]|"
-            r"(?:all|always|any|global|unlimited|if|when)\b", value, re.I,
-        )
-    )
-
-
 def _placeholder_table(source, literal, subject, claim):
     assertion = claim.assertion.strip()
     lines = assertion.splitlines()
@@ -3898,6 +3986,25 @@ def _placeholder_table(source, literal, subject, claim):
         heading = lines.pop(0).lstrip("#").strip()
         if not _bounded_label(heading):
             return False
+    if len(lines) == 1 and assertion == source.strip() and literal == "—":
+        row = _table_cells(assertion, count=assertion.count("|") - 1)
+        return bool(
+            assertion.startswith("|")
+            and assertion.endswith("|")
+            and row
+            and len(row) >= 3
+            and row.count(literal) == 1
+            and row[-1] == literal
+            and not _NEGATIVE.search(assertion)
+            and not re.search(
+                r"[❌✗✘×❎]|禁用|停用|否|\b(?:disabled|false|unsupported)\b", assertion, re.I
+            )
+            and all(not v or v == row[0] for v in (subject, claim.object_name))
+            and all(
+                not v or v == row[0] or (_bounded_label(v) and v not in row)
+                for v in (claim.target, "" if claim.scope == "全局" else claim.scope)
+            )
+        )
     if len(lines) < 3 or r"\|" in assertion:
         return False
     rows = [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in lines]
@@ -4005,7 +4112,9 @@ def validate_semantic_binding(
             for o in (*same_claim, *companion)
         ):
             return defect("EXCEPTION_OMISSION")
-        if not _filter_annotation_fact(annotation, linked_claims, obligation.applies_to):
+        if not _filter_annotation_fact(
+            annotation, linked_claims, obligation.applies_to, evidence.text
+        ):
             return defect("FORMULA_OR_UNIT_DRIFT")
     if required and kind == "REFERENCE":
         for claim in linked_claims:
@@ -4135,11 +4244,57 @@ def validate_semantic_binding(
     ):
         return defect("EXCEPTION_OMISSION" if excluded else "NEGATION_INVERSION")
     raw_linked = linked_claims
+    cells = _table_cells(original) if "|" in original else None
+    header = ""
+    if required and kind in {"CONDITION", "CLASSIFICATION"} and "|" in original and not cells:
+        lines = original.splitlines()
+        if len(lines) == 3:
+            headers, separators, row = map(_table_cells, lines)
+            if (
+                headers
+                and separators
+                and row
+                and literal in row
+                and all(re.fullmatch(r":?-{3,}:?", part) for part in separators)
+                and re.search(r"、|或|[,，]", row[0])
+                and all(c.statement_type == "definition" for c in linked_claims)
+            ):
+                header, cells = headers[0], row
+                original = visible_source = lines[2]
+    raw_row = evidence.text.splitlines()[-1] if header else evidence.text
+    if kind == "CONDITION" and required and cells:
+        # Strip a presentation label only after proving the exact row and cell.
+        row = cells
+        local = []
+        for claim in linked_claims:
+            label = (
+                re.fullmatch(r"([^：:]+)[：:](.+)", claim.conditions[0])
+                if len(claim.conditions) == 1
+                else None
+            )
+            if label and claim.conditions[0] not in row and label[2] == row[0]:
+                if (
+                    claim.assertion.strip() != raw_row.strip()
+                    or (header and label[1] != header)
+                    or not (
+                        claim.scope.strip() in {"", "全局", "全部", "不适用"}
+                        or _safe_heading_label(claim.scope)
+                    )
+                    or not _safe_heading_label(label[1])
+                    or re.search(r"且|并|限|只", label[1])
+                    or claim.formula
+                    or claim.filters
+                    or claim.exceptions
+                ):
+                    return defect("CONDITION_OMISSION")
+                claim = replace(claim, conditions=row[:1])
+            local.append(claim)
+        linked_claims = local
     linked_claims = [_visible_claim(c, evidence.text, visible_source) for c in linked_claims]
     related_claims = [_visible_claim(c, evidence.text, visible_source) for c in related_claims]
     if kind in {"CONDITION", "FILTER"}:
         # A verbatim assertion cannot vouch for whitespace lost in another field.
-        masked = visible_source != evidence.text
+        masked = visible_source != raw_row
         compact = "".join(original.split())
         evidence_lines = [line.strip() for line in original.splitlines()] if masked else []
         anchors = [line for line in evidence_lines if literal and literal in line]
@@ -4194,8 +4349,35 @@ def validate_semantic_binding(
     if required and (parts := _default_override(original)) and (
         literal in parts[0] or kind in {"DEFINITION", "BOUNDARY"}
     ):
-        if not any(c.exceptions for c in linked_claims):
+        # A separate boundary may spell out just the override. Pair it only
+        # with an exact default under the same target, scope and interval.
+        default, override, trigger = parts
+        defaults = [
+            c
+            for c in linked_claims
+            if c.statement_type == "definition"
+            and c.assertion.strip(" 。.") == default
+            and not c.exceptions
+        ]
+        normalized_claims = []
+        for c in linked_claims:
+            if (
+                c.statement_type == "boundary"
+                and _safe_heading_label(c.scope)
+                and c.assertion.strip(" 。.") == override
+                and c.conditions == (trigger,)
+                and c.exceptions == (override,)
+                and any(_same_context(d, c) for d in defaults)
+            ):
+                normalized_claims.append(replace(c, assertion=original))
+            else:
+                normalized_claims.append(c)
+        linked_claims = normalized_claims
+        exceptions = [c for c in linked_claims if c.exceptions]
+        if not exceptions:
             return defect("EXCEPTION_OMISSION")
+        if any(not any(_same_context(c, exc) for exc in exceptions) for c in linked_claims):
+            return defect("NEGATION_INVERSION")
         if not all(_preserved_override(parts, c, require_exception=False) for c in linked_claims):
             return defect("NEGATION_INVERSION")
     if len(linked_claims) == 1:
@@ -4226,20 +4408,6 @@ def validate_semantic_binding(
                     return defect("EXCEPTION_OMISSION")
                 if not excluded:
                     linked_claims = [replace(claim, exceptions=())]
-    cells = _table_cells(original) if "|" in original else None
-    header = ""
-    if required and kind in {"CONDITION", "CLASSIFICATION"} and "|" in original and not cells:
-        lines = original.splitlines()
-        if len(lines) == 3:
-            headers, separators, row = map(_table_cells, lines)
-            if (
-                headers and separators and row and row[1] == literal
-                and all(re.fullmatch(r":?-{3,}:?", part) for part in separators)
-                and re.search(r"、|或|[,，]", row[0])
-                and all(c.statement_type == "definition" for c in linked_claims)
-            ):
-                header, cells = headers[0], row
-                original = visible_source = lines[2]
     if (
         cells and required and kind in {"CONDITION", "CLASSIFICATION"}
         and cells[1] == literal and re.search(r"、|或|[,，]", cells[0])
@@ -4471,12 +4639,17 @@ def validate_semantic_binding(
     )
     if coordinated and (excluded or kind == "CONDITION"):
         owners = {c.target for c in linked_claims if c.target}
-        if obligation.applies_to:
-            owners.add(obligation.applies_to)
-        if len(owners) > 1 or any(
-            c.statement_type in {"exception", "boundary"}
-            and (not c.exceptions or not _preserves_trigger(c, original, branch[0]))
-            for c in linked_claims
+        competing = any(
+            not _describes_target(obligation.applies_to, target, implicit=True) for target in owners
+        )
+        if (
+            len(owners) > 1
+            or competing
+            or any(
+                c.statement_type in {"exception", "boundary"}
+                and (not c.exceptions or not _preserves_trigger(c, original, branch[0]))
+                for c in linked_claims
+            )
         ):
             return defect("EXCEPTION_OMISSION" if excluded else "CONDITION_OMISSION")
     elif (
@@ -4579,8 +4752,18 @@ def validate_semantic_binding(
         source_facts=facts(structured_source),
         candidate_facts=facts(structured_text),
         claims=structured_claims,
+        raw_source=(
+            original
+            if not aggregate_scope
+            and src == literal
+            and src.strip() != original.strip()
+            and "|" not in original
+            and facts(src)[1]
+            else None
+        ),
         heading_lines=(
-            evidence.text if line_start and structured_source == visible_source else "", ""
+            evidence.text if line_start and structured_source == visible_source else "",
+            "",
         ),
     )
     if errors:
@@ -4598,7 +4781,14 @@ def validate_semantic_binding(
         return defect("FORMULA_OR_UNIT_DRIFT")
     if kind == "FORMULA":
         if not populated_filter and not _formula_preserved(
-            original, literal, linked_claims, related_claims or linked_claims, formula_ast, facts
+            original,
+            literal,
+            linked_claims,
+            related_claims or linked_claims,
+            formula_ast,
+            facts,
+            visible_source=visible_source,
+            applies_to=obligation.applies_to,
         ):
             return defect("FORMULA_OR_UNIT_DRIFT")
         formulas = "\n".join(c.formula for c in linked_claims if c.formula)
@@ -4655,6 +4845,10 @@ def validate_semantic_binding(
             len(cells := row.strip().strip("|").split("|")) >= 2
             and (
                 cells[1].strip() == literal
+                or (
+                    re.match(rf"{re.escape(literal)}，?[并且]", cells[1].strip())
+                    and any(c.statement_type == "definition" for c in linked_claims)
+                )
                 or (
                     _contains_term(literal, cells[1])
                     and any(literal in c.conditions for c in linked_claims)

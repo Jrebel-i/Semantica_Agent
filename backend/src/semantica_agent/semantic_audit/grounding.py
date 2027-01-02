@@ -1207,7 +1207,70 @@ def _filter_annotation_row(source, literal):
     return None
 
 
-def _filter_annotation_preserved(row, claims):
+_EXCLUSION_WORDS = (
+    r"exclude[ds]?|excluding|except|excepted|excepting|omit\w*|without|forbidden|prohibited"
+)
+_NEGATIVE = re.compile(
+    rf"不|未|无|非|禁止|除外|排除|剔除|以外|!=|<>|≠|\b(?:no|not|never|cannot|[a-z]+n['’]t|unless|{_EXCLUSION_WORDS})\b",
+    re.I,
+)
+_GREATER = r"大于|高于|晚于|超过|\b(?:more|greater) than"
+_LESS = r"小于|低于|早于|\bless than"
+_AT_LEAST = r"大于或?等于|至少|\b(?:at least|no less than)"
+_AT_MOST = r"小于或?等于|至多|\b(?:at most|no more than)"
+_COUNT_UNIT = r"[项个条种组类次份件位笔]"
+_CJK_NUM_COUNT = re.compile(rf"[一二两三四五六七八九十百千万零〇]+[ \t]*{_COUNT_UNIT}")
+
+
+def _bounded_label(value):
+    value = value.strip()
+    return bool(
+        len(value) <= 32
+        and re.fullmatch(r"(?:[^\W\d]+|[A-Za-z]+ [\u4e00-\u9fff]+)", value)
+        and not re.search(r"符合|只限|限于|\b(?:only|except)\b", value, re.I)
+        and not _CJK_NUM_COUNT.search(value)
+        and (" " not in value or _heading_semantics(value.split(" ", 1)[1]))
+        and not _NEGATIVE.search(value)
+        and not re.search(
+            rf"{_GREATER}|{_LESS}|{_AT_LEAST}|{_AT_MOST}|等于|属于|允许|要求|"
+            r"全|所有|任[一意何]|均可|一律|始终|适用|通用|"
+            r"若|如果|仅|当|必须|应当|可用|成立|满足|缺失|时$|[和与或及]|"
+            r"(?:all|always|any|global|unlimited|if|when)\b",
+            value,
+            re.I,
+        )
+    )
+
+
+def _heading_semantics(scope):
+    return (
+        not scope.isascii()
+        and "_" not in scope
+        and not scope.startswith(("仅", "只", "限"))
+        and not re.search(
+            r"全局|全部|所有|各|每|通用|不限|任意|为|等于|包含|启用|应用|有效|无效|可用|不可用|"
+            r"存在|缺失|满足|符合|大于|小于|排除|除外|不计入|采用|路由|已|是|不是|登录|属于|仅限|只限|位于",
+            scope,
+        )
+    )
+
+
+def _safe_heading_label(scope):
+    scope = scope.strip()
+    return _bounded_label(scope) and _heading_semantics(scope)
+
+
+_ANNOTATION_HEADING = re.compile(r"(?:口径变体|指标变体|指标|主题)[：:]\s*(.+)")
+
+
+def _annotation_heading(scope, target):
+    if _safe_heading_label(scope):
+        return True
+    heading = _ANNOTATION_HEADING.fullmatch(scope)
+    return bool(heading and heading[1] == target and _safe_heading_label(target))
+
+
+def _filter_annotation_preserved(row, claims, *, source=None):
     cells, content = row
     predicate, note = cells
     if len(claims) != 1 or getattr(claims[0], "statement_type", None) != "filter":
@@ -1216,7 +1279,15 @@ def _filter_annotation_preserved(row, claims):
     return (
         not (claim.formula or claim.exceptions or claim.filters or any(claim.interval))
         and _table_cells(claim.assertion) == cells
-        and claim.conditions in (cells, (predicate, content))
+        and (
+            claim.conditions in (cells, (predicate, content))
+            or (
+                claim.conditions == (predicate,)
+                and source is not None
+                and claim.assertion.strip() == source.strip()
+                and (not claim.scope or _annotation_heading(claim.scope, claim.target))
+            )
+        )
         and _filter_note_preserved(note, predicate, claim)
     )
 
@@ -1239,7 +1310,8 @@ def _filter_note_preserved(note, predicate, claim):
         return bool(
             not getattr(claim, "formula", None)
             and re.fullmatch(r"(?:[<>]=?|[≥≤])\d+(?:\.\d+)?%[\u4e00-\u9fff]*", content)
-            and assertion == note and fields[1:] in ((predicate, note), (predicate, content))
+            and assertion == note
+            and fields[1:] in ((predicate,), (predicate, note), (predicate, content))
         )
     notes = [field for field in fields[1:] if field != predicate]
     if any(field != content and not _ordered_annotations(note, field) for field in notes):
@@ -1249,6 +1321,98 @@ def _filter_note_preserved(note, predicate, claim):
     if not assertion:
         return any(field != content for field in notes)
     return _ordered_annotations(note, assertion)
+
+
+def _split_predicate_row(source, candidate, claims):
+    """Check the two assertion blocks before projection loses field ownership."""
+    if "|" not in source:
+        return None
+    typed = (
+        claims
+        and len(claims) == 2
+        and {getattr(c, "statement_type", "") for c in claims} == {"filter", "formula"}
+    )
+    if not typed and candidate.count("|") <= source.count("|"):
+        return None
+    cells = _table_cells(source)
+    if not cells or not (row := _filter_annotation_row(source, cells[1])):
+        return None
+    predicate, note = cells
+    rhs = re.fullmatch(r".+?(?:<=|>=|<>|!=|[=<>])\s*([A-Za-z_]\w*\(.*\))", predicate)
+    if not rhs or not isinstance(_sql_expression(rhs[1]), exp.Func):
+        return None
+    call = rhs[1]
+    if claims:
+        if not typed:
+            return None
+        roles = {c.statement_type: c for c in claims}
+        filt, formula = roles["filter"], roles["formula"]
+        return (
+            candidate == "\n".join(_complete_claim(c) for c in claims)
+            and all(c.assertion.strip() == source.strip() for c in claims)
+            and (not formula.target or formula.target == filt.target)
+            and _filter_annotation_preserved(row, [filt], source=source)
+            and formula.formula == call
+            and not (formula.exceptions or formula.filters)
+            and formula.conditions in ((), (predicate,))
+            and all(
+                not any(c.interval)
+                and c.unit in {"", "不适用"}
+                and (not c.scope or _annotation_heading(c.scope, c.target))
+                and not any(_facts_plain(c.scope))
+                for c in claims
+            )
+        )
+    # The full-span caller can supply only the flattened claim text. Require
+    # one exact row per block and account for every non-metadata line.
+    blocks = []
+    for line in candidate.splitlines():
+        if line.strip() == source.strip():
+            blocks.append([])
+        elif not blocks:
+            return False
+        else:
+            blocks[-1].append(line)
+    if len(blocks) != 2:
+        return False
+    # Scope is the last field. Never consume a repeated row field as a heading.
+    unit_token = re.compile(
+        r"^(?:千克|公斤|毫克|微克|克|吨|毫米|厘米|分米|千米|公里|米|平方米|立方米|"
+        r"毫升|升|小时|分钟|毫秒|微秒|纳秒|百分比|百分点|万分比|千分比|万元|亿元|"
+        r"千元|百元|元|角|分|天|日|月|年|周|季|秒|时|个|件|笔|次|条|份|张|单|人|户|台|套)$"
+    )
+    targets = set()
+    has_scope = []
+    for block in blocks:
+        popped = False
+        if block and block[-1] not in (predicate, call, note, row[1]):
+            scope = block.pop()
+            heading = _ANNOTATION_HEADING.fullmatch(scope)
+            if heading:
+                targets.add(heading[1])
+            elif len(scope) < 2 or unit_token.fullmatch(scope):
+                return False
+            if not _annotation_heading(scope, heading[1] if heading else ""):
+                return False
+            popped = True
+        has_scope.append(popped)
+    paired = list(zip(blocks, has_scope, strict=True))
+    return len(targets) <= 1 and any(
+        (
+            a in ([call], [call, predicate], [call, "不适用", predicate])
+            or (a_scoped and a == [call, "不适用"])
+        )
+        and b
+        in (
+            [predicate],
+            ["不适用", predicate],
+            [predicate, note],
+            ["不适用", predicate, note],
+            [predicate, row[1]],
+            ["不适用", predicate, row[1]],
+        )
+        for (a, a_scoped), (b, _) in (paired, paired[::-1])
+    )
 
 
 def _qualified_row(source, claims):
@@ -1390,14 +1554,22 @@ def plain_structured_defects(
     heading_lines=None,
 ):
     codes = []
+    original = raw_source if raw_source is not None else text
+    split = None
+    if allow_prose_parenthetical and text in original:
+        split = _split_predicate_row(original, candidate, claims)
+        if split is False:
+            codes.append("FORMULA_OR_UNIT_DRIFT")
+        elif split:
+            candidate, claims, candidate_facts = text, None, None
     # A local qualifier has no SQL facts of its own. When the enclosing row
     # is available, verify both raw cells before comparing the fragment.
-    if raw_source and (row := _filter_annotation_row(raw_source, text)):
+    if not split and raw_source and (row := _filter_annotation_row(raw_source, text)):
         cells, _ = row
         if claims:
             claim = claims[0]
             preserved = (
-                _filter_annotation_preserved(row, claims)
+                _filter_annotation_preserved(row, claims, source=raw_source)
                 and candidate == _complete_claim(claim)
                 and (not heading_lines or heading_lines[1] == claim.text)
             )
@@ -1410,7 +1582,7 @@ def plain_structured_defects(
             # by the predicate. Recompute facts from all remaining fields.
             remainder = [cells[1]]
             if claims:
-                remainder.extend((claim.unit, claim.conditions[1], claim.scope))
+                remainder.extend((claim.unit, *claim.conditions[1:], claim.scope))
                 if any(any(_facts_plain(field)) for field in (claim.unit, claim.scope)):
                     codes.append("FORMULA_OR_UNIT_DRIFT")
             candidate_facts = _facts_plain("\n".join(remainder))
@@ -1426,15 +1598,51 @@ def plain_structured_defects(
             codes.append("FORMULA_OR_UNIT_DRIFT")
     if before and after and not after <= before:
         codes.append("FORMULA_OR_UNIT_DRIFT")
+    if (
+        not expressions
+        and not allow_subset
+        and calls
+        and ((raw_source and text in raw_source) or re.fullmatch(r"[A-Za-z_]\w*\(.*\)", text))
+        and any(name.isascii() for _, name, _ in calls)
+    ):
+        codes.append("FORMULA_OR_UNIT_DRIFT")
+    # A contiguous prose literal can start inside the CJK token captured as
+    # a call name. Compare against its enclosing spelling before folding.
+    if raw_source and text in raw_source and calls and not allow_subset:
+        if (
+            allow_prose_parenthetical
+            and text != raw_source
+            and "|" not in raw_source
+            and all(_CJK_HEAD.fullmatch(name) for _, name, _ in calls)
+            and not _SQL_CONTEXT.search(text)
+            and not _raw_executable_calls(raw_source)
+        ):
+            assertion = _claim_fields(claims[0])[0] if claims and len(claims) == 1 else candidate
+            if assertion.strip() == text.strip() and text in candidate and expressions == calls:
+                annotations = True
+            elif regions := [
+                m[0] for m in _PROSE_REGION.finditer(raw_source) if text in m[0] or m[0] in text
+            ]:
+                if (
+                    text not in assertion
+                    or text not in candidate
+                    or not all(region in assertion and region in candidate for region in regions)
+                ):
+                    codes.append("FORMULA_OR_UNIT_DRIFT")
+                elif expressions == _facts_plain(raw_source)[1]:
+                    calls = expressions
+                    annotations = True
     # Preserve raw arguments at every nesting depth before NFKC can merge tokens.
-    original = raw_source if raw_source is not None else text
     if calls & expressions and _COMPAT_DIGIT.search(original + candidate):
         raw_src = _raw_executable_calls(original)
         raw_cand = _raw_executable_calls(candidate)
         if not (raw_cand <= raw_src if allow_subset else raw_src == raw_cand):
             codes.append("FORMULA_OR_UNIT_DRIFT")
-    if allow_prose_parenthetical and any(not name.isascii() for _, name, _ in calls):
-        original = raw_source if raw_source is not None else text
+    if (
+        allow_prose_parenthetical
+        and not annotations
+        and any(not name.isascii() for _, name, _ in calls)
+    ):
         local = _local_qualification(original, claims)
         if not local and claims and any(hasattr(claim, "assertion") for claim in claims):
             # Missing source calls and additional executable calls are independent.
