@@ -2192,12 +2192,16 @@ def _negation_preserved(
     def related(value):
         return bool(terms & _terms(value))
 
+    def polarity_text(value):
+        text = project_markdown(value)
+        return _SQL_STRING.sub(" ", text) if proved_rows else text
+
     direct = [
-        project_markdown(t)
+        polarity_text(t)
         for m in linked
         for t in (m.summary_claim, *m.conditions, m.applicable_scope)
     ]
-    exceptions = [project_markdown(t) for m in linked for t in m.exceptions]
+    exceptions = [polarity_text(t) for m in linked for t in m.exceptions]
     if any(
         related(t)
         and re.search(r"\b(?:include\w*|allow\w*|accept\w*)\b|计入|包括|纳入", t, re.I)
@@ -2233,39 +2237,36 @@ def _complete_comparison_node(expr):
             stack.append(node.this)
         elif isinstance(node, exp.Connector):
             stack.extend((node.expression, node.this))
-        elif not _complete_predicate_leaf(node):
+        elif not isinstance(node, exp.Predicate):
+            return False
+    # sqlglot can nest a predicate inside a function, tuple or arithmetic operand.
+    for node in expr.walk():
+        if (
+            isinstance(node, exp.Star)
+            and not (isinstance(node.parent, exp.Count) and node.parent.this is node)
+        ) or (isinstance(node, exp.Tuple) and not node.expressions):
+            return False
+        if isinstance(node, exp.Predicate) and not _complete_predicate_leaf(node):
             return False
     return True
 
 
 def _complete_predicate_leaf(expr):
-    if not isinstance(expr, exp.Predicate) or expr.this is None:
+    if expr.this is None:
         return False
     if isinstance(expr, exp.In):
-        operands = [expr.this, *expr.expressions]
-        if not expr.expressions:
-            return False
-    elif isinstance(expr, exp.Between):
-        operands = [expr.this, expr.args.get("low"), expr.args.get("high")]
-    else:
-        operands = [expr.this, expr.expression]
-    for raw in operands:
-        if raw is None:
-            return False
-        operand = raw.unnest()
-        if operand.is_star or (
-            isinstance(operand, exp.Tuple)
-            and (
-                not operand.expressions
-                or any(item.unnest().is_star for item in operand.expressions)
-            )
-        ):
-            return False
-    return True
+        return bool(expr.expressions) and None not in expr.expressions
+    if isinstance(expr, exp.Between):
+        return expr.args.get("low") is not None and expr.args.get("high") is not None
+    return expr.expression is not None
 
 
 def _complete_comparison(predicate_cell):
-    tree = _sql_expression(_cell_content(predicate_cell))
+    predicate = _cell_content(predicate_cell)
+    # Missing arguments disappear from the parsed expression list.
+    if re.search(r"\(\s*,|,\s*[,)]", _predicate_syntax(predicate)):
+        return False
+    tree = _sql_expression(predicate)
     return tree is not None and _complete_comparison_node(tree)
 
 
@@ -2451,8 +2452,11 @@ def _annotation_matches(value, forms):
 _NOTE_SEPARATOR = re.compile(r"\s*[;；,，、:：|—]\s*|\s+-\s+|\s+")
 
 
+_SQL_STRING = re.compile(r"'(?:''|[^'\n])*'|\"(?:\"\"|[^\"\n])*\"")
+
+
 def _predicate_syntax(text):
-    return re.sub(r"'(?:''|[^'\n])*'|\"(?:\"\"|[^\"\n])*\"|`(?:``|[^`\n])*`", "__Q__", text)
+    return re.sub(_SQL_STRING.pattern + r"|`(?:``|[^`\n])*`", "__Q__", text)
 
 
 def _safe_separator(separator, note):
@@ -3369,15 +3373,28 @@ _HEADING_PREFIX = re.compile(r"^ {0,3}#{1,6}[ \t]+")
 _CIRCLED_ORDINAL = re.compile(r"[①-⑳]")
 
 
-_EXEC_HEADING_OWNER = re.compile(
-    r"(?:^|[\s.:：，,;；、—–=<>+\-*/])[A-Za-z_][A-Za-z_0-9]*\s*$"
-)
+def _is_executable_heading(body):
+    """Only outer calls own the heading. Prose may contain nested examples."""
+    text = _INLINE_TOKEN.sub("?", body)
+    depth = 0
+    for token in re.finditer(r"(?<![A-Za-z_0-9])[A-Za-z_][A-Za-z_0-9]*\s*[(（]|[()（）]", text):
+        if token[0][-1] in ")）":
+            depth = max(0, depth - 1)
+            continue
+        if not depth and len(token[0]) > 1:
+            # A fullwidth pair can qualify an ASCII section label with Chinese prose.
+            if token[0].endswith("(") or not re.match(
+                r"\s*[\u3400-\u9fff][\u3400-\u9fff，。、；：①-⑳\s]*）", text[token.end() :]
+            ):
+                return True
+        depth += 1
+    return False
 
 
 def _heading_parts(body):
-    """Find a single outer prose pair without splitting quoted or nested calls."""
+    """Find a single outer pair without splitting quoted or nested calls."""
     match = re.fullmatch(r"([^()（）\n]+)([（(])(.+)([）)])", body)
-    if not match or (match[2] == "(" and _EXEC_HEADING_OWNER.search(match[1])):
+    if not match:
         return None
     pairs = {"(": ")", "（": "）"}
     if pairs[match[2]] != match[4]:
@@ -3396,7 +3413,7 @@ def _heading_ordinal_preserved(source, summary):
     rendered = _HEADING_PREFIX.sub("", summary).strip()
     if parts := _heading_parts(body):
         owner, content = parts
-        if _EXEC_HEADING_OWNER.search(owner):
+        if _is_executable_heading(body):
             return rendered == body
         forms = _presentations(owner, content)
         if not owner.endswith((" ", "\t")):
@@ -3605,7 +3622,7 @@ def trace_defects(
         )
         proved_neighbors = set()
         note_value = None
-        if o.kind in {"FACT", "SCOPE", "FILTER", "CLASSIFICATION", "BOUNDARY"}:
+        if o.kind in {"FACT", "SCOPE", "FILTER", "CLASSIFICATION", "BOUNDARY", "CONDITION"}:
             note_value = getattr(o, "value_or_operator", None)
         if (
             table_predicate
@@ -3773,6 +3790,8 @@ def trace_defects(
                 negative_source = _assertion_view(o.value_or_operator) if lit_norm else assertion
         if rendering is not None and o.kind == "FILTER":
             negative_source = lit_norm or rendering
+        if rendering is not None:
+            negative_source = _SQL_STRING.sub(" ", negative_source)
         if (
             placeholder_rows is not None
             and (o.kind in {"NEGATION", "EXCEPTION"} or o.polarity == "EXCLUDED")
@@ -3879,24 +3898,37 @@ def trace_defects(
         if rendering is not None and note_value:
             ev = anchor(o.id)
             row = rows.get(ev.end_line)
-            proved_note = (
+            if (
                 row is not None
                 and ev.start_line in row.starts
                 and len(row.cells) == 2
-                and _complete_comparison(row.cells[0])
                 and _matches_note_value(_cell_content(row.cells[1]), note_value)
-                and all(
-                    _complete_predicate_note(
-                        claim.summary_claim.strip(), *map(_cell_content, row.cells)
+            ):
+                if not _complete_comparison(row.cells[0]):
+                    if o.kind == "CONDITION":
+                        drift = True
+                else:
+                    proved_note = all(
+                        _complete_predicate_note(
+                            claim.summary_claim.strip(), *map(_cell_content, row.cells)
+                        )
+                        for claim in predicate_claims
                     )
-                    for claim in predicate_claims
-                )
-            )
+        literal_source = lit_norm
+        if len(linked) == 1 and (o.id, id(linked[0]), o.source_span) in authenticated_headings:
+            body = _HEADING_PREFIX.sub("", o.source_span).strip()
+            if o.value_or_operator in (body, o.source_span):
+                if _is_executable_heading(body):
+                    if o.kind == "FACT":
+                        drift = True
+                elif _heading_ordinal_preserved(o.source_span, linked[0].summary_claim):
+                    # Recover the Markdown prefix only for a complete, preserved heading.
+                    literal_source = original
         if proved_note:
             calls = ((original, related_text, norm_intervals, related_claims),)
         elif lit_norm and _extract_calls(lit_norm):
             calls = (
-                (lit_norm, local_text, None, linked),
+                (literal_source, local_text, None, linked),
                 (original, related_text, norm_intervals, related_claims),
             )
         else:
