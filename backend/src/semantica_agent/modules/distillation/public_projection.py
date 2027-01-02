@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from urllib.parse import unquote
 
 from semantica_agent.modules.semantics.extensions import mask_title_separators, rule_has_expression
+from semantica_agent.modules.semantics.validator import StrictYamlError, load_strict_yaml
 from semantica_agent.semantic_audit.grounding import validate_public_content
 from semantica_agent.semantic_audit.public_text import (
     contains_sql_arithmetic,
@@ -20,6 +21,65 @@ from semantica_agent.semantic_audit.public_text import (
 class PublicProse:
     text: str
     removed_destinations: tuple[str, ...]
+
+
+_KEY_PATH = re.compile(r"`([A-Za-z_][A-Za-z_0-9]*)\.([A-Za-z_][A-Za-z_0-9]*)`")
+
+
+def frontmatter_mapping(lines):
+    """Return the closing line and mapping only for an opening YAML block."""
+    if not lines or lines[0] != "---":
+        return None
+    try:
+        end = lines.index("---", 1)
+        data = load_strict_yaml("\n".join(lines[1:end]))
+    except (StrictYamlError, ValueError):
+        return None
+    return end + 1, data
+
+
+def project_frontmatter(rule, excerpts, metadata, restricted):
+    """Replace only evidenced inline references in prose, preserving the private rule."""
+    if rule.formula or rule.statement_type == "formula" or not excerpts:
+        return None
+    projected = []
+    changed = False
+    for text in (rule.assertion, *rule.conditions):
+        keys = _KEY_PATH.findall(text)
+        if keys:
+            changed = True
+            # Keep the operand in place while checking SQL context.
+            context = unicodedata.normalize("NFKC", _KEY_PATH.sub(" placeholder_id ", text))
+            public_context = unicodedata.normalize("NFKC", _KEY_PATH.sub(" x ", text))
+            if (
+                rule_has_expression(context)
+                or unsafe_public_text(public_context)
+                or re.search(
+                    r"\b(?:NOT|AND|OR|DIV|MOD|XOR|DISTINCT|SELECT)\b|%",
+                    context,
+                    re.I | re.ASCII,
+                )
+            ):
+                return None
+            prose = _KEY_PATH.sub("", text)
+            if (not all(text in excerpt for excerpt in excerpts)
+                    or not any(char.isalpha() for char in prose)
+                    or re.search(r"[`=<>+*/^()\[\]{}|\\-]", unicodedata.normalize("NFKC", prose))
+                    or re.search(r"\.`|`\.[\w`]", text, re.ASCII)
+                    or unsafe_public_text(prose) or rule_has_expression(prose)):
+                return None
+            for parent, child in keys:
+                nested = metadata.get(parent)
+                if (not isinstance(nested, dict) or child not in nested
+                        or parent.casefold() in restricted or child.casefold() in restricted
+                        or f"{parent}.{child}".casefold() in restricted):
+                    return None
+            text = _KEY_PATH.sub("前文元数据项", text)
+        projected.append(text)
+    if not changed:
+        return None
+    public = rule.model_copy(update={"assertion": projected[0], "conditions": projected[1:]})
+    return public if attributed_fields_safe(public, restricted) else None
 
 
 def _closing(text: str, start: int, left: str, right: str) -> int | None:
