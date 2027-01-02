@@ -73,6 +73,7 @@ _ABBREVIATED_AGGREGATE = re.compile(
     rf"{_AGG_METHOD}\s*\(\s*(?:\.\.\.|…)\s*\)|聚合[ \t]*[:：][ \t]*`?{_AGG_METHOD}[ \t]*\(",
     re.I | re.ASCII,
 )
+_CAPTION_SCOPES = frozenset({"计算表达式", "公式", "formula", "calculation"})
 _STRUCTURAL_TITLE = re.compile(
     r"计算表达式|公式|WHERE[ \t]*过滤条件|涉及字段|涉及表|聚合方式|时间语义|"
     r"维度可拆解性|维度|字段|来源|元数据|物理粒度|粒度|"
@@ -396,6 +397,8 @@ def _blocked_line(anchor, number, dropped, excluded):
 
 
 def _requires_heading_proof(headings, scope, *, claims=()):
+    if scope.casefold() in _CAPTION_SCOPES:
+        return True
     # Legacy document-wide declarations may have flat H2 sections without an H1,
     # or reside entirely in a document preamble before the first H1.
     if not headings:
@@ -446,8 +449,43 @@ def _blocked_source(claim, dropped, excluded, headings=None):
     return _blocked_headings(claim, dropped, excluded, headings)
 
 
+def _adjacent_formula(raw_lines, heading, start, end, rule):
+    # Inspect the prefix inside a wide anchor as well as the gap before it.
+    if heading >= start or end > len(raw_lines):
+        return False
+    lines = (n for n in range(heading + 1, end + 1) if raw_lines[n - 1].strip())
+    first = next(lines, None)
+    fence = None
+    if first and (opening := re.fullmatch(r" {0,3}(`{3,}[^`]*|~{3,}.*)", raw_lines[first - 1])):
+        fence = opening[1][0] * len(re.match(r"[`~]+", opening[1])[0])
+        first = next(lines, None)
+    if not first or first < start:
+        return False
+    body = list(raw_lines[first - 1 : end])
+    while body and not body[-1].strip():
+        body.pop()
+    if fence and body and re.fullmatch(rf" {{0,3}}{re.escape(fence)}[ \t]*", body[-1]):
+        body.pop()
+    expression = "\n".join(body).strip()
+    if expression.startswith("`") and expression.endswith("`") and expression.count("`") == 2:
+        expression = expression[1:-1].strip()
+    collapsed = " ".join(expression.split())
+    return any(
+        value and (expression == value.strip() or collapsed == " ".join(value.split()))
+        for value in (rule.formula, verified_aggregate_expression(rule))
+    )
+
+
 def _presentation_peer(
-    peer, formulas, raw_lines, headings, *, aliases=(), dropped=(), excluded=(), multiple=False,
+    peer,
+    formulas,
+    raw_lines,
+    headings,
+    *,
+    aliases=(),
+    dropped=(),
+    excluded=(),
+    multiple=False,
 ):
     """Prove one H1 occurrence and structural ancestry at every frozen span."""
     if not headings or not peer.sources or not formulas:
@@ -455,9 +493,13 @@ def _presentation_peer(
     owner = formulas[0].statement
     scope = owner.applicable_scope
     origin = _document(peer)
-    if not origin or _unsettled(peer) or any(
-        _document(f) != origin or _unsettled(f) or f.statement.applicable_scope != scope
-        for f in formulas
+    if (
+        not origin
+        or _unsettled(peer)
+        or any(
+            _document(f) != origin or _unsettled(f) or f.statement.applicable_scope != scope
+            for f in formulas
+        )
     ):
         return False
     names = {owner.target.casefold(), *aliases}
@@ -468,22 +510,54 @@ def _presentation_peer(
     # A document-wide scope names no title. It still needs one unambiguous H1
     # and the same verified ancestry for every occurrence.
     document_wide = scope in ("全部", "不适用") and peer.statement.applicable_scope == scope
-    roots = [
-        n for n, (level, title) in headings.items()
-        if level == 1 and structural_scope_matches(
-            title if document_wide else scope, title, owner.target
-        )
-    ]
-    if len(roots) != 1 or multiple:
+    if multiple:
         return False
-    root = roots[0]
+    qualified_roots = [
+        n
+        for n, (level, title) in headings.items()
+        if level == 1
+        and structural_scope_matches(title if document_wide else scope, title, owner.target)
+    ]
+    if len(qualified_roots) == 1:
+        caption = False
+        root = qualified_roots[0]
+    elif not qualified_roots and scope.casefold() in _CAPTION_SCOPES:
+        caption = True
+        roots = [n for n, (level, _) in headings.items() if level == 1]
+        if len(roots) != 1 or (0, "=") in headings.values():
+            return False
+        root = roots[0]
+        # A caption identifies the formula section, never the document owner.
+        # Require the target itself as the title or its whole qualified suffix.
+        rule = peer.statement
+        if (
+            len(formulas) != 1
+            or rule.target != owner.target
+            or getattr(rule, "effective_from", None) != owner.effective_from
+            or getattr(rule, "effective_to", None) != owner.effective_to
+        ):
+            return False
+        title = headings[root][1]
+        prefix = re.split(r"[:：]| - |[（(]", title, maxsplit=1)[0]
+        if title != owner.target and (
+            prefix == title or not structural_scope_matches(prefix, title, owner.target)
+        ):
+            return False
+    else:
+        return False
+    formula_coords = set()
     for claim in [*formulas, peer]:
         if _blocked_source(claim, dropped, excluded):
             return False
         for source in claim.sources:
             if not _original(source, raw_lines):
                 return False
-            start, end = source.anchor["start_line"], source.anchor["end_line"]
+            anchor = source.anchor
+            start, end = anchor["start_line"], anchor["end_line"]
+            if caption and claim is not peer:
+                formula_coords.add((anchor["doc_id"], anchor["version_id"], start, end))
+                if len(formula_coords) != 1:
+                    return False
             # Walking backwards, only a shallower heading can enclose the current one.
             depth = 7
             child_scope = False
@@ -492,9 +566,14 @@ def _presentation_peer(
                     continue
                 level, title = headings[n]
                 if n > start:
-                    if claim is peer or level < 2 or not _presentation_title(title):
+                    if caption or claim is peer or level < 2 or not _presentation_title(title):
                         return False
                     continue
+                if caption and claim is not peer and depth == 7:
+                    if (level, title) != (2, scope) or not _adjacent_formula(
+                        raw_lines, n, start, end, owner
+                    ):
+                        return False
                 if level >= depth:
                     continue
                 if _blocked_line(source.anchor, n, dropped, excluded):
@@ -503,7 +582,8 @@ def _presentation_peer(
                     if root != n:
                         return False
                     if (
-                        claim is peer and not (document_wide or child_scope)
+                        claim is peer
+                        and not (document_wide or child_scope)
                         and not structural_scope_matches(
                             peer.statement.applicable_scope, title, owner.target
                         )
@@ -866,7 +946,7 @@ def _sections(text, *, headings=None):
                     ]
                 current = candidate or None
                 if headings is not None:
-                    headings[paragraph[0][0]] = (0, "")
+                    headings[paragraph[0][0]] = (0, "=" if content_line.startswith("=") else "")
                 paragraph.clear()
                 if current:
                     sections.setdefault(current, [])
