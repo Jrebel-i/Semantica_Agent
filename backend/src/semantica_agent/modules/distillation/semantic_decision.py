@@ -284,11 +284,18 @@ def _grounded_subject(match, test, allowed_subjects):
 _TAKE = re.compile(r"(?:当\s*)?(.+?)\s*时取\s*(.+)")
 _NOT_TRUE = r"(?:未为真|未判定?为真|不为真)"
 _FALSE_AND_NULL = r"(?:包括|含)\s*FALSE\s*和\s*NULL"
+_CASE_CONDITION = r"(?i:WHEN|CASE)\s+条件"
+_CASE_PREFIX = re.compile(r"(?i:CASE)\s+条件")
+_SQL_STRING_LITERAL = re.compile(r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"")
+_EXCLUSION_PROSE_HINT = re.compile(
+    r"(?:时|的记录)不计入\s*\S+|的记录不按\s*(?:(?:[\w`]+\.)*`[^`]+`|\S+?)\s*计入"
+)
 _SUM_FALLBACK = re.compile(
-    rf"(?:(?i:WHEN)\s+条件(?:{_NOT_TRUE}|为假或未知)"
+    rf"(?:{_CASE_CONDITION}(?:{_NOT_TRUE}|为假或未知)"
     rf"|(?P<column>.+?)\s*的\s*(?i:IN)\s*判[断定]"
     rf"(?:{_NOT_TRUE}|未返回\s*TRUE\s*(?:（{_FALSE_AND_NULL}）|\({_FALSE_AND_NULL}\))))"
-    r"时\s*[,，]\s*(?P<action>.+)"
+    r"时\s*[,，]\s*(?P<action>.+)",
+    re.S,
 )
 _NON_TRUE = re.compile(
     r"(?:当\s*|(?i:WHEN)\s+)(.+?)\s*(?:未判定?为真|不为真|未成立或为未知)时\s*[,，]\s*(.+)"
@@ -318,6 +325,7 @@ def prove_case_fallback(
     agg_kind=None,
     allowed_subjects=frozenset(),
     allow_named_column=False,
+    allow_case_wording=False,
 ) -> str | None:
     """Prove an entire annotation against one parsed CASE, including SQL UNKNOWN."""
     value = re.escape(fallback)
@@ -332,9 +340,11 @@ def prove_case_fallback(
     ):
         return None
     item = item.strip()
+    if not allow_case_wording and _CASE_PREFIX.match(item):
+        return None
     clause = rf"(?i:ELSE)\s+{value}"
     if re.fullmatch(clause, item) or re.fullmatch(
-        rf"(?i:WHEN)\s+条件{_NOT_TRUE}时\s*[,，]\s*{clause}。?", item
+        rf"{_CASE_CONDITION}{_NOT_TRUE}时\s*[,，]\s*{clause}。?", item
     ):
         return "complete"
     # The caller has isolated one searched WHEN. A named IN must describe
@@ -511,7 +521,7 @@ def prove_case_complementary_prose(
         return False
     operand = re.escape(then_expr.sql(dialect="doris"))
     match = re.fullmatch(
-        rf"(.+?)\s*(?:时不计入\s*{operand}|的记录不计入\s*{operand}"
+        rf"(.+?)\s*(?:时不计入\s*{operand}|的记录(?:不计入\s*{operand}|不按\s*{operand}\s*计入)"
         r"(?:\s*[,，]\s*其贡献值?为\s*(?P<value>-?[0-9]+(?:\.[0-9]+)?))?[。.]?)",
         item.strip(),
         re.S,
@@ -535,7 +545,7 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
             _looks_like_fallback(e)
             or _SUM_FALLBACK.fullmatch(e.strip())
             or _NON_TRUE.fullmatch(e.strip())
-            or (_sql_expression(e) is None and re.search(r"(?:时|的记录)不计入\s*\S+", e))
+            or _EXCLUSION_PROSE_HINT.search(_SQL_STRING_LITERAL.sub("''", e))
             or (_sql_expression(e) is None and _TAKE.fullmatch(e.strip()))
             for e in (*claim.exceptions, *claim.conditions)
         ):
@@ -562,6 +572,7 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
             agg_kind=agg_kind,
             allowed_subjects=allowed_subjects,
             allow_named_column=True,
+            allow_case_wording=True,
         )
 
     conditions = tuple(c for c in claim.conditions if coverage_of(c) != "complete")
