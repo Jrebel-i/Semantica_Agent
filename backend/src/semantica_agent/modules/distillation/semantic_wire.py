@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Annotated, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from semantica_agent.modules.documents.parser import _MD_HEADING_RE
 from semantica_agent.modules.documents.statements import _MD_TABLE_SEP_RE, table_cells
@@ -62,6 +62,18 @@ class WireRule(Record):
     grain: _WireLabel | None = None
     conditions: list[_Clause] = Field(default_factory=list, max_length=64)
     exceptions: list[_Clause] = Field(default_factory=list, max_length=64)
+
+    @model_validator(mode="before")
+    @classmethod
+    def missing_context(cls, data):
+        # Keep the advertised wire schema intact. Missing values still need grounding.
+        if isinstance(data, Mapping):
+            data = dict(data)
+            for field in _CONTEXT_FIELDS:
+                value = data.get(field)
+                if value is None or (isinstance(value, str) and not value.strip()):
+                    data[field] = "未说明"
+        return data
 
 
 WireStatement = Annotated[Narrative | WireRule, Field(discriminator="statement_type")]
@@ -160,8 +172,13 @@ def _context_fragments(source: dict):
     raw = raw if isinstance(raw, Mapping) else {}
     subject = _project_document_context(raw.get("document_context"))
     attribution = [subject["subject"]] if subject else []
-    affirmative = [source["text"]]
+    owned = source["text"]
+    affirmative = [owned]
     exclusions = []
+    if "\n" not in owned and _MD_HEADING_RE.fullmatch(owned) and _unsafe_heading(owned):
+        affirmative = [""]
+        exclusions.append(owned)
+        attribution.append(owned)
     rows = raw.get("heading_path")
     if not isinstance(rows, list | tuple):
         rows = ()
@@ -171,7 +188,9 @@ def _context_fragments(source: dict):
         if not _line_pair(row) or len(row[1]) > _MAX_READONLY_CONTEXT_BYTES:
             continue
         text = row[1]
-        if not safe_context_line(text, heading=True) or validate_public_content([text]):
+        if _unsafe_heading(text):
+            attribution.append(text)
+            exclusions.append(text)
             continue
         if is_yaml_parent_line(text):
             attribution.append(text)
@@ -276,13 +295,15 @@ def _project_readonly_context(raw) -> dict:
 
 
 class Stage2EvidenceIndex(EvidenceIndex):
-    def __init__(self, sources):
+    def __init__(self, sources, *, target: str | None = None):
+        self.target = target
         sources = tuple(sources)
         super().__init__(_span(source) for source in sources)
         self.mentions = {
             s["id"]: {f"u{i}": m["mention_id"] for i, m in enumerate(s["mentions"], 1)}
             for s in sources
         }
+        self.sources = {s["id"]: s for s in sources}
         self.context_fragments = {}
         self.exclusions = {}
         self.attribution = {}
@@ -315,17 +336,37 @@ class Stage2EvidenceIndex(EvidenceIndex):
                 projected = {k: v for k, v in mention.items() if v and not k.startswith("_")}
                 projected["mention_id"] = alias
                 for field in _CONTEXT_FIELDS:
-                    if not self.grounds_context(key, projected.get(field)):
+                    if not self.grounds_context(
+                        key, projected.get(field), field=field, strict_recovery=True
+                    ):
                         projected.pop(field, None)
                 data["mentions"].append(projected)
         return data
 
-    def grounds_context(self, source_id, value):
-        return _specific(value) and _grounded_context_value(
+    def grounds_context(self, source_id, value, *, field=None, strict_recovery: bool = False):
+        if not _specific(value):
+            return False
+        owned, *headings = self.context_fragments[source_id]
+        if field == "business_domain":
+            # A linked mention alone cannot turn an inherited section into a domain.
+            headings = [h for h in headings if not h.startswith("##")]
+        if not _grounded_context_value(
             value,
-            *self.context_fragments[source_id],
+            owned,
+            *headings,
             exclusion_only=self.exclusions[source_id],
-            source_in_table=self.table_context.get(source_id, False),
+            source_in_table=self.table_context[source_id],
+        ):
+            return False
+        if not strict_recovery or field != "applicable_scope" or _grounded_context_value(
+            value, owned, source_in_table=self.table_context[source_id]
+        ):
+            return True
+        # Legacy fragments can be bare labels. Never project a clipped heading as a scope.
+        label = value.strip()
+        return _nominal_label(label) and any(
+            (match[2] if (match := _MD_HEADING_RE.fullmatch(text)) else text) == label
+            for text in headings
         )
 
     def claim_evidence(self, claim):
@@ -511,16 +552,112 @@ def _context_match(
     return saw_affirmative
 
 
+_HEADING_EXCLUSION = re.compile(
+    r"并非|不是|不适用|不用于|不包括|不包含|不计入|不涉及|不参与|不纳入|未纳入|"
+    r"不统计|未统计|不支持|排除|除外|以外|之外|剔除|去除|去掉|过滤掉|除了|废弃|禁用|禁止|不得|不作为|"
+    r"\b(?:out\s+of\s+scope|not|no|never|without|except\w*|exclud\w*|omit\w*|non|"
+    r"deprecated|forbidden|prohibited|none)\b"
+)
+_NON_NOMINAL = re.compile(
+    r"[乘除]|加上|减去|相加|相减|比值|比率|之商|之比|占比|之和|之差|公式|计算|"
+    r"(?:满|达|超|低|少|多|限)\d|\d+(?:元|次|天|日|月|年|小时|分钟|%|倍|件|单|个|人|万|千|百)|"
+    r"若|如果|当|仅|条件|适用于|限定|满足|达到|超过|低于|大于|小于|等于|至少|至多|时$|"
+    r"或|以及|且|与|二选一|任选其一|"
+    r"\b(?:divided|multiplied|plus|minus|times|ratio|sum|avg|count|min|max|formula|expression|"
+    r"calculation|when|if|unless|while|after|before|until|only|where|provided|given|and|or|nor|"
+    r"in|between|like|is|select|from|case|then|else|over|under|above|below|at\s+(?:least|most))\b"
+)
+
+
+def _unsafe_heading(text):
+    visible = unicodedata.normalize("NFKC", _visible_context_text(text)).casefold()
+    return bool(
+        not safe_context_line(text, heading=True)
+        or validate_public_content([text])
+        or _HEADING_EXCLUSION.search(visible)
+        or _CONTEXT_PAREN_EXCLUSION_RE.search(visible)
+        or re.search(r"\b[a-z0-9]+(?:-[a-z0-9]+)+-\d+\b", visible)
+    )
+
+
+def _nominal_label(value):
+    folded = unicodedata.normalize("NFKC", value).casefold()
+    return (
+        len(value) <= 256
+        and _specific(value)
+        and bool(re.fullmatch(r"[^\W\d_][^\W_]*(?: [^\W_]+)*", folded))
+        and not _NON_NOMINAL.search(folded)
+        and not _HEADING_EXCLUSION.search(folded)
+        and not _CONTEXT_PREFIX_NEGATION_RE.search(folded)
+        and safe_context_line(value)
+    )
+
+
+def _scope_supported(index, key, value, *, path=None, strict_recovery: bool = True):
+    if not index.grounds_context(
+        key, value, field="applicable_scope", strict_recovery=strict_recovery
+    ):
+        return False
+    owned = index.context_fragments[key][0]
+    if _grounded_context_value(value, owned, source_in_table=index.table_context[key]):
+        return True
+    # Recovery also requires a complete path, including ancestors omitted from hints.
+    if path is None:
+        context = _project_readonly_context(index.sources[key].get("readonly_context"))
+        path = context.get("heading_path")
+    return bool(path) and not any(_unsafe_heading(text) for _, text in path)
+
+
+def _section_scope(index, key):
+    source = index.sources[key]
+    path = _project_readonly_context(source.get("readonly_context")).get("heading_path", ())
+    if not path or path[-1][0] >= source["anchor"]["start_line"]:
+        return None
+    # A single section may follow one H1. YAML parents and malformed paths are ineligible.
+    if len(path) > 2 or (len(path) == 2 and not re.match(r"^#\s", path[0][1])):
+        return None
+    text = path[-1][1]
+    heading = _MD_HEADING_RE.fullmatch(text)
+    if not heading or heading[1] == "#" or text not in index.context_fragments[key][1:]:
+        return None
+    value = heading[2]
+    if _nominal_label(value) and _scope_supported(index, key, value, path=path):
+        return value
+    return None
+
+
+def _explicit_context_supported(index, key, field, value):
+    folded = unicodedata.normalize("NFKC", value).casefold().strip()
+    echoes = [
+        hint
+        for hint in index.attribution[key]
+        if _context_match(folded, hint, strict_compound=False) is not None
+    ]
+    if not echoes or index.grounds_context(key, value, field=field):
+        return True
+    # An explicit section name may share a token with a longer document title.
+    # Only that overlap is independent of the attribution, never a full subject echo.
+    if field != "business_domain":
+        return False
+    raw = index.sources[key].get("readonly_context")
+    if not isinstance(raw, Mapping) or not raw.get("document_context"):
+        return False
+    if any(is_yaml_parent_line(h) for h in echoes):
+        return False
+    titles = {unicodedata.normalize("NFKC", h).casefold().lstrip("# \t") for h in echoes}
+    return (
+        len(titles) == 1
+        and folded != next(iter(titles))
+        and _scope_supported(index, key, value, strict_recovery=False)
+    )
+
+
 def _resolve_rule_context(data, source_id, mention_ids, index):
     resolved = dict(data)
     for field in _CONTEXT_FIELDS:
         value = resolved.get(field)
         if _specific(value):
-            folded = unicodedata.normalize("NFKC", value).casefold().strip()
-            if any(
-                _context_match(folded, hint, strict_compound=False) is not None
-                for hint in index.attribution[source_id]
-            ) and not index.grounds_context(source_id, value):
+            if not _explicit_context_supported(index, source_id, field, value):
                 resolved[field] = None
             continue
         values = []
@@ -528,11 +665,18 @@ def _resolve_rule_context(data, source_id, mention_ids, index):
             value = index.mention_context.get((source_id, mention_id), {}).get(field)
             if index.grounds_context(source_id, value):
                 values.append(value.strip())
-        unique = {
-            unicodedata.normalize("NFKC", value).casefold(): value for value in values
-        }
+        unique = {unicodedata.normalize("NFKC", value).casefold(): value for value in values}
         if len(unique) == 1:
-            resolved[field] = next(iter(unique.values()))
+            # Check role eligibility after ambiguity so conflicting hints stay unresolved.
+            value = next(iter(unique.values()))
+            if field == "applicable_scope":
+                supported = _scope_supported(index, source_id, value)
+            else:
+                supported = index.grounds_context(source_id, value, field=field)
+            if supported:
+                resolved[field] = value
+        elif not unique and field == "applicable_scope":
+            resolved[field] = _section_scope(index, source_id)
     return resolved
 
 
@@ -625,7 +769,79 @@ class MentionValidationError(ValueError):
         self.subtype = subtype
 
 
-def normalize_extract_with_validation(wire: Stage2ExtractWireV3, index: Stage2EvidenceIndex):
+_IDENTITY_TITLE = re.compile(r"(?:(?:口径变体|指标变体|指标|主题)[：:][ \t]*)?([^：:]+)")
+
+
+def _recover_heading_identity(wire, index, *, target: str | None = None):
+    """Append an ordinary wire claim only for an unambiguous, complete owned H1."""
+    if not wire.pending or len(wire.claims) >= 128:
+        return wire
+    titles = {}
+    for key, source in index.sources.items():
+        text = source["text"]
+        if not text.startswith("# ") or len(text) > 512 or not text.isprintable():
+            continue
+        heading = _MD_HEADING_RE.fullmatch(text)
+        if heading and (title := _IDENTITY_TITLE.fullmatch(heading[2])):
+            titles[key] = (heading[2], title[1])
+    if len(titles) != 1:
+        return wire
+    key, (body, label) = next(iter(titles.items()))
+    source = index.sources[key]
+    anchor = source["anchor"]
+    mentions = source["mentions"]
+    if (
+        sum(row.source_id == key for row in wire.pending) != 1
+        or any(c.source_id == key for c in wire.claims)
+        or any(item.source_id == key for item in wire.unresolved_subterms)
+        or len(mentions) != 1
+        or anchor["start_line"] != anchor["end_line"]
+        or anchor.get("start_offset") is not None
+        or anchor.get("end_offset") is not None
+        or not index.context_fragments[key][0]
+        or not _nominal_label(label)
+        or not index.grounds_context(key, label)
+    ):
+        return wire
+    # A source-local mention can confirm a target but cannot establish it.
+    term = mentions[0].get("normalized_term")
+    effective_target = (
+        target or index.target or source.get("target")
+        or (wire.claims[0].rule.target if wire.claims else None)
+    )
+    if (
+        not effective_target
+        or label != effective_target
+        or (term and term != effective_target)
+        or any(c.rule.target != effective_target for c in wire.claims)
+    ):
+        return wire
+    # The H1 names both the subject and the extent of this identity alone.
+    claim = Stage2WireClaim(
+        source_id=key,
+        lines=[anchor["start_line"], anchor["end_line"]],
+        rule=WireRule(
+            target=label,
+            object=label,
+            assertion=body,
+            statement_type="definition",
+            business_domain=label,
+            applicable_scope=label,
+        ),
+    )
+    return wire.model_copy(
+        update={
+            "claims": [*wire.claims, claim],
+            "pending": [row for row in wire.pending if row.source_id != key],
+        }
+    )
+
+
+def normalize_extract_with_validation(
+    wire: Stage2ExtractWireV3, index: Stage2EvidenceIndex, *, target: str | None = None
+):
+    original_count = len(wire.claims)
+    wire = _recover_heading_identity(wire, index, target=target)
     prepared = []
     counts = Counter()
     unresolved = {}
@@ -672,7 +888,7 @@ def normalize_extract_with_validation(wire: Stage2ExtractWireV3, index: Stage2Ev
         )
 
     for item in wire.physical_evidence:
-        if item.claim_index >= len(wire.claims):
+        if item.claim_index >= original_count:
             raise ValueError("INVALID_CLAIM_INDEX")
         claim = wire.claims[item.claim_index]
         key = claim.source_id
@@ -707,8 +923,10 @@ def normalize_extract_with_validation(wire: Stage2ExtractWireV3, index: Stage2Ev
     return normalized, validation_candidate
 
 
-def normalize_extract(wire: Stage2ExtractWireV3, index: Stage2EvidenceIndex):
-    normalized, _ = normalize_extract_with_validation(wire, index)
+def normalize_extract(
+    wire: Stage2ExtractWireV3, index: Stage2EvidenceIndex, *, target: str | None = None
+):
+    normalized, _ = normalize_extract_with_validation(wire, index, target=target)
     return normalized
 
 
