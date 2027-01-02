@@ -6,11 +6,17 @@ from copy import deepcopy
 from functools import cached_property
 
 from semantica_agent.modules.documents.semantic_extraction import (
+    _DEFINITION_KEYS as _EXTRACTION_KEYS,
+)
+from semantica_agent.modules.documents.semantic_extraction import (
     MAPPING_FIELDS,
+    _cell_content,
     _fold,
+    _is_delimiter_cells,
     _matches_mapping,
     _unquote_identifier,
 )
+from semantica_agent.modules.documents.statements import table_cells
 
 from .feedback import digest
 from .sql_variant_admission import (
@@ -45,51 +51,134 @@ _DEFINITION_KEYS = {
 }
 
 
+_ROLE = re.compile(
+    r"下单人|支付人|购买人|收款人|承运人|经办人|角色|(?<![a-z0-9_])role(?:_alias)?(?![a-z0-9_])",
+    re.I,
+)
+_FILTER = re.compile(r"筛选|过滤|仅限|(?<![a-z0-9_])(?:where|filter_predicate)(?![a-z0-9_])", re.I)
 _EXPRESSION = re.compile(
-    r"[+*/=×÷−<>]|\w\s*-\s*\w|公式|操作数|引用|例外|\b(?:sum|avg|min|max|count)\s*\(", re.I
+    r"[+*/=×÷−<>≤≥≠]|%(?=\s*\S)|[\w)]\s*-\s*[\w(]|公式|操作数|引用|例外|\b(?:sum|avg|min|max|count)\s*\("
 )
 
 
 def binding_expression(text):
-    return bool(_EXPRESSION.search(text))
+    return bool(_EXPRESSION.search(_fold(text).replace("`", "")))
+
+
+_UNSAFE_METADATA = re.compile(
+    r"表达式|计算|算法|条件|排除|或|"
+    r"(?<![a-z0-9_])(?:and|in|or|between|like|is\s+(?:not\s+)?null|formula|expression|filter|condition)(?![a-z0-9_])|"
+    r"(?<![a-z0-9_])[a-z_][a-z0-9_]*\s*\(|"
+    r"[a-z0-9_]\s*(?:[,;、|]|和|及|与)\s*[a-z_]"
+)
+_AGGREGATE = re.compile(r"(?:sum|avg|min|max|count)\s*\(\s*([a-z_][a-z0-9_]*)\s*\)", re.I)
+
+
+def unsafe_definition_value(text):
+    folded = _fold(text).replace("`", "").replace(r"\|", "|")
+    return bool(
+        _EXPRESSION.search(folded)
+        or _UNSAFE_METADATA.search(folded)
+        or _ROLE.search(folded)
+        or _FILTER.search(folded)
+    )
+
+
+def _definition_key(cell):
+    return _fold(cell).strip(" \t*_`:")
+
+
+def definition_row_role(line):
+    cells = table_cells(line, strict=True)
+    if len(cells) != 2:
+        return None
+    key = _definition_key(cells[0])
+    return _DEFINITION_KEYS.get(key) or next(
+        (role for role, pattern in _EXTRACTION_KEYS.items() if pattern.fullmatch(key)),
+        None,
+    )
+
+
+def definition_name_row(line):
+    return definition_row_role(line) == "name"
+
+
+def _table_lines(full_lines, indexes, section_id):
+    for index in indexes:
+        row = full_lines[index]
+        if isinstance(row, dict):
+            if row.get("section_id", section_id) != section_id:
+                break
+            if row.get("line_no", index + 1) != index + 1:
+                raise ValueError("定义映射行号不一致")
+            row = row.get("text")
+        if not isinstance(row, str):
+            raise ValueError("定义映射原文无效")
+        if "|" not in row:
+            break
+        yield row
 
 
 def definition_rows(text, *, full_lines=None, end_line=None, section_id=None):
-    """Parse one complete binding block. Never select an operand from a longer declaration."""
-    rows = []
-    for line in text.splitlines():
-        cells = line.strip().removeprefix("|").removesuffix("|").split("|")
-        key = _DEFINITION_KEYS.get(cells[0].strip()) if len(cells) >= 2 else None
-        rows.append((key, cells[1].strip() if len(cells) == 2 else ""))
-    keys = {key for key, _ in rows}
-    if len(keys & {"name", "table", "column"}) < 2:
+    """Require all three roles in the citation and check the entire table for conflicts."""
+    if (full_lines is None) != (end_line is None) or (
+        end_line is not None and type(end_line) is not int
+    ):
+        raise ValueError("定义映射缺少原文或有效行号")
+    lines = text.splitlines()
+    rows = [table_cells(line, strict=True) for line in lines]
+    roles = {_DEFINITION_KEYS.get(_definition_key(row[0])) for row in rows if row} - {None}
+    if len(roles) < 2:
         return None
-    if len(rows) != 3 or rows[0][0] != "name" or keys != {"name", "table", "column"}:
+    if len(roles) != 3:
         raise ValueError("定义映射行不完整或有歧义")
-    # Any further row makes this longer than the supported three-row grammar.
-    if full_lines and end_line and end_line < len(full_lines):
-        following = full_lines[end_line]
-        if isinstance(following, dict):
-            following = (
-                following.get("text")
-                if following.get("section_id", section_id) == section_id
-                else ""
-            )
-        if not isinstance(following, str) or "|" in following:
-            raise ValueError("定义映射包含额外行")
-    values = dict(rows)
+    if full_lines is not None and end_line is not None:
+        start = end_line - len(rows)
+        if not 0 <= start < end_line <= len(full_lines):
+            raise ValueError("定义映射超出原文范围")
+        if list(_table_lines(full_lines, range(start, end_line), section_id)) != lines:
+            raise ValueError("定义映射与冻结原文不一致")
+        before = list(_table_lines(full_lines, range(start - 1, -1, -1), section_id))
+        after = _table_lines(full_lines, range(end_line, len(full_lines)), section_id)
+        rows = [table_cells(line, strict=True) for line in (*reversed(before), *lines, *after)]
+    values = {}
+    metadata = []
+    for index, cells in enumerate(rows):
+        if len(cells) != 2:
+            raise ValueError("定义映射需要两列非空原文")
+        if index == 1 and _is_delimiter_cells(cells):
+            if _DEFINITION_KEYS.get(_definition_key(rows[0][0])):
+                raise ValueError("定义映射表头有歧义")
+            continue
+        key, value = _definition_key(cells[0]), _cell_content(cells[1])
+        if not key or not value or _is_delimiter_cells([key, value]):
+            raise ValueError("定义映射需要两列非空原文和有效分隔行")
+        if unsafe_definition_value(key):
+            raise ValueError("定义映射包含表达式、条件或多个选项")
+        if role := _DEFINITION_KEYS.get(key):
+            if role in values or unsafe_definition_value(value):
+                raise ValueError("定义映射行不完整或有歧义")
+            values[role] = value
+        elif re.fullmatch(r"来源(?:表|字段|列)名?", key) or any(
+            pattern.fullmatch(key) for pattern in _EXTRACTION_KEYS.values()
+        ):
+            raise ValueError("定义映射包含其他来源声明")
+        else:
+            metadata.append(value)
     name = values["name"]
-    if re.fullmatch(r"`[^`]+`", name):
-        name = name[1:-1]
     table = _unquote_identifier(values["table"])
     column = _unquote_identifier(values["column"])
-    if (
-        not name
-        or binding_expression(name)
-        or not _table_parts(table)
-        or not _IDENTIFIER.fullmatch(column)
-    ):
+    if not name or not _table_parts(table) or not _IDENTIFIER.fullmatch(column):
         raise ValueError("定义需要唯一来源表与单一物理列")
+    # Metadata may precede the column declaration. Only a standalone aggregate is exempt.
+    for value in metadata:
+        aggregate = _AGGREGATE.fullmatch(value)
+        if aggregate and aggregate[1] == column:
+            continue
+        # Keep Chinese annotations distinct from calls before NFKC folds their brackets.
+        value = re.sub(r"（([\u4e00-\u9fff、，；\s]+)）", r"【\1】", value)
+        if unsafe_definition_value(value):
+            raise ValueError("定义映射包含表达式、条件或多个选项")
     return name, table, column
 
 
@@ -129,31 +218,21 @@ def grounded_identifiers(excerpts, table, columns):
 
 
 def _definition_span(mention, item, text, full_lines):
-    """A verified candidate may cover the two metadata rows after its name mention."""
+    """Only a whole name row can own an extended metadata citation."""
     first, last = item["start_line"], item["end_line"]
     if (
         not full_lines
         or last > len(full_lines)
-        or last != first + 2
-        or first != mention["start_line"]
-        or mention["end_line"] != first
-        or mention.get("start_offset") is not None
+        or last < first + 2
+        or item.get("start_offset") is not None
         or not all(mention.get(k) for k in ("doc_id", "version_id", "section_id"))
     ):
         return None
-    rows = []
-    for number, row in enumerate(full_lines[first - 1 : last], first):
-        if isinstance(row, dict):
-            if (
-                row.get("line_no", number) != number
-                or row.get("section_id", mention["section_id"]) != mention["section_id"]
-            ):
-                return None
-            row = row.get("text")
-        if not isinstance(row, str):
-            return None
-        rows.append(row)
-    if rows[0] != text:
+    try:
+        rows = list(_table_lines(full_lines, range(first - 1, last), mention["section_id"]))
+    except ValueError:
+        return None
+    if len(rows) != last - first + 1 or rows[mention["start_line"] - first] != text:
         return None
     return "\n".join(rows)
 
@@ -482,7 +561,7 @@ class CandidateIndex:
             binding = definition_rows(
                 text,
                 full_lines=full_lines,
-                end_line=item["end_line"],
+                end_line=item["end_line"] if full_lines is not None else None,
                 section_id=item["section_id"],
             )
         except ValueError:
@@ -494,6 +573,7 @@ class CandidateIndex:
                     _term(name) != _term(item["term"])
                     and not _term(name).startswith(_term(item["term"]) + " ")
                 )
+                or fields.get("proposed_predicate")
                 or _term(table) != _term(fields["proposed_table_ref"])
                 or [_term(column)] != [_term(c) for c in columns]
             ):
@@ -547,7 +627,14 @@ class CandidateIndex:
                 if owner is not None and owner != (span, mention.get("mention_id")):
                     continue
                 if not span[0] <= anchor[0] < anchor[1] <= span[1]:
-                    if owner is None or kind != "definition" or anchor[0] != span[0]:
+                    if (
+                        owner is None
+                        or kind != "definition"
+                        or not anchor[0] <= span[0] < span[1] <= anchor[1]
+                        or mention["start_line"] != mention["end_line"]
+                        or mention.get("start_offset") is not None
+                        or not definition_name_row(text)
+                    ):
                         continue
                     excerpt = _definition_span(mention, item, text, full_lines)
                     evidence = {"physical_mapping_blocked": True}
@@ -555,9 +642,12 @@ class CandidateIndex:
                         evidence = self._project(item, excerpt, text, full_lines=full_lines)
                     if evidence.get("b_column_verified"):
                         evidence["definition_anchor"] = {
-                            k: mention[k]
-                            for k in ("doc_id", "version_id", "section_id", "start_line")
-                        } | {"end_line": item["end_line"]}
+                            k: mention[k] for k in ("doc_id", "version_id", "section_id")
+                        } | {
+                            "start_line": item["start_line"],
+                            "end_line": item["end_line"],
+                            "owner_line": mention["start_line"],
+                        }
                 elif item.get("physical_mapping_blocked"):
                     evidence = {"physical_mapping_blocked": True}
                 else:

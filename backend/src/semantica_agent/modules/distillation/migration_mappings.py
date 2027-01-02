@@ -11,10 +11,15 @@ from .evidence_identity import semantic_fingerprint
 from .feedback import digest
 from .field_label_evidence import _original
 from .mapping_evidence import (
+    _FILTER,
+    _ROLE,
     binding_expression,
+    definition_name_row,
+    definition_row_role,
     definition_rows,
     direct_mapping,
     grounded_identifiers,
+    unsafe_definition_value,
 )
 from .sql_variant_admission import (
     AdmissionBlocker,
@@ -31,12 +36,7 @@ from .sql_variant_plan import extensions, variant_dataset
 _LOGICAL = re.compile(
     r"逻辑字段[ ：:]*([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*){0,2})(?![A-Za-z0-9_.])"
 )
-_ROLE = re.compile(
-    r"下单人|支付人|购买人|收款人|承运人|经办人|角色|(?<![a-z0-9_])role(?:_alias)?(?![a-z0-9_])",
-    re.I,
-)
 _LINK = r"\s*(?:对应|映射到|绑定到|使用|用|为|[:：=])\s*"
-_FILTER = re.compile(r"筛选|过滤|仅限|\b(?:where|filter_predicate)\b", re.I)
 
 
 class BindingOutcome(StrEnum):
@@ -142,18 +142,26 @@ def _definition_metadata(claim, source_lines, excerpts):
         if not isinstance(anchor, dict) or item.get("b_column_verified") is not True:
             raise MappingUnproven("定义缺少已核实的来源坐标")
         first, last = anchor.get("start_line"), anchor.get("end_line")
+        owner_line = anchor.get("owner_line")
         if (
-            type(first) is not int
+            anchor.get("start_offset") is not None
+            or anchor.get("end_offset") is not None
+            or type(first) is not int
             or type(last) is not int
-            or last != first + 2
+            or type(owner_line) is not int
+            or not first <= owner_line <= last
+            or first < 1
+            or last < first + 2
             or not any(
                 all(
                     anchor.get(k) and anchor[k] == source.anchor.get(k)
-                    for k in ("doc_id", "version_id", "section_id", "start_line")
+                    for k in ("doc_id", "version_id", "section_id")
                 )
-                and source.anchor["end_line"] == first
+                and source.anchor["start_line"] == source.anchor["end_line"] == owner_line
                 and source.anchor.get("start_offset") is None
-                for source in claim.sources
+                and source.anchor.get("end_offset") is None
+                and definition_name_row(text)
+                for source, text in zip(claim.sources, excerpts, strict=True)
             )
         ):
             raise MappingUnproven("定义与映射来源坐标不一致")
@@ -181,7 +189,7 @@ def _definition_metadata(claim, source_lines, excerpts):
     if not binding:
         return None
     name, table, column = binding
-    if name not in _definition_names(rule) or binding_expression(rule.assertion):
+    if name not in _definition_names(rule) or unsafe_definition_value(rule.assertion):
         raise MappingUnproven("请核实定义名称及单列对应关系")
     if not claim.mapping_evidence:
         raise MappingUnproven("定义缺少唯一归属的映射候选")
@@ -278,6 +286,11 @@ def _evidence(claim, source_lines, owner, concept, catalog):
     candidates = set()
     if any(item.get("b_column_verified") for item in claim.mapping_evidence):
         _verify_sources(claim, source_lines, excerpts)
+    # Even a single declaration row must not fall through to unverified direct mapping.
+    if any(item.get("b_column_verified") is not True for item in claim.mapping_evidence) and any(
+        definition_row_role(line) for text in direct_texts for line in text.splitlines()
+    ):
+        raise MappingUnproven("定义缺少已核实的来源坐标")
     metadata = _definition_metadata(claim, source_lines, excerpts)
     for item in claim.mapping_evidence:
         table = item.get("proposed_table_ref")
