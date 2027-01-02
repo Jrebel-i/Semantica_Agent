@@ -22,7 +22,9 @@ from .grounding import (
     _outside_quotes,
     _sql_annotations,
     _strip_assignment,
+    _typed_case_note_calls,
     plain_structured_defects,
+    split_top_level_assignment,
 )
 from .grounding import _facts_plain as _facts
 from .grounding import _plain_calendar_dates as extract_calendar_dates
@@ -139,7 +141,7 @@ _SYMBOLIC_COMPARATORS = (
 )
 # All verbal comparators above require a Latin letter or one of these characters.
 _COMPARATOR_HINT = re.compile(r"[A-Za-z≥≤不至大小高低晚早超]")
-_SYMBOLIC_OP = re.compile(r">=|<=|(?<![<>!])>(?!=)|(?<![<>!])<(?!=)")
+_SYMBOLIC_OP = re.compile(r"<>|>=|<=|(?<![<>!])>(?!=)|(?<![<>!])<(?!=)")
 _PLAIN_NUMBER = re.compile(r"[ \t]*[+-]?\d+(?:\.\d+)?%?(?=$|[，,；;。\r\n])")
 _SUBJECT_COMPARISON = re.compile(r"(?<![\w.])([\w.]+)[^\S\n]*(?=" + _COMPARISON.pattern + ")")
 _OP_STOP_CHARS = frozenset(" \t\r\n，,；;。:：|\"'<>!=且和与或")
@@ -473,6 +475,34 @@ def _obligation_clause(original: str, literal: str) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
+_COMPARISON_MARKUP = re.compile(
+    r"(?m)^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*(?P=fence)[ \t]*$|\Z)"
+    r"|(?P<ticks>`+)[^`]*?(?P=ticks)"
+    r"|<!--(?P<body>[\s\S]*?)-->"
+    r"|^[ \t]*>(?![=>])[ \t]*(?=\S)"
+)
+
+
+def _comparison_view(text, *, line_start=True):
+    if ">" not in text:
+        return text
+
+    def mask(match):
+        if match["fence"] or match["ticks"]:
+            return match[0]
+        if match["body"] is not None:
+            return re.sub(r"[^\r\n]", " ", match[0])
+        if not match.start() and not line_start:
+            return match[0]
+        # A wrapped expression may put its operator on the following line.
+        previous = text[text.rfind("\n", 0, match.start() - 1) + 1:match.start()].strip()
+        if not re.match(r"#{1,6}[ \t]", previous) and re.search(r"[\w`'\"）)\]}]$", previous):
+            return match[0]
+        return " " * len(match[0])
+
+    return _COMPARISON_MARKUP.sub(mask, text)
+
+
 def _symbolic_comparisons(text):
     cleaned = _normalize(_QUOTED_LIT.sub(" ", text).replace("`", ""), _SYMBOLIC_COMPARATORS)
     if not _SYMBOLIC_OP.search(cleaned):
@@ -726,7 +756,7 @@ def _clean_phrase(text):
     return _PHRASE_PUNCT.sub("", text).casefold()
 
 
-def _reference_preserved(original, literal, text, *, line_start, target=""):
+def _reference_preserved(original, literal, text, *, line_start, owner=""):
     src = literal or original
     def visible_link(link):
         label, url = link
@@ -738,11 +768,12 @@ def _reference_preserved(original, literal, text, *, line_start, target=""):
     if src_nums and not src_nums <= extract_numeric_facts(project_markdown(text)):
         return False
     visible_original = project_markdown(original, line_start=line_start)
-    all_links = [
-        visible_link((mark[1], url)) for mark, end, url in _markdown_links(original)
+    visible_links = [
+        (mark, end, visible_link((mark[1], url))) for mark, end, url in _markdown_links(original)
         if visible_original[mark.start()] == " "
         and not visible_original[mark.end(1):end + 1].strip()
     ]
+    all_links = [link for _, _, link in visible_links]
     if links and any(link not in all_links for link in links):
         return False
     if not links and all_links:
@@ -824,12 +855,48 @@ def _reference_preserved(original, literal, text, *, line_start, target=""):
             and (not term.isascii() or _contains_term(term, text))
         )
 
-    if len(linked) == 1 and (frame := re.fullmatch(
-        rf"(.+?)\s*(?:使用|参考|详见)文档\s*{re.escape(linked[0][0])}\s*[。.]?",
-        visible_text.strip(),
-    )):
-        subject = frame[1].strip()
-        return subject == target if target else subject in visible_original
+    if not all_links or any(link not in all_links for link in linked):
+        return False
+    if len(linked) == 1:
+        label = linked[0][0]
+        mark, end = next((m, e) for m, e, link in visible_links if link == linked[0])
+        prefix = visible_original[:mark.start()]
+        before = re.split(r"[，,；;。|\n]", prefix)[-1].strip()
+        after = re.split(r"[，,；;。|\n]", visible_original[end + 1:], maxsplit=1)[0].strip()
+        escaped = re.escape(label)
+        quoted = rf'(?:{escaped}|「{escaped}」|『{escaped}』|"{escaped}")'
+        frame = re.fullmatch(
+            rf"(.+?)\s*(?:使用|参考|详见)\s*(?:文档\s*{escaped}|{quoted}\s*文档)\s*[。.]?",
+            visible_text.strip(),
+        )
+        if frame:
+            subject = frame[1].strip()
+            if not subject or any(_NEGATIVE.search(v) for v in (subject, before, after)):
+                return False
+            # The complete source row must establish the subject and contain
+            # no qualifiers lost by replacing the link with a document label.
+            left = prefix.rsplit("\n", 1)[-1].strip()
+            right = visible_original[end + 1:].split("\n", 1)[0].strip()
+            if not re.fullmatch(r"(?:文档)?[。.]?\s*\|?", right):
+                return False
+            if re.fullmatch(
+                rf"\|?\s*{re.escape(subject)}\s*(?:[|：:]\s*)?(?:使用|参考|详见)?\s*", left
+            ):
+                return True
+            # A row describing the link itself has no separate subject cell.
+            # Require the inventory owner and the same label in both cells.
+            return bool(
+                subject == owner and _bounded_label(subject)
+                and re.fullmatch(rf"\|\s*已[^\W\d_]{{1,3}}的{escaped}\s*\|", left)
+                and right == "|" and not _NEGATIVE.search(left)
+            )
+        # Match one complete clause at the verified link coordinates. Only
+        # spacing adjacent to the link is presentation, including its URL mask.
+        assertion = visible_text.strip().removesuffix("。").removesuffix(".").strip()
+        if label and assertion.count(label) == 1:
+            left, right = assertion.split(label)
+            if before == left.rstrip() and after == right.lstrip():
+                return True
     if not candidates and not explicit:
         for label, url in linked:
             stem = url.rsplit("/", 1)[-1].strip().rsplit(".", 1)[0].strip()
@@ -1048,6 +1115,14 @@ def _preserves_trigger(claim, original, trigger):
         branch = _trigger_result(original)
         if not branch or branch[0] != trigger or claim.filters or claim.formula:
             return False
+        if not claim.exceptions:
+            # A section label narrows the verbatim rule. Global scope cannot
+            # replace the explicit action inventory of a general exception.
+            return (
+                claim.assertion == original and len(claim.conditions) == 1
+                and _normalize(claim.conditions[0]).strip() in allowed_scope
+                and _bounded_label(claim.scope)
+            )
         result = branch[1]
         actions = tuple(_split_top_level_clauses(result, sentences=True))
         joined_actions = tuple(
@@ -1668,6 +1743,37 @@ def _sql_expression(value):
         return tree
     except (sqlglot.errors.SqlglotError, ValueError, RecursionError):
         return None
+
+
+def _case_note_view(original, claim):
+    """Discount one repeated ELSE note only after proving the complete expression."""
+    lhs, sql = split_top_level_assignment(original)
+    if (
+        claim.statement_type != "formula" or claim.assertion != original
+        or claim.formula.strip() not in {sql, original.strip()}
+        or claim.filters or any(claim.interval)
+    ):
+        return claim
+    if lhs:
+        if (
+            not claim.unit or "unit" in claim.defaulted_fields
+            or not claim.target or lhs != f"{claim.target} {claim.unit}"
+            or claim.object_name not in {"", claim.target, lhs}
+        ):
+            return claim
+    elif claim.unit and claim.unit != "不适用" and "unit" not in claim.defaulted_fields:
+        return claim
+    notes = [
+        value for value in (*claim.conditions, *claim.exceptions)
+        if re.search(r"[（(]\s*ELSE\b", value, re.I)
+    ]
+    if len(notes) != 1 or not _typed_case_note_calls(sql, notes[0].strip()):
+        return claim
+    return replace(
+        claim,
+        conditions=tuple(v for v in claim.conditions if v != notes[0]),
+        exceptions=tuple(v for v in claim.exceptions if v != notes[0]),
+    )
 
 
 def _case_repetitions(original, claim):
@@ -2358,6 +2464,12 @@ def _suffixed_owner(original, literal, subject, claim, related):
             return False
         return None
     lines = original.strip().splitlines()
+    if (
+        len(lines) == 2 and lines[0].strip() == name and lines[1].lstrip().startswith("=")
+        and re.search(r"\bCASE\b", lines[1], re.I)
+        and _sql_expression(lines[1].lstrip()[1:]) is not None
+    ):
+        lines = [" ".join(lines)]
     if not lines or any(
         not re.fullmatch(r"\s*\+?\s*按[\w.、]+分组(?:\s+\w+)?\s*", line)
         for line in lines[1:]
@@ -2951,7 +3063,7 @@ def _measurement_remainder(source, literal, owners, subject):
 def _visible_claim(claim: SemanticClaimView, source: str, visible: str) -> SemanticClaimView:
     def project(value: str) -> str:
         # A verbatim claim shares the evidence fragment's line-start context.
-        return visible if value == source else project_markdown(value)
+        return visible if value == source else project_markdown(_comparison_view(value))
 
     return replace(
         claim,
@@ -3102,46 +3214,65 @@ def _scoped_alternative(original, literal, claim, related):
 
 
 def _exclusive_member(original, claim, obligation, items, companion):
-    if (
-        "仅代表" not in original
-        or claim.statement_type != "definition"
-        or claim.conditions
-        or claim.filters
-        or _normalize(claim.assertion).strip() != original.strip()
-    ):
-        return False
+    value = obligation.value_or_operator or ""
+    unproved = (
+        _PairProof.INVALID if obligation.polarity == "EXCLUDED"
+        or obligation.kind in {"NEGATION", "EXCEPTION"}
+        or "仅代表" in value or any("仅代表" in e for e in claim.exceptions)
+        else _PairProof.UNRELATED
+    )
+    category = ""
     if "|" in original:
         cells = _table_cells(original, 3)
         if not cells:
-            return False
-        _, names, meaning = cells
+            return unproved
+        category, names, meaning = cells
     else:
         parts = re.split(r"[:：]|属于", original, maxsplit=1)
         if len(parts) != 2:
-            return False
+            return unproved
         names, meaning = parts
     match = re.fullmatch(
-        rf"(\w+)\s*[；;]\s*(({_IDENT_TOKEN})\s*仅代表(\w+))", meaning.strip(" 。.")
+        rf"(\w+)\s*[；;]\s*(({_IDENT_TOKEN})\s*仅代表\s*(\w+))", meaning.strip(" 。.")
     )
     if not match or _NEGATIVE.search(meaning):
-        return False
+        return unproved
     general, exception, name, alternative = match.groups()
     member = name.strip("`")
     member_token = rf"(?:`{re.escape(member)}`|{re.escape(member)})"
     explicit = re.compile(rf"{member_token}\s*仅代表\s*{re.escape(alternative)}")
     if len(claim.exceptions) != 1 or not explicit.fullmatch(claim.exceptions[0].strip(" 。.")):
-        return False
-    if member not in _identifiers(names) or general == alternative:
-        return False
+        return _PairProof.INVALID
+    members = _identifiers(names)
+    if (
+        claim.statement_type != "definition" or claim.conditions or claim.filters
+        or _normalize(claim.assertion).strip() != original.strip()
+        or member not in members or general == alternative
+    ):
+        return _PairProof.INVALID
     subject = re.compile(
         rf"(?:{re.escape(claim.target)}\s*(?:的|[.：:])?\s*)?"
-        rf"(?:字段\s*)?{member_token}(?:\s*字段|的含义)?"
+        rf"(?:字段\s*)?{member_token}(?:\s*字段|\s*的\s*含义)?"
     )
 
     def owned(item):
         return item.source_span == obligation.source_span and subject.fullmatch(
             (item.applies_to or "").strip()
         )
+
+    # A general row item has no authority over the member's definition.
+    # Its sibling exception must still match the source exactly.
+    owner = (obligation.applies_to or "").strip()
+    general_owners = set(members) - {member}
+    if category and category not in members and member not in category and _bounded_label(category):
+        general_owners.add(category)
+    if (
+        obligation.kind in {"CLASSIFICATION", "DEFINITION"}
+        and obligation.polarity != "EXCLUDED"
+        and owner in general_owners
+        and value and value in {category, general}
+    ):
+        return _PairProof.PRESERVED
 
     def excludes(item, category):
         if item.kind not in {"NEGATION", "EXCEPTION"} or item.polarity != "EXCLUDED":
@@ -3163,7 +3294,7 @@ def _exclusive_member(original, claim, obligation, items, companion):
         )
         for o in companion
     ):
-        return False
+        return _PairProof.INVALID
     local = [o for o in items if owned(o)]
     definitions = [
         o
@@ -3173,7 +3304,7 @@ def _exclusive_member(original, claim, obligation, items, companion):
     exclusions = [
         o for o in local if o.kind in {"NEGATION", "EXCEPTION"} and o.polarity == "EXCLUDED"
     ]
-    return bool(
+    if (
         obligation in definitions + exclusions
         and definitions
         and exclusions
@@ -3182,7 +3313,9 @@ def _exclusive_member(original, claim, obligation, items, companion):
             for o in definitions
         )
         and all(excludes(o, general) for o in exclusions)
-    )
+    ):
+        return _PairProof.PRESERVED
+    return _PairProof.INVALID
 
 
 _QUOTED_PHRASE = re.compile(r"“([^”]+)”|\"([^\"]+)\"|`([^`]+)`")
@@ -3310,11 +3443,36 @@ def _scope_with_aggregate(original, literal, claim):
     )
 
 
+def _bounded_label(value):
+    value = value.strip()
+    return bool(
+        re.fullmatch(r"[^\W\d]{1,32}", value)
+        and not _CJK_NUM_COUNT.search(value)
+        and not _NEGATIVE.search(value)
+        and not re.search(
+            rf"{_GREATER}|{_LESS}|{_AT_LEAST}|{_AT_MOST}|等于|属于|允许|要求|"
+            r"全|所有|任[一意何]|均可|一律|始终|适用|通用|"
+            r"若|如果|仅|当|必须|应当|可用|成立|满足|缺失|时$|[和与或及]|"
+            r"(?:all|always|any|global|unlimited|if|when)\b", value, re.I,
+        )
+    )
+
+
 def _placeholder_table(source, literal, subject, claim):
-    lines = source.strip().splitlines()
-    if len(lines) < 3 or r"\|" in source:
+    assertion = claim.assertion.strip()
+    lines = assertion.splitlines()
+    if lines and re.fullmatch(r"#{1,6}[ \t]+[^|\n]+", lines[0]):
+        heading = lines.pop(0).lstrip("#").strip()
+        if not _bounded_label(heading):
+            return False
+    if len(lines) < 3 or r"\|" in assertion:
         return False
     rows = [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in lines]
+    if assertion != source.strip() and not (
+        len(lines) == 3 and all(_bounded_label(header) for header in rows[0])
+        and (source.strip() == lines[-1] or source.strip() == "\n".join(lines))
+    ):
+        return False
     headers, separators, *data = rows
     if not (
         len(headers) >= 2 and all(headers) and len(set(headers)) == len(headers)
@@ -3327,24 +3485,29 @@ def _placeholder_table(source, literal, subject, claim):
     column = row.index(literal)
     if not column or not row[0] or sum(r[0] == row[0] for r in data) != 1:
         return False
-    owners = {row[0], headers[column]}
+    owners = {row[0]}
     if len(data) == 1:
-        owners.add(headers[0])
-    return (
-        all(not value or value in owners for value in (subject, claim.target, claim.object_name))
-        and (
-            claim.scope.strip() in {"", row[0], headers[column], "全局", "默认口径", "通用"}
-            or (
-                claim.scope.strip() not in {c for r in data if r is not row for c in r}
-                and not _NEGATIVE.search(claim.scope)
-                and not re.search(r"不限|无限制|全部适用", claim.scope)
-                and (
-                    claim.scope.strip() in owners
-                    or "applicable_scope" in claim.defaulted_fields
-                )
-            )
-        )
-    )
+        owners.update((headers[0], headers[column]))
+    elif (subject or "").strip() != row[0]:
+        return False
+    if any(value and value.strip() not in owners for value in (subject, claim.object_name)):
+        return False
+    competing = {other[0] for other in data if other is not row}
+    siblings = {cell for other in data for cell in other} | set(headers)
+    for field, value in (("target", claim.target.strip()), ("scope", claim.scope.strip())):
+        if not value:
+            continue
+        if field == "scope" and value in {"全局", "默认口径", "通用"}:
+            continue
+        if not _bounded_label(value):
+            return False
+        if value in owners:
+            continue
+        if value in siblings or any(v and v in value for v in competing):
+            return False
+        if len(data) > 1 and field == "target" and not value.startswith("文档"):
+            return False
+    return True
 
 
 def _concept_difference(source, literal, subject):
@@ -3386,7 +3549,10 @@ def validate_semantic_binding(
         c.statement_type in {"skip", "reference", "scenario", "process"} for c in linked_claims
     ) and (excluded or kind in {"FORMULA", "CONDITION", "FILTER", "BOUNDARY", "UNIT", "PERIOD"}):
         return defect("CLASSIFICATION_LOSS")
-    if required and all(
+    numeric_fact = kind == "FACT" and extract_numeric_facts(
+        obligation.value_or_operator or evidence.text
+    )
+    if (required or numeric_fact) and all(
         c.statement_type == "skip" or (c.statement_type == "reference" and kind != "REFERENCE")
         for c in linked_claims
     ):
@@ -3398,7 +3564,7 @@ def validate_semantic_binding(
             if claim.statement_type == "reference" and (
                 not _reference_preserved(
                     evidence.text, raw_literal, claim.assertion, line_start=line_start,
-                    target=claim.target,
+                    owner=obligation.applies_to if claim.target == obligation.applies_to else "",
                 )
                 or (
                     claim.scope
@@ -3417,8 +3583,8 @@ def validate_semantic_binding(
     ):
         return defect("CONDITION_OMISSION")
     placeholder = (
-        kind == "NEGATION" and obligation.polarity == "EXCLUDED" and raw_literal in {"—", "-"}
-        and _placeholder_table(evidence.text, raw_literal, obligation.applies_to, linked_claims[0])
+        kind == "NEGATION" and obligation.polarity in {"EXCLUDED", "NEUTRAL"}
+        and raw_literal in {"—", "-"}
     )
     difference = (
         excluded and kind == "CLASSIFICATION"
@@ -3435,7 +3601,10 @@ def validate_semantic_binding(
 
         if (
             claim.statement_type in {"definition", "boundary", "enum"}
-            and claim.assertion.strip() == evidence.text.strip()
+            and (
+                _placeholder_table(evidence.text, raw_literal, obligation.applies_to, claim)
+                if placeholder else claim.assertion.strip() == evidence.text.strip()
+            )
             and not (claim.conditions or claim.exceptions or claim.formula or claim.filters)
             and not (
                 _has_real_field("unit")
@@ -3468,17 +3637,26 @@ def validate_semantic_binding(
     )
     # Project once. Reinterpreting a stripped heading or a fragment as a new line
     # would discard a leading number or arithmetic operator.
+    comparison_source = _comparison_view(evidence.text, line_start=line_start)
     visible_source = (
-        _visible_condition(evidence.text, line_start=line_start)
+        _visible_condition(comparison_source, line_start=line_start)
         if kind in {"CONDITION", "FILTER"}
-        else project_markdown(evidence.text, line_start=line_start)
+        else project_markdown(comparison_source, line_start=line_start)
     )
     original = _normalize(visible_source)
     literal = _normalize(
         _visible_condition(
-            raw_literal, line_start=line_start and evidence.text.startswith(raw_literal)
+            comparison_source if raw_literal == evidence.text else raw_literal,
+            line_start=line_start and evidence.text.startswith(raw_literal),
         ).strip()
     )
+    if any(
+        c.statement_type == "exception" and not c.exceptions and c.assertion != evidence.text
+        for c in linked_claims
+    ) and (branch := _trigger_result(original)) and (
+        _NEGATIVE.search(branch[0]) or "缺失" in branch[0]
+    ):
+        return defect("EXCEPTION_OMISSION" if excluded else "NEGATION_INVERSION")
     linked_claims = [_visible_claim(c, evidence.text, visible_source) for c in linked_claims]
     related_claims = [_visible_claim(c, evidence.text, visible_source) for c in related_claims]
     if kind in {"CONDITION", "FILTER"}:
@@ -3529,12 +3707,11 @@ def validate_semantic_binding(
             return defect("NEGATION_INVERSION")
     if len(linked_claims) == 1:
         claim = linked_claims[0]
-        if same_claim and "仅代表" in original:
-            if _exclusive_member(original, claim, obligation, same_claim, companion):
+        if "仅代表" in original:
+            member = _exclusive_member(original, claim, obligation, same_claim, companion)
+            if member is _PairProof.PRESERVED:
                 linked_claims = [replace(claim, exceptions=(literal,) if excluded else ())]
-            elif (excluded or obligation in same_claim) and any(
-                "仅代表" in e for e in claim.exceptions
-            ):
+            elif member is _PairProof.INVALID:
                 return defect("EXCEPTION_OMISSION")
         if kind in {"EXCEPTION", "SCOPE", "CONDITION"}:
             if (
@@ -3570,6 +3747,8 @@ def validate_semantic_binding(
         ):
             return defect("CONDITION_OMISSION")
         linked_claims = [replace(c, conditions=cells[:1]) for c in linked_claims]
+    if kind in {"UNIT", "FORMULA"} and not excluded and re.search(r"\bCASE\b", original, re.I):
+        linked_claims = [_case_note_view(original, c) for c in linked_claims]
     raw_claims = "\n".join(c.text for c in linked_claims)
     text = claim_text = _normalize(raw_claims)
     if not excluded and re.search(rf"粒度\s*{_GRAIN_RELATION}", original):
@@ -3599,13 +3778,34 @@ def validate_semantic_binding(
     measurement = _MEASUREMENT.search(original) if kind in {"FACT", "DEFINITION", "SCOPE"} else None
     if (
         measurement
-        and kind == "FACT"
-        and not extract_numeric_facts(original)
         and (local := _obligation_clause(original, literal))
-        and not _MEASUREMENT.search(local)
-        and any(
-            _obligation_clause(_normalize(c.assertion), literal) == local
-            and not _MEASUREMENT.search(c.assertion)
+        and all(
+            not c.formula
+            and all(getattr(c, field) in {"", "不适用"} for field in ("unit", "grain", "precision"))
+            and (
+                (
+                    kind == "FACT"
+                    and not extract_numeric_facts(original)
+                    and not _MEASUREMENT.search(local)
+                    and _obligation_clause(_normalize(c.assertion), literal) == local
+                    and not _MEASUREMENT.search(c.assertion)
+                )
+                or (
+                    _normalize(c.assertion) == original
+                    and (
+                        not _MEASUREMENT.search(local)
+                        or (
+                            literal.casefold() not in {"grain", "precision"}
+                            and all(
+                                m["grain"] and m[0] == "粒度" + m["grain"]
+                                and not _contains_term(literal, m[0])
+                                and not _contains_term(m[0], literal)
+                                for m in _MEASUREMENT.finditer(local)
+                            )
+                        )
+                    )
+                )
+            )
             for c in linked_claims
         )
     ):
@@ -3945,6 +4145,12 @@ def validate_semantic_binding(
             and alternative is not _PairProof.PRESERVED
             and not _NEGATIVE.search(text)
             and not any(c.exceptions for c in linked_claims)
+            and not (
+                branch and "缺失" in branch[0] and not cells
+                and all(c.statement_type == "exception" and _preserves_trigger(
+                    c, original, branch[0]
+                ) for c in linked_claims)
+            )
         ):
             return defect(code)
         if (
