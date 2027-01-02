@@ -290,6 +290,19 @@ _SQL_STRING_LITERAL = re.compile(r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\
 _EXCLUSION_PROSE_HINT = re.compile(
     r"(?:时|的记录)不计入\s*\S+|的记录不按\s*(?:(?:[\w`]+\.)*`[^`]+`|\S+?)\s*计入"
 )
+_ROW_SUM_VALUE = r"的?(?:求和项|贡献值?)为\s*(?P<value>-?[0-9]+(?:\.[0-9]+)?)[。.]?"
+_ELSE_BRANCH_HINT = re.compile(r"进入\s*(?i:CASE)\s*的\s*(?i:ELSE)\s*分支时", re.S)
+_ELSE_BRANCH_SUM = re.compile(
+    rf"进入\s*(?i:CASE)\s*的\s*(?i:ELSE)\s*分支时\s*[,，]\s*(?:该记录|该行){_ROW_SUM_VALUE}"
+)
+_LIST_MATCH_HINT = re.compile(
+    rf"(?:当\s*)?`?[A-Za-z_]\w*`?\s*列表匹配条件(?:{_NOT_TRUE}|为假或未知)时",
+    re.S,
+)
+_LIST_MATCH_SUM = re.compile(
+    rf"(?:当\s*)?(?P<column>`[A-Za-z_]\w*`|[A-Za-z_]\w*)\s*列表匹配条件(?:{_NOT_TRUE}|为假或未知)"
+    rf"时\s*[,，]\s*(?:该记录|该行)(?:对\s*(?:(?P<owner>[^，,。\r\n]+?)\s*)?求和)?{_ROW_SUM_VALUE}"
+)
 _SUM_FALLBACK = re.compile(
     rf"(?:{_CASE_CONDITION}(?:{_NOT_TRUE}|为假或未知)"
     rf"|(?P<column>.+?)\s*的\s*(?i:IN)\s*判[断定]"
@@ -349,6 +362,25 @@ def prove_case_fallback(
         return "complete"
     # The caller has isolated one searched WHEN. A named IN must describe
     # the entire test, never an operand of NOT or a compound predicate.
+    if branch := _ELSE_BRANCH_SUM.fullmatch(item):
+        if allow_case_wording and agg_kind == "SUM" and branch["value"] == fallback:
+            return "complete"
+        return None
+    if membership := _LIST_MATCH_SUM.fullmatch(item):
+        owner = (membership["owner"] or "").strip() or None
+        if (
+            allow_named_column
+            and agg_kind == "SUM"
+            and isinstance(test, exp.In)
+            and bool(test.expressions)
+            and isinstance(test.this, exp.Column)
+            and not test.this.is_star
+            and membership["column"].strip("`").casefold() == _single_column_name(test)
+            and membership["value"] == fallback
+            and (owner is None or owner in (target, object_name) or owner in allowed_subjects)
+        ):
+            return "complete"
+        return None
     annotation = _SUM_FALLBACK.fullmatch(item)
     if annotation and agg_kind == "SUM" and not quoted and fallback.upper() != "NULL":
         if annotation["column"] is not None and not (
@@ -543,6 +575,8 @@ def _conditional_view(text, claim, allowed_subjects=frozenset()):
     if not branch:
         if re.search(r"\bcase\b[\s\S]*\bwhen\b", text, re.I) and any(
             _looks_like_fallback(e)
+            or _ELSE_BRANCH_HINT.match(_SQL_STRING_LITERAL.sub("''", e).strip())
+            or _LIST_MATCH_HINT.match(_SQL_STRING_LITERAL.sub("''", e).strip())
             or _SUM_FALLBACK.fullmatch(e.strip())
             or _NON_TRUE.fullmatch(e.strip())
             or _EXCLUSION_PROSE_HINT.search(_SQL_STRING_LITERAL.sub("''", e))
