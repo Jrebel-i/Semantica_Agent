@@ -11,7 +11,11 @@ from typing import Any
 
 from sqlglot import exp
 
-from semantica_agent.modules.semantics.extensions import rule_has_expression
+from semantica_agent.modules.semantics.extensions import (
+    _FLAG_PAIR,
+    _SQL_LABELS,
+    rule_has_expression,
+)
 from semantica_agent.semantic_audit.grounding import expression_identifiers
 
 from .evidence_identity import evidence_fingerprint, semantic_fingerprint
@@ -514,14 +518,28 @@ def dictionary_group(rule):
     """Identify a possible collective row. Only a frozen header can authorize it."""
     if rule.statement_type != "definition" or rule.formula:
         return None
-    row = re.fullmatch(r"\|([^|\r\n]+)\|([^|\r\n]+)\|([^|\r\n]+)\|", rule.assertion.strip())
+    row = re.fullmatch(r"\|?([^|\r\n]+)\|([^|\r\n]+)\|([^|\r\n]+)\|?", rule.assertion.strip())
     if not row:
         return None
     category, fields, detail = (s.strip() for s in row.groups())
     members = [part.strip() for part in re.split(r"[、,，;/；]", fields)]
     if not all(re.fullmatch(rf"(`?){_NAME}\1", member) for member in members):
         return None
-    return category, {m.strip("`").casefold() for m in members}, detail
+    names = {m.strip("`").casefold() for m in members}
+    if len(names) < 2 and rule.assertion.count("|") != 4:
+        return None
+    return category, names, detail
+
+
+def _safe_catalog_abbreviations(detail: str, restricted_folded: frozenset[str]) -> bool:
+    for clause in detail.split("、"):
+        flag_pair = _FLAG_PAIR.fullmatch(clause)
+        for token in re.findall(r"[A-Z]+", clause):
+            if token.casefold() in restricted_folded:
+                return False
+            if not flag_pair and (not 2 <= len(token) <= 6 or token in _SQL_LABELS):
+                return False
+    return True
 
 
 def _catalog_enumeration(category, detail, member_count):
@@ -533,22 +551,24 @@ def _catalog_enumeration(category, detail, member_count):
     # The taxonomy separator is structural. Operators anywhere else veto the entire list.
     if (has_obligation(detail) or re.search(
         r"计算|公式|除以|比值|比率|相除|之比|占比|乘以|加上|减去|合计|分子|分母|"
-        r"\s/|/\s|[+*=<>^`0-9a-zA-Z_−×÷-]", category.replace("-", "") + detail,
+        r"\s/|/\s|[+*=<>^`0-9a-z_−×÷-]", category.replace("-", "") + detail,
     )):
         return None
     clauses = detail.split("、")
     for index, clause in enumerate(clauses):
         if "/" not in clause or not rule_has_expression(f"{category}：{clause}"):
             continue
-        if not re.fullmatch(r"[\u3400-\u9fff]{1,8}(?:/[\u3400-\u9fff]{1,8}){1,5}等?", clause):
+        label = r"[\u3400-\u9fff]{1,8}(?:[A-Z]{2,6})?"
+        if not re.fullmatch(rf"{label}(?:/{label}){{1,5}}等?", clause):
             return None
         items = clause.removesuffix("等").split("/")
         if any(not item or re.fullmatch(r"[零〇一二三四五六七八九十百千万亿]+", item)
                for item in items):
             return None
-        measures = [bool(re.search(r"[值额数率量]$", item)) for item in items]
+        measures = [bool(re.search(r"[值额数率量][A-Z]*$", item)) for item in items]
         if (
-            (category.startswith("度量-") and len(items) < 3)
+            (len(items) == 2 and not category.startswith("维度-")
+             and category not in ("标志位", "其他"))
             or all(measures)
             or (any(measures) and (len(items) == 2 or not clause.endswith("等")))
         ):
@@ -591,15 +611,24 @@ def dictionary_row_separators(lines, frozen):
     return result
 
 
-def project_dictionary_group(rule, group, lines, separator, allowed, *, catalog_verified=False):
+def project_dictionary_group(
+    rule, group, lines, separator, allowed, *, catalog_verified=False,
+    restricted_folded: frozenset[str] = frozenset(),
+):
     category, members, detail = group
     if (not category or not detail or rule.conditions or rule.exceptions
+            or (rule.assertion.count("|") != 4 and not catalog_verified)
             or re.search(r"[`=<>]|[a-zA-Z]+_\w+", category + detail)
             or not separator or separator < 2
             or not allowed(separator) or not allowed(separator - 1)
             or not re.fullmatch(
                 r"\|\s*分类\s*\|\s*代表字段\s*\|\s*说明\s*\|", lines[separator - 2].strip()
             )):
+        return None
+    if catalog_verified and not (
+        _safe_catalog_abbreviations(category, restricted_folded)
+        and _safe_catalog_abbreviations(detail, restricted_folded)
+    ):
         return None
     assertion = f"{category}：{detail}"
     if not rule_has_expression(assertion):
@@ -717,7 +746,17 @@ def verified_declaration_lines(claim, raw_lines, document_lines, *, table_row=Fa
                 )
         return True
 
+    collective = table_row and dictionary_group(claim.statement)
+
     def matches(line, asserted, number):
+        if collective:
+            if not (line.startswith("|") and line.endswith("|") and line.count("|") == 4):
+                return False
+            # Only trim padding adjacent to an omitted pipe.
+            return asserted in (
+                line, line[1:].lstrip(" \t"), line[:-1].rstrip(" \t"),
+                line[1:-1].strip(" \t"),
+            )
         if flattened and asserted == expected[0]:
             # The claim may omit the Markdown level, but the source must be a heading.
             if not asserted.startswith("#"):
