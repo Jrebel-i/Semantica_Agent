@@ -728,3 +728,34 @@ def test_merged_duplicate_provenance_sources_are_skipped():
     plan.build()
     assert p1.destination == "skip"
     assert "high" not in str(list(plan._changes()))
+
+
+def test_provenance_routes_handles_narrative_claim_on_h1_without_crashing():
+    from semantica_agent.modules.distillation.evidence_identity import (
+        Narrative,
+        semantic_fingerprint,
+    )
+
+    doc = "# 甲项\n按顺序核对口径。\n甲项指核心数值。\n## 置信度\n- high"
+    narr = claim(
+        "definition",
+        "按顺序核对口径。",
+        1,
+        target="甲项",
+        object="甲项",
+        raw="# 甲项\n按顺序核对口径。",
+    )
+    narr.statement = Narrative(
+        target="甲项",
+        assertion="按顺序核对口径。",
+        statement_type="process",
+        business_domain="域甲",
+        applicable_scope="全部",
+    )
+    narr.sources[0].rules[0]["fingerprint"] = semantic_fingerprint(narr.statement)
+    owner = claim("definition", "甲项指核心数值。", 3, target="甲项", object="甲项")
+    prov = claim("definition", "high", 4, target="甲项", object="甲项", raw="## 置信度\n- high")
+    plan = NativePlan({}, [narr, owner, prov], True, document_texts={PAIR: doc})
+    plan.build()
+    assert prov.destination == "skip"
+    assert "high" not in str(list(plan._changes()))

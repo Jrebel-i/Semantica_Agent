@@ -1552,7 +1552,13 @@ def _propagate_formula_route(primary: Claim, corroborating: list[Claim]) -> None
 
 
 def _title_only(rule, text):
-    if not text.startswith("# ") or rule.conditions or rule.exceptions or rule.formula:
+    if (
+        not isinstance(rule, Rule)
+        or not text.startswith("# ")
+        or rule.conditions
+        or rule.exceptions
+        or rule.formula
+    ):
         return False
     title = text.removeprefix("# ").strip()
     # The general note classifier treats even a bare object name as substantive.
