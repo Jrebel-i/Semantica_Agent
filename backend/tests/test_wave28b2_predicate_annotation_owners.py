@@ -529,6 +529,108 @@ def test_bound_annotation_cannot_impose_a_constraint(kind, polarity):
     assert bind(item(claim.assertion, kind, "值仅示例", "指标甲的 col_t 上界取值", polarity), claim)
 
 
+@pytest.mark.parametrize("kind", ["CONDITION", "SCOPE"])
+@pytest.mark.parametrize("outer_pipes", [True, False])
+@pytest.mark.parametrize("formula", ["", CALL])
+@pytest.mark.parametrize("owner", ["指标甲", "指标甲的 col_t 筛选", "指标甲的时间筛选上界取值"])
+def test_optional_annotation_binds_as_one_row_without_bullet_inventory(
+    kind, outer_pipes, formula, owner
+):
+    source = time_filter("<=")
+    row = source.assertion
+    claim = replace(
+        source, assertion=row if outer_pipes else row.strip("| "), formula=formula,
+        conditions=(*source.conditions, "值仅示例"),
+    )
+    obligation = item(row, kind, "值仅示例", owner, "OPTIONAL")
+    assert not bind(obligation, claim)
+    assert bind(obligation, claim, related=(claim, replace(claim, target="指标乙")))
+
+
+@pytest.mark.parametrize("kind", ["CONDITION", "SCOPE"])
+def test_optional_annotation_rejects_wrong_owner_and_unclosed_note(kind):
+    claim = time_filter("<=")
+    for owner in ("指标甲的 col_b 筛选", "指标甲的时间筛选下界取值"):
+        assert bind(item(claim.assertion, kind, EXAMPLE, owner, "OPTIONAL"), claim)
+    row = claim.assertion.replace(EXAMPLE, EXAMPLE[:-1])
+    malformed = replace(claim, assertion=row, conditions=(*claim.conditions, EXAMPLE[:-1]))
+    assert bind(item(row, kind, "值仅示例", polarity="OPTIONAL"), malformed)
+
+
+@pytest.mark.parametrize(
+    "kind,polarity",
+    [("CONDITION", "OPTIONAL"), ("SCOPE", "OPTIONAL"), ("FACT", "OPTIONAL"),
+     ("CLASSIFICATION", "NEUTRAL")],
+)
+def test_definition_rejects_optional_or_classification_even_with_witness(kind, polarity):
+    obligation = item(ROW, kind, NOTE, polarity=polarity)
+    assert bind(obligation, DEFINITION)
+    assert bind(obligation, DEFINITION, related=(FILTER,))
+
+
+@pytest.mark.parametrize("op,bound", [("<=", "上界"), (">=", "下界")])
+@pytest.mark.parametrize("polarity", ["NEUTRAL", "OPTIONAL"])
+def test_classification_requires_matching_filter_bound(op, bound, polarity):
+    claim = time_filter(op)
+    owner = f"指标甲的时间筛选{bound}取值"
+    obligation = item(claim.assertion, "CLASSIFICATION", EXAMPLE, owner, polarity)
+    assert not bind(obligation, claim)
+    opposite = time_filter(">=" if op == "<=" else "<=")
+    assert bind(item(opposite.assertion, "CLASSIFICATION", EXAMPLE, owner, polarity), opposite)
+    assert bind(
+        item(claim.assertion, "CLASSIFICATION", EXAMPLE, f"指标甲的 col_b {bound}", polarity),
+        claim,
+    )
+    for forbidden in ("REQUIRED", "EXCLUDED"):
+        assert bind(item(claim.assertion, "CLASSIFICATION", EXAMPLE, owner, forbidden), claim)
+    assert bind(obligation, replace(claim, statement_type="definition"), related=(claim,))
+
+
+@pytest.mark.parametrize(
+    "head,role,valid",
+    [
+        ("时间筛选", "值", True),
+        ("时间筛选", "的值", True),
+        ("时间筛选", "的时间参数值", True),
+        ("日期筛选", "的日期筛选值", True),
+        ("业务筛选", "的时间参数值", False),
+        ("时间筛选", "的日期筛选值", False),
+        ("时间筛选", "的时间规则值", False),
+        ("时间筛选", "的取值值", False),
+    ],
+)
+def test_bound_value_role_requires_matching_category(head, role, valid):
+    row = f"| col_t <= 1 | {head}(值仅示例) |"
+    claim = Claim("filter", row, ("col_t <= 1",), target="指标甲")
+    obligation = item(row, "FACT", "值仅示例", f"指标甲的上界{role}")
+    assert bool(bind(obligation, claim)) is not valid
+
+
+@pytest.mark.parametrize(
+    "head,facet,valid",
+    [
+        ("业务筛选", "业务筛选约束", True),
+        ("时间筛选", "时间筛选值", True),
+        ("时间筛选", "筛选值", True),
+        ("时间筛选", "时间筛选约束", True),
+        ("业务筛选", "约束", False),
+        ("业务筛选", "值", False),
+        ("业务筛选", "必须筛选约束", False),
+        ("业务筛选", "强制筛选约束", False),
+        ("业务筛选", "强制约束", False),
+        ("业务筛选", "禁止筛选", False),
+        ("业务筛选", "规则说明", False),
+        ("业务筛选", "列乙筛选", False),
+        ("日期筛选", "时间筛选约束", False),
+    ],
+)
+def test_neutral_value_and_constraint_require_a_heading(head, facet, valid):
+    row = f"| {PRED} | {head}(值仅示例) |"
+    claim = Claim("filter", row, (PRED,), target="指标甲")
+    obligation = item(row, "CONDITION", "值仅示例", f"指标甲的{facet}", "NEUTRAL")
+    assert bool(bind(obligation, claim)) is not valid
+
+
 def test_column_annotation_requires_a_consistent_owner_and_role():
     row = f"| {PRED} | 业务筛选(不固定) |"
     claim = Claim("filter", row.strip("| "), (PRED,), target="指标甲", object_name="col_a")
@@ -752,3 +854,65 @@ def test_non_ascii_column_owner_enforces_whitelist_and_modality(kind):
         "指标甲的禁止筛选",
     ):
         assert bind(item(src, kind, "值仅示例", owner, "NEUTRAL"), claim)
+
+
+def test_wave28r2_r1_regressions_heading_filters_pipes_categories_and_compat():
+    # B1: heading-only SCOPE/CONDITION enforces exact column and direction preservation.
+    pred = "col_t <= fn_x(1)"
+    opt_row = f"| {pred} | 可选筛选(值仅示例) |"
+    for polarity in ("NEUTRAL", "OPTIONAL"):
+        for bad_pred in ("col_b <= fn_x(1)", "col_t >= fn_x(1)"):
+            bad_row = f"| {bad_pred} | 可选筛选(值仅示例) |"
+            bad = Claim("filter", bad_row, (bad_pred,), target="指标甲")
+            assert bind(item(opt_row, "SCOPE", "可选筛选", "指标甲的 col_t 上界值", polarity), bad)
+    # B2: OPTIONAL populated formula rejects required physical filters on claim and peer.
+    for kind in ("CONDITION", "SCOPE"):
+        f_claim = Claim(
+            "filter",
+            opt_row,
+            (pred, "值仅示例"),
+            filters=(pred,),
+            formula="fn_x(1)",
+            target="指标甲",
+        )
+        opt_ob = item(opt_row, kind, "值仅示例", "指标甲", "OPTIONAL")
+        assert bind(opt_ob, f_claim)
+        clean = replace(f_claim, filters=())
+        assert not bind(opt_ob, clean)
+        assert bind(opt_ob, clean, related=(clean, f_claim))
+    # B4: asymmetric outer pipes on evidence/claim/witness and malformed double-pipe sources.
+    for bad_assert in (f"| {pred} | 可选筛选(值仅示例)", f"{pred} | 可选筛选(值仅示例) |"):
+        bad = Claim("filter", bad_assert, (pred, "值仅示例"), target="指标甲")
+        assert bind(item(opt_row, "CONDITION", "值仅示例", "指标甲", "OPTIONAL"), bad)
+        valid_claim = Claim("filter", opt_row, (pred, "值仅示例"), target="指标甲")
+        assert bind(item(bad_assert, "CONDITION", "值仅示例", "指标甲", "OPTIONAL"), valid_claim)
+        bad_witness = replace(FILTER, assertion=ROW.removeprefix("| "))
+        assert bind(item(ROW, "FACT", NOTE), DEFINITION, related=(DEFINITION, bad_witness))
+    for bad_src in (
+        "| col_t <= 1 || 时间筛选(值仅示例) |",
+        "| col_t <= 1 || 条件甲(值仅示例) |",
+    ):
+        bare_def = Claim("definition", bad_src, target="指标甲")
+        for kind, pol in (
+            ("FACT", "NEUTRAL"),
+            ("CLASSIFICATION", "NEUTRAL"),
+            ("CONDITION", "OPTIONAL"),
+        ):
+            for lit in (None, "时间筛选"):
+                assert bind(item(bad_src, kind, lit, "指标甲", pol), bare_def)
+    # B7: bound category matches note heading only, not parenthetical inner content.
+    date_note = "| col_t <= 1 | 日期筛选(时间仅示例) |"
+    date_claim = Claim("filter", date_note, ("col_t <= 1",), target="指标甲")
+    for owner in (
+        "指标甲的上界的时间参数值",
+        "指标甲的时间上界值",
+        "指标甲的 col_t 时间上界值",
+    ):
+        assert bind(item(date_note, "FACT", "时间仅示例", owner), date_claim)
+    # B8: Wave 22-B REQUIRED CONDITION compatibility does not widen to extended suffixes.
+    compat_row = f"| {pred} | 条件甲(值仅示例) |"
+    compat_claim = Claim(
+        "filter", compat_row, (pred, "值仅示例"), formula="fn_x(1)", target="指标甲"
+    )
+    for widened in ("指标甲的时间筛选约束", "指标甲的时间筛选值"):
+        assert bind(item(compat_row, "CONDITION", "值仅示例", widened, "REQUIRED"), compat_claim)
