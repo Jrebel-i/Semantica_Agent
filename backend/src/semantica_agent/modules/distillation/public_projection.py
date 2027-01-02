@@ -38,16 +38,29 @@ def frontmatter_mapping(lines):
     return end + 1, data
 
 
+def _grounded_rule(rule, excerpts):
+    # Only punctuation separates obligations. A line break can continue a negation.
+    def clauses(text):
+        return tuple(part.strip() for part in re.split(r"[；;。]", text) if part.strip())
+
+    fields = (rule.assertion, *rule.conditions, *rule.exceptions)
+    parts = [clauses(text) for text in fields]
+    expected = tuple(part for group in parts for part in group)
+    return bool(excerpts) and all(parts) and all(clauses(raw) == expected for raw in excerpts)
+
+
 def project_frontmatter(rule, excerpts, metadata, restricted):
     """Replace only evidenced inline references in prose, preserving the private rule."""
     if rule.formula or rule.statement_type == "formula" or not excerpts:
         return None
+    paths = {key for text in (rule.assertion, *rule.conditions) for key in _KEY_PATH.findall(text)}
+    if (len(paths) != 1 or not _grounded_rule(rule, excerpts)
+            or any(_KEY_PATH.search(text) for text in rule.exceptions)):
+        return None
     projected = []
-    changed = False
     for text in (rule.assertion, *rule.conditions):
         keys = _KEY_PATH.findall(text)
         if keys:
-            changed = True
             # Keep the operand in place while checking SQL context.
             context = unicodedata.normalize("NFKC", _KEY_PATH.sub(" placeholder_id ", text))
             public_context = unicodedata.normalize("NFKC", _KEY_PATH.sub(" x ", text))
@@ -62,8 +75,7 @@ def project_frontmatter(rule, excerpts, metadata, restricted):
             ):
                 return None
             prose = _KEY_PATH.sub("", text)
-            if (not all(text in excerpt for excerpt in excerpts)
-                    or not any(char.isalpha() for char in prose)
+            if (not any(char.isalpha() for char in prose)
                     or re.search(r"[`=<>+*/^()\[\]{}|\\-]", unicodedata.normalize("NFKC", prose))
                     or re.search(r"\.`|`\.[\w`]", text, re.ASCII)
                     or unsafe_public_text(prose) or rule_has_expression(prose)):
@@ -76,8 +88,6 @@ def project_frontmatter(rule, excerpts, metadata, restricted):
                     return None
             text = _KEY_PATH.sub("前文元数据项", text)
         projected.append(text)
-    if not changed:
-        return None
     public = rule.model_copy(update={"assertion": projected[0], "conditions": projected[1:]})
     return public if attributed_fields_safe(public, restricted) else None
 
@@ -285,6 +295,78 @@ def attributed_fields_safe(rule, restricted):
         if not prose or _unsafe_attributed_text(text) or _unsafe_attributed_text(prose.text):
             return False
     return True
+
+
+_PROSE_COLUMN = re.compile(rf"(?<![\w`])(`?)({_NAME})\1(?![\w`])", re.ASCII)
+
+
+def physical_prose_names(text, restricted):
+    # A qualified metadata key has a separate proof path. It cannot supply a column.
+    rendered = _KEY_PATH.sub(" ", unicodedata.normalize("NFKC", _rendered(text)))
+    explicit_column = re.search(r"字段|列名|\b(?:field|column)\b", rendered, re.I | re.ASCII)
+    names = set()
+    for match in _PROSE_COLUMN.finditer(rendered):
+        raw = match[2]
+        folded = raw.casefold()
+        direct_column = bool(
+            re.search(r"(?:字段|列名|\b(?:field|column))\s*$", rendered[: match.start()], re.I)
+        )
+        if (
+            "_" in folded
+            or folded in restricted
+            or (explicit_column and (match[1] or any(c.islower() for c in raw)))
+            or direct_column
+        ):
+            names.add(folded)
+    return names
+
+
+ARITHMETIC_WORDS = re.compile(r"计算公式|公式为|除以|相除|乘以|加上|减去|之商|之比|比值|比率|占比")
+_PROSE_OPERATOR = re.compile(
+    r"\b(?:AND|OR|NOT|IN|IS|LIKE|BETWEEN|CASE|WHEN|THEN|ELSE|END|DIV|MOD|XOR|"
+    r"SELECT|FROM|WHERE|GROUP|HAVING|ORDER|UNION)\b", re.I | re.ASCII,
+)
+_LITERAL = re.compile(r'''“[^”]*”|‘[^’]*’|"[^"]*"|'[^']*'|「[^」]*」|『[^』]*』''')
+
+
+def _column_expression(text):
+    return (
+        ARITHMETIC_WORDS.search(text) or _PROSE_OPERATOR.search(text)
+        or re.search(r"[.()=<>+*/%&|^~!\[\]{}\\−×÷≤≥≠-]|::|可拆|依赖字段", text)
+        or contains_sql_clause_or_operator(text) or contains_sql_arithmetic(text)
+        or rule_has_expression(text)
+    )
+
+
+def project_column_prose(rule, excerpts, restricted, resolve):
+    """Preserve the complete obligation and substitute only individually pinned names."""
+    if (rule.formula or rule.statement_type not in {"definition", "boundary", "exception"}
+            or not _grounded_rule(rule, excerpts)
+            or any(physical_prose_names(text, restricted) for text in rule.exceptions)):
+        return None
+    projected = []
+    labels = {}
+    for text in (rule.assertion, *rule.conditions):
+        normalized = unicodedata.normalize("NFKC", _rendered(text))
+        if (not re.search(r"[\u3400-\u9fff]{2}", text) or _column_expression(normalized)
+                or any(_PROSE_COLUMN.search(m[0]) for m in _LITERAL.finditer(normalized))):
+            return None
+        for token in _PROSE_COLUMN.finditer(text):
+            name = token[2].casefold()
+            if name not in restricted:
+                return None
+            label = resolve(name)
+            if not label or not re.search(r"[\u3400-\u9fff]", label):
+                return None
+            labels[name] = label
+        value = _PROSE_COLUMN.sub(lambda m: labels[m[2].casefold()], text)
+        normalized = unicodedata.normalize("NFKC", _rendered(value))
+        if (_column_expression(normalized) or unsafe_public_text(normalized)
+                or validate_public_content(normalized, restricted_identifiers=restricted)):
+            return None
+        projected.append(value)
+    public = rule.model_copy(update={"assertion": projected[0], "conditions": projected[1:]})
+    return public if labels and attributed_fields_safe(public, restricted) else None
 
 
 def attributed_definition(rule) -> AttributedDefinition | None:
