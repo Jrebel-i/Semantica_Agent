@@ -162,12 +162,35 @@ def _is_prose_slash_label(ctx: _SlashContext) -> bool:
         if compact != segment or any(_MEASURE_SUFFIX.search(word) for word in parts[:2]):
             return False
         if _MEASURE_SUFFIX.search(parts[2]):
-            return bool(
+            # A bare final stem that drops a repeated label ending is ambiguous
+            # in an unprefixed cell, even when the row itself is structured.
+            stem = parts[2][:-1]
+            if (
+                not parts[2].endswith("数")
+                or not stem
+                or _CJK_NUMBER.fullmatch(stem)
+                or any(
+                    re.search(r"[加减乘除]", part) or _MEASURE_SUFFIX.search(part)
+                    for part in (*parts[:2], stem)
+                )
+            ):
+                return False
+            if (
                 structured
                 and all(not word.isascii() for word in parts)
-                and parts[2].endswith("数")
-                and len(parts[2]) >= 2
-                and parts[0][-1] == parts[1][-1] == parts[2][-2]
+                and parts[0][-1] == parts[1][-1] == stem[-1]
+            ):
+                return True
+            if (
+                not prefixed
+                and len(stem) == 1
+                and min(len(parts[0]), len(parts[1])) > 1
+                and parts[0][-1] == parts[1][-1] != stem
+            ):
+                return False
+            return (
+                (structured or category_header)
+                and all(re.fullmatch(r"[\u3400-\u9fff]+", word) for word in parts)
             )
         return all(not word.isascii() for word in parts) and (
             structured
